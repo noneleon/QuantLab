@@ -1,7 +1,24 @@
 # Session Handoff
 
-**Last session:** 2026-11-08 · branch `claude/quantlab-self-hosted-platform-q9f3l1` · CHANGE-0052 · PR noneleon/Quantlab#1
+**Last session:** 2026-11-09 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0058
 
+## Latest session (owner's Windows PC)
+- Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0058).
+- Tests actually run: Python 818 passed, 5 skipped (7 real-LEAN included), web 34, C# 20; ruff, mypy, 6 contracts clean.
+- The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
+  says `launcher = "docker"`, and its database migrates to 0009 the next time new code opens it.
+- The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
+- For Windows runs put `%USERPROFILE%\.dotnet` first on PATH only for tests that check `shutil.which("dotnet")`.
+
+## Next recommended task
+Still open: Docker launcher (start Docker Desktop), IBKR paper check (needs IB Gateway), real AI provider (needs a key or
+Ollama). Unbuilt: OMS-001 bracket/OCO, RISK-002 sector/volatility/liquidity, RISK-005, SEC-002, SEC-004, CORE-006 event bus,
+CORE-009 WebSocket, UI-001 panels, Settings and Project pages, DATA-010, DATA-013 recording, RES-003/005, factor analysis,
+ENG-010..013 verification, ML-003 search and other libraries. Phase 6 stays excluded until the owner approves it.
+
+---
+
+## Earlier sessions
 ## What was done (cumulative this session)
 - Phase 1 complete in code (CHANGE-0002..0008). M1 acceptance on real LEAN still pending.
 - CHANGE-0009 (2a): data foundation — providers, CSV import, calendars, validation/quarantine, versioned Parquet catalog.
@@ -115,7 +132,7 @@ Real Tiingo data must never be committed (licence: personal use, no redistributi
 - LEAN export: `data/lean/<dataset>/<hash[:20]>/`, created once, verified on every use; equities only.
 - Example strategies: `sma_crossover` (sample minute data), `sma_daily` (dataset, RAW normalization, own benchmark).
 
-## Next recommended task
+## Next recommended task (superseded, see the top of this file)
 Phase 5 remaining: a LEAN paper deployment on a real-time LIVE feed (owner's IB Gateway, KI-0077/0080/0081), deployment
 Windows network isolation / file sandbox (KI-0082). Phase 6 (live gates, LIVE-003) only with explicit owner approval.
 Owner actions: `quantlab risk init` + review limits; first real LEAN run (KI-0002); IBKR paper check — market data (KI-0043/0044) and the paper broker adapter (KI-0075).

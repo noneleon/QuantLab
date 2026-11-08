@@ -12,14 +12,14 @@ Approach codes: **L** = provided by LEAN (configure/integrate only) · **LI** = 
 
 Phase = roadmap phase in [ROADMAP.md](ROADMAP.md). Location/tests are filled when work starts.
 
-Last updated: 2026-11-07 (CHANGE-0025)
+Last updated: 2026-11-09 (CHANGE-0058)
 
 ## MEM — Project memory & dev tooling
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
 |---|---|---|---|---|---|---|---|---|---|
 | MEM-001 | Project memory docs (CLAUDE.md + docs/*) | docs | C | 0 | `CLAUDE.md`, `docs/` | — | n/a (docs) | IMPLEMENTED | Must be maintained every session |
 | MEM-002 | Claude Code slash commands & agents | .claude | C | 0 | `.claude/commands/`, `.claude/agents/` | MEM-001 | manual | IMPLEMENTED | Format = Claude Code markdown+frontmatter; re-verify on CLI upgrades |
-| MEM-003 | Environment probe tool | tools | C | 0 | `tools/env_check.py` | — | `tests/tools/test_env_check.py` | TESTED | Run on the owner's Windows machine not yet done |
+| MEM-003 | Environment probe tool | tools | C | 0 | `tools/env_check.py` | — | `tests/tools/test_env_check.py` | VERIFIED | Run on the owner's Windows 11 PC (CHANGE-0053); finds the per-user .NET install |
 | MEM-004 | CI pipeline (lint, format, type-check, tests; Ubuntu + Windows) | repo | C | 1 | `.github/workflows/ci.yml` | CORE-001 | the workflow itself | VERIFIED | Green on ubuntu + windows; import-linter contracts (core ⟂ engine, engine→core only) added in CHANGE-0006 |
 
 ## CORE — Core infrastructure
@@ -64,7 +64,7 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | DATA-006 | Provenance labels (real/live/synthetic/sample) + completeness report | data | C | 2 | `data/schema.py`, `data/catalog.py`, `backtest/service.py` (DataBinding) | DATA-004 | `test_catalog.py`, `test_cli_data.py`, `tests/unit/backtest/test_service.py` | TESTED | Provenance required at dataset creation and propagated into backtest rows/manifests/metrics.json and CLI output |
 | DATA-007 | Trading calendars & sessions | data | C | 2 | `src/quantlab/data/calendars.py` | — | `tests/unit/data/test_calendars.py` | TESTED | exchange_calendars from 1970 (CHANGE-0013 fix) + `24/7`/`weekdays`/`none`; `session_dates` shared by validation, actions and LEAN export; forex `weekdays` approximate; not reconciled with LEAN MHDB (KI-0026) |
 | DATA-008 | Corporate actions: split/dividend factor files, map files | data | LI | 2 | `src/quantlab/data/corporate_actions.py`, catalog/storage/lean_export integration, `quantlab data import --actions`, `data actions` | DATA-003 | `tests/unit/data/test_corporate_actions.py` (golden vs LEAN's AAPL factor file), `test_actions_integration.py` | VERIFIED | Factor computation verified: real Tiingo AAPL history 1998–2021 → same 41 rows as LEAN's factor file (max rel. diff 2.6e-6). Splits + cash dividends only; LEAN reading the files still unverified (KI-0028) |
-| DATA-009 | LEAN-format exporter (zipped CSV per version) | data | LI | 2 | `src/quantlab/data/lean_export.py`, `DataCatalog.lean_export`, `quantlab data lean-export` | DATA-004 | `tests/unit/data/test_lean_export.py` (golden round-trip vs LEAN sample bytes) | TESTED | Equities only (daily/hour/minute/second trade bars); neutral map/factor files; **not yet read by a real LEAN run** (KI-0028) |
+| DATA-009 | LEAN-format exporter (zipped CSV per version) | data | LI | 2 | `src/quantlab/data/lean_export.py`, `DataCatalog.lean_export`, `quantlab data lean-export` | DATA-004 | `tests/unit/data/test_lean_export.py` (golden round-trip vs LEAN sample bytes); real-LEAN CLI run (CHANGE-0053) | VERIFIED | Equities only (daily/hour/minute/second trade bars). Real LEAN read a daily export on the native launcher, on LEAN's sample SPY data; other resolutions and the Docker launcher not run (KI-0028) |
 | DATA-010 | User-defined custom datasets | data | C | 2 | — | DATA-001 | — | PLANNED | |
 | DATA-011 | Free/low-cost provider adapters (e.g. Stooq/Tiingo/Alpha Vantage/Binance public) | data | X | 2 | `src/quantlab/data/providers/tiingo.py`, `DataCatalog.fetch`, `quantlab data fetch [--since-last]` | DATA-001, DATA-008, SEC-001 | `tests/unit/data/test_tiingo.py` (mock transport, synthetic Tiingo-format payloads), `test_cli_data.py` | VERIFIED | **Tiingo only**: EOD daily (raw + dividends/splits) and IEX 1-minute regular-session bars (IEX-only volume; 14-day windows, capped responses split, never accepted). Verified against the real API 2026-11-07 |
 | DATA-012 | IBKR historical data adapter | data | X | 5 | — | BRK-002 | — | PLANNED | Needs IBKR market data subscriptions; pacing limits |
@@ -109,7 +109,7 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | BT-006 | Partial fills, cancellation, market impact | backtest | L/C | 3 | — | BT-005 | — | PLANNED | Impact models custom |
 | BT-007 | Settlement (cash accounts, T+1) | backtest | L | 3 | `[backtest.models]` settlement/account_type, `quantlab_lean.settlement_model` | BT-005 | `test_quantlab_lean.py` | TESTED | LEAN source (cc98c42): US equity cash accounts settle T+1 at 06:00 by default (`Equity.DefaultSettlementDays = 1`); QuantLab can force immediate or delayed (days, hour). Stub-tested only |
 | BT-008 | Benchmark comparison | backtest/analytics | C | 3 | `analytics/charts.benchmark_comparison`, `BacktestService.chart_data(benchmark=)` | AN-002 | `tests/unit/analytics/test_charts.py`, `tests/unit/backtest/test_service.py` | TESTED | Benchmark = catalog dataset symbol, split+dividend adjusted (total return); beta, CAPM alpha, correlation, tracking error, IR, excess return; provenance warning for non-real benchmarks. Synthetic data only so far |
-| BT-009 | Multi-strategy portfolio backtest (combined books) | backtest | C | 7 | — | BT-003 | — | PLANNED | LEAN runs one algorithm per process |
+| BT-009 | Multi-strategy portfolio backtest (combined books) | backtest/analytics | C | 7 | `analytics/portfolio.py`, `BacktestService.combine_portfolio`, `quantlab backtest portfolio`, `GET /api/portfolio/combine`, web Portfolio lab | BT-003 | `tests/unit/analytics/test_portfolio.py`, API test; browser check (CHANGE-0053) | TESTED | Built from each run's recorded equity: no order netting, shared cash/margin or rebalancing costs (KI-0088) |
 
 ## AN — Performance analytics
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -134,9 +134,9 @@ Last updated: 2026-11-07 (CHANGE-0025)
 |---|---|---|---|---|---|---|---|---|---|
 | PORT-001 | Accounts & books (theoretical vs broker-confirmed) | portfolio | C | 5 | `src/quantlab/portfolio/book.py`, `oms/queries.confirmed_book` | OMS-003 | `tests/unit/trading/` | TESTED | Confirmed book from fills only (DEC-0008); one paper account. Theoretical (strategy) book arrives with OMS-007 |
 | PORT-002 | Positions, cash, realized/unrealized P&L from fills | portfolio | C | 5 | `portfolio/book.py` (average cost), `quantlab paper positions`, `GET /api/paper/portfolio` | PORT-001 | `test_paper_broker_book.py` | TESTED | Marks from configured real-time quotes; API snapshot is unmarked |
-| PORT-003 | Exposure: asset, sector, risk contribution | portfolio | C | 5 | — | PORT-002 | — | PLANNED | Sector data source needed |
-| PORT-004 | Position sizing models (fixed qty/$, %equity, vol, ATR, risk budget, capped Kelly) | portfolio | C | 5 | — | PORT-002 | — | PLANNED | |
-| PORT-005 | Multi-strategy capital allocation & rebalancing | portfolio | C | 7 | — | PORT-004 | — | PLANNED | |
+| PORT-003 | Exposure: asset, sector, risk contribution | portfolio | C | 5 | `portfolio/exposure.py`, `quantlab paper exposure [--groups]`; risk contribution in `analytics/portfolio.py` | PORT-002 | `tests/unit/trading/test_sizing_exposure.py` | TESTED | Groups come from an owner-provided mapping; QuantLab ships no sector data. CLI exercised on an empty book only |
+| PORT-004 | Position sizing models (fixed qty/$, %equity, vol, ATR, risk budget, capped Kelly) | portfolio | C | 5 | `portfolio/sizing.py`, `quantlab paper size` | PORT-002 | `tests/unit/trading/test_sizing_exposure.py` | TESTED | Calculators only: they never place an order; not wired into strategies |
+| PORT-005 | Multi-strategy capital allocation & rebalancing | analytics | C | 7 | `analytics/portfolio.py` (equal, inverse vol, min variance, risk parity; caps; point-in-time lookback) | PORT-004 | `tests/unit/analytics/test_portfolio.py` (closed forms) | TESTED | Research calculation over recorded runs; does not allocate capital to paper deployments |
 
 ## OMS — Order management
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -168,7 +168,7 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | RISK-004 | Kill switch (block new orders; configurable cancel/flatten) | risk | C | 5 | `KillSwitch` (append-only events, audit), `quantlab risk kill-switch engage|disengage` | RISK-001 | `test_oms_risk.py`, CLI test | TESTED | Blocks all new orders; engage cancels working paper orders (`OMS.cancel_all`, reports leftovers); disengage needs the typed phrase. No automatic flatten |
 | RISK-005 | Stop-loss / trailing-stop policy rules | risk | C | 5 | — | RISK-002 | — | PLANNED | |
 | RISK-006 | Settlement policy (T+1, cash account free-riding guard) | risk | C | 5 | `risk/settlement.py`, gate "buying power" uses settled cash, `settlement_days` limit (CHANGE-0050) | PORT-002 | `test_settlement.py` | TESTED | Cash accounts buy only with settled cash: sale proceeds settle on the next trading day (US/Eastern trade date, configured calendar; weekdays without one). Conservative: also blocks buys a broker would allow as good faith if held |
-| RISK-007 | Advanced risk analytics (VaR/ES, stress tests) | risk | C | 7 | — | PORT-003 | — | PLANNED | |
+| RISK-007 | Advanced risk analytics (VaR/ES, stress tests) | analytics | C | 7 | `analytics/portfolio.py` (`value_at_risk`, `stress_test`, `worst_windows`), `quantlab paper stress` | PORT-003 | `tests/unit/analytics/test_portfolio.py` | TESTED | Report only, not a pre-trade rule; stress is linear (no gaps, liquidity or correlation) |
 
 ## LIVE — Paper/live deployment
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -181,21 +181,21 @@ Last updated: 2026-11-07 (CHANGE-0025)
 ## ML — Machine learning
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
 |---|---|---|---|---|---|---|---|---|---|
-| ML-001 | Feature/label generation on versioned datasets | ml | C | 7 | — | DATA-004 | — | PLANNED | |
-| ML-002 | Time-series CV (purged/embargoed, walk-forward) | ml | C | 7 | — | ML-001 | — | PLANNED | |
-| ML-003 | Training/tuning (sklearn, LightGBM, XGBoost, PyTorch, TF optional) | ml | C | 7 | — | ML-002 | — | PLANNED | |
-| ML-004 | Model registry & versioning | ml | C | 7 | — | CORE-004 | — | PLANNED | |
-| ML-005 | Model deployment into LEAN strategies | ml | LI | 7 | — | ML-004 | — | PLANNED | Packages must exist in LEAN image |
-| ML-006 | Prediction monitoring & drift detection | ml | C | 7 | — | ML-005 | — | PLANNED | |
+| ML-001 | Feature/label generation on versioned datasets | ml | C | 7 | `ml/features.py` (9 features; forward sign, triple barrier) | DATA-004 | `tests/unit/ml/test_ml.py` (changing future bars leaves past features identical) | TESTED | Fixed feature set; no user-defined features yet |
+| ML-002 | Time-series CV (purged/embargoed, walk-forward) | ml | C | 7 | `ml/cv.py` | ML-001 | `test_ml.py` (no label overlap, symbols of a date stay together) | TESTED | |
+| ML-003 | Training/tuning (sklearn, LightGBM, XGBoost, PyTorch, TF optional) | ml | C | 7 | `ml/service.py`, `quantlab ml train`, extra `ml` | ML-002 | `test_ml.py` | IN_PROGRESS | scikit-learn only (logistic, random forest, gradient boosting); no hyper-parameter search, LightGBM, XGBoost or deep learning |
+| ML-004 | Model registry & versioning | ml | C | 7 | `ml/models.py`, migration 0009 (append-only), `models/<id>/`, `quantlab ml list|show` | CORE-004 | `test_ml.py` | TESTED | Bound to dataset version and sha256; artifacts are pickles and are refused if changed |
+| ML-005 | Model deployment into LEAN strategies | ml | LI | 7 | `quantlab ml attach`, `quantlab_lean/ml.py` | ML-004 | `test_ml.py`; real-LEAN backtest (CHANGE-0053, 505 predictions on sample data) | VERIFIED | Native launcher only; the Docker image would need scikit-learn and joblib (KI-0087) |
+| ML-006 | Prediction monitoring & drift detection | ml | C | 7 | `ml/drift.py`, `quantlab ml drift` | ML-005 | `test_ml.py` | TESTED | On-demand PSI of features against training; prediction outcomes not tracked, no alerting |
 
 ## AI — AI-native development
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
 |---|---|---|---|---|---|---|---|---|---|
-| AI-001 | Provider abstraction (Anthropic, OpenAI, Ollama) | ai | C/X | 8 | — | CORE-002 | — | PLANNED | API keys user-provided |
-| AI-002 | Permissioned tool gateway + audit | ai | C | 8 | — | CORE-010 | — | PLANNED | No trading/credential tools by design |
-| AI-003 | Project context retrieval (docs, code, runs, logs) | ai | C | 8 | — | AI-002 | — | PLANNED | |
-| AI-004 | Assistants: strategy, code, debug, backtest analysis, research, docs, tests | ai | C | 8 | — | AI-003 | — | PLANNED | |
-| AI-005 | Proposed-change workflow (diff + tests + human approval) | ai | C | 8 | — | AI-004 | — | PLANNED | |
+| AI-001 | Provider abstraction (Anthropic, OpenAI, Ollama) | ai | C/X | 8 | `ai/providers.py`, `[ai]`, `AppContext.ai_provider` | CORE-002 | `tests/unit/ai/test_ai.py` (mock transports) | TESTED | Never called a real provider: no API key or Ollama here (KI-0086) |
+| AI-002 | Permissioned tool gateway + audit | ai | C | 8 | `ai/gateway.py`, DEC-0038 | CORE-010 | `test_ai.py` | TESTED | Capabilities read and propose only; every call audited with actor_type ai |
+| AI-003 | Project context retrieval (docs, code, runs, logs) | ai | C | 8 | `ai/context.py`, `quantlab ai search` | AI-002 | `test_ai.py` | TESTED | Keyword (BM25) search, no embeddings; rebuilt per query |
+| AI-004 | Assistants: strategy, code, debug, backtest analysis, research, docs, tests | ai | C | 8 | `ai/assistant.py`, `quantlab ai ask`, `POST /api/ai/ask`, web AI Assistant | AI-003 | `test_ai.py` (scripted provider) | TESTED | Answer quality never evaluated (KI-0086); no streaming or conversation history |
+| AI-005 | Proposed-change workflow (diff + tests + human approval) | ai | C | 8 | `ai/proposals.py`, `quantlab ai proposals list|show|apply|reject`, web review page | AI-004 | `test_ai.py` | IN_PROGRESS | Diff + static checks + typed terminal approval done; a proposal is not backtested automatically; strategy files only |
 
 ## UI — Workstation
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -207,7 +207,7 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | UI-004 | Market data browser & quality reports | web | C | 2 | `web/src/pages/Datasets.tsx`, `GET /api/datasets/{name}[/bars]` | DATA-005 | `tests/unit/api/test_app.py`, vitest, Playwright smoke | TESTED | Read-only (imports via CLI); close-price line chart only |
 | UI-005 | Optimization views | web | C | 4 | `web/src/pages/Optimizations.tsx` (list, sweep detail with overfitting checks, heatmap, sensitivity, Pareto, top trials; walk-forward windows + OOS curve), robustness panel in run detail | OPT-* | vitest (heatmap); browser check 2026-11-07 (no console/CSP errors) | VERIFIED | Studies are started from the CLI (read-only UI) |
 | UI-006 | Portfolio, orders, risk, paper/live consoles, kill switch | web | C | 5 | `web/src/pages/Trading.tsx`, `POST /api/risk/kill-switch/engage` (DEC-0028) | PORT/OMS/RISK | `trading.test.tsx`, API tests, Playwright check (CHANGE-0029) | TESTED | Paper read-only + engage-only kill switch; positions unmarked in the UI; no live console (LIVE-003) |
-| UI-007 | ML, AI assistant, logs/monitoring, settings, project mgmt views | web | C | 7–8 | — | — | — | PLANNED | |
+| UI-007 | ML, AI assistant, logs/monitoring, settings, project mgmt views | web | C | 7–8 | `web/src/pages/Platform.tsx` (`/ml`, `/assistant`, `/monitoring`, `/portfolio-lab`) | — | `modules.test.ts`, API tests, browser check (CHANGE-0053) | IN_PROGRESS | ML, AI, monitoring, portfolio lab done; Settings and Project Management still planned |
 | UI-008 | "Unavailable feature" indicator convention (no dead buttons) | web | C | 2 | `web/src/modules.ts`, `pages/ModulePage.tsx` | UI-001 | `modules.test.ts`, `components.test.tsx` | TESTED | Every module listed; planned ones show phase + feature IDs and contain no controls |
 
 ## OPS — Monitoring & reliability
@@ -216,8 +216,8 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | OPS-001 | Health/status endpoints (engine, broker, data feeds, strategies) | ops | C | 5 | `oms/health.py`, `quantlab health` (exit 1 on fail), `GET /api/health/checks`, Dashboard panel (CHANGE-0049) | CORE-009 | `test_health_alerts.py`, CLI/API/web tests | TESTED | Database, risk limits, kill switch, supervisor, deployments, engine install; read-only, never contacts a broker (broker/feed health comes through the supervisor's reconcile) |
 | OPS-002 | Alerts & notifications (desktop/email/webhook) | ops | C | 5 | `oms/alerts.py`; from `paper supervise` every tick and `quantlab health --alert` (Task Scheduler / cron); `[alerts] webhook_secret` (CHANGE-0049) | OPS-001 | `test_health_alerts.py` (incl. local webhook receiver) | TESTED | Changes, recoveries, hourly reminders to logs/alerts.jsonl + optional https webhook; email / desktop notifications not implemented |
 | OPS-003 | Process supervision & auto-restart | ops | C | 6 | — | LIVE-001 | — | PLANNED | |
-| OPS-004 | Backup & restore | ops | C | 9 | — | CORE-005 | — | PLANNED | |
-| OPS-005 | Resource & performance monitoring | ops | C | 9 | — | OPS-001 | — | PLANNED | |
+| OPS-004 | Backup & restore | ops | C | 9 | `ops/backup.py`, `quantlab ops backup create|list|verify|restore` | CORE-005 | `tests/unit/ops/test_backup.py`; real run on a scratch home | TESTED | Online SQLite copy + sha256 manifest; restore only into an empty folder; secrets excluded; no scheduling or retention |
+| OPS-005 | Resource & performance monitoring | ops | C | 9 | `ops/resources.py`, `quantlab ops resources`, `GET /api/ops/status`, web Monitoring | OPS-001 | `test_backup.py`, API test | IN_PROGRESS | Disk use only; CPU, memory and run performance not tracked |
 
 ## SEC — Security
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -226,4 +226,4 @@ Last updated: 2026-11-07 (CHANGE-0025)
 | SEC-002 | Separate paper/live credential namespaces | core | C | 5 | — | SEC-001 | — | PLANNED | |
 | SEC-003 | Local API protection (127.0.0.1 bind + token) | api | C | 1 | `api/app.py`, `bootstrap.py`, config validation | CORE-009, SEC-001 | `tests/unit/api/test_app.py`, `tests/unit/core/test_config.py` | TESTED | Bearer token in keyring/env; fail-closed; Host allow-list; verified over real HTTP (smoke) |
 | SEC-004 | Remote access auth + TLS guidance | api | C | 9 | — | SEC-003 | — | PLANNED | |
-| SEC-005 | AI permission boundaries (import-linter + gateway allowlist) | ai | C | 8 | — | AI-002 | — | PLANNED | |
+| SEC-005 | AI permission boundaries (import-linter + gateway allowlist) | ai | C | 8 | `pyproject.toml` contract, `ai/gateway.py` | AI-002 | `lint-imports`, `test_ai.py` | TESTED | Contract forbids oms, brokers, risk, portfolio and the secret store |

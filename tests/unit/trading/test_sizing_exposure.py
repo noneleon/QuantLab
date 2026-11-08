@@ -78,3 +78,33 @@ def test_every_model_respects_max_fraction():
 def test_invalid_inputs_are_refused(call):
     with pytest.raises(SizingError):
         call()
+
+
+def test_size_command_never_needs_an_account():
+    from typer.testing import CliRunner
+
+    from quantlab.cli.main import app
+
+    runner = CliRunner()
+    args = ["paper", "size", "percent_of_equity", "--price", "100", "--equity", "10000", "-a", "fraction=0.1"]
+    ok = runner.invoke(app, args)
+    assert ok.exit_code == 0 and "10 shares" in ok.output
+    assert runner.invoke(app, ["paper", "size", "magic", "--price", "1", "--equity", "1"]).exit_code == 1
+    bad = ["paper", "size", "capped_kelly", "--price", "1", "--equity", "1", "-a", "bad=1"]
+    assert runner.invoke(app, bad).exit_code == 1
+
+
+def test_exposure_and_stress_commands_on_an_empty_book(tmp_path):
+    from typer.testing import CliRunner
+
+    from quantlab.bootstrap import initialize
+    from quantlab.cli.main import app
+
+    runner = CliRunner()
+    home = tmp_path / "h"
+    initialize(home)
+    out = runner.invoke(app, ["paper", "exposure", "--home", str(home)])
+    assert out.exit_code == 0 and "gross 0.0%" in out.output
+    stressed = runner.invoke(app, ["paper", "stress", "--home", str(home), "-s", "crash:*=-0.2"])
+    assert stressed.exit_code == 0 and "crash" in stressed.output
+    assert runner.invoke(app, ["paper", "stress", "--home", str(home), "-s", "nocolon"]).exit_code == 1

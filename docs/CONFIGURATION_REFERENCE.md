@@ -98,3 +98,6 @@ docker image inspect --format "{{index .RepoDigests 0}}" quantconnect/lean:lates
 Candidate observed on Docker Hub 2026-11-06 (`latest`, linux/amd64 — **not yet run by QuantLab**, KI-0002):
 `quantconnect/lean@sha256:e3d50f1c7f908abe95f27eb4aed7d02f47bdff2ae25c92059c6bffa2c9559714`
 (multi-arch index digest: `sha256:a91d4e3058242d6db408097001e2dea4041e21fe115fda9b26a55cfab8e90031`).
+
+## `[ai]` additions (CHANGE-0057)
+`model`: model name; required for `openai` and `ollama`, optional for `anthropic` (default `claude-opus-5-5`).

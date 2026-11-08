@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import json
 import sys
+import tomllib
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 
+from quantlab.analytics.portfolio import stress_test
 from quantlab.cli.common import HomeOpt, JsonOpt, context, emit_json, fail
 from quantlab.oms import queries as oms_queries
+from quantlab.portfolio import sizing
+from quantlab.portfolio.exposure import exposure_report
 
 risk_app = typer.Typer(no_args_is_help=True, help="Risk limits, kill switch and risk decisions.")
 kill_app = typer.Typer(no_args_is_help=True, help="Kill switch: block all new orders.")
@@ -333,6 +338,129 @@ def paper_positions(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
             f"  {p['symbol']:<8} {p['quantity']:>10} avg {p['average_price']:.4f}  "
             f"realized {p['realized_pnl']:.2f}"
         )
+
+
+def _marked_book(ctx: Any, session: Any) -> tuple[dict[str, float], float]:
+    """Signed market value per symbol and equity; refuses when a position has no price."""
+    oms = ctx.paper_oms(session)
+    oms.process_events()
+    book = oms.book(session)
+    snap = book.snapshot(oms.marks([s for s, p in book.positions.items() if p.quantity]))
+    if snap["equity"] is None:
+        fail("a position has no current price, so exposure cannot be computed")
+    values = {p["symbol"]: float(p["market_value"]) for p in snap["positions"] if p["quantity"]}
+    return values, float(snap["equity"])
+
+
+def _parse_scenario(text: str) -> tuple[str, dict[str, float]]:
+    """``name:SPY=-0.2,*=-0.1``"""
+    name, separator, body = text.partition(":")
+    if not separator or not name or not body:
+        fail(f"scenario must look like name:SPY=-0.2,*=-0.1, got {text!r}")
+    shocks = {}
+    for item in body.split(","):
+        symbol, _, value = item.partition("=")
+        try:
+            shocks[symbol.strip()] = float(value)
+        except ValueError:
+            fail(f"bad shock {item!r} in scenario {name!r}")
+    return name, shocks
+
+
+@paper_app.command("exposure")
+def paper_exposure(
+    home: HomeOpt = None,
+    groups: Annotated[Path | None, typer.Option(help='TOML file: [groups] SPY = "broad".')] = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Long, short, gross and net exposure of the paper book, per symbol and per your own groups."""
+    mapping: dict[str, str] = {}
+    if groups is not None:
+        try:
+            mapping = tomllib.loads(groups.read_text(encoding="utf-8-sig"))["groups"]
+        except (OSError, KeyError, tomllib.TOMLDecodeError) as exc:
+            fail(f"cannot read groups from {groups}: {exc}")
+    with context(home) as ctx, ctx.sessions() as session:
+        values, equity = _marked_book(ctx, session)
+    report = exposure_report(values, equity, groups=mapping)
+    if as_json:
+        emit_json(report)
+        return
+    gross, net = report["gross_fraction"], report["net_fraction"]
+    typer.echo(f"[PAPER] equity {equity:,.2f}  gross {gross:.1%}  net {net:.1%}")
+    for row in report["symbols"]:
+        typer.echo(f"  {row['symbol']:<8} {row['value']:>14,.2f}  {row['fraction']:>7.1%}")
+    for row in report["groups"]:
+        typer.echo(
+            f"  group {row['group']:<16} gross {row['gross_fraction']:>7.1%}  net {row['net_fraction']:>7.1%}"
+        )
+
+
+@paper_app.command("stress")
+def paper_stress(
+    scenario: Annotated[list[str], typer.Option("--scenario", "-s", help="name:SPY=-0.2,*=-0.1")],
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """P&L of the paper book under instant price shocks (linear; no gaps or liquidity)."""
+    scenarios = dict(_parse_scenario(s) for s in scenario)
+    with context(home) as ctx, ctx.sessions() as session:
+        values, equity = _marked_book(ctx, session)
+    try:
+        results = stress_test(values, equity, scenarios)
+    except ValueError as exc:
+        fail(str(exc))
+    if as_json:
+        emit_json(results)
+        return
+    for row in results:
+        typer.echo(
+            f"[PAPER] {row['scenario']:<16} P&L {row['pnl']:>14,.2f}  ({row['pnl_fraction']:.2%} of equity)"
+        )
+
+
+SIZING_MODELS: dict[str, Any] = {
+    "fixed_quantity": sizing.fixed_quantity,
+    "fixed_notional": sizing.fixed_notional,
+    "percent_of_equity": sizing.percent_of_equity,
+    "volatility_target": sizing.volatility_target,
+    "atr_risk": sizing.atr_risk,
+    "risk_budget": sizing.risk_budget,
+    "capped_kelly": sizing.capped_kelly,
+}
+
+
+@paper_app.command("size")
+def paper_size(
+    model: Annotated[str, typer.Argument(help=", ".join(SIZING_MODELS))],
+    price: Annotated[float, typer.Option(help="Current price.")],
+    equity: Annotated[float, typer.Option(help="Account equity.")],
+    arg: Annotated[
+        list[str] | None, typer.Option("--arg", "-a", help="Model input, e.g. fraction=0.1.")
+    ] = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Calculate a position size. Only a calculation: it never places an order."""
+    if model not in SIZING_MODELS:
+        fail(f"unknown sizing model {model!r} (allowed: {', '.join(SIZING_MODELS)})")
+    kwargs: dict[str, float] = {}
+    for item in arg or []:
+        key, _, value = item.partition("=")
+        try:
+            kwargs[key] = float(value)
+        except ValueError:
+            fail(f"expected key=number, got {item!r}")
+    try:
+        proposal = SIZING_MODELS[model](price=price, equity=equity, **kwargs)
+    except (TypeError, ValueError) as exc:
+        fail(str(exc))
+    if as_json:
+        emit_json(asdict(proposal))
+        return
+    share = f"{proposal.fraction_of_equity:.1%} of equity"
+    typer.echo(f"{proposal.model}: {proposal.quantity:g} shares, {proposal.notional:,.2f} ({share})")
+    if proposal.note:
+        typer.echo(f"note: {proposal.note}")
 
 
 @paper_app.command("reconcile")

@@ -99,3 +99,10 @@ QuantLab needs no QuantConnect account or plan; it runs only the open-source LEA
 | Live trading nodes | Phase 5 paper (OMS + risk gate), Phase 6 live behind safety gates | PLANNED |
 | Object store | Per-run `/Storage` folder (LEAN, local) | IMPLEMENTED |
 | `lean` CLI login-gated commands | Not used; QuantLab drives LEAN directly (DEC-0003) | n/a |
+
+## Added 2026-11-09 (CHANGE-0053..0058)
+| Capability | QuantLab feature IDs | Status and limits |
+|---|---|---|
+| Multi-strategy portfolios | BT-009, PORT-005 | Computed from recorded equity; no netting or shared cash |
+| Machine learning | ML-001..006 | scikit-learn; ML-005 verified on native LEAN with sample data |
+| Mia / AI assistant | AI-001..005 | Read and propose only; real providers not yet exercised |

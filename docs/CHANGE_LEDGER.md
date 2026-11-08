@@ -994,3 +994,48 @@ risk gate and filled 2 @ 50.01 (synthetic quotes); amendments requested → appl
 Tests: Python 674 passed, 8 skipped; C# 20 passed; real-LEAN integration 7 passed; web 34 passed. No separate
 trading-safety subagent review was run for this change.
 Result: PASS · Regression status: PASS
+
+### CHANGE-0053 — First run on the owner's Windows PC: encoding, BOM, .NET and probe fixes
+Date: 2026-11-09 · Modules: tools, engine, strategies, core, risk, cli, oms · Feature IDs: MEM-003, ENG-003, DATA-009
+Problem: nothing had run on a real Windows machine with a Chinese locale. `env_check` crashed on `wsl --status`
+(UTF-16 under GBK); subprocess calls decoded with the console code page; Docker 27 exits 0 with an error text containing
+a version, so a stopped daemon showed as reachable; a UTF-8 BOM made `quantlab.toml` unreadable; `dotnet` resolved to a
+system .NET 8 instead of the per-user .NET 10; `test_symlink_refused` needed privileges.
+Change: explicit decoding (`errors="replace"`); `default_dotnet()`; `utf-8-sig` for quantlab.toml, risk_limits.toml and
+strategy.toml (a BOM is not content; no limit changes); probe requires the output to be a version. .NET SDK 10.0.403
+installed per user (`%USERPROFILE%\.dotnet`, not on PATH); `quantlab engine native-install` run into the owner's home.
+Verified on real LEAN (native, Windows): 7 integration tests, 20 C# plugin tests. CLI flow on a scratch home: LEAN read a
+QuantLab export of its own SPY daily sample (5849 rows, labelled sample); total return, CAGR and drawdown matched LEAN.
+Process incident: two commits landed with a failing test because the command chain hid exit codes; fixed in the
+following commit, and later commits went through a gate script with `pipefail`.
+Result: PASS · Regression status: PASS
+
+### CHANGE-0054 — Backup, restore, resource monitoring (OPS-004, OPS-005)
+Date: 2026-11-09 · Modules: ops (new), cli · Files: `ops/{backup,resources}.py`, `cli/ops.py`, `tests/unit/ops/`
+Tests: 12 unit tests incl. tampering, zip paths, non-empty targets; real run on a scratch home. Result: PASS
+
+### CHANGE-0055 — Portfolio combination, allocation, sizing, exposure, stress (BT-009, PORT-003/004/005, RISK-007)
+Date: 2026-11-09 · Modules: analytics, portfolio, backtest, cli, api, web
+Files added: `analytics/portfolio.py`, `portfolio/{exposure,sizing}.py`, tests. A test caught a wrong risk-parity update
+(its fixed point was not equal risk contribution); fixed before commit. Result: PASS
+
+### CHANGE-0056 — Machine learning (ML-001..006)
+Date: 2026-11-09 · Modules: ml (new), migrations (0009), engine library, cli · Decision: DEC-0039
+Verified: a registered model was attached to a strategy and made 505 predictions inside a real LEAN backtest on sample
+data (mechanics only: out-of-fold accuracy 0.518 was below the 0.567 baseline, and the backtest period overlapped training).
+Result: PASS
+
+### CHANGE-0057 — AI assistants (AI-001..005, SEC-005)
+Date: 2026-11-09 · Modules: ai (new), bootstrap, core (config), cli, api, web · Decision: DEC-0038
+Not verified: any real provider (no API key or Ollama on this machine); tested on mock transports and a scripted model.
+Result: PASS (mock)
+
+### CHANGE-0058 — Console pages; gateway provenance ordering
+Date: 2026-11-09 · Modules: web, api, oms (gateway) · Feature IDs: UI-007, LIVE-001
+Change: pages `/ml`, `/assistant`, `/assistant/:id`, `/monitoring`, `/portfolio-lab`, checked in a real browser with a
+throwaway token (no console errors). `Gateway` now records a quote's data state before sending it: the regression run
+exposed a race (2 of 8 repeats failed; 15 of 15 pass after the change), and a failed send could have lost the state.
+Tests: Python 818 passed, 5 skipped (includes 7 real-LEAN), 89 % coverage; C# 20 passed (before this change, plugin
+untouched); web 34 passed; ruff, mypy --strict, lint-imports (6 contracts) clean. No trading-safety subagent review was run
+for CHANGE-0053..0058; `risk/limits.py` (BOM only) and `oms/gateway.py` (ordering only) were the only risk/OMS logic touched.
+Result: PASS · Regression status: PASS

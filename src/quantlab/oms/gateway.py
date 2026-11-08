@@ -437,6 +437,9 @@ class Gateway:
             if last and last[0] == key and now - last[1] < QUOTE_REFRESH_S:
                 continue  # unchanged: refreshed at most once per QUOTE_REFRESH_S
             self._subscribed[sym] = (key, now)
+            # Recorded before sending: provenance must include a state even if the send fails midway.
+            self.data_states.add(q.state.value)
+            self.data_states.update(f"flag:{f}" for f in flags)
             send(
                 {
                     "type": "quote",
@@ -451,8 +454,6 @@ class Gateway:
                     "flags": flags,  # stale / halted / crossed / ...: such quotes are not used as prices
                 }
             )
-            self.data_states.add(q.state.value)
-            self.data_states.update(f"flag:{f}" for f in flags)
 
     def _check_own_position(self, session: Session, req: OrderRequest) -> None:
         """A deployment sells only what it holds: the smaller of its own net position and the account's,

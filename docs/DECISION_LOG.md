@@ -353,3 +353,23 @@ brokerage, so QuantLabBrokerage cancels an order whose update QuantLab does not 
 different terms. (5) Trailing stops follow the best price since placement by a price or percentage distance (LEAN's
 fractional percentage is converted); the paper broker moves the stop, IBKR receives a native TRAIL order. The web
 console shows modifications but cannot make them (DEC-0028).
+
+### DEC-0038 — AI assistants: read and propose only, a person applies
+State: ACCEPTED (owner chose "everything except live trading", 2026-11-09; implements DEC-0011)
+Decisions: (1) The gateway has exactly two capabilities, `read` and `propose`; there is no capability under which a
+trading, credential, risk-write or delete tool could be registered, and names that look like one are refused. (2) Every
+tool call, allowed or refused, is audited with `actor_type = "ai"`. (3) `quantlab.ai` may not import oms, brokers, risk,
+portfolio or the secret store; keys are read by the composition root. (4) A proposal targets one strategy file and is
+immutable. Applying it is CLI-only, needs an interactive terminal and the typed phrase `APPLY PROPOSAL`, and goes through
+`StrategyWorkspace.write`, so a file changed since is refused. Changing a strategy changes its version, so lifecycle
+approvals stop applying (DEC-0026). (5) The API can run an assistant and show proposals but has no route to apply one.
+(6) Providers are called over plain HTTP (no vendor SDK); `claude-opus-5-5` is the default for Anthropic.
+
+### DEC-0039 — ML artifacts, backups and multi-strategy portfolios
+State: ACCEPTED (owner chose "everything except live trading", 2026-11-09; implementation decisions the owner may revisit)
+Decisions: (1) Reported ML scores are out-of-fold from purged, embargoed CV, always beside a majority-class baseline.
+(2) A model is an immutable version bound to a dataset version; `features.py` is copied with it so a strategy computes
+the features it was trained on. Artifacts are pickles, so they are refused unless they match their sha256. (3) Attaching
+a model changes the strategy's tree hash. (4) Backups never include secrets, and restore writes only into an empty
+folder: a home is never replaced in place. (5) A multi-strategy portfolio is computed from recorded run equity
+and states its limitations; weights estimated on the evaluated period are labelled in-sample.
