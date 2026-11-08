@@ -48,6 +48,13 @@ def test_unknown_keys_rejected(ql_home):
         load_settings()
 
 
+def test_utf8_bom_from_windows_editors_is_accepted(ql_home):
+    (ql_home / "quantlab.toml").write_bytes(b"ï»¿[server]
+port = 9001
+")
+    assert load_settings(ql_home).server.port == 9001
+
+
 def test_malformed_toml_is_a_config_error(ql_home):
     write_toml(ql_home, "[server\nport=1")
     with pytest.raises(ConfigError, match="invalid TOML"):

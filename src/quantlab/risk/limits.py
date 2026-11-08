@@ -71,7 +71,7 @@ def load_limits(path: Path) -> LoadedLimits:
         )
     raw = path.read_bytes()
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
+        data = tomllib.loads(raw.decode("utf-8-sig"))  # a BOM from a Windows editor is not content
         limits = RiskLimits(**data.get("limits", {}))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValidationError, TypeError) as exc:
         raise RiskConfigError(

@@ -95,7 +95,7 @@ def load_manifest(directory: Path) -> StrategyManifest:
     if not path.is_file():
         return StrategyManifest()
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))  # tolerate a BOM from Windows editors
     except tomllib.TOMLDecodeError as exc:
         raise StrategyError(f"invalid {MANIFEST_FILE} in {directory}: {exc}") from exc
     unknown = set(data) - {"strategy", "parameters"}
