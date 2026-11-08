@@ -23,6 +23,7 @@ import typer
 
 from quantlab.backtest.models import BacktestRun
 from quantlab.bootstrap import AppContext, initialize
+from quantlab.cli.ai import ai_app
 from quantlab.cli.common import EXPECTED, HomeOpt, JsonOpt, context, emit_json, fail
 from quantlab.cli.data import data_app
 from quantlab.cli.lifecycle import register as register_lifecycle
@@ -56,6 +57,7 @@ app.add_typer(risk_app, name="risk")
 app.add_typer(paper_app, name="paper")
 app.add_typer(ops_app, name="ops")
 app.add_typer(ml_app, name="ml")
+app.add_typer(ai_app, name="ai")
 
 
 def _fmt_pct(value: float | None) -> str:

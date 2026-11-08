@@ -83,6 +83,7 @@ ignore = ["S101", "S603", "S607"]
 "tests/**" = ["S", "PTH"]
 "tools/**" = ["PTH"]
 "src/quantlab/analytics/report.py" = ["E501"]  # HTML/CSS template text
+"src/quantlab/ai/assistant.py" = ["E501"]  # prompt text and the tool table
 "src/quantlab/engine/lean/library/**" = ["PTH"]  # runs inside LEAN's Python; os.path is fine
 
 [tool.mypy]
@@ -114,6 +115,7 @@ layers = [
     "quantlab.api | quantlab.research",
     "quantlab.bootstrap",
     "quantlab.migrations",
+    "quantlab.ai",
     "quantlab.lifecycle",
     "quantlab.optimize",
     "quantlab.backtest | quantlab.oms",
@@ -124,6 +126,19 @@ layers = [
     "quantlab.strategies | quantlab.analytics | quantlab.engine | quantlab.data | quantlab.ops",
     "quantlab.core",
 ]
+
+[[tool.importlinter.contracts]]
+name = "AI has no trading or credential capability (DEC-0011)"
+type = "forbidden"
+source_modules = ["quantlab.ai"]
+forbidden_modules = [
+    "quantlab.oms",
+    "quantlab.brokers",
+    "quantlab.risk",
+    "quantlab.portfolio",
+    "quantlab.core.secret_store",
+]
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "analytics is pure: depends on nothing else in quantlab"

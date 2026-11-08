@@ -287,6 +287,7 @@ class BacktestSettings(_Section):
 class AiSettings(_Section):
     provider: Literal["none", "anthropic", "openai", "ollama"] = "none"
     api_key_ref: str | None = None  # must be a secret:// reference, never the key itself
+    model: str | None = None  # required for openai and ollama; anthropic has a default
     ollama_url: str = "http://127.0.0.1:11434"
 
     @field_validator("api_key_ref")

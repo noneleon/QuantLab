@@ -19,6 +19,11 @@ from pydantic import SecretStr
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from quantlab.ai.assistant import build_gateway
+from quantlab.ai.context import ProjectContext
+from quantlab.ai.gateway import ToolGateway
+from quantlab.ai.proposals import ProposalStore
+from quantlab.ai.providers import AnthropicProvider, OllamaProvider, OpenAIProvider, Provider
 from quantlab.backtest.service import BacktestService
 from quantlab.brokers.ibkr import IBKRPaperBroker
 from quantlab.brokers.paper import PaperBroker
@@ -30,6 +35,7 @@ from quantlab.data.catalog import DataCatalog
 from quantlab.data.market_data import MarketDataError, Quote
 from quantlab.engine import EngineAdapter, create_engine_adapter
 from quantlab.lifecycle.service import LifecycleService
+from quantlab.ml.service import MLService
 from quantlab.oms.alerts import Alerter
 from quantlab.oms.health import HealthReport
 from quantlab.oms.service import OMS
@@ -60,6 +66,10 @@ log = get_logger(__name__)
 
 
 class BootstrapError(RuntimeError):
+    pass
+
+
+class AiNotConfigured(BootstrapError):
     pass
 
 
@@ -263,6 +273,65 @@ class AppContext:
             client_id=ib.client_id,
             live_port=ib.port_live,
             expected_account=self.settings.paper.ibkr_account,
+        )
+
+    # ---- AI (AI-*): read and propose only; keys are read here, quantlab.ai never sees the secret store
+    def ai_provider(self) -> Provider:
+        cfg = self.settings.ai
+        if cfg.provider == "none":
+            raise AiNotConfigured(
+                "AI is not configured: set [ai] provider (and api_key_ref / model) in quantlab.toml"
+            )
+        if cfg.provider == "ollama":
+            if not cfg.model:
+                raise AiNotConfigured("[ai] model is required for ollama")
+            return OllamaProvider(cfg.ollama_url, cfg.model)
+        if not cfg.api_key_ref:
+            raise AiNotConfigured(f"[ai] api_key_ref is required for {cfg.provider}")
+        try:
+            key = self.secrets.get(cfg.api_key_ref)
+        except SecretNotFoundError as exc:
+            raise AiNotConfigured(str(exc)) from exc
+        if cfg.provider == "anthropic":
+            return AnthropicProvider(key, cfg.model)
+        if not cfg.model:
+            raise AiNotConfigured("[ai] model is required for openai")
+        return OpenAIProvider(key, cfg.model)
+
+    def ai_context(self) -> ProjectContext:
+        repo = Path(__file__).resolve().parents[2]
+        roots = {
+            "docs": repo / "docs",
+            "code": repo / "src" / "quantlab",
+            "examples": repo / "strategies",
+            "strategies": self.settings.layout.strategies_dir,
+        }
+        return ProjectContext(roots, self.settings.layout.logs_dir)
+
+    def ai_proposals(self) -> ProposalStore:
+        return ProposalStore(self.settings.home / "ai" / "proposals")
+
+    def ml(self) -> MLService:
+        return MLService(self.sessions, self.data, self.settings.layout.models_dir)
+
+    def ai_gateway(self, actor: str) -> ToolGateway:
+        def list_models() -> list[dict[str, Any]]:
+            return [
+                {"name": m.name, "version": m.version, "kind": m.kind, "provenance": m.data_provenance,
+                 "metrics": m.json("metrics")}
+                for m in self.ml().list_models()
+            ]  # fmt: skip
+
+        return build_gateway(
+            self.sessions,
+            actor=actor,
+            context=self.ai_context(),
+            registry=self.registry,
+            workspace=self.workspace,
+            backtests=self.read_only_backtests(),
+            catalog=self.data,
+            proposals=self.ai_proposals(),
+            list_models=list_models,
         )
 
     def backtests(self, cancel: threading.Event | None = None) -> BacktestService:
