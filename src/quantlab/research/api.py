@@ -25,6 +25,7 @@ import pandas as pd
 
 from quantlab.analytics import statistics
 from quantlab.analytics.metrics import EquityMetrics, equity_metrics
+from quantlab.analytics.research_report import render_research_report
 from quantlab.bootstrap import AppContext
 from quantlab.data.corporate_actions import Adjustment
 from quantlab.data.schema import Provenance
@@ -158,6 +159,16 @@ class Research:
         return statistics.distribution(r, **kwargs)
 
     @staticmethod
+    def factor_regression(asset: pd.Series, factors: pd.DataFrame, **kwargs: Any) -> dict[str, Any]:
+        """Returns on factor returns (both already returns) with Newey-West errors (RES-004)."""
+        return statistics.factor_regression(asset, factors, **kwargs)
+
+    @staticmethod
+    def pca(returns_frame: pd.DataFrame, n_components: int = 3) -> dict[str, Any]:
+        """Principal components of a wide return frame (RES-004)."""
+        return statistics.pca_factors(returns_frame, n_components)
+
+    @staticmethod
     def correlation(prices: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
         return statistics.correlation(statistics.returns(prices), **kwargs)
 
@@ -173,6 +184,43 @@ class Research:
         return equity_metrics(points, **kwargs)
 
     # ---- backtest history (read-only) ----------------------------------------------------------
+    def report(self, dataset: str, path: Path | str, *, symbols: list[str] | None = None) -> Path:
+        """Write a self-contained HTML research report (RES-005); never overwrites an existing file."""
+        target = Path(path)
+        if target.exists():
+            raise FileExistsError(f"{target} already exists")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NonRealDataWarning)  # stated in the report's own banner
+            closes = self.closes(dataset, symbols=symbols, adjust="split_dividend")
+        meta = dict(closes.attrs["quantlab"])
+        returns_frame = closes.pct_change(fill_method=None).dropna(how="all")
+        if returns_frame.empty:
+            raise ValueError(f"dataset {dataset!r} has too few rows for a report")
+        growth = []
+        for symbol in closes.columns:
+            series = closes[symbol].dropna()
+            rebased = series / series.iloc[0]
+            growth.append((str(symbol), [[t.date().isoformat(), float(v)] for t, v in rebased.items()]))
+        distributions = {str(s): statistics.distribution(returns_frame[s].dropna()) for s in closes.columns}
+        matrix = None
+        if closes.shape[1] >= 2:
+            table = statistics.correlation(returns_frame)
+            matrix = ([str(c) for c in table.columns], table.to_numpy().tolist())
+        html = render_research_report(
+            title=f"Research report: {dataset}",
+            meta=meta,
+            is_real=Provenance(meta["provenance"]).is_real,
+            growth=growth,
+            distributions=distributions,
+            correlation=matrix,
+            notes=[
+                "Prices are split and dividend back-adjusted where the dataset records actions.",
+                "Descriptive statistics of history; not a forecast or a recommendation.",
+            ],
+        )
+        target.write_text(html, encoding="utf-8")
+        return target
+
     def backtests(self, strategy: str | None = None, limit: int = 100) -> pd.DataFrame:
         rows = []
         for run in self._ctx.read_only_backtests().list(strategy, limit):

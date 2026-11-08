@@ -276,3 +276,23 @@ def chart_datasets(
             "rebased_from": first_common.isoformat(),
         }
     return out
+
+
+def exposure_summary(points: Sequence[Sequence[Any]]) -> dict[str, Any] | None:
+    """Summary of [[time, long ratio, short ratio], ...] as reported by the engine; None when there is
+    none."""
+    if not points:
+        return None
+    long_ratio = [float(p[1]) for p in points]
+    short_ratio = [float(p[2]) for p in points]
+    gross = [a + b for a, b in zip(long_ratio, short_ratio, strict=True)]
+    count = len(points)
+    return {
+        "source": "engine exposure chart",
+        "average_long": sum(long_ratio) / count,
+        "average_short": sum(short_ratio) / count,
+        "average_gross": sum(gross) / count,
+        "max_gross": max(gross),
+        "time_in_market": sum(1 for g in gross if g > 0) / count,
+        "series": [[str(p[0]), float(p[1]), float(p[2])] for p in points],
+    }

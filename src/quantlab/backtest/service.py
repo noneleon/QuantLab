@@ -29,7 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 import quantlab
-from quantlab.analytics.charts import Fill, chart_datasets
+from quantlab.analytics.charts import Fill, chart_datasets, exposure_summary
 from quantlab.analytics.comparison import compare_runs
 from quantlab.analytics.metrics import MetricsError, cross_check, equity_metrics
 from quantlab.analytics.portfolio import combine_runs
@@ -108,6 +108,12 @@ def _results_payload(result: EngineResult) -> dict[str, Any]:
         "models_applied": result.models_applied,
         "equity": [[t.isoformat(), v] for t, v in result.equity],
         "orders": [{**asdict(o), "time": o.time.isoformat() if o.time else None} for o in result.orders],
+        "exposure": [[t.isoformat(), long, short] for t, long, short in result.exposure],
+        "engine_costs": {
+            "total_fees": result.statistic_values.get("Total Fees"),
+            "average_daily_turnover": result.statistic_values.get("Portfolio Turnover"),
+            "total_orders": result.statistic_values.get("Total Orders"),
+        },
     }
 
 
@@ -439,6 +445,8 @@ class BacktestService:
             "warnings": warnings,
             "charts": charts,
             "orders": raw["orders"],
+            "exposure": exposure_summary(raw.get("exposure") or []),
+            "engine_costs": raw.get("engine_costs"),
         }
 
     def combine_portfolio(self, run_ids: builtins.list[str], **options: Any) -> dict[str, Any]:

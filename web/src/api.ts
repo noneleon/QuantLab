@@ -412,6 +412,8 @@ export interface BacktestCharts {
   data_provenance: string;
   warnings: string[];
   orders: EngineOrderOut[];
+  exposure: { average_long: number; average_short: number; average_gross: number; max_gross: number; time_in_market: number } | null;
+  engine_costs: { total_fees: number | null; average_daily_turnover: number | null; total_orders: number | null } | null;
   charts: {
     conventions: Record<string, string | number>;
     equity: Point[];

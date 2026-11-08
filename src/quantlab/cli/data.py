@@ -352,6 +352,26 @@ def data_head(
         typer.echo(frame.head(n).to_string(index=False))
 
 
+@data_app.command("report")
+def data_report(
+    name: str,
+    out: Path,
+    symbol: Annotated[list[str] | None, typer.Option("--symbol")] = None,
+    home: HomeOpt = None,
+) -> None:
+    """Write a self-contained HTML research report for a dataset (print it to PDF from a browser)."""
+    from quantlab.research.api import Research
+
+    research = Research.open(home)
+    try:
+        path = research.report(name, out, symbols=symbol)
+    except (FileExistsError, ValueError) as exc:
+        fail(str(exc))
+    finally:
+        research.close()
+    typer.echo(f"wrote {path}")
+
+
 @data_app.command("actions")
 def data_actions(
     name: str,

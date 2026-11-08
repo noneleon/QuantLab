@@ -117,6 +117,24 @@ export function BacktestChartsSection({ runId }: { runId: string }) {
         <tr><th>Expectancy</th><td className="num">{num(ts.expectancy)}</td></tr>
         <tr><th>Net P&amp;L (gross of fees)</th><td className="num">{num(ts.net_pnl, 2)}</td></tr>
       </tbody></table>
+      {data.exposure || data.engine_costs ? (
+        <>
+          <h2>Exposure and costs</h2>
+          <p className="muted">As reported by the engine.</p>
+          <table className="narrow"><tbody>
+            {data.exposure ? <>
+              <tr><th>Average long</th><td className="num">{pct(data.exposure.average_long)}</td></tr>
+              <tr><th>Average short</th><td className="num">{pct(data.exposure.average_short)}</td></tr>
+              <tr><th>Maximum gross</th><td className="num">{pct(data.exposure.max_gross)}</td></tr>
+              <tr><th>Time in market</th><td className="num">{pct(data.exposure.time_in_market)}</td></tr>
+            </> : null}
+            {data.engine_costs ? <>
+              <tr><th>Total fees</th><td className="num">{num(data.engine_costs.total_fees, 2)}</td></tr>
+              <tr><th>Average daily turnover</th><td className="num">{pct(data.engine_costs.average_daily_turnover)}</td></tr>
+            </> : null}
+          </tbody></table>
+        </>
+      ) : null}
       <RobustnessPanel runId={runId} />
       <h2>Orders</h2>
       {data.orders.length === 0 ? <Empty>No orders.</Empty> : (

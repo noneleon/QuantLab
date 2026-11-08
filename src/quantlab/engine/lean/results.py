@@ -96,6 +96,20 @@ def _equity(charts: Mapping[str, Any]) -> tuple[tuple[datetime, float], ...]:
     return tuple(sorted(points, key=lambda p: p[0]))
 
 
+def _exposure(charts: Mapping[str, Any]) -> tuple[tuple[datetime, float, float], ...]:
+    """LEAN's Exposure chart: one long and one short ratio series per security type, summed per time."""
+    long_ratio: dict[datetime, float] = {}
+    short_ratio: dict[datetime, float] = {}
+    for name, series in ((charts.get("Exposure") or {}).get("series") or {}).items():
+        target = long_ratio if str(name).endswith("Long Ratio") else short_ratio
+        for raw in (series or {}).get("values") or []:
+            point = _point(raw)
+            if point is not None:
+                target[point[0]] = target.get(point[0], 0.0) + abs(point[1])
+    times = sorted(set(long_ratio) | set(short_ratio))
+    return tuple((t, long_ratio.get(t, 0.0), short_ratio.get(t, 0.0)) for t in times)
+
+
 def _enum(table: tuple[str, ...], value: Any) -> str:
     if isinstance(value, int) and 0 <= value < len(table):
         return table[value]
@@ -161,6 +175,7 @@ def parse_result_data(
         parameters=_str_map(configuration.get("parameters")),
         source_files=source_files,
         statistic_values={k: stat_value(v) for k, v in statistics.items()},
+        exposure=_exposure(data.get("charts") or {}),
     )
 
 

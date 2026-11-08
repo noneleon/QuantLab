@@ -73,6 +73,35 @@ def test_python_strategy_reproduces_leans_published_statistics(tmp_path):
     assert f"STATISTICS:: OrderListHash {ORDER_LIST_HASH}" in log
 
 
+def test_lean_framework_features_work_through_quantlab(tmp_path):
+    """ENG-010..013, BT-004, BT-006: framework models, indicators, schedules, consolidators, custom data,
+    cancel."""
+    import re
+
+    adapter = LeanNativeAdapter(Path(INSTALL or ""))
+    probe = Path(__file__).resolve().parents[1] / "fixtures" / "lean_framework_probe"
+    spec = BacktestSpec(
+        run_id="framework-probe",
+        algorithm=AlgorithmSpec(probe, "main.py", AlgorithmLanguage.PYTHON),
+        work_dir=tmp_path / "run",
+    )
+    handle = adapter.start_backtest(spec)
+    outcome = adapter.wait(handle, timeout_s=900)
+    log = handle.log_path.read_text(encoding="utf-8", errors="replace")
+    assert outcome.state is RunState.SUCCEEDED, log[-3000:]
+    line = re.search(r"QL_PROBE (.*)", log)
+    assert line, log[-3000:]
+    found = dict(item.split("=") for item in line[1].split())
+    assert (found["sma"], found["rsi"], found["custom"]) == ("True", "True", "True")
+    assert int(found["consolidated"]) >= 60  # 13 half-hour bars per regular session
+    assert int(found["scheduled"]) == 5
+    assert int(found["signals"]) >= 3
+    assert int(found["history"]) == 5
+    assert int(found["cancelled"]) == 1
+    assert int(found["fills"]) >= 1  # the framework's portfolio and execution models traded
+    assert found["invested"] == "True"
+
+
 def test_real_lean_paper_order_goes_through_the_gateway_and_risk_gate(tmp_path):
     """OMS-007 end to end: LEAN live mode → QuantLabBrokerage → gateway → OMS + risk gate → paper broker →
     fill back in LEAN. Synthetic prices only (gateway harness quotes; FakeDataQueue; seeded price when

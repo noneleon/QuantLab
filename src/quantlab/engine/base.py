@@ -126,6 +126,8 @@ class EngineResult:
     # Engine statistics as numbers (percentages as fractions; None if non-numeric), so services need not
     # understand an engine's text formats.
     statistic_values: Mapping[str, float | None] = field(default_factory=dict)
+    # (time, long ratio, short ratio) of equity, from LEAN's Exposure chart; empty if the engine gave none.
+    exposure: tuple[tuple[datetime, float, float], ...] = ()
     # True/False: the algorithm confirmed/did not confirm applying the requested models; None: none requested.
     models_applied: bool | None = None
 
