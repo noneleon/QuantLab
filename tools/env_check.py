@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import locale
+import os
 import platform
 import re
 import shutil
@@ -108,7 +109,9 @@ def check_python() -> Check:
 
 
 def check_dotnet() -> Check:
-    code, out = run(["dotnet", "--list-sdks"])
+    # dotnet-install's per-user location is what QuantLab itself prefers (engine/lean/native.py).
+    per_user = os.path.join(os.path.expanduser("~"), ".dotnet", "dotnet.exe" if os.name == "nt" else "dotnet")
+    code, out = run([per_user if os.path.isfile(per_user) else "dotnet", "--list-sdks"])
     if code == 127:
         return Check(
             "dotnet",

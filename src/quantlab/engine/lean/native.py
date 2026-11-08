@@ -106,12 +106,25 @@ def _run(
         raise EngineError(f"{' '.join(argv[:3])} timed out after {timeout}s") from exc
 
 
+def default_dotnet() -> str:
+    """The per-user .NET 10 install (dotnet-install's location, or DOTNET_ROOT) if present, else ``dotnet``.
+
+    A system-wide older .NET often comes first on Windows' PATH and has no .NET 10 SDK.
+    """
+    root = Path(os.environ.get("DOTNET_ROOT") or Path.home() / ".dotnet")
+    executable = root / ("dotnet.exe" if sys.platform == "win32" else "dotnet")
+    if executable.is_file() and any((root / "shared" / "Microsoft.NETCore.App").glob("10.*")):
+        return str(executable)
+    return "dotnet"
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def install(target: Path, repo_root: Path, *, dotnet: str = "dotnet", git: str = "git") -> dict[str, Any]:
+def install(target: Path, repo_root: Path, *, dotnet: str | None = None, git: str = "git") -> dict[str, Any]:
     """Build the launcher and fetch LEAN's databases + sample data (needs network once). Never overwrites."""
+    dotnet = dotnet or default_dotnet()
     if (target / MANIFEST).exists():
         raise EngineError(f"a native LEAN install already exists at {target} (remove it to reinstall)")
     project = repo_root / "lean" / "QuantLabLauncher"
@@ -305,11 +318,11 @@ class LeanNativeAdapter:
         self,
         install_dir: Path,
         *,
-        dotnet: str = "dotnet",
+        dotnet: str | None = None,
         default_timeout_s: float | None = None,
     ) -> None:
         self.install_dir = install_dir
-        self.dotnet = dotnet
+        self.dotnet = dotnet or default_dotnet()
         self.default_timeout_s = default_timeout_s
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._started: dict[str, float] = {}

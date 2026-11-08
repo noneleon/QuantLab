@@ -41,6 +41,7 @@ from quantlab.engine.lean.native import (
     PYTHON_SUPPORT,
     build_live_config,
     compile_csharp,
+    default_dotnet,
     python_runtime,
 )
 from quantlab.oms.gateway import Gateway, write_run_file
@@ -80,7 +81,7 @@ def deploy(
     actor: str = "owner",
     stop: threading.Event | None = None,
     max_minutes: float | None = None,
-    dotnet: str = "dotnet",
+    dotnet: str | None = None,
     force_exchange_open: bool = False,
     on_started: Callable[[Path], None] | None = None,
     isolation: str = "auto",
@@ -90,6 +91,7 @@ def deploy(
     ``approved_tree_hash`` is the file hash the strategy was promoted to ``paper`` with (lifecycle, DEC-0026);
     the snapshot that is compiled and run must match it exactly, so nothing unapproved is ever deployed.
     """
+    dotnet = dotnet or default_dotnet()
     if not entry_file.endswith((".cs", ".py")):
         raise DeploymentError("paper deployments run C# (.cs) or Python (.py) strategies on native LEAN")
     python = entry_file.endswith(".py")
