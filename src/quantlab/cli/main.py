@@ -27,6 +27,7 @@ from quantlab.cli.common import EXPECTED, HomeOpt, JsonOpt, context, emit_json, 
 from quantlab.cli.data import data_app
 from quantlab.cli.lifecycle import register as register_lifecycle
 from quantlab.cli.market import md_app
+from quantlab.cli.ml import ml_app
 from quantlab.cli.ops import ops_app
 from quantlab.cli.optimize import optimize_app
 from quantlab.cli.secret_commands import secret_app
@@ -54,6 +55,7 @@ app.add_typer(optimize_app, name="optimize")
 app.add_typer(risk_app, name="risk")
 app.add_typer(paper_app, name="paper")
 app.add_typer(ops_app, name="ops")
+app.add_typer(ml_app, name="ml")
 
 
 def _fmt_pct(value: float | None) -> str:

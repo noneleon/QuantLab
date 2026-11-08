@@ -7,6 +7,7 @@ from quantlab.backtest import models as backtest_models
 from quantlab.core import audit
 from quantlab.core.db import Base
 from quantlab.data import catalog as data_models
+from quantlab.ml import models as ml_models
 from quantlab.oms import models as oms_models
 from quantlab.optimize import models as optimize_models
 from quantlab.risk import models as risk_models
@@ -24,6 +25,7 @@ MODEL_MODULES = (
     lifecycle_models,
     oms_models,
     risk_models,
+    ml_models,
 )
 target_metadata = Base.metadata
 config = context.config

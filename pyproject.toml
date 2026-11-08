@@ -33,6 +33,10 @@ research = [
 ibkr = [
     "ib_async>=2.1,<3",  # BSD-2; TWS API client for IB Gateway / TWS (DATA-019)
 ]
+ml = [
+    "scikit-learn>=1.5,<2",  # BSD-3; models and metrics (ML-003)
+    "joblib>=1.4",  # BSD-3; model artifacts (ML-004)
+]
 optimize = [
     "optuna>=4.8,<6",  # MIT; Bayesian (TPE) and multi-objective search (OPT-002)
 ]
@@ -47,6 +51,8 @@ dev = [
     "import-linter>=2.1",
     "ib_async>=2.1,<3",  # adapter type-checks and translation tests (no network)
     "optuna>=4.8,<6",  # OPT-002 tests
+    "scikit-learn>=1.5,<2",  # ML-003 tests
+    "joblib>=1.4",
 ]
 
 [build-system]
@@ -89,7 +95,7 @@ plugins = ["pydantic.mypy"]
 # Third-party libraries without usable type information (pandas-stubs lags pandas 3). QuantLab code stays strict;
 # values from these libraries are typed Any at the boundary.
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb"]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
@@ -114,6 +120,7 @@ layers = [
     "quantlab.risk",
     "quantlab.portfolio",
     "quantlab.brokers",
+    "quantlab.ml",
     "quantlab.strategies | quantlab.analytics | quantlab.engine | quantlab.data | quantlab.ops",
     "quantlab.core",
 ]
@@ -142,6 +149,7 @@ source_modules = [
     "quantlab.analytics",
     "quantlab.engine",
     "quantlab.data",
+    "quantlab.ml",
 ]
 forbidden_modules = ["quantlab.oms", "quantlab.brokers", "quantlab.risk", "quantlab.portfolio"]
 # research reaches the composition root (bootstrap), which wires the OMS for the CLI; notebooks run user code in the
