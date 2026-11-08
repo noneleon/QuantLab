@@ -51,17 +51,27 @@ class Job:
 
 
 class JobRunner:
-    def __init__(self, max_workers: int = 1, keep: int = 200) -> None:
+    def __init__(self, max_workers: int = 1, keep: int = 200, bus: Any = None) -> None:
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="quantlab-job")
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._keep = keep
+        self._bus = bus
+
+    def _announce(self, job: Job) -> None:
+        if self._bus is None:
+            return
+        try:
+            self._bus.publish("job", job.as_dict())
+        except Exception as exc:  # a notification must never affect the job
+            log.warning("job.announce_failed", job_id=job.id, error=repr(exc))
 
     def submit(self, kind: str, title: str, params: dict[str, Any], fn: JobFn) -> Job:
         job = Job(new_id(), kind, title, params)
         with self._lock:
             self._jobs[job.id] = job
             self._trim()
+        self._announce(job)
         self._pool.submit(self._run, job, fn)
         log.info("job.queued", job_id=job.id, kind=kind, title=title)
         return job
@@ -71,6 +81,7 @@ class JobRunner:
             if job.cancel.is_set():  # cancelled while queued
                 return
             job.state, job.started_at = "running", datetime.now(UTC).isoformat()
+        self._announce(job)
         result: str | None = None
         error: str | None = None
         try:
@@ -82,6 +93,7 @@ class JobRunner:
         with self._lock:
             job.state, job.result_id, job.error = state, result, error
             job.finished_at = datetime.now(UTC).isoformat()
+        self._announce(job)
         log.info("job.finished", job_id=job.id, state=state, result_id=result)
 
     def cancel(self, job_id: str) -> Job:
@@ -94,6 +106,7 @@ class JobRunner:
             job.cancel.set()
             if job.state == "queued":
                 job.state, job.finished_at = "cancelled", datetime.now(UTC).isoformat()
+        self._announce(job)
         return job
 
     def get(self, job_id: str) -> Job:

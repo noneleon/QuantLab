@@ -3,7 +3,7 @@
 import { useContext, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
-import { apiSend, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
+import { apiSend, type BacktestSummary, type Strategy, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
 import { ProvenanceBadge } from "../components/Badges";
 import { ErrorBox, Loading } from "../components/States";
 import { TimeSeriesChart, type ChartSeries } from "../components/TimeSeriesChart";
@@ -129,6 +129,52 @@ export function OperationsPage() {
       <h2>Backups</h2>
       <p className="muted">Create with <code>quantlab ops backup create</code>. Secrets stay in the OS keyring and are not included.</p>
       {data.backups.length === 0 ? <p className="empty muted">No backups yet.</p> : <ul>{data.backups.map((b) => <li key={b.name}>{b.name} <span className="muted">({mb(b.bytes)} MB)</span></li>)}</ul>}
+    </section>
+  );
+}
+
+export function SettingsPage() {
+  const { data, error, loading } = useApi<Record<string, unknown>>("/api/settings");
+  if (error) return <ErrorBox error={error} />;
+  if (loading || !data) return <Loading />;
+  return (
+    <section>
+      <h1>Settings</h1>
+      <div className="notice">Read-only. Edit <code>quantlab.toml</code> and restart the server. Risk limits, the kill switch and credentials can only be changed in a terminal. Secrets are never shown.</div>
+      {Object.entries(data).map(([section, value]) => <div key={section}><h2>{section}</h2><pre>{JSON.stringify(value, null, 2)}</pre></div>)}
+    </section>
+  );
+}
+
+const STAGES = ["research", "backtested", "validated", "paper", "live_candidate", "retired"];
+
+export function ProjectsPage() {
+  const strategies = useApi<Strategy[]>("/api/strategies");
+  const runs = useApi<BacktestSummary[]>("/api/backtests?limit=1000");
+  if (strategies.error) return <ErrorBox error={strategies.error} />;
+  if (runs.error) return <ErrorBox error={runs.error} />;
+  if (!strategies.data || !runs.data) return <Loading />;
+  const latest = new Map<string, BacktestSummary>();
+  const counts = new Map<string, number>();
+  for (const r of runs.data) { // newest first
+    if (!latest.has(r.strategy_id)) latest.set(r.strategy_id, r);
+    counts.set(r.strategy_id, (counts.get(r.strategy_id) ?? 0) + 1);
+  }
+  return (
+    <section>
+      <h1>Project Management</h1>
+      <div className="cards">{STAGES.map((stage) => <div className="card" key={stage}><span className="label">{stage}</span><span className="value">{strategies.data?.filter((s) => s.stage === stage).length}</span></div>)}</div>
+      <p className="muted">Stage changes are made with <code>quantlab strategy promote</code> and need evidence from real data.</p>
+      {strategies.data.length === 0 ? <p className="empty muted">No strategies yet.</p> : (
+        <table>
+          <thead><tr><th>Strategy</th><th>Stage</th><th className="num">Runs</th><th>Latest run</th><th>Data</th><th className="num">Return</th><th className="num">Sharpe</th></tr></thead>
+          <tbody>{strategies.data.map((s) => { const r = latest.get(s.id); return (
+            <tr key={s.id}><td><Link to={`/editor/${s.name}`}>{s.name}</Link></td><td>{s.stage}</td><td className="num">{counts.get(s.id) ?? 0}</td>
+              <td>{r ? <Link to={`/backtests/${r.id}`}>{r.status}</Link> : "–"}</td><td>{r ? <ProvenanceBadge provenance={r.data_provenance} /> : "–"}</td>
+              <td className="num">{r ? pct(r.total_return) : "–"}</td><td className="num">{r ? num(r.sharpe) : "–"}</td></tr>
+          ); })}</tbody>
+        </table>
+      )}
     </section>
   );
 }

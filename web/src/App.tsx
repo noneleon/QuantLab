@@ -12,7 +12,7 @@ import { JobsPage } from "./pages/Jobs";
 import { ModulePage } from "./pages/ModulePage";
 import { ComparePage } from "./pages/Compare";
 import { OptimizationDetailPage, OptimizationList } from "./pages/Optimizations";
-import { AssistantPage, MlPage, OperationsPage, PortfolioLabPage, ProposalPage } from "./pages/Platform";
+import { AssistantPage, MlPage, OperationsPage, PortfolioLabPage, ProjectsPage, ProposalPage, SettingsPage } from "./pages/Platform";
 import { StrategyList } from "./pages/Strategies";
 import { OrderDetailPage, OrdersPage, PortfolioPage, RiskPage } from "./pages/Trading";
 
@@ -61,6 +61,9 @@ export function App({ token }: { token: string | null }) {
               <Route path="/compare" element={<ComparePage />} />
               <Route path="/jobs" element={<JobsPage />} />
               <Route path="/ml" element={<MlPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/projects" element={<ProjectsPage />} />
+              <Route path="/analytics" element={<BacktestList />} />
               <Route path="/assistant" element={<AssistantPage />} />
               <Route path="/assistant/:id" element={<ProposalPage />} />
               <Route path="/monitoring" element={<OperationsPage />} />

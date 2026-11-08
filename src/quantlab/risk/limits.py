@@ -46,6 +46,12 @@ class RiskLimits(BaseModel):
     # Cash account (RISK-006): sale proceeds are spendable after this many trading days (US equities: T+1).
     # Optional: older files get the safe default; 0 treats proceeds as settled at once.
     settlement_days: int = Field(default=1, ge=0, le=3)
+    # Optional, tightening only: unset means no such check. Set, they need risk_reference.toml (fail closed).
+    max_sector_exposure_fraction: float | None = Field(
+        default=None, gt=0, le=10
+    )  # gross, per sector / equity
+    max_order_adv_fraction: float | None = Field(default=None, gt=0, le=1)  # order qty / average daily volume
+    max_symbol_annual_volatility: float | None = Field(default=None, gt=0)  # new risk only below this
 
     @model_validator(mode="after")
     def _cash_accounts_cannot_short(self) -> RiskLimits:

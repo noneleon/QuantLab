@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { MODULES } from "./modules";
 
-const ROUTED = new Set(["/", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring"]);
+const ROUTED = new Set(["/", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring", "/settings", "/projects", "/analytics"]);
 
 describe("workstation modules (UI-008)", () => {
   it("lists all 18 modules from the master prompt exactly once", () => {

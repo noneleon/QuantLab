@@ -15,6 +15,7 @@ Security model (docs/SECURITY_POLICY.md):
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import re
@@ -23,8 +24,9 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -43,7 +45,9 @@ from quantlab.ai.providers import ProviderError as AiProviderError
 from quantlab.backtest.models import BacktestRun
 from quantlab.backtest.service import BacktestError
 from quantlab.bootstrap import AiNotConfigured, AppContext
+from quantlab.core.events import EventBus
 from quantlab.core.jobs import JobError, JobRunner
+from quantlab.core.logging import redact
 from quantlab.data.catalog import DataError
 from quantlab.oms import queries as oms_queries
 from quantlab.oms.models import Order as OmsOrder
@@ -143,6 +147,10 @@ class SecurityHeaders(BaseHTTPMiddleware):
 
 
 _TOKEN_IN_LOG = re.compile(r"""(["']?token["']?\s*[:=]\s*["']?)[^\s"',}]+""", re.IGNORECASE)
+
+
+_WS_POLL_S = 0.25
+_WS_HEARTBEAT_S = 15.0
 
 
 class AiAskRequest(BaseModel):
@@ -923,8 +931,60 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
 
     # ---- web UI (same origin) ---------------------------------------------------------------------
     # ---- background jobs (CORE-007, DEC-0036): backtests and optimizations, never trading ------------------
-    jobs = JobRunner(max_workers=ctx.settings.server.max_jobs)
+    bus = EventBus()
+    jobs = JobRunner(max_workers=ctx.settings.server.max_jobs, bus=bus)
     app.state.jobs = jobs
+
+    @app.get("/api/settings", dependencies=auth)
+    def effective_settings() -> dict[str, Any]:
+        """The effective configuration, read-only. Change it in quantlab.toml; risk limits are CLI-only."""
+        return dict(redact(ctx.settings.model_dump(mode="json")))
+
+    @app.websocket("/api/ws")
+    async def events_socket(socket: WebSocket) -> None:
+        """Notifications only (CORE-009). Browsers cannot set headers here: the first message carries the
+        token."""
+        origin = socket.headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc != socket.headers.get("host"):
+            await socket.close(code=4403)
+            return
+        await socket.accept()
+        expected = ctx.api_token()
+        try:
+            hello = await asyncio.wait_for(socket.receive_json(), timeout=5)
+        except (TimeoutError, WebSocketDisconnect, ValueError):
+            await socket.close(code=4401)
+            return
+        presented = hello.get("token") if isinstance(hello, dict) else None
+        if (
+            expected is None
+            or not isinstance(presented, str)
+            or not hmac.compare_digest(presented.encode(), expected.get_secret_value().encode())
+        ):
+            await socket.close(code=4401)
+            return
+        subscription = bus.subscribe()
+        await socket.send_json({"type": "ready"})
+        idle = 0.0
+        try:
+            while True:
+                events, dropped = subscription.drain()
+                if dropped:
+                    await socket.send_json({"type": "dropped", "count": dropped})
+                for event in events:
+                    await socket.send_json(
+                        {"type": "event", "topic": event.topic, "data": event.data, "at": event.at}
+                    )
+                idle = 0.0 if events else idle + _WS_POLL_S
+                if idle >= _WS_HEARTBEAT_S:
+                    await socket.send_json({"type": "heartbeat"})
+                    idle = 0.0
+                await asyncio.sleep(_WS_POLL_S)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            subscription.close()
+
     app.router.on_shutdown.append(jobs.shutdown)
 
     def _study(body: SweepJobIn) -> Any:

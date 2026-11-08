@@ -31,8 +31,9 @@ from quantlab.core.ids import new_id
 from quantlab.data.calendars import SPECIAL_CALENDARS, session_bounds
 from quantlab.data.market_data import NO_TRADE_FLAGS, DataState, Quote
 from quantlab.portfolio.book import Book
-from quantlab.risk.limits import RiskConfigError, load_limits
+from quantlab.risk.limits import RiskConfigError, RiskLimits, load_limits
 from quantlab.risk.models import KillSwitchEvent, RiskDecision
+from quantlab.risk.reference import load_reference
 from quantlab.risk.settlement import unsettled_proceeds
 
 DISENGAGE_CONFIRMATION = "DISENGAGE KILL SWITCH"
@@ -304,6 +305,7 @@ class RiskGate:
                 f"{dd:.4f} below the high-water mark {peak:.2f} (limit {lim.max_drawdown_fraction})"
                 + ("; only position-reducing orders allowed" if dd_breached else ""),
             )
+            self._reference_checks(d, lim, intent, ctx, equity, reference, pos_value, reduces, market)
         if not lim.allow_margin and intent.side is Side.BUY:
             # Cash account: this order and every working buy (at the higher of its price and its market
             # mark) must be covered by cash. Sells never need buying power.
@@ -369,6 +371,97 @@ class RiskGate:
             )
         self._store(session, d)
         return d
+
+    def _reference_checks(
+        self,
+        d: Decision,
+        lim: RiskLimits,
+        intent: OrderIntent,
+        ctx: RiskContext,
+        equity: float,
+        reference: float,
+        pos_value: float,
+        reduces: bool,
+        market: float,
+    ) -> None:
+        """Sector, liquidity and volatility limits, when set. Missing data rejects; reducing is always
+        allowed."""
+        names = [
+            ("sector exposure", lim.max_sector_exposure_fraction),
+            ("liquidity", lim.max_order_adv_fraction),
+            ("volatility", lim.max_symbol_annual_volatility),
+        ]
+        active = [name for name, value in names if value is not None]
+        if not active:
+            return
+        try:
+            data = load_reference(self._limits_file)
+        except RiskConfigError as exc:
+            for name in active:
+                d.check(name, reduces, str(exc))
+            return
+        source = f"reference sha256 {data.sha256[:12]}"
+        info = data.symbols.get(intent.symbol)
+        if lim.max_order_adv_fraction is not None:
+            adv = info.average_daily_volume if info else None
+            if adv is None:
+                d.check(
+                    "liquidity",
+                    reduces,
+                    f"reference data has no average volume for {intent.symbol} ({source})",
+                )
+            else:
+                share = intent.quantity / adv
+                d.check(
+                    "liquidity",
+                    share <= lim.max_order_adv_fraction or reduces,
+                    f"{share:.6f} of average daily volume (max {lim.max_order_adv_fraction}; {source})",
+                )
+        if lim.max_symbol_annual_volatility is not None:
+            vol = info.annual_volatility if info else None
+            if vol is None:
+                d.check(
+                    "volatility", reduces, f"reference data has no volatility for {intent.symbol} ({source})"
+                )
+            else:
+                d.check(
+                    "volatility",
+                    vol <= lim.max_symbol_annual_volatility or reduces,
+                    f"{vol:.3f} annual (max {lim.max_symbol_annual_volatility}; {source})",
+                )
+        if lim.max_sector_exposure_fraction is None:
+            return
+        sector = info.sector if info else None
+        if sector is None:
+            d.check(
+                "sector exposure", reduces, f"reference data has no sector for {intent.symbol} ({source})"
+            )
+            return
+        total = pos_value
+        involved = {s for s, p in ctx.book.positions.items() if p.quantity} | {p.symbol for p in ctx.pending}
+        for symbol in involved - {intent.symbol}:
+            other = data.symbols.get(symbol)
+            if other is None or other.sector is None:
+                d.check("sector exposure", reduces, f"reference data has no sector for {symbol} ({source})")
+                return
+            if other.sector != sector:
+                continue
+            mark = ctx.marks.get(symbol)
+            working = [p for p in ctx.pending if p.symbol == symbol]
+            if mark is None and any(p.price is None for p in working):
+                d.check("sector exposure", reduces, f"cannot value {symbol} ({source})")
+                return
+            held_here = abs(ctx.book.quantity(symbol)) * (mark or 0.0)
+            total += held_here + sum(
+                abs(p.signed_quantity) * max(p.price or 0.0, mark or 0.0) for p in working
+            )
+        fraction = total / equity
+        d.check(
+            "sector exposure",
+            fraction <= lim.max_sector_exposure_fraction or reduces,
+            f"{sector}: {fraction:.3f} of equity after the order "
+            f"(max {lim.max_sector_exposure_fraction}; {source})",
+        )
 
     def _store(self, session: Session, d: Decision) -> None:
         session.add(

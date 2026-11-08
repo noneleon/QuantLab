@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import islice
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -115,6 +116,57 @@ def md_stream(
                 typer.secho(_line(q), fg=STATE_COLOUR[q.state])
         finally:
             source.close()
+
+
+@md_app.command("record")
+def md_record(
+    symbols: list[str],
+    name: Annotated[str, typer.Option(help="Recording name.")],
+    count: Annotated[int | None, typer.Option(help="Stop after N quotes (default: until Ctrl+C).")] = None,
+    provider: ProviderOpt = None,
+    dataset: DatasetOpt = None,
+    home: HomeOpt = None,
+) -> None:
+    """Record real-time quotes to QUANTLAB_HOME/data/recordings, each with its data state."""
+    from quantlab.data.factory import realtime_provider
+    from quantlab.data.recorder import RecordingError, record
+
+    with context(home) as ctx, ctx.sessions() as session:
+        source = realtime_provider(ctx.settings, ctx.data, session, name=provider, dataset=dataset)
+        stream = source.stream(symbols)
+        try:
+            summary = record(ctx.settings.layout.data_dir / "recordings", name, islice(stream, count))
+        except RecordingError as exc:
+            fail(str(exc))
+        except KeyboardInterrupt:
+            typer.echo("stopped")
+            return
+        finally:
+            source.close()
+    typer.echo(f"recorded {summary.quotes} quotes: {summary.by_state}")
+
+
+@md_app.command("recordings")
+def md_recordings(home: HomeOpt = None) -> None:
+    """List recordings and how many quotes of each data state they hold."""
+    from quantlab.data.recorder import list_recordings
+
+    with context(home) as ctx:
+        for item in list_recordings(ctx.settings.layout.data_dir / "recordings"):
+            typer.echo(f"{item.name:<24} {item.quotes:>10}  {item.by_state}")
+
+
+@md_app.command("recording-bars")
+def md_recording_bars(name: str, symbol: str, out: Path, home: HomeOpt = None) -> None:
+    """Write minute bars from a recording's LIVE quotes as CSV, ready for `quantlab data import`."""
+    from quantlab.data.recorder import RecordingError, export_minute_bars
+
+    with context(home) as ctx:
+        try:
+            bars = export_minute_bars(ctx.settings.layout.data_dir / "recordings", name, out, symbol)
+        except RecordingError as exc:
+            fail(str(exc))
+    typer.echo(f"wrote {bars} minute bars to {out}")
 
 
 @md_app.command("status")

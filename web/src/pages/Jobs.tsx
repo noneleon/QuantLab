@@ -6,7 +6,7 @@ import { Link } from "react-router-dom";
 import { apiGet, apiSend, type Job, type Strategy } from "../api";
 import { ErrorBox, Loading } from "../components/States";
 import { dateTime } from "../format";
-import { TokenContext, useApi } from "../hooks";
+import { TokenContext, useApi, useEvents } from "../hooks";
 
 /** "key=value" per line (or comma separated) → object. Throws on a malformed entry. */
 export function parsePairs(text: string): Record<string, string> {
@@ -154,11 +154,12 @@ export function JobsPage() {
     return () => { stop = true; };
   }, [token, tick]);
   const active = (jobs ?? []).some((j) => ACTIVE.has(j.state));
+  const live = useEvents(() => setTick((t) => t + 1));
   useEffect(() => {
-    if (!active) return;
+    if (!active || live) return; // polling is only the fallback when the event socket is down
     const timer = setInterval(() => setTick((t) => t + 1), 2000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, live]);
   if (strategies.error) return <ErrorBox error={strategies.error} />;
   if (strategies.loading || !strategies.data) return <Loading />;
   const names = strategies.data.map((s) => s.name);

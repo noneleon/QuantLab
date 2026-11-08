@@ -28,6 +28,7 @@ from quantlab.analytics.metrics import EquityMetrics, equity_metrics
 from quantlab.analytics.research_report import render_research_report
 from quantlab.bootstrap import AppContext
 from quantlab.data.corporate_actions import Adjustment
+from quantlab.data.custom import CustomDataStore
 from quantlab.data.schema import Provenance
 
 
@@ -184,6 +185,15 @@ class Research:
         return equity_metrics(points, **kwargs)
 
     # ---- backtest history (read-only) ----------------------------------------------------------
+    def custom(self, name: str, version: str | None = None) -> pd.DataFrame:
+        """A custom dataset (DATA-010) by name, with provenance in ``attrs``."""
+        frame = CustomDataStore(self._ctx.settings.layout.data_dir / "custom").read(name, version)
+        if not Provenance(frame.attrs["quantlab"]["provenance"]).is_real:
+            warnings.warn(
+                f"custom dataset {name!r} is not real market data", NonRealDataWarning, stacklevel=2
+            )
+        return frame
+
     def report(self, dataset: str, path: Path | str, *, symbols: list[str] | None = None) -> Path:
         """Write a self-contained HTML research report (RES-005); never overwrites an existing file."""
         target = Path(path)

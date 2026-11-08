@@ -352,6 +352,57 @@ def data_head(
         typer.echo(frame.head(n).to_string(index=False))
 
 
+def _custom_store(ctx: Any) -> Any:
+    from quantlab.data.custom import CustomDataStore
+
+    return CustomDataStore(ctx.settings.layout.data_dir / "custom")
+
+
+@data_app.command("custom-add")
+def custom_add(
+    name: str,
+    file: Path,
+    provenance: Annotated[Provenance, typer.Option(help="Where this data really comes from.")],
+    source: Annotated[str, typer.Option(help="Source of the data.")],
+    home: HomeOpt = None,
+) -> None:
+    """Store a dated numeric CSV as a new immutable custom dataset version."""
+    from quantlab.data.custom import CustomDataError
+
+    with context(home) as ctx:
+        try:
+            version = _custom_store(ctx).add(name, file, provenance=provenance, source=source)
+        except CustomDataError as exc:
+            fail(str(exc))
+    typer.echo(f"{name} @ {version.sha256[:20]}: {version.rows} rows, columns {', '.join(version.columns)}")
+
+
+@data_app.command("custom-list")
+def custom_list(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
+    """List custom datasets (latest version of each)."""
+    with context(home) as ctx:
+        store = _custom_store(ctx)
+        rows = [store.version(n) for n in store.names()]
+    if as_json:
+        emit_json([r.__dict__ for r in rows])
+        return
+    for r in rows:
+        typer.echo(f"{r.name:<24} {r.rows:>8} rows  [{r.provenance}]  {r.sha256[:12]}  {r.source}")
+
+
+@data_app.command("custom-attach")
+def custom_attach(name: str, strategy_dir: Path, home: HomeOpt = None) -> None:
+    """Copy a custom dataset into a strategy folder for LEAN's PythonData (changes the strategy's version)."""
+    from quantlab.data.custom import CustomDataError
+
+    with context(home) as ctx:
+        try:
+            target = _custom_store(ctx).attach(name, strategy_dir)
+        except CustomDataError as exc:
+            fail(str(exc))
+    typer.echo(f"attached to {target}")
+
+
 @data_app.command("report")
 def data_report(
     name: str,
