@@ -1039,3 +1039,22 @@ Tests: Python 818 passed, 5 skipped (includes 7 real-LEAN), 89 % coverage; C# 20
 untouched); web 34 passed; ruff, mypy --strict, lint-imports (6 contracts) clean. No trading-safety subagent review was run
 for CHANGE-0053..0058; `risk/limits.py` (BOM only) and `oms/gateway.py` (ordering only) were the only risk/OMS logic touched.
 Result: PASS · Regression status: PASS
+
+### CHANGE-0059 — LEAN framework verified; factor analysis, research report, engine exposure and costs
+Date: 2026-11-09 · Modules: tests, analytics, engine, backtest, research, cli, web · Feature IDs: ENG-010..013, BT-004,
+BT-006, RES-004, RES-005, AN-001
+Change: real-LEAN probe (framework models, indicators, custom indicator, schedule, consolidator, daily history, order
+cancel, PythonData). `EngineResult.exposure` parsed from LEAN's Exposure chart; `results.json` gains exposure and engine
+costs (older runs have none). Result: PASS
+
+### CHANGE-0060 — Settings and project pages, event bus, WebSocket
+Date: 2026-11-09 · Modules: core, api, web · Feature IDs: CORE-006, CORE-009, UI-007 · Decision: DEC-0040
+Dependency added: `websockets` (BSD-3). Verified in a real browser: the socket connects under the strict CSP, and a real
+LEAN backtest job reported queued, running and succeeded through it. Result: PASS
+
+### CHANGE-0061 — Quote recording, custom datasets, sector/liquidity/volatility limits
+Date: 2026-11-09 · Modules: data, research, risk, cli · Feature IDs: DATA-010, DATA-013, RISK-002 · Decision: DEC-0040
+Verified: mock feed recorded on the CLI, labelled SIMULATED, and refused as a source of bars.
+Tests: Python 873 passed, 5 skipped (8 real-LEAN), 89 % coverage; C# 20 passed; web 34 passed; ruff, mypy --strict,
+lint-imports (6 contracts) clean. No trading-safety subagent review was run for the risk gate change (KI-0091).
+Result: PASS · Regression status: PASS

@@ -373,3 +373,12 @@ the features it was trained on. Artifacts are pickles, so they are refused unles
 a model changes the strategy's tree hash. (4) Backups never include secrets, and restore writes only into an empty
 folder: a home is never replaced in place. (5) A multi-strategy portfolio is computed from recorded run equity
 and states its limitations; weights estimated on the evaluated period are labelled in-sample.
+
+### DEC-0040 — WebSocket notifications; optional reference-data risk limits
+State: ACCEPTED (owner: continue development, 2026-11-09; implementation decisions the owner may revisit)
+Decisions: (1) `/api/ws` carries notifications only and accepts no commands. Browsers cannot set headers there, so the
+first message carries the token; a foreign Origin is refused. (2) The console's settings page is read-only. (3) The limits
+`max_sector_exposure_fraction`, `max_order_adv_fraction` and `max_symbol_annual_volatility` are optional and only tighten.
+Once set they need `risk_reference.toml`, whose sha256 goes into each decision; missing data rejects new risk, and
+position-reducing orders stay allowed as for every other limit. (4) SEC-002 (paper/live credential namespaces) waits for
+Phase 6: no live credential exists to separate, so code now would have no caller.
