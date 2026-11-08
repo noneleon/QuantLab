@@ -35,13 +35,20 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 
 import quantlab
+from quantlab.ai.assistant import ROLES as AI_ROLES
+from quantlab.ai.assistant import AssistantError
+from quantlab.ai.assistant import ask as ai_run
+from quantlab.ai.proposals import ProposalError
+from quantlab.ai.providers import ProviderError as AiProviderError
 from quantlab.backtest.models import BacktestRun
 from quantlab.backtest.service import BacktestError
-from quantlab.bootstrap import AppContext
+from quantlab.bootstrap import AiNotConfigured, AppContext
 from quantlab.core.jobs import JobError, JobRunner
 from quantlab.data.catalog import DataError
 from quantlab.oms import queries as oms_queries
 from quantlab.oms.models import Order as OmsOrder
+from quantlab.ops.backup import list_backups
+from quantlab.ops.resources import collect as collect_resources
 from quantlab.optimize.service import OptimizationError
 from quantlab.risk.limits import RiskConfigError, load_limits
 from quantlab.risk.models import RiskDecision
@@ -136,6 +143,11 @@ class SecurityHeaders(BaseHTTPMiddleware):
 
 
 _TOKEN_IN_LOG = re.compile(r"""(["']?token["']?\s*[:=]\s*["']?)[^\s"',}]+""", re.IGNORECASE)
+
+
+class AiAskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=20_000)
+    role: str = "general"
 
 
 def default_ui_dir() -> Path | None:
@@ -598,6 +610,97 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
         try:
             return ctx.read_only_backtests().compare_many([r for r in runs.split(",") if r])
         except BacktestError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+    @app.get("/api/portfolio/combine", dependencies=auth)
+    def combine_portfolio(
+        runs: str,
+        method: str = "equal",
+        max_weight: Annotated[float, Query(gt=0, le=1)] = 1.0,
+        rebalance_days: Annotated[int | None, Query(ge=1)] = 21,
+        lookback: Annotated[int | None, Query(ge=5)] = None,
+    ) -> dict[str, Any]:
+        """BT-009: ?runs=<id>,<id>[,...]. A calculation over stored runs; nothing is written."""
+        try:
+            return ctx.read_only_backtests().combine_portfolio(
+                [r for r in runs.split(",") if r],
+                method=method,
+                max_weight=max_weight,
+                rebalance_days=rebalance_days,
+                lookback=lookback,
+            )
+        except BacktestError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    @app.get("/api/ml/models", dependencies=auth)
+    def ml_models() -> list[dict[str, Any]]:
+        return [
+            {
+                "id": m.id,
+                "name": m.name,
+                "version": m.version,
+                "kind": m.kind,
+                "dataset": m.dataset,
+                "dataset_version": m.dataset_version,
+                "data_provenance": m.data_provenance,
+                "created_at": m.created_at.isoformat(),
+                "metrics": m.json("metrics"),
+            }
+            for m in ctx.ml().list_models()
+        ]
+
+    @app.get("/api/ops/status", dependencies=auth)
+    def ops_status() -> dict[str, Any]:
+        home = ctx.settings.home
+        return {
+            "resources": asdict(collect_resources(home)),
+            "backups": [
+                {"name": p.name, "bytes": p.stat().st_size}
+                for p in list_backups(ctx.settings.layout.backups_dir)
+            ],
+        }
+
+    @app.get("/api/ai/status", dependencies=auth)
+    def ai_status() -> dict[str, Any]:
+        cfg = ctx.settings.ai
+        return {
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "roles": list(AI_ROLES),
+            "tools": [{"name": t.name, "capability": t.capability} for t in ctx.ai_gateway("status").tools()],
+        }
+
+    @app.post("/api/ai/ask", dependencies=auth)
+    def ai_ask(request: AiAskRequest) -> dict[str, Any]:
+        """Run an assistant (read and propose tools only). Applying a proposal is CLI-only (DEC-0038)."""
+        try:
+            provider = ctx.ai_provider()
+            answer = ai_run(
+                provider,
+                ctx.ai_gateway(f"{provider.name}:{provider.model}"),
+                request.question,
+                role=request.role,
+            )
+        except AiNotConfigured as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        except AssistantError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+        except AiProviderError as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        return asdict(answer)
+
+    @app.get("/api/ai/proposals", dependencies=auth)
+    def ai_proposals() -> list[dict[str, Any]]:
+        return [
+            {"id": p.id, "status": p.status, "strategy": p.strategy, "path": p.path, "author": p.author}
+            for p in ctx.ai_proposals().list()
+        ]
+
+    @app.get("/api/ai/proposals/{proposal_id}", dependencies=auth)
+    def ai_proposal(proposal_id: str) -> dict[str, Any]:
+        try:
+            return asdict(ctx.ai_proposals().get(proposal_id))
+        except ProposalError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
 
     @app.get("/api/backtests/{run_id}/robustness", dependencies=auth)

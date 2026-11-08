@@ -608,3 +608,46 @@ def test_every_api_route_is_registered_before_the_ui_catch_all(ctx, tmp_path):
     assert paths[-1] == "/{path:path}"
     h = auth(ctx)
     assert TestClient(app, base_url="http://127.0.0.1").get("/api/jobs", headers=h).json() == []
+
+
+def test_platform_endpoints_are_token_protected_and_cannot_write(ctx, client):
+    for path in ("/api/ml/models", "/api/ops/status", "/api/ai/status", "/api/ai/proposals"):
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=auth(ctx)).status_code == 200
+    routes = {(m, r.path) for r in client.app.routes for m in getattr(r, "methods", None) or ()}
+    assert not [
+        p for m, p in routes if m in {"POST", "PUT", "PATCH", "DELETE"} and p.startswith("/api/ai/proposals")
+    ]
+    assert not [p for m, p in routes if m != "GET" and p.startswith(("/api/ml", "/api/ops"))]
+
+
+def test_ai_status_lists_only_read_and_propose_tools(ctx, client):
+    body = client.get("/api/ai/status", headers=auth(ctx)).json()
+    assert body["provider"] == "none"
+    assert {t["capability"] for t in body["tools"]} == {"read", "propose"}
+
+
+def test_ai_ask_without_configuration_is_a_conflict(ctx, client):
+    response = client.post("/api/ai/ask", headers=auth(ctx), json={"question": "hi"})
+    assert response.status_code == 409 and "not configured" in response.json()["detail"]
+
+
+def test_ai_ask_runs_the_assistant(ctx, client, monkeypatch):
+    from quantlab.ai.providers import ChatResponse
+
+    class Fake:
+        name, model = "fake", "m"
+
+        def chat(self, system, messages, tools):
+            return ChatResponse("hello")
+
+    monkeypatch.setattr(ctx, "ai_provider", Fake)
+    response = client.post("/api/ai/ask", headers=auth(ctx), json={"question": "hi", "role": "docs"})
+    assert response.status_code == 200 and response.json()["text"] == "hello"
+    bad = client.post("/api/ai/ask", headers=auth(ctx), json={"question": "hi", "role": "trader"})
+    assert bad.status_code == 400
+
+
+def test_unknown_proposal_is_404(ctx, client):
+    assert client.get("/api/ai/proposals/01J0000000000000000000000A", headers=auth(ctx)).status_code == 404
+    assert client.get("/api/portfolio/combine?runs=a,b", headers=auth(ctx)).status_code == 400

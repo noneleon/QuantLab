@@ -578,3 +578,25 @@ export interface DeploymentLog {
   run: string;
   lines: string[];
 }
+
+export interface MlModel {
+  id: string; name: string; version: number; kind: string; dataset: string; dataset_version: string;
+  data_provenance: string; created_at: string;
+  metrics: { accuracy: number; baseline_accuracy: number; roc_auc: number | null; samples: number; scope: string };
+}
+export interface AiStatus { provider: string; model: string | null; roles: string[]; tools: { name: string; capability: string }[] }
+export interface AiAnswer { text: string; tool_calls: string[]; turns: number; stopped_early: boolean }
+export interface AiProposal {
+  id: string; status: string; strategy: string; path: string; author: string; rationale: string; diff: string;
+  checks: { syntax_error: string | null; warnings: string[] };
+}
+export interface OpsStatus {
+  resources: { sections: Record<string, number>; free_bytes: number; total_bytes: number; low_disk: boolean };
+  backups: { name: string; bytes: number }[];
+}
+export interface PortfolioResult {
+  method: string; weights_basis: string; runs: { id: string; label: string }[]; weights: number[]; risk_contribution: number[];
+  equity: [string, number][]; metrics: { total_return: number | null; sharpe: number | null; max_drawdown: number | null };
+  risk: { level: number; historical_var: number; historical_es: number };
+  worst_periods: { start: string; end: string; return: number }[]; limitations: string[]; warnings: string[];
+}

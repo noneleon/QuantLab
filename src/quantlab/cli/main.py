@@ -632,6 +632,48 @@ def engine_probe(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
         typer.echo(f"{key:<24} {value}")
 
 
+@backtest_app.command("portfolio")
+def backtest_portfolio(
+    runs: Annotated[list[str], typer.Argument(help="Two to ten run ids.")],
+    home: HomeOpt = None,
+    method: Annotated[str, typer.Option(help="equal, inverse_vol, min_variance or risk_parity.")] = "equal",
+    weight: Annotated[
+        list[float] | None, typer.Option("--weight", help="Fixed weights, one per run.")
+    ] = None,
+    max_weight: Annotated[float, typer.Option(help="Cap per run.")] = 1.0,
+    rebalance_days: Annotated[int | None, typer.Option(help="Omit with --buy-and-hold.")] = 21,
+    buy_and_hold: Annotated[bool, typer.Option("--buy-and-hold")] = False,
+    lookback: Annotated[int | None, typer.Option(help="Estimate weights point in time over N days.")] = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Combine runs into one portfolio on their common dates (no order netting or shared cash)."""
+    with context(home) as ctx:
+        out = ctx.read_only_backtests().combine_portfolio(
+            runs,
+            method=method,
+            weights=weight or None,
+            max_weight=max_weight,
+            rebalance_days=None if buy_and_hold else rebalance_days,
+            lookback=lookback,
+        )
+    if as_json:
+        emit_json(out)
+        return
+    m, r = out["metrics"], out["risk"]
+    typer.echo(f"method     {out['method']}  (weights: {out['weights_basis']})")
+    for run, w, c in zip(out["runs"], out["weights"], out["risk_contribution"], strict=True):
+        typer.echo(f"  {w:>7.2%}  risk share {c:>7.2%}  {run['label']}")
+    typer.echo(
+        f"metrics    return {m['total_return']:.2%}  Sharpe {m['sharpe'] or 0:.3f}  "
+        f"MaxDD {m['max_drawdown']:.2%}"
+    )
+    typer.echo(
+        f"risk       {r['level']:.0%} 1-day VaR {r['historical_var']:.2%}  ES {r['historical_es']:.2%}"
+    )
+    for warning in [*out["warnings"], *out["limitations"]]:
+        typer.secho(f"note       {warning}", fg=typer.colors.YELLOW)
+
+
 @engine_app.command("pull")
 def engine_pull(home: HomeOpt = None) -> None:
     """Download the pinned LEAN image (explicit; runs never download implicitly)."""

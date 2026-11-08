@@ -32,6 +32,7 @@ import quantlab
 from quantlab.analytics.charts import Fill, chart_datasets
 from quantlab.analytics.comparison import compare_runs
 from quantlab.analytics.metrics import MetricsError, cross_check, equity_metrics
+from quantlab.analytics.portfolio import combine_runs
 from quantlab.analytics.report import render_report
 from quantlab.analytics.robustness import RobustnessError, stationary_bootstrap, trade_monte_carlo
 from quantlab.backtest.models import BacktestRun
@@ -440,8 +441,29 @@ class BacktestService:
             "orders": raw["orders"],
         }
 
+    def combine_portfolio(self, run_ids: builtins.list[str], **options: Any) -> dict[str, Any]:
+        """BT-009 / PORT-005: one portfolio from several runs; see ``analytics.portfolio.combine_runs``."""
+        runs, warnings = self._comparison_inputs(run_ids)
+        try:
+            out = combine_runs(runs, **options)
+        except MetricsError as exc:
+            raise BacktestError(str(exc)) from exc
+        out["warnings"] = warnings
+        return out
+
     def compare_many(self, run_ids: builtins.list[str]) -> dict[str, Any]:
         """AN-004: rebased equity, metrics and return correlations of several runs, with data provenance."""
+        runs, warnings = self._comparison_inputs(run_ids)
+        try:
+            out = compare_runs(runs)
+        except MetricsError as exc:
+            raise BacktestError(str(exc)) from exc
+        out["warnings"] = warnings
+        return out
+
+    def _comparison_inputs(
+        self, run_ids: builtins.list[str]
+    ) -> tuple[builtins.list[dict[str, Any]], builtins.list[str]]:
         if len(set(run_ids)) != len(run_ids):
             raise BacktestError("each run may appear only once in a comparison")
         if not 2 <= len(run_ids) <= 10:
@@ -467,12 +489,7 @@ class BacktestService:
             )
             if not Provenance(run.data_provenance).is_real:
                 warnings.append(f"run {run_id}: {DataBinding(run.data_provenance).note}")
-        try:
-            out = compare_runs(runs)
-        except MetricsError as exc:
-            raise BacktestError(str(exc)) from exc
-        out["warnings"] = warnings
-        return out
+        return runs, warnings
 
     def robustness(
         self, run_id: str, *, samples: int = 1000, seed: int = 0, mean_block: float = 5.0
