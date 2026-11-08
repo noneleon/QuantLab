@@ -49,9 +49,7 @@ def test_unknown_keys_rejected(ql_home):
 
 
 def test_utf8_bom_from_windows_editors_is_accepted(ql_home):
-    (ql_home / "quantlab.toml").write_bytes(b"ï»¿[server]
-port = 9001
-")
+    (ql_home / "quantlab.toml").write_bytes(b"\xef\xbb\xbf[server]\nport = 9001\n")
     assert load_settings(ql_home).server.port == 9001
 
 
