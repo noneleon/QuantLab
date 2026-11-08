@@ -319,7 +319,8 @@ class _TomlSource(PydanticBaseSettingsSource):
         self._data: dict[str, Any] = {}
         if path is not None and path.is_file():
             try:
-                self._data = tomllib.loads(path.read_text(encoding="utf-8-sig"))  # tolerate a BOM from Windows editors
+                # utf-8-sig: tolerate the BOM some Windows editors write
+                self._data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
             except tomllib.TOMLDecodeError as exc:
                 raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
 

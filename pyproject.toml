@@ -114,7 +114,7 @@ layers = [
     "quantlab.risk",
     "quantlab.portfolio",
     "quantlab.brokers",
-    "quantlab.strategies | quantlab.analytics | quantlab.engine | quantlab.data",
+    "quantlab.strategies | quantlab.analytics | quantlab.engine | quantlab.data | quantlab.ops",
     "quantlab.core",
 ]
 
