@@ -42,6 +42,8 @@ class Order(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     trail_amount: Mapped[float | None] = mapped_column(Float)  # trailing stop: distance (price or percent)
     trail_percent: Mapped[bool | None] = mapped_column(Boolean)  # True: trail_amount is a percentage
+    parent_order_id: Mapped[str | None] = mapped_column(String(26))  # bracket exit: its entry order
+    oco_group: Mapped[str | None] = mapped_column(String(26))  # one fill cancels the group's other orders
 
 
 class OrderAmendment(Base):

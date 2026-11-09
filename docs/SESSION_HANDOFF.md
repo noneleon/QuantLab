@@ -1,10 +1,10 @@
 # Session Handoff
 
-**Last session:** 2026-11-09 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0061
+**Last session:** 2026-11-09 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0062
 
 ## Latest session (owner's Windows PC)
-- Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0061).
-- Tests actually run: Python 873 passed, 5 skipped (8 real-LEAN included), web 34, C# 20; ruff, mypy, 6 contracts clean.
+- Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0062).
+- Tests actually run: Python 929 passed, 5 skipped (8 real-LEAN included), web 34, C# 20; ruff, mypy, 6 contracts clean.
 - The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
   says `launcher = "docker"`, and its database migrates to 0009 the next time new code opens it.
 - The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
@@ -12,7 +12,7 @@
 
 ## Next recommended task
 Still needs the owner's environment: Docker launcher (start Docker Desktop), IBKR paper check (IB Gateway), a real AI provider
-(key or Ollama). Not built: OMS-001 bracket/OCO and RISK-005 (order path: review with the trading-safety reviewer), SEC-004
+(key or Ollama). Not built: SEC-004
 remote access, UI-001 panels and search, RES-003 QuantBook, ML-003 search and other libraries, AI-005 automatic backtest of a
 proposal, OPS-005 CPU/memory, BRK-001 shared contract suite. Waiting on Phase 6 approval: LIVE-003/004, OPS-003, SEC-002.
 Needs licensed data or accounts: DATA-014, DATA-015, BRK-006.

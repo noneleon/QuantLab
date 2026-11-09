@@ -52,6 +52,9 @@ class RiskLimits(BaseModel):
     )  # gross, per sector / equity
     max_order_adv_fraction: float | None = Field(default=None, gt=0, le=1)  # order qty / average daily volume
     max_symbol_annual_volatility: float | None = Field(default=None, gt=0)  # new risk only below this
+    # RISK-005, optional and tightening only. True: orders that add risk must come with a protective stop.
+    require_protective_stop: bool = False
+    max_stop_loss_fraction: float | None = Field(default=None, gt=0, lt=1)  # stop's distance from the price
 
     @model_validator(mode="after")
     def _cash_accounts_cannot_short(self) -> RiskLimits:

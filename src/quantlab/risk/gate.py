@@ -53,6 +53,11 @@ class OrderIntent:
     order_type: OrderType
     limit_price: float | None = None
     stop_price: float | None = None
+    # Derived by the OMS from stored orders, never taken from a caller:
+    linked_entry_signed: float = 0.0  # bracket exit: the unfilled part of its entry (+ buy, - sell)
+    oco_group: str | None = None  # at most one order of the group can fill
+    protective_stop: float | None = None  # the stop price protecting this order's position (RISK-005)
+    exit_leg: bool = False  # the exit of a bracket
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,7 @@ class PendingOrder:
     symbol: str
     signed_quantity: float  # + buy, - sell
     price: float | None  # its limit/stop price, if any
+    oco_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -232,17 +238,24 @@ class RiskGate:
 
         signed = intent.quantity if intent.side is Side.BUY else -intent.quantity
         held = ctx.book.quantity(intent.symbol)
+
         # Worst case: every same-direction working order on this symbol fills too, each valued at the
         # higher of its own limit/stop price and this order's reference price.
+        # Orders of this order's own OCO group do not add up: at most one of them can fill.
+        def partner(p: PendingOrder) -> bool:
+            return intent.oco_group is not None and p.oco_group == intent.oco_group
+
         same = [
-            p for p in ctx.pending if p.symbol == intent.symbol and (p.signed_quantity > 0) == (signed > 0)
+            p
+            for p in ctx.pending
+            if p.symbol == intent.symbol and (p.signed_quantity > 0) == (signed > 0) and not partner(p)
         ]
         same_side = sum(p.signed_quantity for p in same)
-        after = held + same_side + signed
+        after = held + same_side + signed + intent.linked_entry_signed
         plain_after = held + signed
         # "Reduces the position" only exempts an order when no other order on the symbol is working, on either
         # side: an opposite-side working order could flip the position first (with allow_short).
-        working_here = any(p.symbol == intent.symbol for p in ctx.pending)
+        working_here = any(p.symbol == intent.symbol and not partner(p) for p in ctx.pending)
         reduces = (
             not working_here
             and abs(plain_after) < abs(held)
@@ -257,6 +270,12 @@ class RiskGate:
             f"{pos_value:.2f} after the order incl. working orders (max {lim.max_position_notional})",
         )
         d.check("short selling", after >= -1e-9 or lim.allow_short, f"position after the order {after}")
+        # Direction only: unlike ``reduces`` this ignores other working orders, which do not change what a
+        # protective stop protects.
+        shrinks = abs(plain_after) < abs(held) and (plain_after == 0 or (plain_after > 0) == (held > 0))
+        # Also not a new-risk order: it shrinks the position even if every same-side working order fills too.
+        cannot_add = shrinks and abs(after) < abs(held) and (after == 0 or (after > 0) == (held > 0))
+        self._stop_policy(d, lim, intent, touch, reduces or cannot_add, shrinks)
 
         # Equity (and so the daily loss check) is valued at *market* marks only — never at the order's
         # conservative reference price, which would inflate equity for a held position.
@@ -371,6 +390,27 @@ class RiskGate:
             )
         self._store(session, d)
         return d
+
+    @staticmethod
+    def _stop_policy(
+        d: Decision, lim: RiskLimits, intent: OrderIntent, touch: float | None, reduces: bool, shrinks: bool
+    ) -> None:
+        """RISK-005: when configured, new risk needs a protective stop, and not one too far away."""
+        stop = intent.protective_stop
+        if lim.require_protective_stop and stop is None and not intent.exit_leg:
+            d.check("protective stop", reduces, "orders that add risk need a stop (use a bracket)")
+        if lim.max_stop_loss_fraction is None or stop is None or touch is None or touch <= 0:
+            return
+        closing = intent.exit_leg or shrinks  # bracket exits and OCO stops on a holding
+        entry = intent.limit_price if intent.limit_price and not closing else touch
+        # An entry buys the risk; a closing order's side is the opposite of the position it protects.
+        long_position = (intent.side is Side.BUY) != closing
+        loss = (entry - stop) / entry if long_position else (stop - entry) / entry
+        d.check(
+            "stop distance",
+            0 < loss <= lim.max_stop_loss_fraction,
+            f"{loss:.4f} of the price (must be above 0 and at most {lim.max_stop_loss_fraction})",
+        )
 
     def _reference_checks(
         self,

@@ -1058,3 +1058,20 @@ Verified: mock feed recorded on the CLI, labelled SIMULATED, and refused as a so
 Tests: Python 873 passed, 5 skipped (8 real-LEAN), 89 % coverage; C# 20 passed; web 34 passed; ruff, mypy --strict,
 lint-imports (6 contracts) clean. No trading-safety subagent review was run for the risk gate change (KI-0091).
 Result: PASS · Regression status: PASS
+
+### CHANGE-0062 — Bracket and OCO orders, stop policy, safety review
+Date: 2026-11-09 · Modules: oms, brokers (base, paper), risk, migrations (0010), cli, api · Feature IDs: OMS-001, RISK-005, RISK-002 ·
+Decision: DEC-0041
+Safety review (trading-safety-reviewer, three passes, on request of the owner): no BLOCKER; no path to a net short, a gate bypass or a
+resubmission. Fixed with regression tests: kill switch could cancel exits first and let the entry fill unprotected while reporting
+success (M1); a sell bracket on a long opened unprotected risk through its "exits" (M2); a cancelled stop still counted as protection
+(M3, otherwise accepted as owner discretion, DEC-0041); OCO stops outside the stop-distance limit (N1); stops on the wrong side of the
+market or of the entry (N2, F3); duplicate-key race (N3); malformed or infinite reference data (N4, N5, part of KI-0091); exit codes
+(N7); a protective stop misread as an entry when another order was working, a regression from the N1 fix (F1); retries after the market
+moved (F2); working orders the other way (F4); a failure inside `cancel_all` (F5). G1 and G2 (the last two minors) were fixed after the
+final review pass and are covered by tests only. A faulty patch deleted part of `cli/trading.py` during this work; lint caught it and
+the file was restored from the last commit and verified to differ only by the new commands.
+Not covered: true multi-process races were checked by reading only.
+Tests: Python 929 passed, 5 skipped (8 real-LEAN), 89 % coverage; C# 20 passed; web 34 passed; ruff, mypy --strict, lint-imports (6 contracts)
+clean. Paper trading tests use synthetic quotes.
+Result: PASS · Regression status: PASS

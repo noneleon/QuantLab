@@ -98,6 +98,22 @@ def test_malformed_reference_rejects(stack):  # noqa: F811
     assert _status(stack["oms"].submit(req("a", qty=10))) == "RISK_REJECTED"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "symbols = 5\n",
+        "[symbols.SPY]\naverage_daily_volume = inf\n",
+        "[symbols.SPY]\nannual_volatility = nan\n",
+    ],
+)
+def test_broken_reference_values_reject_cleanly_and_allow_reducing(stack, text):  # noqa: F811
+    """Review N4 / N5."""
+    assert _status(stack["oms"].submit(req("a", qty=10))) == "FILLED"
+    _configure(stack, "max_order_adv_fraction = 0.5\n", reference=text)
+    assert _status(stack["oms"].submit(req("b", qty=1))) == "RISK_REJECTED"
+    assert _status(stack["oms"].submit(req("c", qty=1, side=Side.SELL))) == "FILLED"
+
+
 def test_reducing_a_position_is_always_allowed(stack):  # noqa: F811
     assert _status(stack["oms"].submit(req("a", qty=20))) == "FILLED"
     _configure(stack, "max_symbol_annual_volatility = 0.01\nmax_order_adv_fraction = 0.0000001\n")

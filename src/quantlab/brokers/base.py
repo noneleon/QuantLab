@@ -57,6 +57,8 @@ class BrokerOrder:
     time_in_force: TimeInForce = TimeInForce.DAY
     trail_amount: float | None = None  # trailing stop distance
     trail_percent: bool = False  # True: trail_amount is a percentage of the reference price
+    parent_id: str | None = None  # bracket exit: held until this entry order has filled
+    oco_group: str | None = None  # when one order of the group fills, the broker cancels the others
 
 
 @dataclass(frozen=True)

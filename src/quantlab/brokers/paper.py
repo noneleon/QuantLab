@@ -55,6 +55,7 @@ PREFETCH_MAX_AGE_S = 2.0  # quotes fetched before a longer wait for the lock are
 class PaperBroker:
     name = "paper"
     mode = "paper"
+    supports_linked_orders = True  # bracket and OCO groups, handled atomically under the state lock
 
     def __init__(
         self,
@@ -106,33 +107,45 @@ class PaperBroker:
         return f"{prefix}-{self._state['seq']:08d}"
 
     # ---- BrokerAdapter ------------------------------------------------------------------------------
-    def _submit_unlocked(self, order: BrokerOrder) -> None:
+    @staticmethod
+    def _invalid(order: BrokerOrder) -> str | None:
+        if order.quantity <= 0 or not math.isfinite(order.quantity):
+            return "rejected by paper broker"
+        if order.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT) and not order.limit_price:
+            return "limit price required"
+        if order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT) and not order.stop_price:
+            return "stop price required"
+        if order.order_type is OrderType.TRAILING_STOP and not _valid_trail(order):
+            return "trailing stop needs a positive trail amount (percent below 100)"
+        return None
+
+    def _submit_unlocked(self, orders: list[BrokerOrder]) -> None:
+        """All orders of a group are accepted or rejected together, before anything can fill."""
         mode, self.fail_next = self.fail_next, None
         if mode == "unavailable":
             raise BrokerUnavailable("paper broker: simulated disconnect")
         if mode == "unknown":
             raise SubmitUnknown("paper broker: simulated timeout (order not placed)")
         seen = self._state.setdefault("seen", [])
-        if order.order_id in seen:
-            raise BrokerError(f"duplicate order id {order.order_id}")
-        seen.append(order.order_id)
+        ids = {o.order_id for o in orders}
+        for order in orders:
+            if order.order_id in seen:
+                raise BrokerError(f"duplicate order id {order.order_id}")
+            if order.parent_id is not None and order.parent_id not in ids:
+                raise BrokerError(f"order {order.order_id}: its entry order is not part of this submission")
+        seen.extend(o.order_id for o in orders)
         self._save()
-        reason = None
-        if mode == "reject" or order.quantity <= 0 or not math.isfinite(order.quantity):
-            reason = "rejected by paper broker"
-        elif order.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT) and not order.limit_price:
-            reason = "limit price required"
-        elif order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT) and not order.stop_price:
-            reason = "stop price required"
-        elif order.order_type is OrderType.TRAILING_STOP and not _valid_trail(order):
-            reason = "trailing stop needs a positive trail amount (percent below 100)"
+        reason = "rejected by paper broker" if mode == "reject" else None
+        reason = reason or next((r for r in map(self._invalid, orders) if r), None)
         if reason is not None:
-            self._emit(OrderRejected(order.order_id, reason, self._now()))
+            for order in orders:
+                self._emit(OrderRejected(order.order_id, reason, self._now()))
             self._save()
             return
-        record = {**asdict(order), "triggered": False, "broker_order_id": self._next_id("P")}
-        self._state["working"][order.order_id] = record
-        self._emit(OrderAccepted(order.order_id, record["broker_order_id"], self._now()))
+        for order in orders:
+            record = {**asdict(order), "triggered": False, "broker_order_id": self._next_id("P")}
+            self._state["working"][order.order_id] = record
+            self._emit(OrderAccepted(order.order_id, record["broker_order_id"], self._now()))
         self._save()
         if mode == "unknown_placed":
             raise SubmitUnknown("paper broker: simulated timeout after the order was placed")
@@ -169,6 +182,7 @@ class PaperBroker:
             raise BrokerError(f"order {order_id} is not working")
         del self._state["working"][order_id]
         self._emit(OrderCancelled(order_id, self._now()))
+        self._drop_held_exits(order_id)
         self._save()
 
     def _events_unlocked(self) -> list[SequencedEvent]:
@@ -217,9 +231,12 @@ class PaperBroker:
     def _expire_day_orders_unlocked(self, order_ids: set[str] | None = None) -> None:
         """End of session: DAY orders expire (only ``order_ids`` when given: the closed session's orders)."""
         for order_id, w in list(self._state["working"].items()):
+            if order_id not in self._state["working"]:
+                continue  # a held exit whose entry expired earlier in this loop
             if w["time_in_force"] == TimeInForce.DAY and (order_ids is None or order_id in order_ids):
                 del self._state["working"][order_id]
                 self._emit(OrderExpired(order_id, self._now()))
+                self._drop_held_exits(order_id)
         self._save()
 
     # ---- process-safe public API -----------------------------------------------------------------------
@@ -228,7 +245,13 @@ class PaperBroker:
     def submit(self, order: BrokerOrder) -> None:
         quotes = self._fetch_quotes([order.symbol])
         with self._locked(quotes):
-            self._submit_unlocked(order)
+            self._submit_unlocked([order])
+
+    def submit_linked(self, orders: list[BrokerOrder]) -> None:
+        """A bracket or OCO group, placed under one lock: nothing can fill until every order is in place."""
+        quotes = self._fetch_quotes({o.symbol for o in orders})
+        with self._locked(quotes):
+            self._submit_unlocked(orders)
 
     def cancel(self, order_id: str) -> None:
         with self._locked():
@@ -321,6 +344,10 @@ class PaperBroker:
         self._triggered = False
         changed = False
         for order_id, w in list(self._state["working"].items()):
+            if order_id not in self._state["working"]:
+                continue  # cancelled earlier in this pass (its OCO partner filled, or its entry was refused)
+            if w.get("parent_id") in self._state["working"]:
+                continue  # a bracket exit stays held until its entry has filled
             quote = self._prefetched.get(w["symbol"])
             if quote is None or not self._fillable(quote):
                 continue  # no fill on a missing, old or flagged quote (stale, halted, crossed, ...)
@@ -334,18 +361,37 @@ class PaperBroker:
             if side is Side.BUY and qty * price + commission > self._state["cash"] + 1e-9:
                 del self._state["working"][order_id]
                 self._emit(OrderRejected(order_id, "insufficient cash (paper cash account)", self._now()))
+                self._drop_held_exits(order_id)
                 changed = True
                 continue
             if side is Side.SELL and not self._allow_short and qty > held["quantity"] + 1e-9:
                 del self._state["working"][order_id]
                 self._emit(OrderRejected(order_id, "short selling not allowed", self._now()))
+                self._drop_held_exits(order_id)
                 changed = True
                 continue
             self._apply_fill(w, side, qty, price, commission, held, quote)
             del self._state["working"][order_id]
+            self._cancel_oco_partners(w)
             changed = True
         if changed or self._triggered:
             self._save()
+
+    def _drop_held_exits(self, entry_id: str) -> None:
+        """The entry will never fill, so the exits waiting for it are cancelled with it."""
+        for order_id, w in list(self._state["working"].items()):
+            if w.get("parent_id") == entry_id:
+                del self._state["working"][order_id]
+                self._emit(OrderCancelled(order_id, self._now()))
+
+    def _cancel_oco_partners(self, filled: dict[str, Any]) -> None:
+        group = filled.get("oco_group")
+        if group is None:
+            return
+        for order_id, w in list(self._state["working"].items()):
+            if w.get("oco_group") == group:
+                del self._state["working"][order_id]
+                self._emit(OrderCancelled(order_id, self._now()))
 
     def _fillable(self, q: Quote) -> bool:
         """No rejecting flag (as the risk gate); a real-time quote is at most ``max_quote_age_s`` old.

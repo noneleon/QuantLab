@@ -32,8 +32,8 @@ class SymbolReference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     sector: str | None = Field(default=None, min_length=1)
-    average_daily_volume: float | None = Field(default=None, gt=0)
-    annual_volatility: float | None = Field(default=None, gt=0)
+    average_daily_volume: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    annual_volatility: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,13 @@ def load_reference(limits_file: Path) -> ReferenceData:
         if extra:
             raise ValueError(f"unknown sections: {sorted(extra)}")
         symbols = {name: SymbolReference(**row) for name, row in data.get("symbols", {}).items()}
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValidationError, TypeError, ValueError) as exc:
+    except (
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValidationError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
         raise RiskConfigError(f"invalid reference data in {path}: {exc}") from exc
     return ReferenceData(symbols, hashlib.sha256(raw).hexdigest())

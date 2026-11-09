@@ -92,4 +92,7 @@
 | KI-0088 | Medium | analytics | Multi-strategy portfolios are computed from recorded equity: no order netting, shared cash or margin, or rebalancing costs. | DOCUMENTED |
 | KI-0089 | Low | env | .NET 10 is installed per user and not on PATH. QuantLab finds it (`default_dotnet`), but `dotnet` in a terminal is still the system .NET 8. | DOCUMENTED |
 | KI-0090 | Low | oms | Paper exposure and stress commands were exercised on an empty book only. | OPEN — check once a paper book exists |
-| KI-0091 | Medium | risk | The sector, liquidity and volatility checks in the risk gate (CHANGE-0061) were tested but not reviewed by the trading-safety reviewer. They can only reject orders. | OPEN — run the review before relying on them |
+| KI-0091 | Medium | risk | The sector, liquidity and volatility checks in the risk gate (CHANGE-0061) were tested but not reviewed by the trading-safety reviewer. They can only reject orders. | RESOLVED (CHANGE-0062: reviewed; malformed and infinite values fixed; limits remain in KI-0092) |
+| KI-0092 | Low | risk | Reference data for sector, liquidity and volatility limits is owner-maintained: no freshness check; the liquidity limit is per order, so splitting avoids it; sector names must match exactly. | DOCUMENTED |
+| KI-0093 | Low | oms | With `allow_short`, a short opened while a bracket entry is still resting makes that entry reduce the short and its exits add to it. Cash accounts are unaffected. A bracket is also refused while exits or other orders work the other way on the symbol. | DOCUMENTED |
+| KI-0094 | Low | oms | Bracket and OCO orders work on the local paper broker only; concurrency between processes was reviewed by reading, not stress-tested. | OPEN — IBKR support needs a real gateway |

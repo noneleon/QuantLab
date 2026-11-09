@@ -105,3 +105,7 @@ Candidate observed on Docker Hub 2026-11-06 (`latest`, linux/amd64 — **not yet
 ## Optional limits in `risk_limits.toml` (CHANGE-0061)
 `max_sector_exposure_fraction`, `max_order_adv_fraction`, `max_symbol_annual_volatility`: unset means no check. Once set they
 need `risk_reference.toml` next to the limits file (`[symbols.SPY]` with `sector`, `average_daily_volume`, `annual_volatility`).
+
+## Stop policy in `risk_limits.toml` (CHANGE-0062)
+`require_protective_stop` (default false): orders that add risk must be a bracket. `max_stop_loss_fraction` (optional): how far a stop may
+be from the price; it does not by itself require a stop.

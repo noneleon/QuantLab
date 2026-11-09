@@ -340,6 +340,85 @@ def paper_positions(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
         )
 
 
+def _linked_output(results: list[Any], as_json: bool) -> None:
+    rows = [
+        {
+            "order_id": r.order.id,
+            "key": r.order.client_order_key,
+            "state": r.state.value,
+            "duplicate": r.duplicate,
+            "reasons": r.decision.reasons if r.decision and not r.decision.approved else [],
+        }
+        for r in results
+    ]
+    if as_json:
+        emit_json(rows)
+    else:
+        for row in rows:
+            note = "  (already existed)" if row["duplicate"] else ""
+            typer.echo(f"[PAPER] {row['key']:<40} {row['state']}{note}")
+        for reason in dict.fromkeys(x for row in rows for x in row["reasons"]):
+            typer.secho(f"  rejected: {reason}", fg=typer.colors.RED)
+    if any(row["state"] in ("RISK_REJECTED", "REJECTED") for row in rows):
+        raise typer.Exit(1)
+
+
+@paper_app.command("bracket")
+def paper_bracket(
+    symbol: str,
+    side: Annotated[str, typer.Argument(help="buy | sell (the entry)")],
+    quantity: float,
+    key: Annotated[str, typer.Option(help="Idempotency key for the whole bracket.")],
+    stop_loss: Annotated[float, typer.Option(help="Stop price of the protective exit.")],
+    take_profit: Annotated[float, typer.Option(help="Limit price of the profit exit.")],
+    limit_price: Annotated[float | None, typer.Option(help="Entry limit price (default: market).")] = None,
+    tif: Annotated[str, typer.Option(help="Entry: day | gtc. The exits are GTC.")] = "day",
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """PAPER entry with a stop-loss and take-profit. All legs pass the risk gate, or nothing is sent."""
+    from quantlab.oms.service import BracketRequest, OMSError, Side, TimeInForce
+
+    try:
+        request = BracketRequest(
+            key, symbol, Side(side), quantity, stop_loss, take_profit, limit_price, TimeInForce(tif)
+        )
+    except ValueError as exc:
+        fail(str(exc))
+    with context(home) as ctx, ctx.sessions() as session:
+        try:
+            results = ctx.paper_oms(session).submit_bracket(request)
+        except OMSError as exc:
+            fail(str(exc))
+    _linked_output(results, as_json)
+
+
+@paper_app.command("oco")
+def paper_oco(
+    symbol: str,
+    side: Annotated[str, typer.Argument(help="buy | sell (both orders)")],
+    quantity: float,
+    key: Annotated[str, typer.Option(help="Idempotency key for the pair.")],
+    stop_price: Annotated[float, typer.Option(help="Stop price.")],
+    limit_price: Annotated[float, typer.Option(help="Limit price.")],
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """PAPER stop and limit orders: whichever fills first cancels the other."""
+    from quantlab.oms.service import OcoRequest, OMSError, Side
+
+    try:
+        request = OcoRequest(key, symbol, Side(side), quantity, stop_price, limit_price)
+    except ValueError as exc:
+        fail(str(exc))
+    with context(home) as ctx, ctx.sessions() as session:
+        try:
+            results = ctx.paper_oms(session).submit_oco(request)
+        except OMSError as exc:
+            fail(str(exc))
+    _linked_output(results, as_json)
+
+
 def _marked_book(ctx: Any, session: Any) -> tuple[dict[str, float], float]:
     """Signed market value per symbol and equity; refuses when a position has no price."""
     oms = ctx.paper_oms(session)

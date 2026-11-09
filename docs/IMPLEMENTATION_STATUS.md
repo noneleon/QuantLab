@@ -12,7 +12,7 @@ Approach codes: **L** = provided by LEAN (configure/integrate only) · **LI** = 
 
 Phase = roadmap phase in [ROADMAP.md](ROADMAP.md). Location/tests are filled when work starts.
 
-Last updated: 2026-11-09 (CHANGE-0061)
+Last updated: 2026-11-09 (CHANGE-0062)
 
 ## MEM — Project memory & dev tooling
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -141,7 +141,7 @@ Last updated: 2026-11-09 (CHANGE-0061)
 ## OMS — Order management
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
 |---|---|---|---|---|---|---|---|---|---|
-| OMS-001 | Order model (market/limit/stop/stop-limit/trailing/bracket/OCO, TIF) | oms | C | 5 | `oms/service.py`, `brokers/paper.py`, `brokers/ib_async_trading.py`, gateway + `QuantLabBrokerage` (TrailingStopOrder) | OMS-002 | `test_modify_trailing.py`, gateway/C# tests | IN_PROGRESS | Market, limit, stop, stop-limit, trailing stop (price or percent; CHANGE-0052); DAY/GTC. Bracket / OCO not yet |
+| OMS-001 | Order model (market/limit/stop/stop-limit/trailing/bracket/OCO, TIF) | oms | C | 5 | `oms/service.py` (`submit_bracket`, `submit_oco`), `brokers/paper.py`, `brokers/ib_async_trading.py`, gateway + `QuantLabBrokerage`, `quantlab paper bracket|oco`, migration 0010 | OMS-002 | `test_linked_orders.py`, `test_modify_trailing.py`, gateway/C# tests; trading-safety review (CHANGE-0062) | TESTED | Bracket and OCO on the local paper broker only; IBKR refuses them until its adapter is checked against a real gateway; LEAN strategies keep managing their own |
 | OMS-002 | Formal order state machine | oms | C | 5 | `oms/states.py` (+ NOT_PLACED for unknowns resolved by reconciliation) | OMS-001 | `test_oms_risk.py` | TESTED | Illegal transitions refused; unexpected broker events recorded as anomalies |
 | OMS-003 | Event-sourced order/fill store | oms | C | 5 | `orders`, `order_events`, `fills` (migration 0006, append-only triggers) | OMS-002 | `test_oms_risk.py` | TESTED | Current state = latest event |
 | OMS-004 | Idempotency keys & duplicate prevention | oms | C | 5 | `orders.client_order_key` unique; `(broker, exec_id)` unique for fills | OMS-003 | `test_oms_risk.py`, CLI test | TESTED | A repeated key returns the existing order and sends nothing |
@@ -166,7 +166,7 @@ Last updated: 2026-11-09 (CHANGE-0061)
 | RISK-002 | Rule set: daily loss, drawdown, position/order size, exposure, leverage, #positions, sector, frequency, volatility, liquidity, spread, session, cooldown | risk | C | 5 | `risk/limits.py`, `risk/reference.py`, `risk/gate.py`, `quantlab risk init|show` | RISK-001 | `test_oms_risk.py`, `test_reference_limits.py` | TESTED | Sector, liquidity and volatility limits are optional and need an owner-maintained `risk_reference.toml` (fails closed); no separate safety review (KI-0091) |
 | RISK-003 | Risk decision log (reason, timestamp) | risk | C | 5 | `risk_decisions` (append-only, every check + limits sha256), `quantlab risk decisions`, `GET /api/risk` | RISK-001 | `test_oms_risk.py`, API test | TESTED | |
 | RISK-004 | Kill switch (block new orders; configurable cancel/flatten) | risk | C | 5 | `KillSwitch` (append-only events, audit), `quantlab risk kill-switch engage|disengage` | RISK-001 | `test_oms_risk.py`, CLI test | TESTED | Blocks all new orders; engage cancels working paper orders (`OMS.cancel_all`, reports leftovers); disengage needs the typed phrase. No automatic flatten |
-| RISK-005 | Stop-loss / trailing-stop policy rules | risk | C | 5 | — | RISK-002 | — | PLANNED | |
+| RISK-005 | Stop-loss / trailing-stop policy rules | risk | C | 5 | `risk/gate.py` (`_stop_policy`), `require_protective_stop`, `max_stop_loss_fraction` | RISK-002 | `test_linked_orders.py` | TESTED | Optional; checked when an order is placed or modified, not afterwards: cancelling a stop stays possible (DEC-0041) |
 | RISK-006 | Settlement policy (T+1, cash account free-riding guard) | risk | C | 5 | `risk/settlement.py`, gate "buying power" uses settled cash, `settlement_days` limit (CHANGE-0050) | PORT-002 | `test_settlement.py` | TESTED | Cash accounts buy only with settled cash: sale proceeds settle on the next trading day (US/Eastern trade date, configured calendar; weekdays without one). Conservative: also blocks buys a broker would allow as good faith if held |
 | RISK-007 | Advanced risk analytics (VaR/ES, stress tests) | analytics | C | 7 | `analytics/portfolio.py` (`value_at_risk`, `stress_test`, `worst_windows`), `quantlab paper stress` | PORT-003 | `tests/unit/analytics/test_portfolio.py` | TESTED | Report only, not a pre-trade rule; stress is linear (no gaps, liquidity or correlation) |
 

@@ -738,6 +738,8 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
                     "stop_price": o.stop_price,
                     "trail_amount": o.trail_amount,
                     "trail_percent": o.trail_percent,
+                    "parent_order_id": o.parent_order_id,
+                    "oco_group": o.oco_group,
                     "time_in_force": o.time_in_force,
                     "mode": o.mode,
                     "source": o.source,

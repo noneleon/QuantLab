@@ -382,3 +382,15 @@ first message carries the token; a foreign Origin is refused. (2) The console's 
 Once set they need `risk_reference.toml`, whose sha256 goes into each decision; missing data rejects new risk, and
 position-reducing orders stay allowed as for every other limit. (4) SEC-002 (paper/live credential namespaces) waits for
 Phase 6: no live credential exists to separate, so code now would have no caller.
+
+### DEC-0041 — Bracket and OCO orders; the stop policy is checked at order time
+State: ACCEPTED (owner: "开发并审查" = develop bracket/OCO with the safety reviewer, 2026-11-09; implementation decisions the owner may revisit)
+Decisions: (1) Linked orders are handled by the broker atomically: exits are held until the entry fills, one OCO fill cancels the
+others, and nothing in the supervisor places orders (DEC-0030 unchanged). (2) Every leg passes the risk gate with its own stored
+decision; if any leg is refused nothing is sent. The gate does not add a group's own OCO partners together, and credits a bracket
+exit with its unfilled entry only for the short-selling check. (3) Adapters must declare `supports_linked_orders`; IBKR does not
+until it has been run against a real gateway. (4) A bracket entry must open or add to a position; use OCO to exit a holding. (5) The
+kill switch cancels entries before exits. (6) RISK-005 is checked when an order is placed or modified. Cancelling is always possible
+(DEC-0037), including a stop, so a position can be left without one by the owner's own action; blocking a cancel would be worse.
+(7) `max_stop_loss_fraction` limits stops that exist and does not require one; set `require_protective_stop` as well to require it.
+(8) To leave a position with working exits: cancel the entry's exits, then sell. It is unprotected during those steps.

@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import contextlib
 import json
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -114,6 +115,35 @@ class OrderRequest:
     source: str = "cli:owner"
     trail_amount: float | None = None  # trailing stop distance (OMS-001)
     trail_percent: bool = False  # True: trail_amount is a percentage
+
+
+@dataclass(frozen=True)
+class BracketRequest:
+    """An entry with a stop-loss and a take-profit. The exits wait at the broker until the entry fills."""
+
+    key: str
+    symbol: str
+    side: Side
+    quantity: float
+    stop_loss: float
+    take_profit: float
+    limit_price: float | None = None  # entry: None = market
+    time_in_force: TimeInForce = TimeInForce.DAY  # entry; the exits are GTC
+    source: str = "cli:owner"
+
+
+@dataclass(frozen=True)
+class OcoRequest:
+    """A stop and a limit on one side: whichever fills first cancels the other (e.g. exits of a holding)."""
+
+    key: str
+    symbol: str
+    side: Side
+    quantity: float
+    stop_price: float
+    limit_price: float
+    time_in_force: TimeInForce = TimeInForce.GTC
+    source: str = "cli:owner"
 
 
 @dataclass(frozen=True)
@@ -280,7 +310,9 @@ class OMS:
                 session.expunge(existing)
                 return SubmitResult(existing, state, True, None)
             self._event(session, order.id, S.NEW, {"request": req.source})
-            decision = self._gate.check(session, self._intent(order), self._context(session, order))
+            decision = self._gate.check(
+                session, self._linked_intent(session, order), self._context(session, order)
+            )
             if not decision.approved:
                 self._event(session, order.id, S.RISK_REJECTED, {"reasons": decision.reasons})
                 session.commit()
@@ -315,6 +347,246 @@ class OMS:
         self.process_events()
         with self._sessions() as session:
             return SubmitResult(order, self.state(session, order.id), False, decision)
+
+    def submit_bracket(self, req: BracketRequest) -> list[SubmitResult]:
+        """Entry, stop-loss and take-profit: every leg passes the risk gate, or nothing is sent."""
+        replay = self._replay_if_known([req.key, f"{req.key}:stop", f"{req.key}:target"])
+        if replay is not None:
+            return replay
+        price = req.limit_price
+        if price is None:
+            quote = self._quotes(req.symbol.upper())
+            price = (quote.ask if req.side is Side.BUY else quote.bid) or quote.last if quote else None
+        if price is None or not price > 0:
+            raise OMSError(f"no price to check the bracket against for {req.symbol}")
+        lower, upper = req.stop_loss, req.take_profit
+        if req.side is Side.SELL:
+            lower, upper = upper, lower
+        self._check_stop_side(req.symbol, req.side, req.stop_loss)
+        if not (0 < lower < price < upper and math.isfinite(upper)):
+            raise OMSError(
+                f"a {req.side.value} bracket needs the stop and target on either side of {price:g} "
+                f"(stop {req.stop_loss:g}, target {req.take_profit:g})"
+            )
+        kind = OrderType.LIMIT if req.limit_price is not None else OrderType.MARKET
+        exit_side = Side.SELL if req.side is Side.BUY else Side.BUY
+        qty = req.quantity
+        return self._submit_linked(
+            [
+                OrderRequest(
+                    req.key, req.symbol, req.side, qty, kind, req.limit_price, None,
+                    req.time_in_force, req.source,
+                ),
+                OrderRequest(
+                    f"{req.key}:stop", req.symbol, exit_side, qty, OrderType.STOP, None, req.stop_loss,
+                    TimeInForce.GTC, req.source,
+                ),
+                OrderRequest(
+                    f"{req.key}:target", req.symbol, exit_side, qty, OrderType.LIMIT, req.take_profit, None,
+                    TimeInForce.GTC, req.source,
+                ),
+            ],
+            bracket=True,
+        )  # fmt: skip
+
+    def submit_oco(self, req: OcoRequest) -> list[SubmitResult]:
+        """A stop and a limit order of which at most one can fill; both pass the risk gate, or nothing is
+        sent."""
+        replay = self._replay_if_known([f"{req.key}:stop", f"{req.key}:limit"])
+        if replay is not None:
+            return replay
+        if not (req.stop_price > 0 and req.limit_price > 0 and math.isfinite(req.limit_price)):
+            raise OMSError("stop and limit prices must be positive")
+        if (req.side is Side.SELL and req.stop_price >= req.limit_price) or (
+            req.side is Side.BUY and req.stop_price <= req.limit_price
+        ):
+            raise OMSError("the stop and the limit are the wrong way round for this side")
+        return self._submit_linked(
+            [
+                OrderRequest(f"{req.key}:stop", req.symbol, req.side, req.quantity, OrderType.STOP, None,
+                             req.stop_price, req.time_in_force, req.source),
+                OrderRequest(f"{req.key}:limit", req.symbol, req.side, req.quantity, OrderType.LIMIT,
+                             req.limit_price, None, req.time_in_force, req.source),
+            ],
+            bracket=False,
+        )  # fmt: skip
+
+    def _replay_if_known(self, keys: list[str]) -> list[SubmitResult] | None:
+        """A retried key returns the existing group before prices are judged against today's market."""
+        with self._sessions() as session:
+            found = list(session.execute(select(Order).where(Order.client_order_key.in_(keys))).scalars())
+            return self._linked_replay(session, found, keys) if found else None
+
+    def _check_bracket_opens(self, session: Session, entry: OrderRequest) -> None:
+        """A bracket's exits add risk if its entry closes something, so the entry must open or add.
+
+        Runs after the entry's insert, under the write lock. Working orders the other way count too: they
+        could flip the position
+        before the entry fills.
+        """
+        symbol = entry.symbol.upper()
+        held = self.book(session).quantity(symbol)
+        if (entry.side is Side.BUY and held < -1e-9) or (entry.side is Side.SELL and held > 1e-9):
+            raise OMSError(
+                f"a bracket opens or adds to a position; this {entry.side.value} would reduce {held:g} held: "
+                "its exits would open new risk. Use an OCO order to exit a holding."
+            )
+        for order, state in self.orders(session, limit=None):
+            if order.symbol == symbol and order.side != entry.side.value and state not in TERMINAL:
+                raise OMSError(
+                    f"order {order.id} works the other way on {symbol}; finish it before placing a bracket"
+                )
+
+    def _check_bracket_prices(self, session: Session, order: Order, new: queries.Terms) -> None:
+        """An unfilled limit entry stays between its stop and target when any of the three moves."""
+        entry = order if order.parent_order_id is None else session.get(Order, order.parent_order_id)
+        if entry is None or entry.order_type != OrderType.LIMIT.value:
+            return
+        if self.state(session, entry.id) in TERMINAL or self._filled_quantity(session, entry.id) > 0:
+            return
+        children = session.execute(select(Order).where(Order.parent_order_id == entry.id)).scalars()
+        price = new.limit_price if order.id == entry.id else queries.terms(session, entry).limit_price
+        stop = target = None
+        for child in children:
+            if self.state(session, child.id) in TERMINAL:
+                continue
+            terms = new if child.id == order.id else queries.terms(session, child)
+            if child.order_type == OrderType.STOP.value:
+                stop = terms.stop_price
+            else:
+                target = terms.limit_price
+        if price is None:
+            return
+        low, high = (stop, target) if entry.side == Side.BUY.value else (target, stop)
+        if (low is not None and low >= price) or (high is not None and high <= price):
+            raise OMSError(
+                f"the entry limit {price:g} must stay between the stop {stop} and the target {target}"
+            )
+
+    def _check_stop_side(self, symbol: str, position_side: Side, stop: float) -> None:
+        """A protective stop on the wrong side of the market would trigger the moment it is active."""
+        quote = self._quotes(symbol.upper())
+        last = (quote.last or quote.mid) if quote else None
+        if last is None:
+            return  # no quote: the risk gate refuses the order
+        if (position_side is Side.BUY and stop >= last) or (position_side is Side.SELL and stop <= last):
+            raise OMSError(
+                f"stop {stop:g} is on the wrong side of the market ({last:g}) and would trigger at once"
+            )
+
+    def _submit_linked(self, requests: list[OrderRequest], *, bracket: bool) -> list[SubmitResult]:
+        if not getattr(self._broker, "supports_linked_orders", False):
+            raise OMSError(f"{self._broker.name} does not support bracket or OCO orders yet")
+        for req in requests:
+            if not req.client_order_key.strip() or req.client_order_key.lower().startswith("lean:"):
+                raise OMSError("linked orders need a key, and 'lean:' keys are reserved for the LEAN gateway")
+            if not req.quantity > 0 or not math.isfinite(req.quantity):
+                raise OMSError("quantity must be positive")
+        with contextlib.suppress(Exception):  # as in submit(): any wait for a first quote happens here
+            self._quotes(requests[0].symbol.upper())
+        keys = [r.client_order_key for r in requests]
+        with self._sessions() as session:
+            found = list(session.execute(select(Order).where(Order.client_order_key.in_(keys))).scalars())
+            if found:
+                return self._linked_replay(session, found, keys)
+            group = new_id()
+            exits = requests[1:] if bracket else requests
+            entry_id = new_id() if bracket else None
+            orders: list[Order] = []
+            for req in requests:
+                is_entry = bracket and req is requests[0]
+                orders.append(
+                    Order(
+                        id=entry_id if is_entry else new_id(),
+                        client_order_key=req.client_order_key,
+                        account=self.account,
+                        broker=self._broker.name,
+                        mode=self._broker.mode,
+                        symbol=req.symbol.upper(),
+                        side=req.side.value,
+                        quantity=float(req.quantity),
+                        order_type=req.order_type.value,
+                        limit_price=req.limit_price,
+                        stop_price=req.stop_price,
+                        time_in_force=req.time_in_force.value,
+                        source=req.source,
+                        created_at=self._clock.now(),
+                        parent_order_id=None if is_entry else entry_id,
+                        oco_group=group if req in exits else None,
+                    )
+                )
+            try:
+                session.add_all(orders[:1])  # the entry exists before anything refers to it
+                session.flush()  # also takes the database write lock for the check below
+                if bracket:
+                    self._check_bracket_opens(session, requests[0])
+                session.add_all(orders[1:])
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                found = list(session.execute(select(Order).where(Order.client_order_key.in_(keys))).scalars())
+                return self._linked_replay(session, found, keys)
+            for order in orders:
+                self._event(session, order.id, S.NEW, {"request": order.source})
+            decisions: list[Decision] = []
+            for index, order in enumerate(orders):
+                context = replace(self._context(session, order))
+                context = replace(context, open_orders=context.open_orders + index)
+                decisions.append(self._gate.check(session, self._linked_intent(session, order), context))
+            refused = [r for d in decisions for r in d.reasons]
+            if refused:
+                for order in orders:
+                    self._event(session, order.id, S.RISK_REJECTED, {"reasons": refused, "linked": True})
+                session.commit()
+                for order in orders:
+                    session.refresh(order)
+                    session.expunge(order)
+                log.info("oms.risk_rejected", order_id=orders[0].id, reasons=refused)
+                return [
+                    SubmitResult(o, S.RISK_REJECTED, False, d) for o, d in zip(orders, decisions, strict=True)
+                ]
+            for order in orders:
+                self._event(session, order.id, S.PENDING_SUBMIT, {})
+            session.commit()  # durable before the broker is contacted
+            for order in orders:
+                session.refresh(order)
+                session.expunge(order)
+            broker_orders = [self._broker_order(o) for o in orders]
+        try:
+            self._broker.submit_linked(broker_orders)  # type: ignore[attr-defined]
+            outcome, detail = S.SUBMITTED, {}
+        except SubmitUnknown as exc:
+            outcome, detail = (
+                S.SUBMIT_UNKNOWN,
+                {"error": str(exc), "note": "resolve with reconcile; never resubmitted"},
+            )
+        except (BrokerUnavailable, BrokerError) as exc:
+            outcome, detail = S.REJECTED, {"error": str(exc), "by": "broker adapter"}
+        except Exception as exc:  # unexpected adapter failure: never assume "not placed"
+            outcome, detail = S.SUBMIT_UNKNOWN, {"error": repr(exc), "note": "resolve with reconcile"}
+        with self._sessions() as session:
+            for order in orders:
+                self._try_event(session, order.id, outcome, detail)
+            session.commit()
+        self.process_events()
+        with self._sessions() as session:
+            return [
+                SubmitResult(o, self.state(session, o.id), False, d)
+                for o, d in zip(orders, decisions, strict=True)
+            ]
+
+    def _linked_replay(self, session: Session, found: list[Order], keys: list[str]) -> list[SubmitResult]:
+        """The same key again returns the existing group and sends nothing."""
+        if len(found) != len(keys):
+            raise OMSError(f"key collision: only some of {keys} exist; nothing was sent")
+        by_key = {o.client_order_key: o for o in found}
+        results = []
+        for key in keys:
+            order = by_key[key]
+            state = self.state(session, order.id)
+            session.expunge(order)
+            results.append(SubmitResult(order, state, True, None))
+        return results
 
     def cancel(self, order_id: str) -> OrderState:
         with self._sessions() as session:
@@ -375,6 +647,18 @@ class OMS:
             if new == old:
                 raise OMSError("nothing to change")
             _check_terms(OrderType(order.order_type), new, bool(order.trail_percent))
+            if new.quantity != old.quantity and self._is_linked(session, order):
+                raise OMSError("the quantity of a bracket or OCO order cannot change (legs must stay equal)")
+            if order.oco_group is not None or self._is_linked(session, order):
+                self._check_bracket_prices(session, order, new)
+            if (
+                new.stop_price != old.stop_price
+                and new.stop_price is not None
+                and order.order_type == OrderType.STOP.value
+                and (order.parent_order_id is not None or order.oco_group is not None)
+            ):
+                protected = Side.BUY if order.side == Side.SELL.value else Side.SELL
+                self._check_stop_side(order.symbol, protected, new.stop_price)
             filled = self._filled_quantity(session, order_id)
             if new.quantity <= filled + 1e-9:
                 raise OMSError(f"the new quantity must exceed the {filled:g} already filled")
@@ -383,7 +667,7 @@ class OMS:
                 new.quantity - filled, new.limit_price, new.stop_price, new.trail_amount
             )
             decision = self._gate.check(
-                session, self._intent(order, remaining), self._context(session, order)
+                session, self._linked_intent(session, order, remaining), self._context(session, order)
             )
             detail = {"actor": actor, "previous": old.__dict__, "filled": filled}
             self._amend(session, order_id, amendment, "requested", new, detail)
@@ -440,7 +724,10 @@ class OMS:
         ``still_working`` — the caller must not report success while it is non-empty.
         """
         with self._sessions() as session:
-            ids = [o.id for o, st in self.orders(session, limit=None) if st in CANCELLABLE]
+            # Entries before their exits: cancelling an entry removes its held exits under one broker lock,
+            # while cancelling exits first could let the entry fill with no protection left.
+            working = [o for o, st in self.orders(session, limit=None) if st in CANCELLABLE]
+            ids = [o.id for o in sorted(working, key=lambda o: o.parent_order_id is not None)]
             self._audit.record(
                 session, actor_type="system", actor="oms", action="oms.cancel_all", target=self.account,
                 details={"reason": reason, "orders": ids},
@@ -450,8 +737,8 @@ class OMS:
         for oid in ids:
             try:
                 out[oid] = self.cancel(oid).value
-            except OMSError as exc:  # e.g. it filled meanwhile
-                out[oid] = f"not cancelled: {exc}"
+            except OMSError as exc:  # it filled meanwhile, or went with its entry
+                out[oid] = self._cancel_note(oid, exc)
             except Exception as exc:  # never stop: every other order still gets its cancel
                 out[oid] = f"cancel outcome unknown: {exc!r}"
         with self._sessions() as session:
@@ -468,6 +755,15 @@ class OMS:
             )  # fmt: skip
             session.commit()
         return CancelAllResult(out, still)
+
+    def _cancel_note(self, order_id: str, error: Exception) -> str:
+        """Never raises: cancel_all must reach every order."""
+        try:
+            with self._sessions() as session:
+                now = self.state(session, order_id)
+        except Exception:
+            return f"not cancelled: {error}"
+        return now.value if now in TERMINAL else f"not cancelled: {error}"
 
     def record_equity(
         self, *, source: str, start_of_day: bool = False, max_quote_age_s: float = 60.0
@@ -781,11 +1077,58 @@ class OMS:
         )  # fmt: skip
 
     @staticmethod
+    def _is_linked(session: Session, order: Order) -> bool:
+        if order.parent_order_id is not None or order.oco_group is not None:
+            return True
+        return (
+            session.execute(
+                select(Order.id).where(Order.parent_order_id == order.id).limit(1)
+            ).scalar_one_or_none()
+            is not None
+        )
+
+    def _linked_intent(
+        self, session: Session, order: Order, terms: queries.Terms | None = None
+    ) -> OrderIntent:
+        """The risk gate's view of a linked order, derived only from stored orders."""
+        intent = self._intent(order, terms)
+        linked = 0.0
+        stop = None
+        if order.parent_order_id is not None:
+            parent = session.get(Order, order.parent_order_id)
+            if parent is not None and self.state(session, parent.id) not in TERMINAL:
+                left = queries.terms(session, parent).quantity - self._filled_quantity(session, parent.id)
+                linked = left if parent.side == Side.BUY.value else -left
+            if order.order_type == OrderType.STOP.value:
+                stop = intent.stop_price
+        elif order.oco_group is not None:
+            if order.order_type == OrderType.STOP.value:
+                stop = intent.stop_price
+        else:
+            child = session.execute(
+                select(Order).where(
+                    Order.parent_order_id == order.id, Order.order_type == OrderType.STOP.value
+                )
+            ).scalar_one_or_none()
+            if (
+                child is not None and self.state(session, child.id) not in TERMINAL
+            ):  # a cancelled stop protects nothing
+                stop = queries.terms(session, child).stop_price
+        return replace(
+            intent,
+            linked_entry_signed=linked,
+            oco_group=order.oco_group,
+            protective_stop=stop,
+            exit_leg=order.parent_order_id is not None,
+        )
+
+    @staticmethod
     def _broker_order(order: Order, terms: queries.Terms | None = None) -> BrokerOrder:
         t = terms or queries.Terms(order.quantity, order.limit_price, order.stop_price, order.trail_amount)
         return BrokerOrder(
             order.id, order.symbol, Side(order.side), t.quantity, OrderType(order.order_type), t.limit_price,
             t.stop_price, TimeInForce(order.time_in_force), t.trail_amount, bool(order.trail_percent),
+            order.parent_order_id, order.oco_group,
         )  # fmt: skip
 
     def _context(self, session: Session, order: Order) -> RiskContext:
@@ -826,7 +1169,10 @@ class OMS:
             remaining = t.quantity - self._filled_quantity(session, o.id)
             pending.append(
                 PendingOrder(
-                    o.symbol, remaining * (1 if o.side == Side.BUY else -1), t.limit_price or t.stop_price
+                    o.symbol,
+                    remaining * (1 if o.side == Side.BUY else -1),
+                    t.limit_price or t.stop_price,
+                    o.oco_group,
                 )
             )
         equity = book.snapshot(marks)["equity"]
@@ -891,7 +1237,9 @@ class OMS:
 __all__ = [
     "OMS",
     "TERMINAL",
+    "BracketRequest",
     "OMSError",
+    "OcoRequest",
     "OrderRequest",
     "OrderType",  # re-exported so transport layers never import broker modules
     "ReconciliationReport",
