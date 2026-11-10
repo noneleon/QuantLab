@@ -63,10 +63,10 @@ def run_checks(
         _guard("database", lambda: _database(sessions)),
         _guard("risk limits", lambda: _limits(limits_file)),
         _guard("kill switch", lambda: _kill(sessions, kill_switch)),
-        _guard("supervisor", lambda: _supervisor(supervisor_file, now)),
+        _guard("supervisor", lambda: _supervisor(supervisor_file, now, "paper")),
         _guard("watchdog", lambda: _watchdogs(home)),
         *(
-            [_guard("live supervisor", lambda: _supervisor(live_supervisor_file, now))]
+            [_guard("live supervisor", lambda: _supervisor(live_supervisor_file, now, "live"))]
             if live_supervisor_file
             else []
         ),
@@ -117,17 +117,20 @@ def _watchdogs(home: Path) -> tuple[Status, str]:
     return ("fail", f"gave up restarting: {', '.join(given_up)}") if given_up else ("ok", "none gave up")
 
 
-def _supervisor(path: Path, now: datetime) -> tuple[Status, str]:
+def _supervisor(path: Path, now: datetime, kind: str) -> tuple[Status, str]:
     info = read_status(path, now)
     status = info.get("status") or {}
     if not info["running"]:
         if status:
             return (
                 "fail",
-                f"not running (last heartbeat {status.get('heartbeat_at')}): start `quantlab paper "
+                f"not running (last heartbeat {status.get('heartbeat_at')}): start `quantlab {kind} "
                 "supervise`",
             )
-        return "warn", "never started: run `quantlab paper supervise` for reconciliation and DAY-order expiry"
+        return (
+            "warn",
+            f"never started: run `quantlab {kind} supervise` for reconciliation and DAY-order expiry",
+        )
     if not info["healthy"]:
         errors = status.get("errors") or []
         last = errors[-1] if errors else status.get("last_reconcile_error") or "no clean reconcile recently"

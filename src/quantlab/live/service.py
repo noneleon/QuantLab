@@ -126,7 +126,14 @@ def refusal(session: Session, account: str, now: datetime) -> str | None:
     ).scalar_one()
     if engaged_since:
         return "the kill switch was engaged since this activation: activate again"
+    created = _aware(last.created_at)
+    if created is None or now < created:  # a clock set back must not lengthen an activation
+        return "the clock moved back since this activation: activate again"
     return None
+
+
+def activated_accounts(session: Session) -> set[str]:
+    return set(session.execute(select(LiveEvent.account).where(LiveEvent.kind == "activate")).scalars())
 
 
 def first_starting_cash(session: Session, account: str) -> float | None:
@@ -444,8 +451,11 @@ class LiveService:
                     session.commit()
         return report, found
 
-    def cancel_if_inactive(self, oms: OMS, cancel: Callable[[str], Any]) -> None:
-        """Working orders must not outlive the activation that allowed them (run by the live supervisor)."""
+    def cancel_if_inactive(self, oms: OMS, cancel: Callable[[str], Any]) -> Any:
+        """Working orders must not outlive the activation that allowed them (run by the live supervisor).
+
+        Returns what ``cancel`` reported, or None if nothing was attempted.
+        """
         account = self._require_account()
         with self._sessions() as session:
             why = refusal(session, account, self._clock.now())
@@ -459,6 +469,6 @@ class LiveService:
             or not working
             or (self._last_cancel and now - self._last_cancel < timedelta(minutes=1))
         ):
-            return
+            return None
         self._last_cancel = now  # at most once a minute while the gateway is down
-        cancel(f"live activation ended: {why}")
+        return cancel(f"live activation ended: {why}")

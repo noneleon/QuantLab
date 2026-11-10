@@ -26,7 +26,7 @@ from quantlab.ai.gateway import ToolGateway
 from quantlab.ai.proposals import ProposalStore
 from quantlab.ai.providers import AnthropicProvider, OllamaProvider, OpenAIProvider, Provider
 from quantlab.backtest.service import BacktestService
-from quantlab.brokers.base import BrokerSnapshot
+from quantlab.brokers.base import BrokerSnapshot, BrokerUnavailable
 from quantlab.brokers.ibkr import IBKRPaperBroker
 from quantlab.brokers.ibkr_live import IBKRLiveBroker
 from quantlab.brokers.paper import PaperBroker
@@ -39,7 +39,7 @@ from quantlab.data.catalog import DataCatalog
 from quantlab.data.market_data import MarketDataError, Quote
 from quantlab.engine import EngineAdapter, create_engine_adapter
 from quantlab.lifecycle.service import LifecycleService
-from quantlab.live.service import LiveService, LiveStatus, first_starting_cash
+from quantlab.live.service import LiveService, LiveStatus, activated_accounts
 from quantlab.live.service import cash_adjustment as live_cash_adjustment
 from quantlab.live.service import oms_account as live_oms_account
 from quantlab.live.service import refusal as live_refusal
@@ -48,7 +48,7 @@ from quantlab.oms import queries as oms_queries
 from quantlab.oms.alerts import Alerter
 from quantlab.oms.health import HealthReport
 from quantlab.oms.service import OMS
-from quantlab.oms.states import OrderState
+from quantlab.oms.states import WORKING, OrderState
 from quantlab.oms.supervisor import Supervisor
 from quantlab.optimize.service import OptimizationService
 from quantlab.risk.gate import KillSwitch, RiskGate
@@ -56,6 +56,7 @@ from quantlab.strategies.registry import StrategyRegistry
 from quantlab.strategies.workspace import StrategyWorkspace
 
 API_TOKEN_REF = "secret://quantlab/api/token"  # noqa: S105 - reference name, not a secret
+KILL_CONNECT_RETRY_S = 15.0  # another QuantLab command may hold the live client id for a moment
 DEFAULT_CONFIG = """# QuantLab configuration. Reference: docs/CONFIGURATION_REFERENCE.md
 # Unknown keys are rejected. Secrets never go in this file (use the OS keyring / secret:// references).
 
@@ -169,7 +170,9 @@ class AppContext:
     def kill_switch(self) -> KillSwitch:
         return KillSwitch()
 
-    def _quote_source(self, session: Session | None, *, live: bool = False) -> Any:
+    def _quote_source(
+        self, session: Session | None, *, live: bool = False, client_id: int | None = None
+    ) -> Any:
         """Real-time quotes for an OMS; ``live`` reads from the live gateway port."""
         from quantlab.data.factory import ibkr_provider, realtime_provider
 
@@ -194,7 +197,7 @@ class AppContext:
             try:
                 if not provider:
                     provider.append(
-                        ibkr_provider(self.settings, live=True)
+                        ibkr_provider(self.settings, live=True, client_id=client_id)
                         if live
                         else realtime_provider(self.settings, self.data, cast(Session, session))
                     )
@@ -263,6 +266,7 @@ class AppContext:
         live = self.settings.live
         account = live.ibkr_account
         broker: list[IBKRLiveBroker] = []
+        quotes_id = live.supervisor_market_data_client_id if client_id == live.supervisor_client_id else None
 
         def get_broker() -> IBKRLiveBroker:
             if not broker:
@@ -280,7 +284,7 @@ class AppContext:
                 self.sessions,
                 get_broker(),
                 RiskGate(self.settings.live_limits_file, self.kill_switch()),
-                self._quote_source(None, live=True),
+                self._quote_source(None, live=True, client_id=quotes_id),
                 account=live_oms_account(account),
                 starting_cash=starting_cash,
                 live_gate=gate,
@@ -297,23 +301,20 @@ class AppContext:
         )
 
     def cancel_live_orders(self, reason: str) -> dict[str, str] | None:
-        """Kill switch: cancel every open live order over a dedicated connection that is always closed.
+        """Kill switch: cancel QuantLab's own open live orders over a connection that is always closed.
 
         Returns what may still be working, or None if no live account has ever been activated. It does not
         depend on ``live.enabled``: a working order must be cancelled even after live is switched off.
         """
         account = self.settings.live.ibkr_account
-        if account is None:
-            return None
         with self.sessions() as session:
-            if first_starting_cash(session, account) is None:
+            activated = activated_accounts(session)
+            if not activated:
                 return None
-        # The client id that placed the orders: IBKR only lets the placing client cancel them.
-        broker = self._live_broker(self.settings.live.client_id, minimal_sync=True)
-        try:
-            left = broker.cancel_own()
-        finally:
-            broker.close()
+            if account is None or account not in activated:  # never read as "nothing to cancel"
+                return {"live account": "an activated account is not the configured live.ibkr_account"}
+            known = {o.id for o, _ in oms_queries.orders_with_state(session, live_oms_account(account), None)}
+        left = self._cancel_at_broker(known)
         with self.sessions() as session:  # orders whose outcome the broker cannot tell us yet
             for order, state in oms_queries.orders_with_state(session, live_oms_account(account), None):
                 if state in (OrderState.PENDING_SUBMIT, OrderState.SUBMIT_UNKNOWN):
@@ -327,12 +328,32 @@ class AppContext:
             session.commit()
         return left
 
+    def _cancel_at_broker(self, known: set[str]) -> dict[str, str]:
+        """The client id that placed the orders; it may be in use for a moment, so connecting is retried."""
+        deadline = time.monotonic() + KILL_CONNECT_RETRY_S
+        while True:
+            broker = self._live_broker(self.settings.live.client_id, minimal_sync=True)
+            try:
+                return broker.cancel_own(known)
+            except BrokerUnavailable:
+                if time.monotonic() >= deadline:
+                    raise
+            finally:
+                broker.close()
+            time.sleep(1.0)
+
     def _live_supervisor_file(self) -> Path | None:
+        """Watched during an activation and for as long as orders from one may still be working."""
         live = self.settings.live
         if not live.enabled or live.ibkr_account is None:
             return None
         with self.sessions() as session:
-            if live_refusal(session, live.ibkr_account, datetime.now(UTC)) is not None:
+            if live_refusal(session, live.ibkr_account, datetime.now(UTC)) is not None and not any(
+                state in WORKING or state is OrderState.PENDING_SUBMIT
+                for _, state in oms_queries.orders_with_state(
+                    session, live_oms_account(live.ibkr_account), None
+                )
+            ):
                 return None
         return self.settings.home / "run" / f"supervisor-{live_oms_account(live.ibkr_account)}.json"
 

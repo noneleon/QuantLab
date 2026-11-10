@@ -31,6 +31,8 @@ from quantlab.risk.gate import KillSwitch
 
 log = get_logger(__name__)
 Session_ = tuple[date, datetime, datetime]  # (session date, open UTC, close UTC)
+PROBLEM_WINDOW = 6  # strict mode: recent reconciliations kept, across restarts
+PROBLEM_LIMIT = 3  # strict mode: this many bad readings in the window count even when never consecutive
 
 
 @dataclass
@@ -52,6 +54,8 @@ class SupervisorStatus:
     start_of_day_recorded: str | None = None  # session date
     day_orders_expired: str | None = None  # session date (persisted across restarts)
     kill_switch_engaged_by_supervisor: str | None = None
+    recent_problems: list[bool] = field(default_factory=list)  # oldest first
+    differences_seen: int = 0  # distinct differences so far, also after the kill switch is engaged
     last_error_at: str | None = None
     errors: list[str] = field(default_factory=list)  # most recent last (bounded)
 
@@ -84,7 +88,6 @@ class Supervisor:
         self._calendar = calendar
         self._engage = engage_on_mismatch
         self._strict = strict
-        self._problem_before = False
         self._last_problem: dict[str, Any] | None = None
         self._seen_anomalies: set[str] = set()
         self._cash_tolerance = cash_tolerance
@@ -99,6 +102,8 @@ class Supervisor:
         previous = self._previous()  # after a restart: never expire or record twice for the same session
         self.status.day_orders_expired = previous.get("day_orders_expired")
         self.status.start_of_day_recorded = previous.get("start_of_day_recorded")
+        self.status.recent_problems = list(previous.get("recent_problems") or [])[-PROBLEM_WINDOW:]
+        self.status.differences_seen = int(previous.get("differences_seen") or 0)
 
     @property
     def oms(self) -> OMS:
@@ -199,10 +204,13 @@ class Supervisor:
         )
         if problem and st.last_reconcile_summary != self._last_problem:
             self._last_problem = st.last_reconcile_summary
+            st.differences_seen += 1
             log.warning("supervisor.difference", account=self._oms.account, summary=st.last_reconcile_summary)
         # Live data arrives on separate IBKR streams (cash, commissions), so one reading can be mid-update.
-        confirmed = problem and (not self._strict or self._problem_before or bool(new_anomalies))
-        self._problem_before = problem
+        previous = st.recent_problems[-1] if st.recent_problems else False
+        st.recent_problems = [*st.recent_problems, problem][-PROBLEM_WINDOW:]
+        repeated = previous or st.recent_problems.count(True) >= PROBLEM_LIMIT
+        confirmed = problem and (not self._strict or repeated or bool(new_anomalies))
         if confirmed and self._engage:
             with self._sessions() as session:
                 if not self._kill.engaged(session):

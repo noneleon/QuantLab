@@ -8,6 +8,7 @@ terminal and typed confirmation.
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Annotated, Any
 
@@ -171,19 +172,50 @@ def supervise(
         supervisor = ctx.live_supervisor()
         alerter = ctx.alerter()
         status_file = supervisor.status_file
-        oms = supervisor.oms
-
-        def after_tick() -> None:
-            service.cancel_if_inactive(oms, ctx.cancel_live_orders)
-            for alert in alerter.update(ctx.health(supervisor_file=status_file)):
-                typer.secho(f"[LIVE] alert: {alert}", fg=typer.colors.RED)
-
+        after_tick = _after_tick(
+            service,
+            supervisor,
+            alerter,
+            ctx.cancel_live_orders,
+            lambda: ctx.health(supervisor_file=status_file),
+        )
         try:
             supervisor.run(max_ticks=ticks, after_tick=after_tick)
         except LockHeld:
             fail("a live supervisor is already running")
         except KeyboardInterrupt:
             typer.echo("supervisor stopped")
+
+
+def _after_tick(
+    service: Any, supervisor: Any, alerter: Any, cancel: Callable[[str], Any], health: Callable[[], Any]
+) -> Callable[[], None]:
+    """What runs after each tick. A failed cancel is alerted, and never stops the health checks."""
+    seen = [supervisor.status.differences_seen]
+
+    def step() -> None:
+        problems = []
+        try:
+            left = service.cancel_if_inactive(supervisor.oms, cancel) or {}
+        except Exception as exc:
+            problems.append(
+                f"orders could not be cancelled after the activation ended ({exc}). CHECK TWS NOW"
+            )
+        else:
+            still = {k: v for k, v in left.items() if not v.startswith("left alone")}
+            if still:
+                problems.append(
+                    f"orders may still be working after the activation ended: {still}. CHECK TWS NOW"
+                )
+        if supervisor.status.differences_seen != seen[0]:
+            seen[0] = supervisor.status.differences_seen
+            problems.append(f"new difference with the broker: {supervisor.status.last_reconcile_summary}")
+        for text in problems:
+            typer.secho(f"[LIVE] alert: {alerter.notify('live supervisor', text).text}", fg=typer.colors.RED)
+        for alert in alerter.update(health()):
+            typer.secho(f"[LIVE] alert: {alert}", fg=typer.colors.RED)
+
+    return step
 
 
 @live_app.command("order")
@@ -219,14 +251,15 @@ def order(
         current = service.status()
         if not current.active:
             fail(f"live trading inactive: {current.reason}")
+        # Asked before connecting: waiting for a person must not hold the client id the kill switch needs.
+        typer.secho(f"REAL MONEY: {phrase}", fg=typer.colors.RED, bold=True)
+        if typer.prompt(f"Type exactly: {phrase}") != phrase:
+            fail("not sent")
         _, found = service.recover(actor="owner")
         if found:
             fail(
                 f"the broker and QuantLab differ, so the kill switch is engaged and nothing was sent: {found}"
             )
-        typer.secho(f"REAL MONEY: {phrase}", fg=typer.colors.RED, bold=True)
-        if typer.prompt(f"Type exactly: {phrase}") != phrase:
-            fail("not sent")
         oms = service.oms()
         try:
             result = oms.submit(request)
@@ -260,14 +293,14 @@ def cancel(order_id: str, home: HomeOpt = None) -> None:
 
 @live_app.command("cancel-all")
 def cancel_all(reason: ReasonOpt, home: HomeOpt = None) -> None:
-    """Cancel every open live order at the broker, also while the supervisor is connected. Never flattens
-    positions."""
+    """Cancel QuantLab's own open live orders. Orders placed by hand are left alone and listed. Never
+    flattens positions."""
     _person()
     with context(home) as ctx:
         left = ctx.cancel_live_orders(reason)
     if left is None:
         fail("this live account has never been activated")
-    typer.echo("[LIVE] cancel requested for every open order")
+    typer.echo("[LIVE] cancel requested for QuantLab's open orders")
     still = {k: v for k, v in left.items() if not v.startswith("left alone")}
     for key in sorted(set(left) - set(still)):
         typer.echo(f"  not cancelled, placed outside QuantLab: {key}")

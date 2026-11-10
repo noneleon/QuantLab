@@ -1086,13 +1086,36 @@ Dependencies added: lightgbm, xgboost (optional), psutil. Result: PASS
 
 ### CHANGE-0064 — Live trading path (LIVE-003/004, SEC-002)
 Date: 2026-11-10 · Modules: live (new), brokers, oms, risk, core, bootstrap, cli, api, web, migrations (0011) · Decision: DEC-0042
-Trading-safety review (two passes on the live code). Fixed with tests: kill switch unable to connect beside the supervisor, skipped after a paper failure, hidden in the
+Trading-safety review (two passes on the live code). Fixed: kill switch unable to connect beside the supervisor, skipped after a paper failure, hidden in the
 console, or cancelling hand-placed orders; cash never compared with the broker; first-activation cash pinned by `check`; supervisor missing
 order and anomaly differences; anomalies lost on restart; failed tokens locking out the kill switch; passphrase stored readable; a slow
 account sync treated as a flat account or blocking the cancels; a kill during activation failing open; false kills from one mid-update
 reading; unlimited cash tolerance; supervisor and orders excluding each other; holdings the adapter cannot map; bad limit prices.
-Not re-reviewed: the fixes of the last pass (N1..N8, m-a..m-i) have tests only.
+The fixes of the second pass were reviewed in CHANGE-0065; some were incomplete or untested there.
 Tests: Python 1059 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean. All live tests use a fake IBKR client; nothing has run against a real gateway.
 The partial-fill probe first failed on real LEAN (held 150, not 100) because its fill model reported the full quantity on the second
 fill; the probe now reports only the remainder and the assertion is unchanged.
+Result: PASS (fake client) · Regression status: PASS
+
+### CHANGE-0065 — Third trading-safety review of the live path, and its fixes
+Date: 2026-11-11 · Modules: brokers, live, oms (supervisor, alerts, health), bootstrap, cli, core (config), data (factory) · Decision: DEC-0042
+Review of commit c4df4db: no BLOCKER, and no path found that sends a live order past the activation, the risk gate, the live limits or the
+kill switch. Fixed:
+- R1: the supervisor (second client id) read cached order statuses that never change. Open orders now come from a fresh response.
+- R2: the kill switch was refused while `live order` held the client id at its prompt. The prompt now comes before any connection, and the
+  kill retries for 15 s.
+- R3: the supervisor's quotes now use their own client id, `live.supervisor_market_data_client_id` (21).
+- R4: cancels are now limited to order ids in the OMS, and a test proves hand-placed orders are never sent a cancel.
+- M1: three bad readings out of six now count, and they are remembered across restarts.
+- M2, M3: a new difference and a failed cancel are now alerted, and the health checks still run.
+- M4: a blank or changed live account is no longer read as nothing to cancel.
+- M5: one failed cancel no longer stops the others.
+- M6: live requests time out.
+- M7: setting the clock back ends an activation.
+- M8: the live supervisor stays watched while orders outlive the activation.
+- M10: wording.
+Each fix was removed in a throwaway copy, and a test failed every time (15 of 15). This includes earlier fixes that had no such test (N2, N3, N7,
+m-c, m-f).
+Not re-reviewed by the reviewer. Nothing has run against a real gateway.
+Tests: Python 1080 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 Result: PASS (fake client) · Regression status: PASS

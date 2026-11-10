@@ -404,7 +404,13 @@ and any kill-switch engagement ends it (compared by event sequence). (3) Every l
 and is preceded by reconciliation. Differences in positions, orders, anomalies or cash beyond `live.cash_tolerance` (at most 1000) engage
 the kill switch; anomalies stay until acknowledged. (4) The live supervisor connects with its own client id, requires a difference on two
 consecutive readings (or a new anomaly), and cancels working orders once the activation has ended. (5) The kill switch cancels only
-QuantLab's own live orders, on the client id that placed them, because IBKR ties orders to it; hand-placed orders are left alone and
+QuantLab's own live orders, on the client id that placed them, because IBKR is understood to tie orders to it (unverified, KI-0095); hand-placed orders are left alone and
 listed. It does not depend on `live.enabled`. (6) The API can show live status and engage the kill switch, nothing else; AI, research and
-strategies cannot import the live package. (7) The account must start flat in stocks and hold nothing the adapter cannot map.
+strategies cannot import the live package directly (import contract; code in the same process can still reach it). (7) The account must start flat in stocks and hold nothing the adapter cannot map.
 (8) Engaging the kill switch can cancel live orders without a terminal, unlike `live cancel-all`; it only reduces risk (owner to revisit).
+
+DEC-0042 addendum (CHANGE-0065):
+- (9) Open live orders are always read from a fresh broker response, never from cached statuses.
+- (10) A hand-placed order is never cancelled, but it still counts as a difference, so the next recovery engages the kill switch.
+- (11) The "cash tolerance" gate records the value in effect and does not itself refuse.
+- (12) An activation also ends when the clock moves back past its start.

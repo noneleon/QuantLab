@@ -552,13 +552,18 @@ def test_bad_limit_prices_are_refused_before_anything_is_stored(live, price):
 def test_emergency_cancel_takes_only_quantlab_orders(live):
     """B1, N1, N4: hand-placed orders stay, and are listed."""
     from quantlab.brokers.ibkr import IBOrderRecord
+    from quantlab.core.ids import new_id
 
     activate(live)
-    live["svc"].oms().submit(order())
-    live["fake"].manual.append(IBOrderRecord("", 77, "Submitted", ACCOUNT))
-    left = live["broker"].cancel_own(timeout_s=0.0)
-    assert left == {"ib-perm:77": "left alone: not placed by QuantLab"}
-    assert live["fake"].orders_[live["fake"].placed[0][0].order_id].status == "Cancelled"
+    result = live["svc"].oms().submit(order())
+    fake = live["fake"]
+    fake.manual.append(IBOrderRecord("", 77, "Submitted", ACCOUNT))
+    fake.manual.append(IBOrderRecord(new_id(), 78, "Submitted", ACCOUNT))  # looks like ours, but is not
+    left = live["broker"].cancel_own({result.order.id}, timeout_s=0.0)
+    alone = "left alone: not placed by QuantLab"
+    assert left == {"ib-perm:77": alone, "ib-perm:78": alone}
+    assert fake.cancel_calls == [result.order.id]  # the hand-placed orders were never sent a cancel
+    assert fake.orders_[result.order.id].status == "Cancelled"
 
 
 def _ctx(tmp_path, monkeypatch, *, enabled):
@@ -585,8 +590,8 @@ def _record_activation(ctx):
         s.commit()
 
 
-def test_kill_uses_its_own_connection_and_always_closes_it(tmp_path, monkeypatch):
-    """B1: another client id, closed even after a failure."""
+def test_kill_uses_the_placing_client_with_a_minimal_sync_and_closes_it(tmp_path, monkeypatch):
+    """N1, N2: the client id that placed the orders, no account sync to wait for, always closed."""
     ctx = _ctx(tmp_path, monkeypatch, enabled=True)
     try:
         _record_activation(ctx)
@@ -594,12 +599,12 @@ def test_kill_uses_its_own_connection_and_always_closes_it(tmp_path, monkeypatch
         seen = []
 
         def build(client_id, minimal_sync=False):
-            seen.append(client_id)
+            seen.append((client_id, minimal_sync))
             return broker_for(fake)
 
         monkeypatch.setattr(ctx, "_live_broker", build)
         assert ctx.cancel_live_orders("r") == {}
-        assert seen == [ctx.settings.live.client_id] and not fake.connected
+        assert seen == [(ctx.settings.live.client_id, True)] and not fake.connected
     finally:
         ctx.close()
 
@@ -688,11 +693,11 @@ def test_kill_during_activation_ends_it_regardless_of_clocks(live):
     from quantlab.risk.gate import DISENGAGE_CONFIRMATION
 
     activate(live)
-    live["clock"]._now -= timedelta(seconds=30)  # a clock step backwards
+    earlier = KillSwitch(ManualClock(live["clock"].now() - timedelta(seconds=30)))  # timestamped before it
     with live["sessions"]() as s:
-        live["kill"].engage(s, actor="t", reason="r")
+        earlier.engage(s, actor="t", reason="r")
         s.commit()
-        live["kill"].disengage(s, actor="t", reason="r", confirmation=DISENGAGE_CONFIRMATION)
+        earlier.disengage(s, actor="t", reason="r", confirmation=DISENGAGE_CONFIRMATION)
         s.commit()
     assert not live["svc"].status().active
 
@@ -770,5 +775,369 @@ def test_unresolved_submissions_are_reported_after_a_kill(tmp_path, monkeypatch)
         fake = FakeIB(accounts=(ACCOUNT,))
         monkeypatch.setattr(ctx, "_live_broker", lambda client_id, minimal_sync=False: broker_for(fake))
         assert ctx.cancel_live_orders("r") == {order_id: "SUBMIT_UNKNOWN"}
+    finally:
+        ctx.close()
+
+
+# ---- third review pass ----
+def _second_client(fake):
+    """Client 20's view: cached statuses of client 19's orders never change, fresh responses do."""
+    from quantlab.brokers.ibkr import IBOrderRecord  # noqa: F401
+
+    real, frozen = fake.orders, list(fake.orders())
+    fake.open_refs = lambda: [
+        (o.order_ref, o.perm_id) for o in real() if o.status in ("Submitted", "PreSubmitted")
+    ]
+    fake.orders = lambda: frozen
+
+
+def test_a_second_client_sees_a_filled_order_as_gone(live):
+    """R1: stale "Submitted" must not look like an order still working."""
+    activate(live)
+    oms = live["svc"].oms()
+    result = oms.submit(order())
+    fake = live["fake"]
+    _second_client(fake)
+    fake.fill(result.order.id, price=50.0, commission=1.0)
+    fake.positions_.append(IBPositionRecord(ACCOUNT, "SPY", 10.0, 50.0))
+    fake.cash_ = 50_000.0 - 500.0 - 1.0
+    report = oms.reconcile()
+    assert report.open_order_mismatches == [] and report.position_mismatches == []
+    with live["sessions"]() as s:
+        assert oms.state(s, result.order.id) is S.FILLED
+
+
+def test_a_second_client_notices_an_order_cancelled_at_the_broker(live):
+    """R1: the stale status must not hide a real difference."""
+    activate(live)
+    oms = live["svc"].oms()
+    result = oms.submit(order())
+    fake = live["fake"]
+    _second_client(fake)
+    fake.orders_[result.order.id] = __import__("dataclasses").replace(
+        fake.orders_[result.order.id], status="Cancelled"
+    )
+    assert [m["broker"] for m in oms.reconcile().open_order_mismatches] == ["not working at broker"]
+
+
+def test_emergency_cancel_is_judged_by_a_fresh_response(live):
+    """N1: the cached status of a cancelled order never changes."""
+    activate(live)
+    result = live["svc"].oms().submit(order())
+    fake = live["fake"]
+    _second_client(fake)
+    original = fake.cancel
+
+    def cancel(ref):
+        return original(ref)
+
+    fake.cancel = cancel
+    assert live["broker"].cancel_own({result.order.id}, timeout_s=0.0) == {}
+
+
+def test_one_failed_cancel_does_not_stop_the_others(live):
+    """M5."""
+    activate(live)
+    oms = live["svc"].oms()
+    first = oms.submit(order("a")).order.id
+    second = oms.submit(order("b")).order.id
+    fake = live["fake"]
+    original = fake.cancel
+
+    def cancel(ref):
+        if ref == first:
+            raise RuntimeError("boom")
+        return original(ref)
+
+    fake.cancel = cancel
+    left = live["broker"].cancel_own({first, second}, timeout_s=0.0)
+    assert left == {first: "cancel failed: boom"}
+    assert fake.orders_[second].status == "Cancelled"
+
+
+def test_the_kill_retries_while_the_client_id_is_in_use(tmp_path, monkeypatch):
+    """R2."""
+    import quantlab.bootstrap as boot
+
+    ctx = _ctx(tmp_path, monkeypatch, enabled=True)
+    try:
+        _record_activation(ctx)
+        busy, free = FakeIB(accounts=(ACCOUNT,)), FakeIB(accounts=(ACCOUNT,))
+        busy.fail_connect = ConnectionRefusedError("client id in use")
+        fakes = [busy, free]
+        monkeypatch.setattr(boot.time, "sleep", lambda s: None)
+        monkeypatch.setattr(
+            ctx, "_live_broker", lambda client_id, minimal_sync=False: broker_for(fakes.pop(0))
+        )
+        assert ctx.cancel_live_orders("r") == {} and not fakes
+    finally:
+        ctx.close()
+
+
+def test_the_kill_reports_failure_when_the_client_id_stays_in_use(tmp_path, monkeypatch):
+    """R2."""
+    import quantlab.bootstrap as boot
+    from quantlab.brokers.base import BrokerUnavailable
+
+    ctx = _ctx(tmp_path, monkeypatch, enabled=True)
+    try:
+        _record_activation(ctx)
+        fake = FakeIB(accounts=(ACCOUNT,))
+        fake.fail_connect = ConnectionRefusedError("client id in use")
+        monkeypatch.setattr(boot, "KILL_CONNECT_RETRY_S", 0.0)
+        monkeypatch.setattr(ctx, "_live_broker", lambda client_id, minimal_sync=False: broker_for(fake))
+        with pytest.raises(BrokerUnavailable):
+            ctx.cancel_live_orders("r")
+    finally:
+        ctx.close()
+
+
+def test_nobody_holds_the_connection_while_typing_the_order(tmp_path, monkeypatch):
+    """R2: a wrong phrase ends the command before anything connects."""
+    from types import SimpleNamespace
+
+    from quantlab.bootstrap import AppContext, initialize
+    from quantlab.cli import live as cli_live
+    from quantlab.cli.main import app
+
+    home = tmp_path / "h"
+    initialize(home)
+    calls = []
+    stub = SimpleNamespace(
+        status=lambda: SimpleNamespace(active=True, reason="active"),
+        recover=lambda actor: calls.append("recover") or (None, []),
+        oms=lambda: calls.append("oms"),
+    )
+    monkeypatch.setattr(cli_live, "_person", lambda: None)
+    monkeypatch.setattr(AppContext, "live", lambda self, client_id=None: stub)
+    args = ["live", "order", "SPY", "buy", "1", "--key", "k", "--limit-price", "1", "--home", str(home)]
+    result = CliRunner().invoke(app, args, input="wrong\n")
+    assert result.exit_code == 1 and calls == []
+
+
+def test_the_supervisor_has_its_own_ids_for_orders_and_quotes(tmp_path, monkeypatch):
+    """N7, R3."""
+    ctx = _ctx(tmp_path, monkeypatch, enabled=True)
+    try:
+        _record_activation(ctx)
+        live_cfg = ctx.settings.live
+        orders, quotes = [], []
+        monkeypatch.setattr(
+            ctx,
+            "_live_broker",
+            lambda client_id, minimal_sync=False: orders.append(client_id) or broker_for(FakeIB((ACCOUNT,))),
+        )
+        monkeypatch.setattr(
+            ctx, "_quote_source", lambda s, live=False, client_id=None: quotes.append(client_id) or None
+        )
+        ctx.live_supervisor()
+        assert orders == [live_cfg.supervisor_client_id]
+        assert quotes == [live_cfg.supervisor_market_data_client_id]
+        assert live_cfg.supervisor_market_data_client_id != ctx.settings.brokers.ibkr.market_data_client_id
+    finally:
+        ctx.close()
+
+
+def test_the_quote_client_id_must_be_distinct(ql_home):
+    """R3."""
+    with pytest.raises(ConfigError):
+        load_settings(ql_home, {"live": {"supervisor_market_data_client_id": 18}})
+
+
+def _strict(live, name="s3.json"):
+    from quantlab.oms.supervisor import Supervisor
+
+    return Supervisor(live["svc"].oms(), live["sessions"], live["kill"], live["tmp"] / name, interval_s=1,
+                      reconcile_every_s=1, equity_every_s=1000, calendar="XNYS", engage_on_mismatch=True,
+                      strict=True)  # fmt: skip
+
+
+def _engaged(live):
+    with live["sessions"]() as s:
+        return live["kill"].engaged(s)
+
+
+def test_a_difference_that_keeps_coming_back_engages(live):
+    """M1: three bad readings of six, never two in a row."""
+    activate(live)
+    sup = _strict(live)
+    for bad in (True, False, True, False):
+        live["fake"].cash_ = 49_000.0 if bad else 50_000.0
+        sup._reconcile(live["clock"].now())
+    assert not _engaged(live)
+    live["fake"].cash_ = 49_000.0
+    sup._reconcile(live["clock"].now())
+    assert _engaged(live)
+
+
+def test_a_restart_remembers_the_previous_reading(live):
+    """M1."""
+    activate(live)
+    sup = _strict(live)
+    live["fake"].cash_ = 49_000.0
+    sup._reconcile(live["clock"].now())
+    sup._write()
+    assert not _engaged(live)
+    _strict(live)._reconcile(live["clock"].now())
+    assert _engaged(live)
+
+
+def test_a_seen_anomaly_does_not_engage_again(live):
+    """m-c."""
+    from quantlab.risk.gate import DISENGAGE_CONFIRMATION
+
+    activate(live)
+    sup = _strict(live)
+    with live["sessions"]() as s:
+        sup.oms._anomaly(s, "once")
+        s.commit()
+    sup._reconcile(live["clock"].now())
+    assert _engaged(live)
+    with live["sessions"]() as s:
+        live["kill"].disengage(s, actor="t", reason="r", confirmation=DISENGAGE_CONFIRMATION)
+        s.commit()
+    sup._reconcile(live["clock"].now())
+    assert not _engaged(live)
+
+
+def test_anomalies_are_acknowledged_by_sequence_not_by_clock(live):
+    """m-f."""
+    from quantlab.live.service import _unacknowledged_anomalies
+
+    activate(live)
+    oms = live["svc"].oms()
+    with live["sessions"]() as s:
+        oms._anomaly(s, "before")
+        s.commit()
+    live["svc"].acknowledge_anomalies(actor="o", reason="r")
+    with live["sessions"]() as s:
+        assert _unacknowledged_anomalies(s, ACCOUNT) == []
+    live["clock"]._now -= timedelta(minutes=5)
+    with live["sessions"]() as s:
+        oms._anomaly(s, "after")
+        s.commit()
+    with live["sessions"]() as s:
+        assert len(_unacknowledged_anomalies(s, ACCOUNT)) == 1
+
+
+def test_a_clock_set_back_ends_the_activation(live):
+    """M7."""
+    activate(live)
+    live["clock"]._now -= timedelta(seconds=30)
+    status = live["svc"].status()
+    assert not status.active and "clock" in status.reason
+
+
+def _tick_parts(left=None, boom=None):
+    from types import SimpleNamespace
+
+    sent = []
+
+    def cancel_if_inactive(oms, cancel):
+        if boom:
+            raise boom
+        return left
+
+    service = SimpleNamespace(cancel_if_inactive=cancel_if_inactive)
+    supervisor = SimpleNamespace(
+        oms=None, status=SimpleNamespace(differences_seen=0, last_reconcile_summary={"cash_difference": 9})
+    )
+    alerter = SimpleNamespace(
+        notify=lambda check, text: sent.append(text) or SimpleNamespace(text=text),
+        update=lambda report: sent.append("health") or [],
+    )
+    return service, supervisor, alerter, sent
+
+
+def test_a_failed_cancel_is_alerted_and_health_still_runs():
+    """M3."""
+    from quantlab.cli.live import _after_tick
+
+    service, supervisor, alerter, sent = _tick_parts(boom=RuntimeError("down"))
+    _after_tick(service, supervisor, alerter, lambda r: None, lambda: None)()
+    assert "could not be cancelled" in sent[0] and sent[-1] == "health"
+
+
+def test_orders_still_working_are_alerted_but_hand_placed_ones_are_not():
+    """M3."""
+    from quantlab.cli.live import _after_tick
+
+    service, supervisor, alerter, sent = _tick_parts(left={"a": "left alone: not placed by QuantLab"})
+    _after_tick(service, supervisor, alerter, lambda r: None, lambda: None)()
+    assert sent == ["health"]
+    service, supervisor, alerter, sent = _tick_parts(left={"b": "still working at IBKR"})
+    _after_tick(service, supervisor, alerter, lambda r: None, lambda: None)()
+    assert "may still be working" in sent[0]
+
+
+def test_a_new_difference_is_alerted_even_with_the_status_already_failing():
+    """M2."""
+    from quantlab.cli.live import _after_tick
+
+    service, supervisor, alerter, sent = _tick_parts()
+    step = _after_tick(service, supervisor, alerter, lambda r: None, lambda: None)
+    step()
+    assert sent == ["health"]
+    supervisor.status.differences_seen = 1
+    step()
+    assert any("new difference" in t for t in sent)
+
+
+def test_live_alerts_say_live(tmp_path):
+    from quantlab.oms.alerts import Alerter
+
+    assert Alerter(tmp_path).notify("live supervisor", "x").text.startswith("[QuantLab LIVE]")
+
+
+def test_a_missing_account_is_not_reported_as_nothing_to_cancel(tmp_path, monkeypatch):
+    """M4."""
+    from quantlab.bootstrap import AppContext
+
+    ctx = _ctx(tmp_path, monkeypatch, enabled=False)
+    _record_activation(ctx)
+    home = ctx.settings.home
+    ctx.close()
+    ctx = AppContext.open(home, configure_logging=False)
+    try:
+        assert list(ctx.cancel_live_orders("r") or {}) == ["live account"]
+    finally:
+        ctx.close()
+
+
+def test_never_activated_is_nothing_to_cancel(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path, monkeypatch, enabled=True)
+    try:
+        assert ctx.cancel_live_orders("r") is None
+    finally:
+        ctx.close()
+
+
+def test_the_supervisor_stays_watched_while_orders_outlive_the_activation(tmp_path, monkeypatch):
+    """M8."""
+    from quantlab.core.ids import new_id
+    from quantlab.live.service import oms_account
+    from quantlab.oms.health import _supervisor
+    from quantlab.oms.models import Order, OrderEvent
+
+    ctx = _ctx(tmp_path, monkeypatch, enabled=True)
+    try:
+        _record_activation(ctx)
+        assert ctx._live_supervisor_file() is None
+        order_id = new_id()
+        with ctx.sessions() as s:
+            s.add(Order(id=order_id, client_order_key="k", account=oms_account(ACCOUNT), broker="b",
+                        mode="live",
+                        symbol="SPY", side="buy", quantity=1.0, order_type="limit", limit_price=1.0,
+                        time_in_force="day", source="t", created_at=T0))  # fmt: skip
+            s.flush()
+            s.add(
+                OrderEvent(
+                    id=new_id(), order_id=order_id, seq=1, state="ACCEPTED", detail="{}", created_at=T0
+                )
+            )
+            s.commit()
+        path = ctx._live_supervisor_file()
+        assert path is not None
+        assert "quantlab live supervise" in _supervisor(path, T0, "live")[1]
     finally:
         ctx.close()

@@ -111,5 +111,5 @@ need `risk_reference.toml` next to the limits file (`[symbols.SPY]` with `sector
 be from the price; it does not by itself require a stop.
 
 ## `[live]` and new `[server]` keys (CHANGE-0063/0064)
-`[live]`: `enabled`, `ibkr_account`, `limits_file`, `activation_secret`, `client_id` (19), `supervisor_client_id` (20), `cash_tolerance` (at most 1000),
+`[live]`: `enabled`, `ibkr_account`, `limits_file`, `activation_secret`, `client_id` (19), `supervisor_client_id` (20), `supervisor_market_data_client_id` (21), `cash_tolerance` (at most 1000),
 `max_activation_hours`. Being enabled here activates nothing. `[server]`: `tls_cert`, `tls_key`, `allowed_hosts` (see REMOTE_ACCESS.md).

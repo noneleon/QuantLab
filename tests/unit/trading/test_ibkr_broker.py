@@ -49,6 +49,7 @@ class FakeIB:
         self.on_place = self.accept
         self.perm = 1000
         self.other: list[str] = []
+        self.cancel_calls: list[str] = []
         self.now = T0
 
     # behaviours
@@ -95,6 +96,7 @@ class FakeIB:
         self.on_place(order, account)
 
     def cancel(self, order_ref):
+        self.cancel_calls.append(order_ref)
         o = self.orders_.get(order_ref)
         if o is None or o.status not in ("Submitted", "PreSubmitted"):
             return False

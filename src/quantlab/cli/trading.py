@@ -103,7 +103,7 @@ def kill_engage(
     ] = True,
     home: HomeOpt = None,
 ) -> None:
-    """Block every new order immediately (and cancel working paper orders unless --keep-orders)."""
+    """Block every new order now (and cancel working paper and own live orders unless --keep-orders)."""
     if not reason.strip():
         fail("--reason is required")
     with context(home) as ctx:

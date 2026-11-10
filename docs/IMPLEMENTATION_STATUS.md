@@ -12,7 +12,7 @@ Approach codes: **L** = provided by LEAN (configure/integrate only) · **LI** = 
 
 Phase = roadmap phase in [ROADMAP.md](ROADMAP.md). Location/tests are filled when work starts.
 
-Last updated: 2026-11-09 (CHANGE-0064)
+Last updated: 2026-11-09 (CHANGE-0065)
 
 ## MEM — Project memory & dev tooling
 | ID | Feature | Module | Appr. | Phase | Location | Depends | Tests | Status | Limitations |
@@ -175,7 +175,7 @@ Last updated: 2026-11-09 (CHANGE-0064)
 |---|---|---|---|---|---|---|---|---|---|
 | LIVE-001 | Deployment supervisor (start/pause/stop/monitor) | live | LI | 5 | `oms/supervisor.py`, `quantlab paper supervise|supervisor-status`, `GET /api/paper/supervisor` (DEC-0030) | ENG-002, OMS-* | `test_supervisor.py`, CLI/API/web tests | IN_PROGRESS | Account supervision done; `quantlab paper deploy` runs a LEAN strategy on paper with QuantLab prices (CHANGE-0041, real LEAN verified on synthetic quotes); deployments listed in the console (status, data states, log; CHANGE-0043); pause/resume per deployment (CHANGE-0047, DEC-0034); strategy process without network on Linux/WSL2 (CHANGE-0048, DEC-0035); both real-LEAN verified |
 | LIVE-002 | Paper mode default | live | C | 5 | `trading.mode` rejects live; OMS refuses non-paper brokers; every CLI line `[PAPER]` | LIVE-001 | `test_oms_risk.py` | TESTED | |
-| LIVE-003 | Live activation safety gates (separate creds, limits set, broker verified, typed confirmation, status banner) | live | C | 6 | `live/service.py`, `cli/live.py`, `brokers/ibkr_live.py`, `oms/service.py` (`live_gate`), migration 0011, web banner (DEC-0042) | RISK-*, BRK-005 | `tests/unit/trading/test_live.py` on a fake IBKR client; trading-safety review (two passes) | IMPLEMENTED | **Never run against a real gateway or account. Do not activate before a paper-login run (KI-0075) and the checks in KI-0095.** DAY limit orders from the CLI only; one stock account that starts flat; no live strategy deployment |
+| LIVE-003 | Live activation safety gates (separate creds, limits set, broker verified, typed confirmation, status banner) | live | C | 6 | `live/service.py`, `cli/live.py`, `brokers/ibkr_live.py`, `oms/service.py` (`live_gate`), migration 0011, web banner (DEC-0042) | RISK-*, BRK-005 | `tests/unit/trading/test_live.py` on a fake IBKR client; trading-safety review (three passes, CHANGE-0065) | IMPLEMENTED | **Never run against a real gateway or account. Do not activate before a paper-login run (KI-0075) and the checks in KI-0095.** DAY limit orders from the CLI only; one stock account that starts flat; no live strategy deployment |
 | LIVE-004 | Crash/restart recovery with reconciliation-before-trading | live | C | 6 | `LiveService.recover`, run before every live order; strict `live supervise` | BRK-005 | `test_live.py` | IMPLEMENTED | Fake client only; differences engage the kill switch and nothing is resubmitted |
 
 ## ML — Machine learning

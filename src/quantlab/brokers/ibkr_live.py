@@ -10,13 +10,12 @@ paper account may appear (a paper login on a live port would mean a mis-wired ga
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import replace
 from datetime import UTC, datetime
 
 from quantlab.brokers.base import BrokerError, BrokerSnapshot, BrokerUnavailable
 from quantlab.brokers.ibkr import PAPER_ACCOUNT_PREFIX, IBKRPaperBroker, IBTradingClient
-from quantlab.core.ids import is_valid
 
 LEFT_ALONE = "left alone: not placed by QuantLab"
 
@@ -50,26 +49,36 @@ class IBKRLiveBroker(IBKRPaperBroker):
             client, host, port, client_id, account, connect_timeout_s, ack_timeout_s, commission_wait_s, now
         )
 
-    def cancel_own(self, *, timeout_s: float = 5.0) -> dict[str, str]:
-        """Cancel the orders QuantLab placed; orders placed by hand are left alone and listed.
+    def cancel_own(self, known: Collection[str], *, timeout_s: float = 5.0) -> dict[str, str]:
+        """Cancel the orders in ``known`` (the OMS's ids); every other open order is left alone and listed.
 
-        Works only on this adapter's own client id, which IBKR ties each order to. The result comes from a
-        fresh open-orders response, because cached trades never disappear.
+        Runs on the client id that placed the orders, on the understanding that only it may cancel them
+        (unverified, KI-0095). The result comes from a fresh open-orders response, because cached trades never
+        disappear.
         """
         self._ensure()
+        failed: dict[str, str] = {}
         for ref, _ in self._client.open_refs():
-            if is_valid(ref):
-                self._client.cancel(ref)
+            if ref in known:
+                try:
+                    self._client.cancel(ref)
+                except Exception as exc:  # the remaining orders must still be cancelled
+                    failed[ref] = f"cancel failed: {exc}"
         deadline = time.monotonic() + timeout_s
         while True:
             current = self._client.open_refs()
-            own = [ref for ref, _ in current if is_valid(ref)]
+            own = [ref for ref, _ in current if ref in known]
             if not own or time.monotonic() >= deadline:
                 break
             self._client.wait(0.2)
-        left = dict.fromkeys(own, "still working at IBKR")
-        left.update({f"ib-perm:{perm}": LEFT_ALONE for ref, perm in current if not is_valid(ref)})
+        left = {ref: failed.get(ref, "still working at IBKR") for ref in own}
+        left.update({f"ib-perm:{perm}": LEFT_ALONE for ref, perm in current if ref not in known})
         return left
+
+    def open_order_ids(self) -> set[str]:
+        """From a fresh response: on a second client id the cached status of an order never changes."""
+        self._ensure()
+        return {ref or f"ib-perm:{perm}" for ref, perm in self._client.open_refs()}
 
     def snapshot(self) -> BrokerSnapshot:
         return replace(

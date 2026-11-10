@@ -265,6 +265,7 @@ class LiveSettings(_Section):
     activation_secret: str = "secret://quantlab/live/activation"  # noqa: S105 - a reference, not a secret
     client_id: int = Field(default=19, ge=0)  # its own IBKR connection
     supervisor_client_id: int = Field(default=20, ge=0)  # so `live supervise` and orders can run together
+    supervisor_market_data_client_id: int = Field(default=21, ge=0)  # likewise for its quotes
     cash_tolerance: float = Field(default=1.0, ge=0, le=1000, allow_inf_nan=False)  # book vs broker, currency
     max_activation_hours: float = Field(default=8.0, gt=0, le=24)
 
@@ -401,10 +402,17 @@ class Settings(BaseSettings):
             if ref is not None and ref.startswith(LIVE_SECRET_PREFIX):
                 raise ValueError(f"{name} may not use a live credential ({LIVE_SECRET_PREFIX}...)")
         ib = self.brokers.ibkr
-        ids = (self.live.client_id, self.live.supervisor_client_id, ib.client_id, ib.market_data_client_id)
+        ids = (
+            self.live.client_id,
+            self.live.supervisor_client_id,
+            self.live.supervisor_market_data_client_id,
+            ib.client_id,
+            ib.market_data_client_id,
+        )
         if len(set(ids)) != len(ids):
             raise ValueError(
-                "live.client_id and live.supervisor_client_id must differ from each other and the rest"
+                "the live client ids (client_id, supervisor_client_id, supervisor_market_data_client_id) "
+                "must differ from each other and the rest"
             )
         return self
 

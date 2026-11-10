@@ -47,10 +47,11 @@ class Alert:
 
     @property
     def text(self) -> str:
+        label = "LIVE" if self.check.startswith("live") else "paper"
         if self.status == "ok":
-            return f"[QuantLab paper] RECOVERED {self.check}: {self.detail}"
+            return f"[QuantLab {label}] RECOVERED {self.check}: {self.detail}"
         again = " (still)" if self.reminder else ""
-        return f"[QuantLab paper] {self.status.upper()}{again} {self.check}: {self.detail}"
+        return f"[QuantLab {label}] {self.status.upper()}{again} {self.check}: {self.detail}"
 
 
 class Alerter:
@@ -104,6 +105,12 @@ class Alerter:
         tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(self._state_file)
         return alerts
+
+    def notify(self, check: str, detail: str) -> Alert:
+        """An event rather than a state: delivered every time, whatever the health status already is."""
+        alert = Alert(datetime.now().astimezone().isoformat(), check, None, "fail", detail)
+        self._deliver(alert)
+        return alert
 
     def _deliver(self, alert: Alert) -> None:
         record = {**alert.__dict__, "text": alert.text}

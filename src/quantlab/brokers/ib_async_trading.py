@@ -5,8 +5,8 @@ timeouts, event mapping) lives in ``quantlab.brokers.ibkr.IBKRPaperBroker`` and 
 This class has **not yet been run against a real IB Gateway / TWS paper login** (KI-0075).
 
 Unlike the read-only market-data connection (DATA-019, its own client id), this connection must be able to
-place orders, so it is opened with ``readonly=False`` — only ever on the paper port, and the adapter refuses
-the session unless every managed account is a paper account.
+place orders, so it is opened with ``readonly=False``. The adapter chooses the port and verifies the account:
+``IBKRPaperBroker`` paper only, ``IBKRLiveBroker`` the one configured live account.
 """
 
 from __future__ import annotations
@@ -61,6 +61,10 @@ class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / T
             raise BrokerError("the IBKR broker needs the 'ibkr' extra: `uv sync --extra ibkr`")
         self._lib = ib_async
         self._ib = ib_async.IB()
+        if (
+            strict_sync or minimal_sync
+        ):  # live: a hung gateway must not hang the kill switch or the supervisor
+            self._ib.RequestTimeout = 10.0
         self._contracts: dict[str, Any] = {}
         self._reasons: dict[int, str] = {}  # orderId -> last error text (rejections)
         self._ib.errorEvent += self._on_error
