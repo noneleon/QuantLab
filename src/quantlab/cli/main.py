@@ -27,6 +27,7 @@ from quantlab.cli.ai import ai_app
 from quantlab.cli.common import EXPECTED, HomeOpt, JsonOpt, context, emit_json, fail
 from quantlab.cli.data import data_app
 from quantlab.cli.lifecycle import register as register_lifecycle
+from quantlab.cli.live import live_app
 from quantlab.cli.market import md_app
 from quantlab.cli.ml import ml_app
 from quantlab.cli.ops import ops_app
@@ -34,7 +35,12 @@ from quantlab.cli.optimize import optimize_app
 from quantlab.cli.secret_commands import secret_app
 from quantlab.cli.trading import paper_app, risk_app
 
-app = typer.Typer(no_args_is_help=True, add_completion=False, help="QuantLab — self-hosted quant platform.")
+app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_show_locals=False,  # a traceback must never print passphrases or tokens
+    help="QuantLab — self-hosted quant platform.",
+)
 strategy_app = typer.Typer(no_args_is_help=True, help="Register and inspect strategies.")
 backtest_app = typer.Typer(no_args_is_help=True, help="Run and inspect backtests.")
 engine_app = typer.Typer(no_args_is_help=True, help="Inspect the trading engine.")
@@ -57,6 +63,7 @@ app.add_typer(risk_app, name="risk")
 app.add_typer(paper_app, name="paper")
 app.add_typer(ops_app, name="ops")
 app.add_typer(ml_app, name="ml")
+app.add_typer(live_app, name="live")
 app.add_typer(ai_app, name="ai")
 
 
@@ -247,14 +254,22 @@ def serve(
     ui_dir = ctx.settings.server.ui_dir or default_ui_dir()
     server = ctx.settings.server
     display_host = f"[{server.host}]" if ":" in server.host else server.host  # IPv6 literal
-    base = f"http://{display_host}:{server.port}"
+    scheme = "https" if server.tls_cert else "http"
+    base = f"{scheme}://{display_host}:{server.port}"
     if ui_dir is not None and (ui_dir / "index.html").is_file():
         # The token travels in the URL fragment, which browsers never send to the server (not logged).
         typer.echo(f"QuantLab UI: {base}/#token={token.get_secret_value()}")
     else:
         typer.echo(f"QuantLab API: {base}/api/  (web UI not built: cd web && npm ci && npm run build)")
     try:
-        uvicorn.run(create_app(ctx, ui_dir), host=server.host, port=server.port, log_config=None)
+        uvicorn.run(
+            create_app(ctx, ui_dir),
+            host=server.host,
+            port=server.port,
+            log_config=None,
+            ssl_certfile=str(server.tls_cert) if server.tls_cert else None,
+            ssl_keyfile=str(server.tls_key) if server.tls_key else None,
+        )
     finally:
         ctx.close()
 

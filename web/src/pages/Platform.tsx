@@ -3,7 +3,7 @@
 import { useContext, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
-import { apiSend, type BacktestSummary, type Strategy, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
+import { apiSend, type LiveStatus, type BacktestSummary, type Strategy, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
 import { ProvenanceBadge } from "../components/Badges";
 import { ErrorBox, Loading } from "../components/States";
 import { TimeSeriesChart, type ChartSeries } from "../components/TimeSeriesChart";
@@ -129,6 +129,20 @@ export function OperationsPage() {
       <h2>Backups</h2>
       <p className="muted">Create with <code>quantlab ops backup create</code>. Secrets stay in the OS keyring and are not included.</p>
       {data.backups.length === 0 ? <p className="empty muted">No backups yet.</p> : <ul>{data.backups.map((b) => <li key={b.name}>{b.name} <span className="muted">({mb(b.bytes)} MB)</span></li>)}</ul>}
+    </section>
+  );
+}
+
+export function LivePage() {
+  const { data, error, loading } = useApi<LiveStatus>("/api/live/status");
+  if (error) return <ErrorBox error={error} />;
+  if (loading || !data) return <Loading />;
+  return (
+    <section>
+      <h1>Live Trading</h1>
+      {data.active ? <div className="error" role="alert"><strong>Live trading is active with real money</strong> until {data.expires_at}.</div> : <div className="notice">Inactive: {data.reason}.</div>}
+      <dl className="facts"><dt>Account</dt><dd>{data.account ?? "not configured"}</dd></dl>
+      <p className="muted">This page only shows the status. Activating, placing and cancelling single live orders happen in a terminal with <code>quantlab live</code>, each with a typed confirmation. The kill switch on the Risk page also cancels working live orders.</p>
     </section>
   );
 }

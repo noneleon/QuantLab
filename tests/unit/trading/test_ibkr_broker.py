@@ -48,6 +48,7 @@ class FakeIB:
         self.placed: list[tuple[BrokerOrder, str]] = []
         self.on_place = self.accept
         self.perm = 1000
+        self.other: list[str] = []
         self.now = T0
 
     # behaviours
@@ -99,6 +100,15 @@ class FakeIB:
             return False
         self.orders_[order_ref] = replace(o, status="Cancelled")
         return True
+
+    def open_refs(self):
+        return [(o.order_ref, o.perm_id) for o in self.orders() if o.status in ("Submitted", "PreSubmitted")]
+
+    def other_positions(self, account):
+        return list(self.other)
+
+    def modify(self, order):
+        return order.order_id in self.orders_
 
     def orders(self):
         return [*self.orders_.values(), *self.manual]

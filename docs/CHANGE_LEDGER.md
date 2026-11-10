@@ -1075,3 +1075,24 @@ Not covered: true multi-process races were checked by reading only.
 Tests: Python 929 passed, 5 skipped (8 real-LEAN), 89 % coverage; C# 20 passed; web 34 passed; ruff, mypy --strict, lint-imports (6 contracts)
 clean. Paper trading tests use synthetic quotes.
 Result: PASS · Regression status: PASS
+
+### CHANGE-0063 — Docker verified on the owner's PC; remaining platform features
+Date: 2026-11-10 · Modules: engine (verified), ops, core, api, cli, ml, ai, web, tests · Feature IDs: ENG-002/006/009, BT-006, AN-002, BRK-001,
+ML-003, AI-005, OPS-003, OPS-005, SEC-004, UI-001, RES-003
+Docker Desktop started and `quantconnect/lean@sha256:bc7cfe88…` pulled (27.5 GB unpacked). Real runs: integration test, a QuantLab dataset
+(same result as native, 93.41 % on sample data, cross-checks match), RSI template with `quantlab_lean` models applied. Sample data: not a
+performance claim. RES-003 blocked after two attempts (QuantConnect's pythonnet is not available outside its research image).
+Dependencies added: lightgbm, xgboost (optional), psutil. Result: PASS
+
+### CHANGE-0064 — Live trading path (LIVE-003/004, SEC-002)
+Date: 2026-11-10 · Modules: live (new), brokers, oms, risk, core, bootstrap, cli, api, web, migrations (0011) · Decision: DEC-0042
+Trading-safety review (two passes on the live code). Fixed with tests: kill switch unable to connect beside the supervisor, skipped after a paper failure, hidden in the
+console, or cancelling hand-placed orders; cash never compared with the broker; first-activation cash pinned by `check`; supervisor missing
+order and anomaly differences; anomalies lost on restart; failed tokens locking out the kill switch; passphrase stored readable; a slow
+account sync treated as a flat account or blocking the cancels; a kill during activation failing open; false kills from one mid-update
+reading; unlimited cash tolerance; supervisor and orders excluding each other; holdings the adapter cannot map; bad limit prices.
+Not re-reviewed: the fixes of the last pass (N1..N8, m-a..m-i) have tests only.
+Tests: Python 1059 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean. All live tests use a fake IBKR client; nothing has run against a real gateway.
+The partial-fill probe first failed on real LEAN (held 150, not 100) because its fill model reported the full quantity on the second
+fill; the probe now reports only the remainder and the assertion is unchanged.
+Result: PASS (fake client) · Regression status: PASS

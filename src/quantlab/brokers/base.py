@@ -128,6 +128,7 @@ class BrokerSnapshot:
     executions: tuple[ExecutionReport, ...]
     positions: tuple[BrokerPosition, ...]
     cash: float
+    other_positions: tuple[str, ...] = ()  # holdings the adapter does not map (options, futures, ...)
 
 
 @runtime_checkable

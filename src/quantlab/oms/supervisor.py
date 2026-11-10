@@ -70,6 +70,8 @@ class Supervisor:
         calendar: str = "XNYS",
         engage_on_mismatch: bool = True,
         equity_quote_max_age_s: float = 60.0,
+        strict: bool = False,  # live: any difference engages the kill switch
+        cash_tolerance: float = 1.0,
         clock: Clock | None = None,
     ) -> None:
         self._oms = oms
@@ -81,6 +83,11 @@ class Supervisor:
         self._equity_every = equity_every_s
         self._calendar = calendar
         self._engage = engage_on_mismatch
+        self._strict = strict
+        self._problem_before = False
+        self._last_problem: dict[str, Any] | None = None
+        self._seen_anomalies: set[str] = set()
+        self._cash_tolerance = cash_tolerance
         self._quote_age = equity_quote_max_age_s
         self._clock = clock or SystemClock()
         self._last_reconcile: datetime | None = None
@@ -92,6 +99,14 @@ class Supervisor:
         previous = self._previous()  # after a restart: never expire or record twice for the same session
         self.status.day_orders_expired = previous.get("day_orders_expired")
         self.status.start_of_day_recorded = previous.get("start_of_day_recorded")
+
+    @property
+    def oms(self) -> OMS:
+        return self._oms
+
+    @property
+    def status_file(self) -> Path:
+        return self._file
 
     def _previous(self) -> dict[str, Any]:
         try:
@@ -166,12 +181,32 @@ class Supervisor:
             "cash_difference": report.cash_difference,
             "fills_added": report.fills_added,
         }
-        if report.position_mismatches and self._engage:
+        new_anomalies = [a for a in report.anomalies if a not in self._seen_anomalies]
+        self._seen_anomalies.update(report.anomalies)
+        problem = bool(
+            report.position_mismatches
+            or (
+                self._strict
+                and (
+                    report.open_order_mismatches
+                    or new_anomalies
+                    or (
+                        report.cash_difference is not None
+                        and abs(report.cash_difference) > self._cash_tolerance
+                    )
+                )
+            )
+        )
+        if problem and st.last_reconcile_summary != self._last_problem:
+            self._last_problem = st.last_reconcile_summary
+            log.warning("supervisor.difference", account=self._oms.account, summary=st.last_reconcile_summary)
+        # Live data arrives on separate IBKR streams (cash, commissions), so one reading can be mid-update.
+        confirmed = problem and (not self._strict or self._problem_before or bool(new_anomalies))
+        self._problem_before = problem
+        if confirmed and self._engage:
             with self._sessions() as session:
                 if not self._kill.engaged(session):
-                    reason = (
-                        f"supervisor: reconciliation found position differences {report.position_mismatches}"
-                    )
+                    reason = f"supervisor: reconciliation found differences {st.last_reconcile_summary}"[:900]
                     self._kill.engage(session, actor="supervisor", reason=reason, channel="supervisor")
                     session.commit()
                     st.kill_switch_engaged_by_supervisor = now.isoformat()

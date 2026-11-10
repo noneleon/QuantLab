@@ -1,8 +1,9 @@
 """``quantlab risk`` and ``quantlab paper`` — paper trading through the OMS and the central risk gate (Phase
 5a).
 
-There is no live trading command. Every order goes through the OMS (risk gate first); the kill switch can be
-engaged with a reason and disengaged only with the typed confirmation phrase. These are human commands: AI
+Live trading has its own commands in ``quantlab live``. Every order goes through the OMS (risk gate first);
+the kill switch can be engaged with a reason, also cancels QuantLab's own live orders (DEC-0042), and is
+disengaged only with the typed confirmation phrase. These are human commands: AI
 agents must not run them (CLAUDE.md §4).
 """
 
@@ -97,7 +98,7 @@ def kill_engage(
         bool,
         typer.Option(
             "--cancel-orders/--keep-orders",
-            help="Also cancel every working paper order (default). Positions are never flattened.",
+            help="Also cancel working paper and live orders (default). Positions are never flattened.",
         ),
     ] = True,
     home: HomeOpt = None,
@@ -112,21 +113,35 @@ def kill_engage(
         typer.secho("kill switch ENGAGED: no new orders will pass the risk gate", fg=typer.colors.RED)
         if not cancel_orders:
             return
+        problems: list[str] = []
+        # Real orders first, and independently: a broken paper account must not stop this.
+        try:
+            live_left = ctx.cancel_live_orders(f"kill switch: {reason.strip()}")
+        except Exception as exc:  # no connection to the live gateway, for instance
+            problems.append(f"LIVE orders could not be cancelled ({exc}). CHECK THEM IN TWS NOW")
+        else:
+            still = {k: v for k, v in (live_left or {}).items() if not v.startswith("left alone")}
+            for key in sorted(set(live_left or {}) - set(still)):
+                typer.echo(f"  LIVE order not cancelled, placed outside QuantLab: {key}")
+            live_left = still
+            if live_left:
+                problems.append(f"LIVE orders may still be working: {live_left}. CHECK THEM IN TWS NOW")
         try:
             with ctx.sessions() as session:
                 results = ctx.paper_oms(session).cancel_all(reason=f"kill switch: {reason.strip()}")
         except Exception as exc:  # the switch stays engaged; tell the owner to cancel by hand
-            fail(f"kill switch is engaged, but cancelling working orders failed: {exc}")
-        for oid, outcome in results.results.items():
-            typer.echo(f"  {oid}: {outcome}")
-        if not results.complete:
+            problems.append(f"cancelling paper orders failed: {exc}")
+        else:
+            for oid, outcome in results.results.items():
+                typer.echo(f"  {oid}: {outcome}")
             for oid, state in results.still_working.items():
                 typer.secho(f"  STILL WORKING {oid}: {state}", fg=typer.colors.RED)
-            fail(
-                "kill switch engaged, but some orders may still be working: run `quantlab paper reconcile` "
-                "and cancel them by hand"
-            )
-        typer.echo(f"{len(results.results)} working order(s) cancelled; nothing left working")
+            if not results.complete:
+                problems.append("paper orders may still be working: run `quantlab paper reconcile`")
+            else:
+                typer.echo(f"{len(results.results)} working paper order(s) cancelled; nothing left working")
+        if problems:
+            fail("kill switch is engaged, but: " + "; ".join(problems))
 
 
 @kill_app.command("disengage")

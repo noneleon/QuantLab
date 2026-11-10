@@ -102,6 +102,27 @@ def test_lean_framework_features_work_through_quantlab(tmp_path):
     assert found["invested"] == "True"
 
 
+def test_partial_fills_reach_the_algorithm(tmp_path):
+    """BT-006: a custom fill model's partial fill is applied by real LEAN."""
+    import re
+
+    adapter = LeanNativeAdapter(Path(INSTALL or ""))
+    probe = Path(__file__).resolve().parents[1] / "fixtures" / "lean_partial_probe"
+    spec = BacktestSpec(
+        run_id="partial-probe",
+        algorithm=AlgorithmSpec(probe, "main.py", AlgorithmLanguage.PYTHON),
+        work_dir=tmp_path / "run",
+    )
+    handle = adapter.start_backtest(spec)
+    outcome = adapter.wait(handle, timeout_s=900)
+    log = handle.log_path.read_text(encoding="utf-8", errors="replace")
+    assert outcome.state is RunState.SUCCEEDED, log[-3000:]
+    line = re.search(r"QL_PARTIAL statuses=(\S+) held=(\S+)", log)
+    assert line, log[-3000:]
+    assert line[1] == "SUBMITTED,PARTIALLY_FILLED,FILLED"
+    assert float(line[2]) == 100
+
+
 def test_real_lean_paper_order_goes_through_the_gateway_and_risk_gate(tmp_path):
     """OMS-007 end to end: LEAN live mode → QuantLabBrokerage → gateway → OMS + risk gate → paper broker →
     fill back in LEAN. Synthetic prices only (gateway harness quotes; FakeDataQueue; seeded price when

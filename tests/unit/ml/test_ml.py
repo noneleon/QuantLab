@@ -287,3 +287,31 @@ def test_attach_never_overwrites_and_predicts_like_training(svc, tmp_path, monke
         load_ml_model(str(copy))
     metadata = json.loads((target / "metadata.json").read_text(encoding="utf-8"))
     assert metadata["label"]["horizon"] == 5
+
+
+def test_grid_search_keeps_every_trial_and_says_it_is_optimistic(svc):
+    from dataclasses import replace
+
+    spec = replace(SPEC, name="searched", kind="gradient_boosting", search=(("max_depth", (2, 3)),))
+    model = svc.train(spec)
+    search = model.json("metrics")["search"]
+    assert len(search["trials"]) == 2
+    assert "optimistic" in search["note"]
+
+
+def test_oversized_grid_is_refused(svc):
+    from dataclasses import replace
+
+    spec = replace(SPEC, name="big", search=(("C", tuple(range(1, 8))), ("tol", tuple(range(1, 9)))))
+    with pytest.raises(MLError, match="at most"):
+        svc.train(spec)
+
+
+@pytest.mark.parametrize("kind", ["lightgbm", "xgboost"])
+def test_optional_libraries_train_and_register(svc, kind):
+    from dataclasses import replace
+
+    model = svc.train(replace(SPEC, name=f"m-{kind}", kind=kind))
+    assert model.kind == kind
+    estimator, _ = svc.load(model)
+    assert hasattr(estimator, "predict_proba")

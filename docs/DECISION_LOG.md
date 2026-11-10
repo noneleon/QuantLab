@@ -394,3 +394,17 @@ kill switch cancels entries before exits. (6) RISK-005 is checked when an order 
 (DEC-0037), including a stop, so a position can be left without one by the owner's own action; blocking a cancel would be worse.
 (7) `max_stop_loss_fraction` limits stops that exist and does not require one; set `require_protective_stop` as well to require it.
 (8) To leave a position with working exits: cancel the entry's exits, then sell. It is unprotected during those steps.
+
+### DEC-0042 — A real-money path exists, off by default, activated only by a person
+State: ACCEPTED (owner: "连实盘通道一起做", and "只撤 QuantLab 的单" for the kill switch, 2026-11-09/10; amends DEC-0010 and DEC-0027 point 7; the owner may revisit)
+Decisions: (1) `IBKRLiveBroker` is accepted by the OMS only with a live gate, and every order goes through the central risk gate with a
+separate limits file, LIVE quotes only and an allow-list of symbols. `trading.mode` still cannot be set to live. (2) Activation needs every
+gate to pass, a passphrase kept only as a salted hash, a typed confirmation and a terminal; it lasts at most `live.max_activation_hours`,
+and any kill-switch engagement ends it (compared by event sequence). (3) Every live order needs a typed confirmation, is a DAY limit order,
+and is preceded by reconciliation. Differences in positions, orders, anomalies or cash beyond `live.cash_tolerance` (at most 1000) engage
+the kill switch; anomalies stay until acknowledged. (4) The live supervisor connects with its own client id, requires a difference on two
+consecutive readings (or a new anomaly), and cancels working orders once the activation has ended. (5) The kill switch cancels only
+QuantLab's own live orders, on the client id that placed them, because IBKR ties orders to it; hand-placed orders are left alone and
+listed. It does not depend on `live.enabled`. (6) The API can show live status and engage the kill switch, nothing else; AI, research and
+strategies cannot import the live package. (7) The account must start flat in stocks and hold nothing the adapter cannot map.
+(8) Engaging the kill switch can cancel live orders without a terminal, unlike `live cancel-all`; it only reduces risk (owner to revisit).

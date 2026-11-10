@@ -195,7 +195,7 @@ export function EngageForm({ onEngaged }: { onEngaged: (r: EngageResult) => void
   }
   return (
     <form className="notice" onSubmit={(e) => { e.preventDefault(); if (ready) void engage(); }}>
-      <p><strong>Engage the kill switch</strong>: every new order is rejected and working paper orders are cancelled.
+      <p><strong>Engage the kill switch</strong>: every new order is rejected, and working paper orders and QuantLab's live orders are cancelled. Orders you placed by hand in TWS are left alone.
         Positions are not closed.</p>
       <input aria-label="reason" placeholder="reason (recorded in the audit log)" value={reason} onChange={(e) => setReason(e.target.value)} />
       <input aria-label="confirmation" placeholder={`type ${ENGAGE_CONFIRMATION}`} value={confirm} onChange={(e) => setConfirm(e.target.value)} />
@@ -207,11 +207,17 @@ export function EngageForm({ onEngaged }: { onEngaged: (r: EngageResult) => void
 
 export function EngageOutcome({ result }: { result: EngageResult }) {
   const still = Object.entries(result.still_working ?? {});
+  const liveAll = Object.entries(result.live_still_working ?? {});
+  const liveStill = liveAll.filter(([, s]) => !s.startsWith("left alone"));
+  const liveManual = liveAll.filter(([, s]) => s.startsWith("left alone"));
   return (
-    <div className={result.error || still.length ? "warning" : "notice"} role="status">
+    <div className={result.error || result.live_error || still.length || liveStill.length ? "warning" : "notice"} role="status">
       <strong>Kill switch engaged.</strong>
+      {result.live_error ? <p className="error" role="alert"><strong>REAL MONEY:</strong> {result.live_error}. Check your orders in TWS now.</p> : null}
+      {liveStill.length ? <p className="error" role="alert"><strong>REAL MONEY:</strong> live orders may still be working: {liveStill.map(([id, s]) => `${id} (${s})`).join(", ")}. Check them in TWS now.</p> : null}
       {result.error ? <p>{result.error}. Run <code>quantlab paper reconcile</code>, then <code>quantlab paper cancel &lt;id&gt;</code> for
         each order still working (once the broker and market data are reachable).</p> : null}
+      {liveManual.length ? <p>Live orders placed outside QuantLab were left working: {liveManual.map(([id]) => id).join(", ")}.</p> : null}
       {result.cancelled && Object.keys(result.cancelled).length ? (
         <ul>{Object.entries(result.cancelled).map(([id, s]) => <li key={id}>{id.slice(-8)}: {s}</li>)}</ul>
       ) : null}

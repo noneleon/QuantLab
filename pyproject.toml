@@ -17,6 +17,7 @@ dependencies = [
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.6,<3",
     "sqlalchemy>=2.0.36,<3",
+    "psutil>=6",  # BSD-3; CPU and memory figures (OPS-005)
     "structlog>=24.4",
     "typer>=0.12",
     "uvicorn>=0.32",
@@ -37,6 +38,8 @@ ibkr = [
 ml = [
     "scikit-learn>=1.5,<2",  # BSD-3; models and metrics (ML-003)
     "joblib>=1.4",  # BSD-3; model artifacts (ML-004)
+    "lightgbm>=4",  # MIT; optional model kind
+    "xgboost>=2",  # Apache-2.0; optional model kind
 ]
 optimize = [
     "optuna>=4.8,<6",  # MIT; Bayesian (TPE) and multi-objective search (OPT-002)
@@ -53,6 +56,8 @@ dev = [
     "ib_async>=2.1,<3",  # adapter type-checks and translation tests (no network)
     "optuna>=4.8,<6",  # OPT-002 tests
     "scikit-learn>=1.5,<2",  # ML-003 tests
+    "lightgbm>=4",
+    "xgboost>=2",
     "joblib>=1.4",
 ]
 
@@ -97,7 +102,7 @@ plugins = ["pydantic.mypy"]
 # Third-party libraries without usable type information (pandas-stubs lags pandas 3). QuantLab code stays strict;
 # values from these libraries are typed Any at the boundary.
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib"]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib", "psutil", "lightgbm", "xgboost"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
@@ -118,7 +123,7 @@ layers = [
     "quantlab.migrations",
     "quantlab.ai",
     "quantlab.lifecycle",
-    "quantlab.optimize",
+    "quantlab.optimize | quantlab.live",
     "quantlab.backtest | quantlab.oms",
     "quantlab.risk",
     "quantlab.portfolio",
@@ -127,6 +132,24 @@ layers = [
     "quantlab.strategies | quantlab.analytics | quantlab.engine | quantlab.data | quantlab.ops",
     "quantlab.core",
 ]
+
+[[tool.importlinter.contracts]]
+name = "live trading is reachable from the CLI and composition root only"
+type = "forbidden"
+source_modules = [
+    "quantlab.api",
+    "quantlab.ai",
+    "quantlab.research",
+    "quantlab.strategies",
+    "quantlab.engine",
+    "quantlab.ml",
+    "quantlab.optimize",
+    "quantlab.lifecycle",
+    "quantlab.backtest",
+    "quantlab.data",
+]
+forbidden_modules = ["quantlab.live"]
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "AI has no trading or credential capability (DEC-0011)"
@@ -138,6 +161,7 @@ forbidden_modules = [
     "quantlab.risk",
     "quantlab.portfolio",
     "quantlab.core.secret_store",
+    "quantlab.live",
 ]
 allow_indirect_imports = true
 

@@ -136,10 +136,34 @@ class EquitySample(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
 
 
+class LiveEvent(Base):
+    """Live trading activation history (LIVE-003): append-only; the latest row of an account decides."""
+
+    __tablename__ = "live_events"
+    __table_args__ = (UniqueConstraint("account", "seq", name="uq_live_events_seq"),)
+
+    id: Mapped[str] = mapped_column(String(26), primary_key=True)
+    account: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(12), nullable=False)  # activate | deactivate
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    details: Mapped[str] = mapped_column(Text, nullable=False)  # JSON
+
+
 @event.listens_for(Session, "before_flush")
 def _append_only(session: Session, _ctx: Any, _instances: Any) -> None:
     for obj in [*session.deleted, *session.dirty]:
         if isinstance(
-            obj, Order | OrderEvent | FillRecord | DailyEquity | OmsAccount | EquitySample | OrderAmendment
+            obj,
+            Order
+            | OrderEvent
+            | FillRecord
+            | DailyEquity
+            | OmsAccount
+            | EquitySample
+            | OrderAmendment
+            | LiveEvent,
         ) and (obj in session.deleted or session.is_modified(obj)):
             raise OrderRecordError("orders, order events and fills are append-only")

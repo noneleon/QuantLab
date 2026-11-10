@@ -1,21 +1,19 @@
 # Session Handoff
 
-**Last session:** 2026-11-09 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0062
+**Last session:** 2026-11-10 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0064
 
 ## Latest session (owner's Windows PC)
-- Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0062).
-- Tests actually run: Python 929 passed, 5 skipped (8 real-LEAN included), web 34, C# 20; ruff, mypy, 6 contracts clean.
+- Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0064).
+- Tests actually run: Python 1059 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 - The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
-  says `launcher = "docker"`, and its database migrates to 0009 the next time new code opens it.
+  says `launcher = "docker"`, and its database migrates to 0011 the next time new code opens it.
 - The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
 - For Windows runs put `%USERPROFILE%\.dotnet` first on PATH only for tests that check `shutil.which("dotnet")`.
 
 ## Next recommended task
-Still needs the owner's environment: Docker launcher (start Docker Desktop), IBKR paper check (IB Gateway), a real AI provider
-(key or Ollama). Not built: SEC-004
-remote access, UI-001 panels and search, RES-003 QuantBook, ML-003 search and other libraries, AI-005 automatic backtest of a
-proposal, OPS-005 CPU/memory, BRK-001 shared contract suite. Waiting on Phase 6 approval: LIVE-003/004, OPS-003, SEC-002.
-Needs licensed data or accounts: DATA-014, DATA-015, BRK-006.
+**Before any real-money activation:** run the IBKR adapters against an IB Gateway paper login (KI-0075, KI-0095). Still needs the owner: a real AI
+provider (key or Ollama). Not built: per-run performance history, PyTorch/TensorFlow models, live strategy deployment. Blocked: RES-003. Needs licensed
+data or accounts: DATA-014, DATA-015, BRK-006.
 
 ---
 

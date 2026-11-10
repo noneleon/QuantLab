@@ -8,6 +8,7 @@ running is not (or every order is rejected). The overall status is the worst one
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -53,6 +54,7 @@ def run_checks(
     kill_switch: KillSwitch,
     limits_file: Path,
     supervisor_file: Path,
+    live_supervisor_file: Path | None = None,
     native_dir: Path,
     launcher: str,
     now: datetime,
@@ -62,6 +64,12 @@ def run_checks(
         _guard("risk limits", lambda: _limits(limits_file)),
         _guard("kill switch", lambda: _kill(sessions, kill_switch)),
         _guard("supervisor", lambda: _supervisor(supervisor_file, now)),
+        _guard("watchdog", lambda: _watchdogs(home)),
+        *(
+            [_guard("live supervisor", lambda: _supervisor(live_supervisor_file, now))]
+            if live_supervisor_file
+            else []
+        ),
         _guard("deployments", lambda: _deployments(sessions, home, now)),
         _guard("engine", lambda: _engine(native_dir, launcher)),
     ]
@@ -97,6 +105,16 @@ def _kill(sessions: sessionmaker[Session], kill: KillSwitch) -> tuple[Status, st
     if last is not None and last.engaged:
         return "warn", f"ENGAGED by {last.actor} at {last.created_at.isoformat()}: {last.reason}"
     return "ok", "not engaged"
+
+
+def _watchdogs(home: Path) -> tuple[Status, str]:
+    """A watched process that kept crashing is a failure, even though nothing is running to report it."""
+    given_up = [
+        p.stem.removeprefix("watch-")
+        for p in sorted((home / "run").glob("watch-*.json"))
+        if json.loads(p.read_text(encoding="utf-8")).get("state") == "gave_up"
+    ]
+    return ("fail", f"gave up restarting: {', '.join(given_up)}") if given_up else ("ok", "none gave up")
 
 
 def _supervisor(path: Path, now: datetime) -> tuple[Status, str]:

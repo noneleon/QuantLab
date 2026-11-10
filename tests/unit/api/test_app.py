@@ -509,7 +509,15 @@ def test_health_checks_need_the_token_and_report_every_check(ctx, client):
     assert client.get("/api/health").json()["status"] == "ok"  # liveness ping stays public (no details)
     data = client.get("/api/health/checks", headers=auth(ctx)).json()
     names = [c["name"] for c in data["checks"]]
-    assert names == ["database", "risk limits", "kill switch", "supervisor", "deployments", "engine"]
+    assert names == [
+        "database",
+        "risk limits",
+        "kill switch",
+        "supervisor",
+        "watchdog",
+        "deployments",
+        "engine",
+    ]
     assert data["status"] in ("ok", "warn", "fail")
     assert client.post("/api/health/checks", headers=auth(ctx)).status_code == 405
 

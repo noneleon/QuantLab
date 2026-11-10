@@ -23,12 +23,12 @@ from quantlab.data.providers.base import DataProvider, ProviderError
 from quantlab.data.providers.ibkr import IBKRProvider
 
 
-def ibkr_provider(settings: Settings, calendar: str = "XNYS") -> IBKRProvider:
+def ibkr_provider(settings: Settings, calendar: str = "XNYS", *, live: bool = False) -> IBKRProvider:
     """Read-only market-data connection to TWS / IB Gateway (paper port while trading.mode is paper)."""
     from quantlab.data.providers.ib_async_client import IbAsyncClient
 
     ib = settings.brokers.ibkr
-    port = ib.port_paper if settings.trading.mode == "paper" else ib.port_live
+    port = ib.port_live if live else ib.port_paper
     md = settings.market_data
     return IBKRProvider(
         IbAsyncClient(),
@@ -37,7 +37,7 @@ def ibkr_provider(settings: Settings, calendar: str = "XNYS") -> IBKRProvider:
         client_id=ib.market_data_client_id,
         calendar=calendar,
         data_type=md.ibkr_data_type,
-        require_live=md.require_live,
+        require_live=md.require_live or live,
         stale_after_s=md.stale_after_s,
     )
 

@@ -20,6 +20,8 @@ import hmac
 import json
 import re
 import threading
+import time
+from collections import deque
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -149,6 +151,12 @@ class SecurityHeaders(BaseHTTPMiddleware):
 _TOKEN_IN_LOG = re.compile(r"""(["']?token["']?\s*[:=]\s*["']?)[^\s"',}]+""", re.IGNORECASE)
 
 
+def _mask(account: str | None) -> str | None:
+    return None if account is None else f"{account[:1]}***{account[-3:]}"
+
+
+_AUTH_WINDOW_S = 300.0
+_AUTH_MAX_FAILURES = 20
 _WS_POLL_S = 0.25
 _WS_HEARTBEAT_S = 15.0
 
@@ -274,11 +282,27 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
     )
     allowed_hosts = list(LOCAL_HOSTS)
     if ctx.settings.server.remote_access:
-        allowed_hosts.append(ctx.settings.server.host)
+        allowed_hosts += [ctx.settings.server.host, *ctx.settings.server.allowed_hosts]
+    failures: dict[str, deque[float]] = {}
+    failures_lock = threading.Lock()
+
+    def _blocked(client: str, now: float) -> bool:
+        with failures_lock:
+            recent = failures.get(client)
+            while recent and now - recent[0] > _AUTH_WINDOW_S:
+                recent.popleft()
+            return recent is not None and len(recent) >= _AUTH_MAX_FAILURES
+
+    def _note_failure(client: str, now: float) -> None:
+        with failures_lock:
+            failures.setdefault(client, deque()).append(now)
+
     app.add_middleware(SecurityHeaders)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
-    def require_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    def require_token(request: Request, authorization: Annotated[str | None, Header()] = None) -> None:
+        client = request.client.host if request.client else "unknown"
+        now = time.monotonic()
         expected = ctx.api_token()
         if expected is None:
             raise HTTPException(
@@ -288,6 +312,12 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
         if scheme.lower() != "bearer" or not hmac.compare_digest(
             presented.encode(), expected.get_secret_value().encode()
         ):
+            # A valid token is never blocked: failed attempts must not lock the owner out of the kill switch.
+            if _blocked(client, now):
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS, "too many failed attempts; try again later"
+                )
+            _note_failure(client, now)
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "invalid or missing token",
@@ -640,6 +670,34 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
         except BacktestError as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
+    @app.get("/api/search", dependencies=auth)
+    def search(q: Annotated[str, Query(min_length=2, max_length=80)]) -> list[dict[str, str]]:
+        """UI-001: strategies, datasets and recent runs by name or id."""
+        needle = q.lower()
+        hits: list[dict[str, str]] = []
+        with ctx.sessions() as session:
+            hits += [
+                {"kind": "strategy", "label": s.name, "route": f"/editor/{s.name}"}
+                for s in ctx.registry.list(session)
+                if needle in s.name.lower()
+            ]
+            hits += [
+                {"kind": "dataset", "label": d.name, "route": f"/data/{d.name}"}
+                for d in ctx.data.list_datasets(session)
+                if needle in d.name.lower()
+            ]
+        hits += [
+            {"kind": "backtest", "label": r.id, "route": f"/backtests/{r.id}"}
+            for r in ctx.read_only_backtests().list(limit=200)
+            if needle in r.id.lower()
+        ]
+        return hits[:30]
+
+    @app.get("/api/live/status", dependencies=auth)
+    def live_status() -> dict[str, Any]:
+        """Whether real-money trading is active. Read-only: activation and orders are terminal-only."""
+        return {**asdict(ctx.live_status()), "account": _mask(ctx.settings.live.ibkr_account)}
+
     @app.get("/api/ml/models", dependencies=auth)
     def ml_models() -> list[dict[str, Any]]:
         return [
@@ -923,6 +981,10 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
 
         out: dict[str, Any] = {"engaged": True, "cancelled": None, "still_working": None, "error": None}
         if body.cancel_orders:
+            try:  # real orders first: a slow paper broker must not delay them
+                out["live_still_working"] = ctx.cancel_live_orders(f"kill switch: {body.reason.strip()}")
+            except Exception as exc:
+                out["live_error"] = f"LIVE orders could not be cancelled: {exc}"
             try:
                 with ctx.sessions() as session:
                     result = ctx.paper_oms(session).cancel_all(reason=f"kill switch: {body.reason.strip()}")
@@ -940,7 +1002,9 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
     @app.get("/api/settings", dependencies=auth)
     def effective_settings() -> dict[str, Any]:
         """The effective configuration, read-only. Change it in quantlab.toml; risk limits are CLI-only."""
-        return dict(redact(ctx.settings.model_dump(mode="json")))
+        data = dict(redact(ctx.settings.model_dump(mode="json")))
+        data["live"] = {**data["live"], "ibkr_account": _mask(ctx.settings.live.ibkr_account)}
+        return data
 
     @app.websocket("/api/ws")
     async def events_socket(socket: WebSocket) -> None:

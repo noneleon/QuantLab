@@ -13,7 +13,8 @@ Safety properties:
   as an anomaly.
 * ``reconcile`` compares the confirmed book with the broker's positions and cash and *reports* differences; it
   never rewrites positions.
-* Only paper brokers are accepted (live trading requires LIVE-003, DEC-0010).
+* Paper brokers are accepted as they are. The live adapter is accepted only with a live gate, which is checked
+  for every order (LIVE-003, DEC-0042).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -45,6 +47,7 @@ from quantlab.brokers.base import (
     TimeInForce,
 )
 from quantlab.brokers.ibkr import IBKRPaperBroker
+from quantlab.brokers.ibkr_live import IBKRLiveBroker
 from quantlab.brokers.paper import PaperBroker, QuoteSource
 from quantlab.core.audit import AuditEntry, AuditLog, encode_details
 from quantlab.core.clock import Clock, SystemClock
@@ -70,6 +73,7 @@ S = OrderState
 # Only these adapter classes are accepted, whatever mode they claim (DEC-0027); the IBKR adapter verifies
 # on every connection that all managed accounts are paper accounts (DEC-0029).
 PAPER_ADAPTERS: tuple[type, ...] = (PaperBroker, IBKRPaperBroker)
+LIVE_ADAPTERS: tuple[type, ...] = (IBKRLiveBroker,)  # real money: only with a live gate (LIVE-003, DEC-0042)
 PENDING_SUBMIT_GRACE_S = 60.0  # a younger PENDING_SUBMIT may still be in flight in another process
 
 
@@ -184,12 +188,18 @@ class OMS:
         account: str,
         starting_cash: float,
         clock: Clock | None = None,
+        live_gate: Callable[[Session], str | None] | None = None,
+        cash_adjustment: Callable[[Session], float] | None = None,
     ) -> None:
-        # Trust the adapter class, not its self-declared mode: only known paper adapters (DEC-0027).
-        if not isinstance(broker, PAPER_ADAPTERS) or broker.mode != "paper":
-            raise OMSError(
-                "only paper brokers are available; live trading requires the LIVE-003 safety gates"
-            )
+        # Trust the adapter class, not its self-declared mode: only known adapters (DEC-0027). A live adapter
+        # also needs ``live_gate``, which says on every order why it may not go out (None = activated).
+        if isinstance(broker, LIVE_ADAPTERS):
+            if broker.mode != "live" or live_gate is None:
+                raise OMSError("a live broker needs the live activation gate (LIVE-003)")
+        elif not isinstance(broker, PAPER_ADAPTERS) or broker.mode != "paper":
+            raise OMSError("unknown broker adapter: only known paper and gated live adapters are accepted")
+        self._live_gate = live_gate
+        self._cash_adjustment = cash_adjustment
         self._sessions = session_factory
         self._broker = broker
         self._gate = gate
@@ -217,7 +227,8 @@ class OMS:
         return queries.fills(session, self.account)
 
     def book(self, session: Session) -> Book:
-        return queries.confirmed_book(session, self.account, self._account_cash(session))
+        extra = self._cash_adjustment(session) if self._cash_adjustment is not None else 0.0
+        return queries.confirmed_book(session, self.account, self._account_cash(session) + extra)
 
     def _account_cash(self, session: Session) -> float:
         """Starting cash is fixed at the account's first use; a later config change is refused."""
@@ -257,6 +268,9 @@ class OMS:
     def submit(self, req: OrderRequest) -> SubmitResult:
         if not req.client_order_key.strip():
             raise OMSError("client_order_key is required (idempotency)")
+        for name, price in (("limit", req.limit_price), ("stop", req.stop_price)):
+            if price is not None and not (price > 0 and math.isfinite(price)):
+                raise OMSError(f"{name} price must be positive")
         if req.order_type is OrderType.TRAILING_STOP:
             if (
                 req.trail_amount is None
@@ -1206,6 +1220,7 @@ class OMS:
         peak = max(recorded) if recorded else None
         return RiskContext(
             broker_mode=self._broker.mode,
+            live_refusal=self._live_gate(session) if self._live_gate is not None else None,
             book=book,
             marks=marks,
             quote=self._quotes(order.symbol),
@@ -1238,6 +1253,7 @@ __all__ = [
     "OMS",
     "TERMINAL",
     "BracketRequest",
+    "BrokerError",
     "OMSError",
     "OcoRequest",
     "OrderRequest",

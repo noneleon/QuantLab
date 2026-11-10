@@ -52,7 +52,11 @@ def _utc(t: Any) -> datetime:
 
 
 class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / TWS (KI-0075)
-    def __init__(self) -> None:
+    def __init__(self, *, strict_sync: bool = False, minimal_sync: bool = False) -> None:
+        self._minimal_sync = minimal_sync  # kill switch: a slow account sync must not delay the cancels
+        self._strict_sync = (
+            strict_sync  # live: a timed-out account sync must fail, not look like a flat account
+        )
         if ib_async is None:
             raise BrokerError("the IBKR broker needs the 'ibkr' extra: `uv sync --extra ibkr`")
         self._lib = ib_async
@@ -66,7 +70,15 @@ class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / T
             self._reasons[int(req_id)] = f"{code}: {text}"
 
     def connect(self, host: str, port: int, client_id: int, timeout: float) -> None:
-        self._ib.connect(host, port, clientId=client_id, timeout=timeout, readonly=False)
+        self._ib.connect(
+            host,
+            port,
+            clientId=client_id,
+            timeout=timeout,
+            readonly=False,
+            raiseSyncErrors=self._strict_sync,
+            **({"fetchFields": ib_async.StartupFetchNONE} if self._minimal_sync else {}),
+        )
         self._ib.reqAllOpenOrders()
 
     def disconnect(self) -> None:
@@ -116,6 +128,16 @@ class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / T
                 self._ib.cancelOrder(trade.order)
                 return True
         return False
+
+    def open_refs(self) -> list[tuple[str, int]]:
+        return [(str(t.order.orderRef or ""), int(t.order.permId)) for t in self._ib.reqAllOpenOrders()]
+
+    def other_positions(self, account: str) -> list[str]:
+        return [
+            f"{p.contract.secType} {p.contract.symbol} {p.position}"
+            for p in self._ib.positions(account)
+            if p.contract.secType != "STK" and p.position != 0
+        ]
 
     def orders(self) -> list[IBOrderRecord]:
         self._ib.reqAllOpenOrders()  # refresh: also orders placed later by other clients / by hand in TWS

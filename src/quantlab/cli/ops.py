@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
@@ -20,6 +21,7 @@ from quantlab.ops.backup import (
     verify_backup,
 )
 from quantlab.ops.resources import collect
+from quantlab.ops.watchdog import Watchdog
 
 ops_app = typer.Typer(no_args_is_help=True, help="Operations: backup / restore and resource use.")
 backup_app = typer.Typer(
@@ -90,6 +92,34 @@ def backup_restore(path: Path, target: Path) -> None:
         fail(str(exc))
     typer.echo(f"restored {info.files} files into {target}")
     typer.echo(f'use it with: QUANTLAB_HOME="{target}" (set secrets again if this is another machine)')
+
+
+_WATCHABLE = (("paper", "supervise"), ("live", "supervise"), ("serve",))
+
+
+@ops_app.command("watch", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def watch(
+    command: typer.Context,
+    name: Annotated[str, typer.Option(help="Name for the status file.")],
+    home: HomeOpt = None,
+    max_restarts: Annotated[int, typer.Option(help="Give up after this many restarts in an hour.")] = 6,
+) -> None:
+    """Run `quantlab <command>` and restart it when it crashes: only `paper supervise`, `live supervise`,
+    `serve`."""
+    args = [a for a in command.args if a != "--"]
+    if not any(tuple(args[: len(allowed)]) == allowed for allowed in _WATCHABLE):
+        fail(
+            "only `paper supervise`, `live supervise` and `serve` can be watched; orders are never restarted"
+        )
+    with context(home) as ctx:
+        status_file = ctx.settings.home / "run" / f"watch-{name}.json"
+        argv = [sys.executable, "-m", "quantlab", *args, "--home", str(ctx.settings.home)]
+    status = Watchdog(name, argv, status_file, max_restarts_per_hour=max_restarts).run()
+    typer.echo(
+        f"{name}: {status.state} after {status.restarts} restart(s), last exit {status.last_exit_code}"
+    )
+    if status.state == "gave_up":
+        raise typer.Exit(1)
 
 
 @ops_app.command("resources")

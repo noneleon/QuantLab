@@ -110,6 +110,16 @@ def _exposure(charts: Mapping[str, Any]) -> tuple[tuple[datetime, float, float],
     return tuple((t, long_ratio.get(t, 0.0), short_ratio.get(t, 0.0)) for t in times)
 
 
+def _allocation(charts: Mapping[str, Any]) -> dict[str, float]:
+    """Average share of the portfolio per symbol, as a fraction, from LEAN's Portfolio Margin chart."""
+    out: dict[str, float] = {}
+    for name, series in ((charts.get("Portfolio Margin") or {}).get("series") or {}).items():
+        points = [p for p in (_point(v) for v in (series or {}).get("values") or []) if p is not None]
+        if points:
+            out[str(name)] = sum(v for _, v in points) / len(points) / 100.0
+    return out
+
+
 def _enum(table: tuple[str, ...], value: Any) -> str:
     if isinstance(value, int) and 0 <= value < len(table):
         return table[value]
@@ -176,6 +186,7 @@ def parse_result_data(
         source_files=source_files,
         statistic_values={k: stat_value(v) for k, v in statistics.items()},
         exposure=_exposure(data.get("charts") or {}),
+        allocation=_allocation(data.get("charts") or {}),
     )
 
 

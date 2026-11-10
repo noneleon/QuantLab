@@ -121,10 +121,19 @@ class IBTradingClient(Protocol):
 
     def wait(self, timeout: float) -> None: ...
 
+    def open_refs(self) -> list[tuple[str, int]]:
+        """(orderRef, permId) of every order open now, from a fresh broker response, not a cache."""
+        ...
+
+    def other_positions(self, account: str) -> list[str]:
+        """Open positions the adapter does not map (options, futures, ...), described for a person."""
+        ...
+
 
 class IBKRPaperBroker:
     name = "ibkr"
     mode = "paper"
+    price_state = PRICE_STATE
 
     def __init__(
         self,
@@ -146,6 +155,30 @@ class IBKRPaperBroker:
             )
         if expected_account is not None and not expected_account.startswith(PAPER_ACCOUNT_PREFIX):
             raise BrokerError(f"{expected_account} is not an IBKR paper account (paper ids start with DU)")
+        self._setup(
+            client,
+            host,
+            port,
+            client_id,
+            expected_account,
+            connect_timeout_s,
+            ack_timeout_s,
+            commission_wait_s,
+            now,
+        )
+
+    def _setup(
+        self,
+        client: IBTradingClient,
+        host: str,
+        port: int,
+        client_id: int,
+        expected_account: str | None,
+        connect_timeout_s: float,
+        ack_timeout_s: float,
+        commission_wait_s: float,
+        now: Callable[[], datetime],
+    ) -> None:
         self._client = client
         self._host, self._port, self._client_id = host, port, client_id
         self._expected = expected_account
@@ -341,7 +374,7 @@ class IBKRPaperBroker:
                     price=float(e.price),
                     commission=float(commission),
                     ts=e.time,
-                    price_state=PRICE_STATE,
+                    price_state=self.price_state,
                 )
             )
         return out, waiting

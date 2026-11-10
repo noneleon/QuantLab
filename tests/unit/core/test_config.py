@@ -76,7 +76,9 @@ def test_live_mode_cannot_be_enabled_by_config(ql_home, monkeypatch, source):
 def test_non_loopback_bind_requires_remote_access():
     with pytest.raises(ConfigError, match="remote_access"):
         load_settings(overrides={"server": {"host": "0.0.0.0"}})
-    s = load_settings(overrides={"server": {"host": "0.0.0.0", "remote_access": True}})
+    s = load_settings(
+        overrides={"server": {"host": "0.0.0.0", "remote_access": True, "tls_cert": "c", "tls_key": "k"}}
+    )
     assert s.server.host == "0.0.0.0"
     assert load_settings(overrides={"server": {"host": "::1"}}).server.host == "::1"
     assert load_settings(overrides={"server": {"host": "localhost"}}).server.host == "localhost"

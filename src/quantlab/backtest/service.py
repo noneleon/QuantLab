@@ -109,6 +109,7 @@ def _results_payload(result: EngineResult) -> dict[str, Any]:
         "equity": [[t.isoformat(), v] for t, v in result.equity],
         "orders": [{**asdict(o), "time": o.time.isoformat() if o.time else None} for o in result.orders],
         "exposure": [[t.isoformat(), long, short] for t, long, short in result.exposure],
+        "allocation": dict(result.allocation),
         "engine_costs": {
             "total_fees": result.statistic_values.get("Total Fees"),
             "average_daily_turnover": result.statistic_values.get("Portfolio Turnover"),
@@ -446,6 +447,7 @@ class BacktestService:
             "charts": charts,
             "orders": raw["orders"],
             "exposure": exposure_summary(raw.get("exposure") or []),
+            "allocation": raw.get("allocation") or {},
             "engine_costs": raw.get("engine_costs"),
         }
 

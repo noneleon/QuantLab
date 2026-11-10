@@ -35,6 +35,9 @@ from quantlab.core.config import SECRET_REF_PREFIX
 _SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
+_LIVE_NAMESPACE = "secret://quantlab/live/"
+
+
 class SecretError(RuntimeError):
     pass
 
@@ -96,7 +99,9 @@ class SecretStore:
     def get(self, ref: str) -> SecretStr:
         parsed = SecretRef.parse(ref)
         value = self._keyring_get(parsed)
-        if value is None:
+        if value is None and not parsed.uri.startswith(
+            _LIVE_NAMESPACE
+        ):  # never from the environment (SEC-002)
             value = self._env.get(parsed.env_var)
         if value is None or value == "":
             raise SecretNotFoundError(

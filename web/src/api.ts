@@ -412,6 +412,7 @@ export interface BacktestCharts {
   data_provenance: string;
   warnings: string[];
   orders: EngineOrderOut[];
+  allocation?: Record<string, number>;
   exposure: { average_long: number; average_short: number; average_gross: number; max_gross: number; time_in_market: number } | null;
   engine_costs: { total_fees: number | null; average_daily_turnover: number | null; total_orders: number | null } | null;
   charts: {
@@ -507,6 +508,8 @@ export interface EngageResult {
   cancelled: Record<string, string> | null;
   still_working: Record<string, string> | null;
   error: string | null;
+  live_still_working?: Record<string, string> | null;
+  live_error?: string | null;
 }
 
 export const ENGAGE_CONFIRMATION = "ENGAGE KILL SWITCH";
@@ -602,3 +605,4 @@ export interface PortfolioResult {
   risk: { level: number; historical_var: number; historical_es: number };
   worst_periods: { start: string; end: string; return: number }[]; limitations: string[]; warnings: string[];
 }
+export interface LiveStatus { configured: boolean; account: string | null; active: boolean; expires_at: string | null; reason: string }

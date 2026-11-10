@@ -128,6 +128,7 @@ class EngineResult:
     statistic_values: Mapping[str, float | None] = field(default_factory=dict)
     # (time, long ratio, short ratio) of equity, from LEAN's Exposure chart; empty if the engine gave none.
     exposure: tuple[tuple[datetime, float, float], ...] = ()
+    allocation: Mapping[str, float] = field(default_factory=dict)  # average percent of portfolio per symbol
     # True/False: the algorithm confirmed/did not confirm applying the requested models; None: none requested.
     models_applied: bool | None = None
 

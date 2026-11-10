@@ -1,8 +1,10 @@
 import { lazy, Suspense } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
 
+import { GlobalSearch, Pins, SidebarResizer } from "./components/Shell";
 import { AuthHelp, Loading } from "./components/States";
-import { TokenContext } from "./hooks";
+import type { LiveStatus } from "./api";
+import { TokenContext, useApi } from "./hooks";
 import { MODULES } from "./modules";
 import { BacktestDetailPage, BacktestList } from "./pages/Backtests";
 import { Dashboard } from "./pages/Dashboard";
@@ -12,7 +14,7 @@ import { JobsPage } from "./pages/Jobs";
 import { ModulePage } from "./pages/ModulePage";
 import { ComparePage } from "./pages/Compare";
 import { OptimizationDetailPage, OptimizationList } from "./pages/Optimizations";
-import { AssistantPage, MlPage, OperationsPage, PortfolioLabPage, ProjectsPage, ProposalPage, SettingsPage } from "./pages/Platform";
+import { AssistantPage, LivePage, MlPage, OperationsPage, PortfolioLabPage, ProjectsPage, ProposalPage, SettingsPage } from "./pages/Platform";
 import { StrategyList } from "./pages/Strategies";
 import { OrderDetailPage, OrdersPage, PortfolioPage, RiskPage } from "./pages/Trading";
 
@@ -20,11 +22,19 @@ import { OrderDetailPage, OrdersPage, PortfolioPage, RiskPage } from "./pages/Tr
 const EditorIndex = lazy(() => import("./pages/Editor").then((m) => ({ default: m.EditorIndex })));
 const EditorPage = lazy(() => import("./pages/Editor").then((m) => ({ default: m.EditorPage })));
 
+/** LIVE-003: a persistent indicator. Paper is the default; an active live activation is impossible to miss. */
+function ModeBadge() {
+  const { data } = useApi<LiveStatus>("/api/live/status");
+  if (data?.active) return <div className="mode mode-live" role="alert">LIVE · REAL MONEY</div>;
+  return <div className="mode" title="Orders are simulated">PAPER MODE</div>;
+}
+
 export function Sidebar() {
   return (
     <nav className="sidebar" aria-label="modules">
       <div className="brand">QuantLab</div>
-      <div className="mode" title="Live trading is not available">PAPER MODE</div>
+      <ModeBadge />
+      <GlobalSearch />
       <ul>
         {MODULES.map((m) => (
           <li key={m.id}>
@@ -36,6 +46,7 @@ export function Sidebar() {
           </li>
         ))}
       </ul>
+      <Pins />
     </nav>
   );
 }
@@ -45,6 +56,7 @@ export function App({ token }: { token: string | null }) {
     <TokenContext.Provider value={token}>
       <div className="layout">
         <Sidebar />
+        <SidebarResizer />
         <main>
           {token === null ? <AuthHelp /> : (
             <Routes>
@@ -61,6 +73,7 @@ export function App({ token }: { token: string | null }) {
               <Route path="/compare" element={<ComparePage />} />
               <Route path="/jobs" element={<JobsPage />} />
               <Route path="/ml" element={<MlPage />} />
+              <Route path="/live" element={<LivePage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/projects" element={<ProjectsPage />} />
               <Route path="/analytics" element={<BacktestList />} />

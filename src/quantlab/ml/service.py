@@ -16,10 +16,12 @@ the registry, and only files QuantLab wrote are ever loaded.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import math
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +39,7 @@ from quantlab.data.schema import PriceAdjustment, Provenance
 from quantlab.ml import cv, drift, features
 from quantlab.ml.models import MlModel
 
-KINDS = ("logistic", "random_forest", "gradient_boosting")
+KINDS = ("logistic", "random_forest", "gradient_boosting", "lightgbm", "xgboost")
 LABELS = ("forward_sign", "triple_barrier")
 MODEL_FILE = "model.joblib"
 FEATURES_FILE = "features.py"
@@ -63,6 +65,8 @@ class TrainSpec:
     embargo: float = 0.01
     seed: int = 7
     params: tuple[tuple[str, Any], ...] = ()
+    search: tuple[tuple[str, tuple[Any, ...]], ...] = ()  # grid searched by out-of-fold log loss
+    max_trials: int = 50
 
 
 def _sklearn() -> Any:
@@ -92,7 +96,40 @@ def _estimator(kind: str, seed: int, params: dict[str, Any]) -> Any:
             return HistGradientBoostingClassifier(random_state=seed, **{**defaults, **params})
     except TypeError as exc:
         raise MLError(f"invalid parameters for {kind}: {exc}") from exc
+    if kind == "lightgbm":
+        try:
+            import lightgbm
+        except ImportError as exc:
+            raise MLError("lightgbm is not installed: uv sync --extra ml") from exc
+        defaults = {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 3, "verbosity": -1, "n_jobs": 1}
+        return lightgbm.LGBMClassifier(random_state=seed, **{**defaults, **params})
+    if kind == "xgboost":
+        try:
+            import xgboost
+        except ImportError as exc:
+            raise MLError("xgboost is not installed: uv sync --extra ml") from exc
+        defaults = {"n_estimators": 200, "learning_rate": 0.05, "max_depth": 3, "n_jobs": 1, "verbosity": 0}
+        return xgboost.XGBClassifier(random_state=seed, **{**defaults, **params})
     raise MLError(f"unknown model kind {kind!r} (allowed: {', '.join(KINDS)})")
+
+
+def search_parameters(
+    x: np.ndarray, y: np.ndarray, t_start: np.ndarray, t_end: np.ndarray, spec: TrainSpec
+) -> tuple[TrainSpec, list[dict[str, Any]]]:
+    """Grid search by purged out-of-fold log loss; returns the spec of the best trial and every trial."""
+    names = [n for n, _ in spec.search]
+    grid = list(itertools.product(*(values for _, values in spec.search)))
+    if len(grid) > spec.max_trials:
+        raise MLError(f"the search has {len(grid)} combinations; at most {spec.max_trials} are allowed")
+    trials: list[dict[str, Any]] = []
+    best, best_loss = spec, math.inf
+    for values in grid:
+        trial = replace(spec, params=(*spec.params, *zip(names, values, strict=True)), search=())
+        scores = cross_validated_scores(x, y, t_start, t_end, trial)
+        trials.append({"params": dict(zip(names, values, strict=True)), "log_loss": scores["log_loss"]})
+        if scores["log_loss"] < best_loss:
+            best, best_loss = trial, scores["log_loss"]
+    return best, trials
 
 
 def cross_validated_scores(
@@ -200,7 +237,17 @@ class MLService:
             y = frame["y"].to_numpy(dtype=int)
             t_start = frame.index.get_level_values("ts").tz_localize(None).to_numpy()
             t_end = pd.to_datetime(frame["t_end"], utc=True).dt.tz_localize(None).to_numpy()
+            spec_requested = spec
+            trials: list[dict[str, Any]] = []
+            if spec.search:
+                spec, trials = search_parameters(x, y, t_start, t_end, spec)
             metrics = cross_validated_scores(x, y, t_start, t_end, spec)
+            if trials:
+                metrics["search"] = {
+                    "trials": trials,
+                    "note": f"best of {len(trials)} trials: these scores are optimistic by selection",
+                }
+            del spec_requested
             estimator = _estimator(spec.kind, spec.seed, dict(spec.params)).fit(x, y)
 
             import joblib

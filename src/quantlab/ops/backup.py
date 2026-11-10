@@ -31,7 +31,7 @@ FORMAT_VERSION = 1
 MANIFEST = "manifest.json"
 DB_MEMBER = "db/quantlab.sqlite"
 _CORE_TREES = ("strategies", "golden", "models", "paper")
-_CORE_FILES = ("quantlab.toml", "risk_limits.toml")
+_CORE_FILES = ("quantlab.toml", "risk_limits.toml", "risk_limits.live.toml", "risk_reference.toml")
 _CHUNK = 1 << 20
 
 

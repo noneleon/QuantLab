@@ -135,6 +135,12 @@ export function BacktestChartsSection({ runId }: { runId: string }) {
           </tbody></table>
         </>
       ) : null}
+      {Object.keys(data.allocation ?? {}).length > 0 ? (
+        <>
+          <h2>Average allocation</h2>
+          <table className="narrow"><tbody>{Object.entries(data.allocation ?? {}).sort((a, b) => b[1] - a[1]).map(([symbol, share]) => <tr key={symbol}><th>{symbol}</th><td className="num">{pct(share)}</td></tr>)}</tbody></table>
+        </>
+      ) : null}
       <RobustnessPanel runId={runId} />
       <h2>Orders</h2>
       {data.orders.length === 0 ? <Empty>No orders.</Empty> : (

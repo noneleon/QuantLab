@@ -96,7 +96,7 @@ QuantLab needs no QuantConnect account or plan; it runs only the open-source LEA
 | Backtest reports | HTML report + reproducibility bundle (AN-003) | TESTED |
 | Reproducible backtest history | Immutable runs, snapshots, reruns, golden suite (BT-003, BT-010) | TESTED |
 | Cloud parameter optimization | Phase 4 (OPT-*) | PLANNED |
-| Live trading nodes | Phase 5 paper (OMS + risk gate), Phase 6 live behind safety gates | PLANNED |
+| Live trading nodes | Phase 5 paper (OMS + risk gate), Phase 6 live behind safety gates (LIVE-003) | see IMPLEMENTATION_STATUS |
 | Object store | Per-run `/Storage` folder (LEAN, local) | IMPLEMENTED |
 | `lean` CLI login-gated commands | Not used; QuantLab drives LEAN directly (DEC-0003) | n/a |
 

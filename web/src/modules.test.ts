@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { MODULES } from "./modules";
 
-const ROUTED = new Set(["/", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring", "/settings", "/projects", "/analytics"]);
+const ROUTED = new Set(["/", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring", "/settings", "/projects", "/analytics", "/live"]);
 
 describe("workstation modules (UI-008)", () => {
   it("lists all 18 modules from the master prompt exactly once", () => {
@@ -24,7 +24,7 @@ describe("workstation modules (UI-008)", () => {
     }
   });
 
-  it("live trading is never presented as available", () => {
-    expect(MODULES.find((m) => m.id === "live")?.status).toBe("planned");
+  it("the live module is a status page: its summary says orders happen in a terminal", () => {
+    expect(MODULES.find((m) => m.id === "live")?.summary).toContain("terminal");
   });
 });

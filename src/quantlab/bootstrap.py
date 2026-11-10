@@ -12,8 +12,9 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import SecretStr
 from sqlalchemy import Engine
@@ -25,8 +26,11 @@ from quantlab.ai.gateway import ToolGateway
 from quantlab.ai.proposals import ProposalStore
 from quantlab.ai.providers import AnthropicProvider, OllamaProvider, OpenAIProvider, Provider
 from quantlab.backtest.service import BacktestService
+from quantlab.brokers.base import BrokerSnapshot
 from quantlab.brokers.ibkr import IBKRPaperBroker
+from quantlab.brokers.ibkr_live import IBKRLiveBroker
 from quantlab.brokers.paper import PaperBroker
+from quantlab.core.audit import AuditLog
 from quantlab.core.config import Settings, load_settings
 from quantlab.core.db import create_db_engine, current_revision, head_revision, migrate, session_factory
 from quantlab.core.logging import configure_from_settings, get_logger
@@ -35,10 +39,16 @@ from quantlab.data.catalog import DataCatalog
 from quantlab.data.market_data import MarketDataError, Quote
 from quantlab.engine import EngineAdapter, create_engine_adapter
 from quantlab.lifecycle.service import LifecycleService
+from quantlab.live.service import LiveService, LiveStatus, first_starting_cash
+from quantlab.live.service import cash_adjustment as live_cash_adjustment
+from quantlab.live.service import oms_account as live_oms_account
+from quantlab.live.service import refusal as live_refusal
 from quantlab.ml.service import MLService
+from quantlab.oms import queries as oms_queries
 from quantlab.oms.alerts import Alerter
 from quantlab.oms.health import HealthReport
 from quantlab.oms.service import OMS
+from quantlab.oms.states import OrderState
 from quantlab.oms.supervisor import Supervisor
 from quantlab.optimize.service import OptimizationService
 from quantlab.risk.gate import KillSwitch, RiskGate
@@ -71,6 +81,14 @@ class BootstrapError(RuntimeError):
 
 class AiNotConfigured(BootstrapError):
     pass
+
+
+def _no_oms(_starting: float) -> OMS:
+    raise BootstrapError("the read-only live status has no broker")
+
+
+def _no_snapshot() -> BrokerSnapshot:
+    raise BootstrapError("the read-only live status has no broker")
 
 
 @dataclass
@@ -151,11 +169,10 @@ class AppContext:
     def kill_switch(self) -> KillSwitch:
         return KillSwitch()
 
-    def paper_oms(self, session: Session) -> OMS:
-        """Paper account OMS: paper broker + central risk gate + configured real-time quotes (DEC-0007)."""
-        from quantlab.data.factory import realtime_provider
+    def _quote_source(self, session: Session | None, *, live: bool = False) -> Any:
+        """Real-time quotes for an OMS; ``live`` reads from the live gateway port."""
+        from quantlab.data.factory import ibkr_provider, realtime_provider
 
-        paper = self.settings.paper
         provider: list[Any] = []  # built on first use: cancelling orders must never depend on market data
         retry_at: list[float] = [
             0.0
@@ -176,7 +193,11 @@ class AppContext:
                 return None
             try:
                 if not provider:
-                    provider.append(realtime_provider(self.settings, self.data, session))
+                    provider.append(
+                        ibkr_provider(self.settings, live=True)
+                        if live
+                        else realtime_provider(self.settings, self.data, cast(Session, session))
+                    )
                 source = provider[0]
                 # Providers that keep subscriptions open (IBKR) are asked for the latest quote, not a
                 # per-call snapshot (subscribe / wait / unsubscribe), which hits IB pacing limits (KI-0080).
@@ -196,6 +217,12 @@ class AppContext:
                 return None
             return quotes[0] if quotes else None
 
+        return quote
+
+    def paper_oms(self, session: Session) -> OMS:
+        """Paper account OMS: paper broker + central risk gate + configured real-time quotes (DEC-0007)."""
+        paper = self.settings.paper
+        quote = self._quote_source(session)
         gate = RiskGate(self.settings.risk_limits_file, self.kill_switch())
         if paper.broker == "ibkr":
             return OMS(
@@ -219,10 +246,109 @@ class AppContext:
             self.sessions, broker, gate, quote, account=paper.account, starting_cash=paper.starting_cash
         )
 
-    def health(self) -> HealthReport:
-        """OPS-001: read-only health checks (never contacts a broker)."""
-        from datetime import UTC, datetime
+    # ---- live trading (LIVE-003): built only for the `quantlab live` commands and the kill switch
+    def _live_broker(self, client_id: int, *, minimal_sync: bool = False) -> IBKRLiveBroker:
+        from quantlab.brokers.ib_async_trading import IbAsyncTradingClient
 
+        live, ib = self.settings.live, self.settings.brokers.ibkr
+        if live.ibkr_account is None:
+            raise BootstrapError("live.ibkr_account is not configured")
+        return IBKRLiveBroker(
+            IbAsyncTradingClient(strict_sync=not minimal_sync, minimal_sync=minimal_sync), host=ib.host,
+            port=ib.port_live, client_id=client_id,
+            paper_port=ib.port_paper, account=live.ibkr_account,
+        )  # fmt: skip
+
+    def live(self, client_id: int | None = None) -> LiveService:
+        live = self.settings.live
+        account = live.ibkr_account
+        broker: list[IBKRLiveBroker] = []
+
+        def get_broker() -> IBKRLiveBroker:
+            if not broker:
+                broker.append(self._live_broker(client_id if client_id is not None else live.client_id))
+            return broker[0]
+
+        def gate(session: Session) -> str | None:
+            if not live.enabled or account is None:
+                return "live trading is off in the configuration"
+            return live_refusal(session, account, datetime.now(UTC))
+
+        def make_oms(starting_cash: float) -> OMS:
+            assert account is not None
+            return OMS(
+                self.sessions,
+                get_broker(),
+                RiskGate(self.settings.live_limits_file, self.kill_switch()),
+                self._quote_source(None, live=True),
+                account=live_oms_account(account),
+                starting_cash=starting_cash,
+                live_gate=gate,
+                cash_adjustment=lambda s: live_cash_adjustment(s, account),
+            )
+
+        return LiveService(
+            self.settings,
+            self.sessions,
+            self.secrets,
+            self.kill_switch(),
+            make_oms,
+            lambda: get_broker().snapshot(),
+        )
+
+    def cancel_live_orders(self, reason: str) -> dict[str, str] | None:
+        """Kill switch: cancel every open live order over a dedicated connection that is always closed.
+
+        Returns what may still be working, or None if no live account has ever been activated. It does not
+        depend on ``live.enabled``: a working order must be cancelled even after live is switched off.
+        """
+        account = self.settings.live.ibkr_account
+        if account is None:
+            return None
+        with self.sessions() as session:
+            if first_starting_cash(session, account) is None:
+                return None
+        # The client id that placed the orders: IBKR only lets the placing client cancel them.
+        broker = self._live_broker(self.settings.live.client_id, minimal_sync=True)
+        try:
+            left = broker.cancel_own()
+        finally:
+            broker.close()
+        with self.sessions() as session:  # orders whose outcome the broker cannot tell us yet
+            for order, state in oms_queries.orders_with_state(session, live_oms_account(account), None):
+                if state in (OrderState.PENDING_SUBMIT, OrderState.SUBMIT_UNKNOWN):
+                    left.setdefault(order.id, state.value)
+        with self.sessions() as session:
+            AuditLog().record(
+                session, actor_type="system", actor="kill switch", action="live.emergency_cancel",
+                target=account,
+                details={"reason": reason, "still_working": left},
+            )  # fmt: skip
+            session.commit()
+        return left
+
+    def _live_supervisor_file(self) -> Path | None:
+        live = self.settings.live
+        if not live.enabled or live.ibkr_account is None:
+            return None
+        with self.sessions() as session:
+            if live_refusal(session, live.ibkr_account, datetime.now(UTC)) is not None:
+                return None
+        return self.settings.home / "run" / f"supervisor-{live_oms_account(live.ibkr_account)}.json"
+
+    def live_status(self) -> LiveStatus:
+        """Read-only and without any broker: for the API and the console banner."""
+        cfg = self.settings.live
+        if not cfg.enabled or cfg.ibkr_account is None:
+            return LiveStatus(
+                False, cfg.ibkr_account, False, None, "live trading is off in the configuration"
+            )
+        return LiveService(
+            self.settings, self.sessions, self.secrets, self.kill_switch(), _no_oms, _no_snapshot
+        ).status()
+
+    def health(self, supervisor_file: Path | None = None) -> HealthReport:
+        """OPS-001: read-only health checks (never contacts a broker)."""
         from quantlab.oms.health import run_checks
 
         return run_checks(
@@ -230,7 +356,8 @@ class AppContext:
             home=self.settings.home,
             kill_switch=self.kill_switch(),
             limits_file=self.settings.risk_limits_file,
-            supervisor_file=self.supervisor_status_file(),
+            supervisor_file=supervisor_file or self.supervisor_status_file(),
+            live_supervisor_file=self._live_supervisor_file(),
             native_dir=self.settings.lean_native_dir,
             launcher=self.settings.engine.lean.launcher,
             now=datetime.now(UTC),
@@ -258,6 +385,25 @@ class AppContext:
             equity_every_s=sup.equity_every_s,
             calendar=sup.calendar,
             engage_on_mismatch=sup.engage_kill_switch_on_mismatch,
+            equity_quote_max_age_s=sup.equity_quote_max_age_s,
+        )
+
+    def live_supervisor(self) -> Supervisor:
+        """Live account supervision: same loop as paper, and likewise it never places orders."""
+        sup = self.settings.supervisor
+        oms = self.live(self.settings.live.supervisor_client_id).oms()
+        return Supervisor(
+            oms,
+            self.sessions,
+            self.kill_switch(),
+            self.settings.home / "run" / f"supervisor-{oms.account}.json",
+            interval_s=sup.interval_s,
+            reconcile_every_s=sup.reconcile_every_s,
+            equity_every_s=sup.equity_every_s,
+            calendar=sup.calendar,
+            engage_on_mismatch=True,  # not configurable for real money
+            strict=True,
+            cash_tolerance=self.settings.live.cash_tolerance,
             equity_quote_max_age_s=sup.equity_quote_max_age_s,
         )
 

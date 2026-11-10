@@ -15,6 +15,8 @@ NameArg = Annotated[str, typer.Argument(help="Secret name below quantlab/, e.g. 
 
 
 def _ref(name: str) -> str:
+    if name.strip("/").startswith("live/"):
+        fail("live credentials are managed by `quantlab live set-passphrase`, at an interactive terminal")
     try:
         return SecretRef.parse(f"secret://quantlab/{name.strip('/')}").uri
     except SecretError as exc:

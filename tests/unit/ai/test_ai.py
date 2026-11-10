@@ -453,3 +453,49 @@ def test_api_keys_stay_out_of_config(ql_home, monkeypatch):
     monkeypatch.setenv("QUANTLAB_AI__API_KEY_REF", "sk-plain")
     with pytest.raises(ConfigError):
         load_settings(ql_home)
+
+
+def test_sandbox_leaves_the_strategy_alone(env, sessions, tmp_path):
+    store, _, _, folder = env
+    p = _propose(env, sessions, content="y = 3\n")
+    target = store.sandbox(p, folder)
+    assert (target / "main.py").read_bytes() == b"y = 3\n"
+    assert (folder / "main.py").read_bytes() == b"x = 1\n"
+    with pytest.raises(ProposalError, match="already has"):
+        store.sandbox(p, folder)
+
+
+def test_sandbox_refuses_flagged_or_broken_code(env, sessions):
+    store, _, _, folder = env
+    flagged = _propose(env, sessions, content="import subprocess\n")
+    with pytest.raises(ProposalError, match="flagged"):
+        store.sandbox(flagged, folder)
+    assert store.sandbox(flagged, folder, accept_warnings=True).is_dir()
+    broken = _propose(env, sessions, content="def (:\n", path="other.py")
+    with pytest.raises(ProposalError, match="syntax"):
+        store.sandbox(broken, folder)
+
+
+def test_proposal_backtest_runs_on_a_copy(tmp_path, ql_home, memory_keyring, monkeypatch):
+    from quantlab.cli.ai import backtest_proposal
+    from tests.fixtures.m1 import EXAMPLE_STRATEGY, configure_fake_engine
+
+    monkeypatch.setenv("FAKE_DOCKER_STATE", str(tmp_path / "fake"))
+    initialize()
+    configure_fake_engine(ql_home)
+    ctx = AppContext.open(configure_logging=False)
+    try:
+        with ctx.sessions() as s:
+            ctx.registry.register(s, "s1", EXAMPLE_STRATEGY)
+            s.commit()
+        original = (EXAMPLE_STRATEGY / "main.py").read_bytes()
+        with ctx.sessions() as s:
+            proposal = ctx.ai_proposals().create(
+                s, ctx.registry, ctx.workspace, author="ai:m", strategy_name="s1", path="main.py",
+                content=original.decode() + "\n# changed\n", rationale="r",
+            )  # fmt: skip
+        run = backtest_proposal(ctx, proposal.id, dataset=None, accept_warnings=False)
+        assert run.status == "succeeded"
+        assert (EXAMPLE_STRATEGY / "main.py").read_bytes() == original
+    finally:
+        ctx.close()

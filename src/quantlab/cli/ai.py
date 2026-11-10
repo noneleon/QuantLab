@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -101,6 +101,44 @@ def proposals_show(proposal_id: str, home: HomeOpt = None) -> None:
     for warning in p.checks["warnings"]:
         typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW)
     typer.echo("\n" + p.diff)
+
+
+def backtest_proposal(ctx: Any, proposal_id: str, *, dataset: str | None, accept_warnings: bool) -> Any:
+    """AI-005: run a proposal in a private copy of the strategy. The real strategy is not changed."""
+    store = ctx.ai_proposals()
+    proposal = store.get(proposal_id)
+    with ctx.sessions() as session:
+        strategy = ctx.registry.get(session, proposal.strategy)
+        directory = strategy.directory
+    sandbox = store.sandbox(proposal, directory, accept_warnings=accept_warnings)
+    name = f"ai-proposal-{proposal.id.lower()}"[:64]
+    with ctx.sessions() as session:
+        ctx.registry.register(session, name, sandbox, actor="owner")
+        session.commit()
+    return ctx.backtests().run(name, dataset=dataset)
+
+
+@proposals_app.command("test")
+def proposals_test(
+    proposal_id: str,
+    home: HomeOpt = None,
+    dataset: Annotated[
+        str | None, typer.Option(help="Dataset to run on (default: engine sample data).")
+    ] = None,
+    accept_warnings: Annotated[
+        bool, typer.Option(help="Run even if the static checks flagged the code.")
+    ] = False,
+) -> None:
+    """Backtest a proposal in a private copy. It runs AI-written code on this computer: read the diff
+    first."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        fail("running a proposal needs a person at an interactive terminal")
+    with context(home) as ctx:
+        try:
+            run = backtest_proposal(ctx, proposal_id, dataset=dataset, accept_warnings=accept_warnings)
+        except ProposalError as exc:
+            fail(str(exc))
+    typer.echo(f"run {run.id}: {run.status}. See `quantlab backtest show {run.id}`")
 
 
 @proposals_app.command("apply")

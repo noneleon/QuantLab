@@ -5,7 +5,7 @@ OMS is the only caller of ``BrokerAdapter.submit``). Every decision — approved
 result of each check and the sha256 of the limits file (RISK-003).
 
 Checks, in order (all are evaluated so the decision shows every reason): kill switch · limits file valid ·
-broker mode is paper (live is not available, DEC-0010) · symbol allowed · quantity · price reference (limit
+broker mode is paper or activated live (DEC-0042) · symbol allowed · quantity · price reference (limit
 price or a fresh quote) · quote state (LIVE required when configured) · quote age · spread · order notional ·
 position notional after the order · gross exposure after the order · shorting · open orders · order rate ·
 daily loss limit and drawdown limit (then only position-reducing orders) · buying power (cash account:
@@ -72,7 +72,7 @@ class PendingOrder:
 
 @dataclass(frozen=True)
 class RiskContext:
-    broker_mode: str
+    broker_mode: str  # field order matters: keep new optional fields below
     book: Book
     marks: dict[str, float]  # latest prices per held symbol
     quote: Quote | None  # quote of the order's symbol
@@ -85,6 +85,9 @@ class RiskContext:
     recent_rejections: int | None = None  # rejected orders in the last hour (cooldown); None = unknown
     broker_error: str | None = None  # the broker's open orders could not be read: no new orders
     recent_sales: Sequence[tuple[datetime, float]] | None = ()  # (executed_at, net proceeds); None = unknown
+    live_refusal: str | None = (
+        "no live activation"  # live brokers only: why orders may not go out (None = ok)
+    )
 
 
 @dataclass
@@ -179,9 +182,17 @@ class RiskGate:
         lim = loaded.limits
         d.limits_sha256 = loaded.sha256
         d.check("risk limits", True, f"{loaded.path.name} sha256 {loaded.sha256[:12]}")
+        live = ctx.broker_mode == "live"
         d.check(
-            "broker mode", ctx.broker_mode == "paper", f"{ctx.broker_mode} (live trading is not available)"
+            "broker mode",
+            ctx.broker_mode == "paper" or (live and ctx.live_refusal is None),
+            f"{ctx.broker_mode}" + (f" ({ctx.live_refusal})" if live and ctx.live_refusal else ""),
         )
+        if live:
+            d.check(
+                "live limits", lim.require_live_quotes, "require_live_quotes must be true for live orders"
+            )
+            d.check("live symbols", bool(lim.allowed_symbols), "live orders need an allowed_symbols list")
         if ctx.broker_error is not None:
             d.check("broker reachable", False, ctx.broker_error)
         d.check(
@@ -200,7 +211,7 @@ class RiskGate:
         if q is None:
             d.check("quote", False, f"no quote for {intent.symbol}")
         else:
-            live_ok = q.state is DataState.LIVE or not lim.require_live_quotes
+            live_ok = q.state is DataState.LIVE or (not lim.require_live_quotes and not live)
             d.check("quote state", live_ok, f"{q.state.value}" + ("" if live_ok else " (LIVE required)"))
             stamp = q.exchange_ts or q.received_ts
             age = (now - stamp).total_seconds()

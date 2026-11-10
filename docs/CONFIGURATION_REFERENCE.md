@@ -109,3 +109,7 @@ need `risk_reference.toml` next to the limits file (`[symbols.SPY]` with `sector
 ## Stop policy in `risk_limits.toml` (CHANGE-0062)
 `require_protective_stop` (default false): orders that add risk must be a bracket. `max_stop_loss_fraction` (optional): how far a stop may
 be from the price; it does not by itself require a stop.
+
+## `[live]` and new `[server]` keys (CHANGE-0063/0064)
+`[live]`: `enabled`, `ibkr_account`, `limits_file`, `activation_secret`, `client_id` (19), `supervisor_client_id` (20), `cash_tolerance` (at most 1000),
+`max_activation_hours`. Being enabled here activates nothing. `[server]`: `tls_cert`, `tls_key`, `allowed_hosts` (see REMOTE_ACCESS.md).

@@ -16,8 +16,9 @@ import ast
 import difflib
 import json
 import re
+import shutil
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -144,6 +145,27 @@ class ProposalStore:
             return []
         ids = sorted((p.stem for p in self._folder.glob("*.json") if ".resolved" not in p.name), reverse=True)
         return [self.get(i) for i in ids]
+
+    def sandbox(self, proposal: Proposal, strategy_dir: Path, *, accept_warnings: bool = False) -> Path:
+        """A private copy of the strategy with the proposal applied, for a backtest of it. The original is
+        untouched."""
+        if proposal.status != "open":
+            raise ProposalError(f"proposal {proposal.id} is already {proposal.status}")
+        if proposal.checks.get("syntax_error"):
+            raise ProposalError(f"proposal has a syntax error: {proposal.checks['syntax_error']}")
+        if proposal.checks.get("warnings") and not accept_warnings:
+            raise ProposalError(
+                "the static checks flagged this code; it would run on this computer: "
+                + "; ".join(proposal.checks["warnings"])
+            )
+        target = self._folder.parent / "sandbox" / proposal.id
+        if target.exists():
+            raise ProposalError(f"proposal {proposal.id} already has a sandbox ({target})")
+        shutil.copytree(strategy_dir, target, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        destination = target / PurePosixPath(proposal.path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(proposal.content.encode("utf-8"))
+        return target
 
     def _resolve(self, proposal: Proposal, status: str, note: str) -> None:
         with self._resolution(proposal.id).open("x", encoding="utf-8") as f:

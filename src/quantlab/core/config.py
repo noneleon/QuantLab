@@ -34,6 +34,7 @@ from quantlab.core.paths import HomeLayout, default_home
 
 ENV_PREFIX = "QUANTLAB_"
 SECRET_REF_PREFIX = "secret://"  # noqa: S105 - URI scheme, not a secret
+LIVE_SECRET_PREFIX = "secret://quantlab/live/"  # noqa: S105 - namespace of real-money credentials (SEC-002)
 
 
 class ConfigError(ValueError):
@@ -58,6 +59,9 @@ class ServerSettings(_Section):
     port: int = Field(default=8765, ge=1, le=65535)
     remote_access: bool = False
     max_jobs: int = Field(default=1, ge=1, le=8)  # backtests / optimizations started from the console at once
+    tls_cert: Path | None = None  # required on a non-loopback address (docs/REMOTE_ACCESS.md)
+    tls_key: Path | None = None
+    allowed_hosts: list[str] = []  # host names accepted in addition to loopback
     ui_dir: Path | None = None  # built web UI (index.html + assets/); None -> web/dist of a source checkout
 
     @model_validator(mode="after")
@@ -67,6 +71,10 @@ class ServerSettings(_Section):
                 f"server.host={self.host!r} is not a loopback address; "
                 "set server.remote_access=true explicitly to expose the API (see SECURITY_POLICY.md)"
             )
+        if not _is_loopback(self.host) and not (self.tls_cert and self.tls_key):
+            raise ValueError("a non-loopback server.host needs server.tls_cert and server.tls_key")
+        if bool(self.tls_cert) != bool(self.tls_key):
+            raise ValueError("server.tls_cert and server.tls_key go together")
         return self
 
 
@@ -246,6 +254,31 @@ class PaperSettings(_Section):
         return self
 
 
+class LiveSettings(_Section):
+    """Real-money trading (LIVE-003, DEC-0042). Being enabled here activates nothing: see `quantlab live`."""
+
+    enabled: bool = False
+    ibkr_account: str | None = None  # the live account id (never DU..., which are paper accounts)
+    limits_file: Path | None = (
+        None  # separate from the paper limits; default QUANTLAB_HOME/risk_limits.live.toml
+    )
+    activation_secret: str = "secret://quantlab/live/activation"  # noqa: S105 - a reference, not a secret
+    client_id: int = Field(default=19, ge=0)  # its own IBKR connection
+    supervisor_client_id: int = Field(default=20, ge=0)  # so `live supervise` and orders can run together
+    cash_tolerance: float = Field(default=1.0, ge=0, le=1000, allow_inf_nan=False)  # book vs broker, currency
+    max_activation_hours: float = Field(default=8.0, gt=0, le=24)
+
+    @model_validator(mode="after")
+    def _account(self) -> LiveSettings:
+        if self.enabled and not self.ibkr_account:
+            raise ValueError("live.enabled needs live.ibkr_account")
+        if self.ibkr_account and self.ibkr_account.startswith("DU"):
+            raise ValueError("live.ibkr_account is a paper account id (DU...)")
+        if not self.activation_secret.startswith(LIVE_SECRET_PREFIX):
+            raise ValueError(f"live.activation_secret must be under {LIVE_SECRET_PREFIX}")
+        return self
+
+
 class AlertSettings(_Section):
     """Alerts on health changes (OPS-002): always to logs/alerts.jsonl; optionally to a webhook."""
 
@@ -356,6 +389,24 @@ class Settings(BaseSettings):
     alerts: AlertSettings = AlertSettings()
     ai: AiSettings = AiSettings()
     logging: LoggingSettings = LoggingSettings()
+    live: LiveSettings = LiveSettings()
+
+    @model_validator(mode="after")
+    def _separate_credentials(self) -> Settings:
+        """SEC-002: nothing outside [live] may use a secret from the live namespace."""
+        for name, ref in (
+            ("ai.api_key_ref", self.ai.api_key_ref),
+            ("alerts.webhook_secret", self.alerts.webhook_secret),
+        ):
+            if ref is not None and ref.startswith(LIVE_SECRET_PREFIX):
+                raise ValueError(f"{name} may not use a live credential ({LIVE_SECRET_PREFIX}...)")
+        ib = self.brokers.ibkr
+        ids = (self.live.client_id, self.live.supervisor_client_id, ib.client_id, ib.market_data_client_id)
+        if len(set(ids)) != len(ids):
+            raise ValueError(
+                "live.client_id and live.supervisor_client_id must differ from each other and the rest"
+            )
+        return self
 
     @classmethod
     def settings_customise_sources(
@@ -383,6 +434,14 @@ class Settings(BaseSettings):
     @property
     def data_root(self) -> Path:
         return self.data.root if self.data.root is not None else self.layout.data_dir
+
+    @property
+    def live_limits_file(self) -> Path:
+        return (
+            self.live.limits_file
+            if self.live.limits_file is not None
+            else self.home / "risk_limits.live.toml"
+        )
 
     @property
     def risk_limits_file(self) -> Path:

@@ -301,7 +301,7 @@ def test_only_paper_brokers(stack):
     class Live:
         name, mode = "x", "live"
 
-    with pytest.raises(OMSError, match="only paper brokers"):
+    with pytest.raises(OMSError, match="only known paper and gated live"):
         OMS(
             stack["sessions"],
             Live(),

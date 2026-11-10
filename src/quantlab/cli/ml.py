@@ -58,11 +58,29 @@ def train(
         float, typer.Option(help="Embargo after each test fold, fraction of the dates.")
     ] = 0.01,
     seed: int = 7,
+    search: Annotated[list[str] | None, typer.Option("--search", help="Grid: max_depth=2,3,5")] = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Train a model; scores are out-of-fold from purged, embargoed cross-validation."""
+    grid = []
+    for item in search or []:
+        key, _, values = item.partition("=")
+        try:
+            grid.append((key, tuple(float(v) if "." in v else int(v) for v in values.split(","))))
+        except ValueError:
+            fail(f"expected name=number,number,... got {item!r}")
     spec = TrainSpec(
-        name, dataset, kind, label, horizon, version, tuple(symbol) if symbol else None, splits, embargo, seed
+        name,
+        dataset,
+        kind,
+        label,
+        horizon,
+        version,
+        tuple(symbol) if symbol else None,
+        splits,
+        embargo,
+        seed,
+        search=tuple(grid),
     )
     with context(home) as ctx:
         try:
