@@ -34,6 +34,7 @@ from quantlab.core.audit import AuditLog
 from quantlab.core.config import Settings, load_settings
 from quantlab.core.db import create_db_engine, current_revision, head_revision, migrate, session_factory
 from quantlab.core.logging import configure_from_settings, get_logger
+from quantlab.core.plugins import PluginLoad, load_plugins
 from quantlab.core.secret_store import SecretError, SecretNotFoundError, SecretStore
 from quantlab.data.catalog import DataCatalog
 from quantlab.data.market_data import MarketDataError, Quote
@@ -479,7 +480,13 @@ class AppContext:
         return ProposalStore(self.settings.home / "ai" / "proposals")
 
     def ml(self) -> MLService:
-        return MLService(self.sessions, self.data, self.settings.layout.models_dir)
+        return MLService(self.sessions, self.data, self.settings.layout.models_dir, plugins=self.load_plugins)
+
+    def load_plugins(self) -> list[PluginLoad]:
+        """Import the user's extensions (QUANTLAB_HOME/plugins and installed plugin packages), once.
+
+        Called by research, ML and data fetches only; the trading path never loads user plugins."""
+        return load_plugins(self.settings.layout.plugins_dir)
 
     def ai_gateway(self, actor: str) -> ToolGateway:
         def list_models() -> list[dict[str, Any]]:

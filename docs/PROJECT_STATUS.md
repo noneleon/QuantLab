@@ -2,7 +2,7 @@
 
 **Current phase:** Phase 2 — Market data & research (2a data foundation, 2b LEAN export/backtests on datasets, 2c research API + Jupyter, 2d web UI shell done; 2e corporate actions + Tiingo provider done; Phase 2 functionally complete except RES-003/005 and UI polish).
 Phase 1 code complete; **M1 acceptance (real LEAN on Docker) still pending.**
-**Last change:** CHANGE-0065 (2026-11-11)
+**Last change:** CHANGE-0066 (2026-11-11)
 **Overall health:** Native LEAN verified on the owner's Windows PC (CHANGE-0053); Docker launcher and IBKR not. Core, LEAN engine adapter, strategies, backtests, analytics, CLI, read-only API and the data catalog are implemented and tested (CI green). No trading or portfolio yet; the web UI edits strategy files only (everything else read-only).
 
 ## Phase progress
@@ -16,7 +16,7 @@ Phase 1 code complete; **M1 acceptance (real LEAN on Docker) still pending.**
 | 4 | Optimization | DONE (engine-free parts) — 4a statistics, 4b Optuna/views/comparison, 4c lifecycle + notebook promotion; real-LEAN verification pending (KI-0002) |
 | 5 | Portfolio & paper | IN PROGRESS — 5a (OMS, risk gate, kill switch, paper broker, book, reconciliation) done; 5b-1 (drawdown, buying power, cooldown, cancel-all on kill) 5b-2 (web console, DEC-0028), 5b-3 (IBKR paper adapter, fake-client tested, DEC-0029) and 5b-4 (paper supervisor, DEC-0030) done; remaining: OMS-007 LEAN gateway (needs .NET), real IBKR paper check |
 | 6 | Live | IMPLEMENTED on a fake client only, off by default (DEC-0042). Do not activate before a paper-login run (KI-0095) |
-| 7 | Advanced | IN PROGRESS — BT-009, PORT-005, RISK-007, ML-001..006 done or partial; DATA-014/015 and BRK-006 need external data or accounts |
+| 7 | Advanced | IN PROGRESS — BT-009, PORT-005, RISK-007, ML-001..007 (PyTorch, open feature sets/labels/models), EXT-001 (plugins), SDK-001 (Python SDK), DATA-023 done or partial; DATA-014/015 and BRK-006 need external data or accounts |
 | 8 | AI | IN PROGRESS — AI-001..005, SEC-005 done; real providers unverified (KI-0086) |
 | 9 | Hardening | IN PROGRESS — OPS-004 done, OPS-005 partial; SEC-004 and the security audit not started |
 

@@ -250,7 +250,9 @@ def test_dataset_actions_and_adjusted_bars(ctx, client, tmp_path):
 def test_strategy_editor_endpoints(ctx, client):
     h = auth(ctx)
     templates = client.get("/api/strategy-templates", headers=h).json()
-    assert {t["name"] for t in templates} == {"momentum_rotation", "rsi_mean_reversion", "pairs_zscore"}
+    assert {t["name"] for t in templates} == {
+        "ml_signal", "momentum_rotation", "rsi_mean_reversion", "pairs_zscore",
+    }  # fmt: skip
     r = client.post("/api/strategies", json={"name": "my-rsi", "template": "rsi_mean_reversion"}, headers=h)
     assert r.status_code == 201 and r.json()["name"] == "my-rsi"
     assert r.json()["path"].startswith(str(ctx.settings.layout.strategies_dir))

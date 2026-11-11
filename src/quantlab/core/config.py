@@ -156,7 +156,9 @@ class RiskSettings(_Section):
 class MarketDataSettings(_Section):
     """Provider selection (DEC-0021). Strategies never see which provider is active."""
 
-    historical: Literal["tiingo", "ibkr"] = "tiingo"  # source for `quantlab data fetch`
+    # Source for `quantlab data fetch`: "tiingo", "ibkr", or a data provider registered by a plugin
+    # (checked when it is used, because plugins are not loaded while the configuration is read).
+    historical: str = "tiingo"
     realtime: Literal["mock", "ibkr"] = "mock"  # source for real-time quotes
     require_live: bool = False  # reject anything but LIVE quotes (live trading always requires LIVE)
     mock_dataset: str | None = None  # catalog dataset replayed by the mock real-time provider

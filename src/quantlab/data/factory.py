@@ -21,6 +21,7 @@ from quantlab.data.catalog import DataCatalog
 from quantlab.data.market_data import MarketDataError, QuoteGuard, RealtimeProvider
 from quantlab.data.providers.base import DataProvider, ProviderError
 from quantlab.data.providers.ibkr import IBKRProvider
+from quantlab.data.providers.registry import ProviderContext, create_provider, providers
 
 
 def ibkr_provider(
@@ -47,21 +48,29 @@ def ibkr_provider(
 def historical_provider(
     settings: Settings, secrets: SecretStore, calendar: str, name: str | None = None
 ) -> DataProvider:
-    """The configured (or explicitly named) historical provider."""
+    """The configured (or explicitly named) historical provider, built-in or from a plugin."""
     choice = name or settings.market_data.historical
-    if choice == "tiingo":
-        from quantlab.data.providers.tiingo import API_KEY_REF, TiingoProvider
+    return create_provider(choice, ProviderContext(settings, secrets, calendar))
 
-        try:
-            key = secrets.get(API_KEY_REF)
-        except SecretNotFoundError as exc:
-            raise ProviderError(
-                "Tiingo API key not configured; run `quantlab secret set tiingo/api-key`"
-            ) from exc
-        return TiingoProvider(key, calendar=calendar)
-    if choice == "ibkr":
-        return ibkr_provider(settings, calendar)
-    raise ProviderError(f"unknown historical provider {choice!r}")
+
+def _tiingo(ctx: ProviderContext) -> DataProvider:
+    from quantlab.data.providers.tiingo import API_KEY_REF, TiingoProvider
+
+    try:
+        key = ctx.secrets.get(API_KEY_REF)
+    except SecretNotFoundError as exc:
+        raise ProviderError(
+            "Tiingo API key not configured; run `quantlab secret set tiingo/api-key`"
+        ) from exc
+    return TiingoProvider(key, calendar=ctx.calendar)
+
+
+def _ibkr(ctx: ProviderContext) -> DataProvider:
+    return ibkr_provider(ctx.settings, ctx.calendar)
+
+
+providers.register("tiingo", _tiingo, builtin=True)
+providers.register("ibkr", _ibkr, builtin=True)
 
 
 def realtime_provider(

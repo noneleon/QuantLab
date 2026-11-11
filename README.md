@@ -7,6 +7,7 @@ portfolio management, paper and live trading, all under the owner's control.
 **Status:** Phase 1 code complete; Milestone M1 awaiting its first real LEAN run — see [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
 
 ## Start here
+- [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — 使用手册 (user manual, Chinese): Python API, plugins, deep learning
 - [CLAUDE.md](CLAUDE.md) — rules for AI-assisted development sessions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design
 - [docs/ROADMAP.md](docs/ROADMAP.md) — phases and the first milestone (M1)
@@ -64,6 +65,18 @@ qr = Research.open()
 closes = qr.closes("spy-daily")          # same dataset versions as backtests; provenance in closes.attrs
 qr.distribution(closes["SPY"]), qr.metrics(closes["SPY"])
 ```
+
+## From Python, with your own features and networks
+```python
+import quantlab as ql
+
+lab = ql.open()
+lab.data.import_frame("spy-daily", frame, symbol="SPY")
+model = lab.ml.train("spy-lstm", "spy-daily", model="torch_lstm", label="forward_return", lookback=20)
+run = lab.backtest("my-ml", dataset="spy-daily", parameters={"model": "spy-lstm"})
+```
+Feature sets, labels, model kinds and data providers are open: `quantlab plugin new my-factors` writes a working example into
+`QUANTLAB_HOME/plugins/`. Deep learning needs `uv sync --extra ml --extra dl`. See the user manual.
 
 ## Check your machine
 ```

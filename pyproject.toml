@@ -41,6 +41,9 @@ ml = [
     "lightgbm>=4",  # MIT; optional model kind
     "xgboost>=2",  # Apache-2.0; optional model kind
 ]
+dl = [
+    "torch>=2.4",  # BSD-3; deep-learning model kinds and custom networks (ML-007)
+]
 optimize = [
     "optuna>=4.8,<6",  # MIT; Bayesian (TPE) and multi-objective search (OPT-002)
 ]
@@ -87,6 +90,9 @@ ignore = ["S101", "S603", "S607"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "PTH"]
+# The svc fixture is imported from test_ml.
+"tests/unit/ml/test_extensions.py" = ["F811"]
+"tests/integration/test_lean_native.py" = ["F811"]
 "tools/**" = ["PTH"]
 "src/quantlab/analytics/report.py" = ["E501"]  # HTML/CSS template text
 "src/quantlab/ai/assistant.py" = ["E501"]  # prompt text and the tool table
@@ -102,12 +108,15 @@ plugins = ["pydantic.mypy"]
 # Third-party libraries without usable type information (pandas-stubs lags pandas 3). QuantLab code stays strict;
 # values from these libraries are typed Any at the boundary.
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib", "psutil", "lightgbm", "xgboost"]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib", "psutil", "lightgbm", "xgboost", "torch", "torch.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
 source = ["quantlab"]
 branch = true
+# A model stores a copy of the code it needs and loads it under the original module name (ML-007);
+# those copies are test artifacts, not source.
+omit = ["*/code__*.py"]
 
 # Module boundary contracts (docs/ARCHITECTURE.md §7, docs/MODULE_OWNERSHIP.md). Run: uv run lint-imports
 [tool.importlinter]
@@ -118,6 +127,7 @@ name = "layered architecture (ARCHITECTURE.md section 7)"
 type = "layers"
 layers = [
     "quantlab.cli",
+    "quantlab.sdk",
     "quantlab.api | quantlab.research",
     "quantlab.bootstrap",
     "quantlab.migrations",
@@ -138,6 +148,7 @@ name = "live trading is reachable from the CLI and composition root only"
 type = "forbidden"
 source_modules = [
     "quantlab.api",
+    "quantlab.sdk",
     "quantlab.ai",
     "quantlab.research",
     "quantlab.strategies",
@@ -185,6 +196,7 @@ source_modules = [
     "quantlab.optimize",
     "quantlab.lifecycle",
     "quantlab.research",
+    "quantlab.sdk",
     "quantlab.strategies",
     "quantlab.analytics",
     "quantlab.engine",
@@ -199,6 +211,6 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "broker adapters are wired only by bootstrap and driven only by the OMS"
 type = "forbidden"
-source_modules = ["quantlab.api", "quantlab.cli", "quantlab.research"]
+source_modules = ["quantlab.api", "quantlab.cli", "quantlab.research", "quantlab.sdk"]
 forbidden_modules = ["quantlab.brokers"]  # every adapter, current and future (enums are re-exported by the OMS)
 allow_indirect_imports = true

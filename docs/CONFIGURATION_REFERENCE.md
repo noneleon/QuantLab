@@ -14,7 +14,7 @@ built-in defaults → `QUANTLAB_HOME/quantlab.toml` → environment variables `Q
 | `engine.default` | `lean` | EngineAdapter id |
 | `engine.lean.launcher` | `docker` | `docker` or `native` |
 | `engine.lean.image` | unset | must be `<repo>@sha256:<64 hex>`; tags rejected |
-| `engine.lean.native_path` | — | path to local LEAN Launcher build (launcher `native` not implemented yet, ENG-003) |
+| `engine.lean.native_path` | — | folder of `quantlab engine native-install` (default: `QUANTLAB_HOME/engine/lean-native`) |
 | `engine.lean.docker_command` | `["docker"]` | command used to invoke Docker, run without a shell (e.g. `["podman"]`) |
 | `engine.lean.network` | `none` | `none` or `bridge`; backtests run without network by default |
 | `engine.lean.timeout_s` | `3600` | backtests running longer are stopped (`RunState.TIMED_OUT`) |
@@ -26,7 +26,7 @@ built-in defaults → `QUANTLAB_HOME/quantlab.toml` → environment variables `Q
 | `brokers.ibkr.port_live` | `4001` | IB Gateway live (TWS live: 7496) |
 | `brokers.ibkr.client_id` | `17` | broker (orders) connection, Phase 5 |
 | `brokers.ibkr.market_data_client_id` | `18` | read-only market-data connection; must differ from `client_id` |
-| `market_data.historical` | `tiingo` | `tiingo` or `ibkr` (DATA-019; datasets must be `--adjustment split_adjusted` for IBKR); default for `quantlab data fetch` |
+| `market_data.historical` | `tiingo` | `tiingo`, `ibkr` (DATA-019; datasets must be `--adjustment split_adjusted` for IBKR) or the name of a data provider registered by a plugin (DATA-023; checked when used); default for `quantlab data fetch` |
 | `market_data.realtime` | `mock` | `mock` (SIMULATED replay of a catalog dataset) or `ibkr` (read-only TWS/IB Gateway connection, paper port) |
 | `market_data.ibkr_data_type` | `live` | requested IB market data type: `live`, `frozen`, `delayed`, `delayed_frozen`; quotes are labelled by what IB actually delivers; `require_live` needs `live` |
 | `market_data.require_live` | `false` | refuse any quote that is not LIVE; `true` with `realtime = "mock"` is rejected |

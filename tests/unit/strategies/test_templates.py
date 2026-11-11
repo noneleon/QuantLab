@@ -16,8 +16,13 @@ TEMPLATES = sorted(
 STUB = ROOT / "tests" / "fixtures" / "lean_stub"
 
 
-def test_three_templates_exist():
-    assert [p.name for p in TEMPLATES] == ["momentum_rotation", "pairs_zscore", "rsi_mean_reversion"]
+def test_the_bundled_templates():
+    assert [p.name for p in TEMPLATES] == [
+        "ml_signal",
+        "momentum_rotation",
+        "pairs_zscore",
+        "rsi_mean_reversion",
+    ]
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda p: p.name)
@@ -31,10 +36,26 @@ def test_manifest_and_syntax(template):
     assert "not a recommendation" in source
 
 
+def test_ml_signal_thresholds_follow_the_models_task(monkeypatch):
+    monkeypatch.syspath_prepend(str(STUB))
+    sys.modules.pop("AlgorithmImports", None)
+    template = next(p for p in TEMPLATES if p.name == "ml_signal")
+    spec = importlib.util.spec_from_file_location("ml_tmpl", template / "main.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.thresholds("classification", "auto", "auto") == (0.55, 0.50)
+    assert module.thresholds("regression", None, "") == (0.0, 0.0)
+    assert module.thresholds("classification", "0.6", "0.4") == (0.6, 0.4)
+    with pytest.raises(ValueError, match="exit <= enter"):
+        module.thresholds("classification", "0.4", "0.6")
+    sys.modules.pop("AlgorithmImports", None)
+
+
 def test_pairs_hedge_ratio_and_zscore(monkeypatch):
     monkeypatch.syspath_prepend(str(STUB))
     sys.modules.pop("AlgorithmImports", None)
-    spec = importlib.util.spec_from_file_location("pairs_tmpl", TEMPLATES[1] / "main.py")
+    pairs = next(p for p in TEMPLATES if p.name == "pairs_zscore")
+    spec = importlib.util.spec_from_file_location("pairs_tmpl", pairs / "main.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     xs = [1.0, 2.0, 3.0, 4.0, 5.0]

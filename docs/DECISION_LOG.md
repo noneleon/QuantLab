@@ -414,3 +414,18 @@ DEC-0042 addendum (CHANGE-0065):
 - (10) A hand-placed order is never cancelled, but it still counts as a difference, so the next recovery engages the kill switch.
 - (11) The "cash tolerance" gate records the value in effect and does not itself refuse.
 - (12) An activation also ends when the clock moves back past its start.
+
+### DEC-0043 — Extension by registered code, not by a fixed list of choices
+Date: 2026-11-11 · Status: accepted (owner's request) · Change: CHANGE-0066
+- Model kinds, labels, feature sets and historical data providers are entries in named registries. QuantLab's own are registered the same
+  way as the user's. A built-in name cannot be replaced; any other name can be registered again (a notebook cell can be re-run).
+- User plugins are ordinary Python with the user's rights, like strategies. They load only for research, ML and data fetches. The order
+  path (OMS, risk gate, brokers, live) has no extension point and never loads them. Risk rules stay closed to plugins (DEC-0011 spirit).
+- A model is self-contained: its feature code, the plugin files its pickle refers to and the PyTorch wrapper are copied into the artifact
+  and checksummed. Loading uses those copies, not today's files, so a model keeps the behaviour it was scored with.
+- A feature function must pass a look-ahead check (recompute on 70 % of the history) and its stored copy must reproduce the training
+  features, or nothing is registered. The check runs on the training data only; it cannot prove the absence of every look-ahead.
+- Sequence models get their input through `lookback`: lagged copies of the feature columns, oldest bar first. Cross-validation, drift and
+  the strategy-side loader therefore work unchanged for them.
+- `market_data.historical` is free text, checked when used, because plugins are not loaded while the configuration is read.
+- The Python SDK calls the same services as the CLI and has no order entry.

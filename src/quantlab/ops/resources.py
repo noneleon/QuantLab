@@ -8,7 +8,19 @@ from pathlib import Path
 
 import psutil
 
-_SECTIONS = ("db", "data", "runs", "strategies", "golden", "models", "logs", "backups", "engine", "paper")
+_SECTIONS = (
+    "db",
+    "data",
+    "runs",
+    "strategies",
+    "golden",
+    "models",
+    "plugins",
+    "logs",
+    "backups",
+    "engine",
+    "paper",
+)
 LOW_DISK_FRACTION = 0.05
 
 

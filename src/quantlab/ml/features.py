@@ -83,6 +83,22 @@ def forward_sign_labels(bars: pd.DataFrame, horizon: int = 5, threshold: float =
     return pd.concat(parts) if parts else pd.DataFrame(columns=["y", "t_end"])
 
 
+def forward_return_labels(bars: pd.DataFrame, horizon: int = 5) -> pd.DataFrame:
+    """y = the return over the next ``horizon`` bars (a regression target)."""
+    if horizon < 1:
+        raise ValueError("horizon must be positive")
+    parts = []
+    for symbol, group in bars.sort_values("ts").groupby("symbol", sort=True):
+        close = group.set_index("ts")["close"].astype(float)
+        forward = close.shift(-horizon) / close - 1
+        frame = pd.DataFrame(
+            {"y": forward, "t_end": close.index.to_series().shift(-horizon)}, index=close.index
+        )[forward.notna()]
+        frame.index = pd.MultiIndex.from_product([[symbol], frame.index], names=["symbol", "ts"])
+        parts.append(frame)
+    return pd.concat(parts) if parts else pd.DataFrame(columns=["y", "t_end"])
+
+
 def _barrier_exit(path: np.ndarray, up: float, down: float) -> tuple[int, int]:
     """(step of the exit, label). Touching both barriers in one bar counts as the loss (conservative)."""
     for step, value in enumerate(path, 1):

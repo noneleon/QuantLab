@@ -5,7 +5,7 @@ do not re-implement it elsewhere. Dependency rules: see ARCHITECTURE.md §7.
 
 | Module | Path | Owns (single source of truth for) | Must NOT |
 |---|---|---|---|
-| core | `src/quantlab/core/` | config, logging/redaction, DB session & migrations, ids, clock, event bus, audit log, secret store access | contain domain logic |
+| core | `src/quantlab/core/` | config, logging/redaction, DB session & migrations, ids, clock, event bus, audit log, secret store access, the plugin registry mechanism (`plugins.py`) | contain domain logic; load plugins on the order path |
 | engine | `src/quantlab/engine/` | EngineAdapter, LEAN launch/config/result parsing, engine version | compute metrics; touch broker |
 | data | `src/quantlab/data/` | providers, catalog, storage, validation, calendars, corporate actions, dataset versions, LEAN export | be bypassed by research/backtests reading raw files |
 | research | `src/quantlab/research/` | notebook helpers, research API over data catalog | reimplement indicators (reuse LEAN/shared) |
@@ -18,7 +18,8 @@ do not re-implement it elsewhere. Dependency rules: see ARCHITECTURE.md §7.
 | risk | `src/quantlab/risk/` | risk rules, limits, decisions log, kill switch | be configurable by strategies or AI |
 | brokers | `src/quantlab/brokers/` | broker adapters, connection mgmt, reconciliation data | import oms |
 | live | `src/quantlab/live/` | deployment supervisor, recovery, live gates | resubmit orders after restart without reconciliation |
-| ml | `src/quantlab/ml/` | features, labels, CV splitters, model registry, drift | leak test data into training |
+| ml | `src/quantlab/ml/` | features, labels, CV splitters, model registry, drift, the ML registries (feature sets, labels, model kinds), the PyTorch wrapper | leak test data into training; register a user feature set without the look-ahead check |
+| sdk | `src/quantlab/sdk.py` | the Python facade (`ql.open()`); transport only, like api / cli | contain business logic; place, change or cancel orders; import brokers or live |
 | ai | `src/quantlab/ai/` | providers, context retrieval, tool gateway, AI audit | import write APIs of oms/risk/brokers/live/secrets |
 | ops | `src/quantlab/ops/` | health, alerts, supervision, backup/restore | — |
 | api / cli | `src/quantlab/api/`, `src/quantlab/cli/` | transport only | contain business logic |

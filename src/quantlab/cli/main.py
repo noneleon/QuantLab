@@ -32,6 +32,7 @@ from quantlab.cli.market import md_app
 from quantlab.cli.ml import ml_app
 from quantlab.cli.ops import ops_app
 from quantlab.cli.optimize import optimize_app
+from quantlab.cli.plugins import plugin_app
 from quantlab.cli.secret_commands import secret_app
 from quantlab.cli.trading import paper_app, risk_app
 
@@ -63,6 +64,7 @@ app.add_typer(risk_app, name="risk")
 app.add_typer(paper_app, name="paper")
 app.add_typer(ops_app, name="ops")
 app.add_typer(ml_app, name="ml")
+app.add_typer(plugin_app, name="plugin")
 app.add_typer(live_app, name="live")
 app.add_typer(ai_app, name="ai")
 
@@ -282,6 +284,33 @@ def strategy_add(name: str, path: Path, home: HomeOpt = None) -> None:
         strategy = ctx.registry.register(session, name, path)
         session.commit()
         typer.echo(f"registered {strategy.name} -> {strategy.path} (entry {strategy.entry_file})")
+
+
+@strategy_app.command("new")
+def strategy_new(
+    name: str,
+    template: Annotated[
+        str | None, typer.Option(help="Template to copy; omit to list the templates.")
+    ] = None,
+    home: HomeOpt = None,
+) -> None:
+    """Create a strategy in QUANTLAB_HOME/strategies/NAME from a bundled template and register it."""
+    from quantlab.strategies.registry import load_manifest
+    from quantlab.strategies.workspace import bundled_templates_dir, list_templates
+
+    templates = list_templates(bundled_templates_dir())
+    if template is None or template not in templates:
+        for known, path in sorted(templates.items()):
+            typer.echo(f"{known:<22} {load_manifest(path).description}")
+        if template is None:
+            fail("choose one with --template")
+        fail(f"unknown template {template!r}")
+    with context(home) as ctx, ctx.sessions() as session:
+        strategy = ctx.workspace.create_from_template(
+            session, name, templates[template], ctx.settings.layout.strategies_dir
+        )
+        session.commit()
+        typer.echo(f"created {strategy.name} from {template}: {strategy.path}")
 
 
 @strategy_app.command("list")

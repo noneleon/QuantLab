@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -10,13 +11,47 @@ import typer
 from quantlab.cli.common import HomeOpt, JsonOpt, context, emit_json, fail
 from quantlab.data.schema import Provenance
 from quantlab.ml.models import MlModel
-from quantlab.ml.service import KINDS, LABELS, MLError, MLService, TrainSpec
+from quantlab.ml.service import MLError, MLService, TrainSpec
 
 ml_app = typer.Typer(no_args_is_help=True, help="Machine learning: purged CV, model registry, drift.")
 
 
 def _service(ctx: Any) -> MLService:
-    return MLService(ctx.sessions, ctx.data, ctx.settings.layout.models_dir)
+    service: MLService = ctx.ml()
+    return service
+
+
+def _value(text: str) -> Any:
+    """A parameter value from the command line: JSON where it parses (numbers, true, [64, 32]), else text."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _pairs(items: list[str] | None, option: str) -> tuple[tuple[str, Any], ...]:
+    out = []
+    for item in items or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            fail(f"{option} expects name=value, got {item!r}")
+        out.append((key, _value(value)))
+    return tuple(out)
+
+
+def _score_line(s: dict[str, Any]) -> str:
+    if s.get("task", "classification") == "regression":
+        ic = "n/a" if s["ic"] is None else f"{s['ic']:.3f}"
+        rank = "n/a" if s["rank_ic"] is None else f"{s['rank_ic']:.3f}"
+        return (
+            f"RMSE {s['rmse']:.5f} vs baseline {s['baseline_rmse']:.5f}, IC {ic}, rank IC {rank}, "
+            f"hit rate {s['hit_rate']:.3f}"
+        )
+    auc = "n/a" if s["roc_auc"] is None else f"{s['roc_auc']:.3f}"
+    return (
+        f"accuracy {s['accuracy']:.3f} vs baseline {s['baseline_accuracy']:.3f}, AUC {auc}, "
+        f"log loss {s['log_loss']:.3f}"
+    )
 
 
 def _row(m: MlModel) -> dict[str, Any]:
@@ -31,11 +66,11 @@ def _echo_model(m: MlModel) -> None:
     s = m.json("metrics")
     typer.echo(f"{m.name}:{m.version}  {m.kind}  id {m.id}")
     typer.echo(f"data      {m.dataset} @ {m.dataset_version[:20]} ({m.data_provenance})")
-    auc = "n/a" if s["roc_auc"] is None else f"{s['roc_auc']:.3f}"
-    typer.echo(
-        f"scores    {s['scope']}: accuracy {s['accuracy']:.3f} vs baseline {s['baseline_accuracy']:.3f}, "
-        f"AUC {auc}, log loss {s['log_loss']:.3f}, {s['samples']} samples"
-    )
+    spec = m.json("spec")
+    if spec.get("feature_set", "default") != "default" or spec.get("lookback", 1) != 1:
+        typer.echo(f"inputs    feature set {spec.get('feature_set')}, lookback {spec.get('lookback')} bars")
+    typer.echo(f"label     {spec['label']} over {spec['horizon']} bars")
+    typer.echo(f"scores    {s['scope']}: {_score_line(s)}, {s['samples']} samples")
     if not Provenance(m.data_provenance).is_real:
         typer.secho(
             f"warning   trained on {m.data_provenance} data: not evidence of real skill",
@@ -48,8 +83,23 @@ def train(
     name: str,
     dataset: str,
     home: HomeOpt = None,
-    kind: Annotated[str, typer.Option(help=f"One of: {', '.join(KINDS)}.")] = "gradient_boosting",
-    label: Annotated[str, typer.Option(help=f"One of: {', '.join(LABELS)}.")] = "forward_sign",
+    kind: Annotated[
+        str, typer.Option(help="Model kind; `quantlab plugin list` shows every one, yours included.")
+    ] = "gradient_boosting",
+    label: Annotated[str, typer.Option(help="Label; see `quantlab plugin list`.")] = "forward_sign",
+    feature_set: Annotated[
+        str, typer.Option("--features", help="Feature set; see `quantlab plugin list`.")
+    ] = "default",
+    lookback: Annotated[
+        int, typer.Option(help="Bars per sample. Above 1 the model sees a sequence (LSTM, transformer).")
+    ] = 1,
+    param: Annotated[
+        list[str] | None,
+        typer.Option("--param", "-p", help="Model parameter, e.g. -p epochs=30 -p hidden=64"),
+    ] = None,
+    label_param: Annotated[
+        list[str] | None, typer.Option("--label-param", help="Label parameter, e.g. threshold=0.01")
+    ] = None,
     horizon: Annotated[int, typer.Option(help="Label horizon in bars.")] = 5,
     version: Annotated[str | None, typer.Option("--dataset-version")] = None,
     symbol: Annotated[list[str] | None, typer.Option("--symbol")] = None,
@@ -61,7 +111,9 @@ def train(
     search: Annotated[list[str] | None, typer.Option("--search", help="Grid: max_depth=2,3,5")] = None,
     as_json: JsonOpt = False,
 ) -> None:
-    """Train a model; scores are out-of-fold from purged, embargoed cross-validation."""
+    """Train a model; scores are out-of-fold from purged, embargoed cross-validation.
+
+    Kinds, labels and feature sets are open: add your own in QUANTLAB_HOME/plugins (quantlab plugin new)."""
     grid = []
     for item in search or []:
         key, _, values = item.partition("=")
@@ -80,7 +132,11 @@ def train(
         splits,
         embargo,
         seed,
+        params=_pairs(param, "--param"),
         search=tuple(grid),
+        feature_set=feature_set,
+        lookback=lookback,
+        label_params=_pairs(label_param, "--label-param"),
     )
     with context(home) as ctx:
         try:
@@ -103,10 +159,11 @@ def list_models(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
         return
     for m in models:
         s = m.json("metrics")
-        typer.echo(
-            f"{m.name}:{m.version:<4} {m.kind:<20} acc {s['accuracy']:.3f} / "
-            f"base {s['baseline_accuracy']:.3f}  [{m.data_provenance}]"
-        )
+        if s.get("task", "classification") == "regression":
+            scores = f"rmse {s['rmse']:.5f} / base {s['baseline_rmse']:.5f}"
+        else:
+            scores = f"acc {s['accuracy']:.3f} / base {s['baseline_accuracy']:.3f}"
+        typer.echo(f"{m.name}:{m.version:<4} {m.kind:<20} {scores}  [{m.data_provenance}]")
 
 
 @ml_app.command("show")

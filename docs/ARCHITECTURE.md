@@ -99,6 +99,7 @@ QUANTLAB_HOME/
 ├── data/lean/<data_version>/   LEAN-format exports (immutable)
 ├── runs/<run_id>/        backtest/optimization artifacts (results json, logs, manifest, report)
 ├── models/               ML model artifacts
+├── plugins/              user extensions: feature sets, labels, models, data providers (EXT-001)
 ├── logs/
 └── backups/
 ```

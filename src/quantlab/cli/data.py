@@ -164,6 +164,7 @@ def data_fetch(
             if latest is None:
                 fail("--since-last needs an existing version; run a first fetch with --start")
             first = latest.end_ts.replace(hour=0, minute=0, second=0, microsecond=0)  # refetch the last day
+        ctx.load_plugins()  # data providers added by the user
         source = historical_provider(ctx.settings, ctx.secrets, dataset.calendar, provider)
         try:
             result = ctx.data.fetch(

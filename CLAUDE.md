@@ -51,6 +51,8 @@ User data/results/secrets live under `QUANTLAB_HOME` (outside git).
 - Setup: `uv sync` (Python 3.11 via `uv python install 3.11`)
 - Tests: `uv run pytest` (coverage: `uv run pytest --cov`)
 - Lint/format/types/boundaries: `uv run ruff check .` · `uv run ruff format --check .` · `uv run mypy` · `uv run lint-imports`
-- App: `uv run quantlab --help` (init, strategy, data, md, backtest, optimize, risk, paper, engine, api, secret, serve, research, ml, ai, ops, live)
+- App: `uv run quantlab --help` (init, strategy, data, md, backtest, optimize, risk, paper, engine, api, secret, serve, research, ml, plugin, ai, ops, live)
 - Web UI: `cd web && npm ci && npm run build` (tests: `npm test`, types: `npm run typecheck`); `quantlab serve` prints the URL
 - Research extra: `uv sync --extra research` then `uv run quantlab research` (JupyterLab on 127.0.0.1)
+- Python API: `import quantlab as ql; lab = ql.open()` (`src/quantlab/sdk.py`); user manual: `docs/USER_MANUAL.md` (Chinese)
+- Deep learning: `uv sync --extra ml --extra dl`; user extensions live in `QUANTLAB_HOME/plugins` (`quantlab plugin new|list`)

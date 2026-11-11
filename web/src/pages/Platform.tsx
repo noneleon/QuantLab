@@ -18,17 +18,23 @@ export function MlPage() {
     <section>
       <h1>Machine Learning</h1>
       <p className="muted">
-        Scores are out-of-fold from purged, embargoed cross-validation. Train with <code>quantlab ml train</code>; check drift with{" "}
+        Scores are out-of-fold from purged, embargoed cross-validation. Model kinds, labels and feature sets are open: add your own with <code>quantlab plugin new</code>. Train with <code>quantlab ml train</code>; check drift with{" "}
         <code>quantlab ml drift</code>; add a model to a strategy with <code>quantlab ml attach</code>.
       </p>
       {data.length === 0 ? <p className="empty muted">No models yet.</p> : (
         <table>
-          <thead><tr><th>Model</th><th>Kind</th><th>Data</th><th className="num">Accuracy</th><th className="num">Baseline</th><th className="num">AUC</th><th className="num">Samples</th></tr></thead>
+          <thead><tr><th>Model</th><th>Kind</th><th>Data</th><th>Task</th><th className="num">Score</th><th className="num">Baseline</th><th className="num">AUC / rank IC</th><th className="num">Samples</th></tr></thead>
           <tbody>
             {data.map((m) => (
               <tr key={m.id}><td>{m.name}:{m.version}</td><td>{m.kind}</td><td>{m.dataset} <ProvenanceBadge provenance={m.data_provenance} /></td>
-                <td className="num">{num(m.metrics.accuracy)}</td><td className="num">{num(m.metrics.baseline_accuracy)}</td>
-                <td className="num">{num(m.metrics.roc_auc)}</td><td className="num">{m.metrics.samples}</td></tr>
+                {m.metrics.task === "regression" ? (
+                  <><td>regression (RMSE)</td><td className="num">{num(m.metrics.rmse, 5)}</td><td className="num">{num(m.metrics.baseline_rmse, 5)}</td>
+                    <td className="num">{num(m.metrics.rank_ic)}</td></>
+                ) : (
+                  <><td>classification (accuracy)</td><td className="num">{num(m.metrics.accuracy)}</td><td className="num">{num(m.metrics.baseline_accuracy)}</td>
+                    <td className="num">{num(m.metrics.roc_auc)}</td></>
+                )}
+                <td className="num">{m.metrics.samples}</td></tr>
             ))}
           </tbody>
         </table>

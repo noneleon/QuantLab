@@ -15,6 +15,7 @@ import pytest
 
 from quantlab.engine.base import AlgorithmLanguage, AlgorithmSpec, BacktestSpec, RunState
 from quantlab.engine.lean.native import LeanNativeAdapter
+from tests.unit.ml.test_ml import svc  # noqa: F401 - a fixture
 
 INSTALL = os.environ.get("QUANTLAB_TEST_LEAN_NATIVE")
 EXAMPLE = Path(__file__).resolve().parents[2] / "strategies" / "examples" / "buy_and_hold_cs"
@@ -319,3 +320,63 @@ def test_a_lean_order_update_passes_the_risk_gate_and_fills_with_the_new_terms(t
         )  # original terms stay; the amendment changed them
         assert [a.status for a in queries.amendments(s, order.id)] == ["requested", "applied"]
         assert queries.terms(s, order).quantity == 2
+
+
+def test_a_deep_model_from_a_plugin_predicts_inside_real_lean(svc, tmp_path):
+    """ML-005/007: features from a plugin file and a PyTorch network from another, trained in QuantLab,
+    loaded by the strategy inside LEAN's own Python, and predicting what QuantLab predicts for the same
+    bars."""
+    import re
+    import sys
+    from dataclasses import replace
+
+    import pandas as pd
+
+    pytest.importorskip("torch")
+    from quantlab.cli.plugins import render
+    from quantlab.core.plugins import load_plugins
+    from quantlab.ml.service import TrainSpec
+    from tests.unit.ml.test_extensions import FEATURES_PLUGIN
+    from tests.unit.ml.test_ml import LIBRARY, STUB
+
+    folder = tmp_path / "plugins"
+    folder.mkdir()
+    file, text = render("torch", "my-cnn")
+    (folder / file).write_text(text, encoding="utf-8")
+    (folder / "mine.py").write_text(FEATURES_PLUGIN, encoding="utf-8")
+    assert [r.error for r in load_plugins(folder, entry_points=False)] == [None, None]
+    spec = TrainSpec("m1", "syn", kind="my-cnn", feature_set="mine", lookback=6, n_splits=3)
+    svc.train(replace(spec, params=(("epochs", 2),)))
+
+    strategy = tmp_path / "strategy"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "fixtures" / "lean_ml_probe", strategy)
+    shutil.copytree(LIBRARY / "quantlab_lean", strategy / "quantlab_lean")
+    target = svc.attach("m1", strategy)
+
+    adapter = LeanNativeAdapter(Path(INSTALL or ""))
+    run = BacktestSpec(
+        run_id="ml-probe",
+        algorithm=AlgorithmSpec(strategy, "main.py", AlgorithmLanguage.PYTHON),
+        work_dir=tmp_path / "run",
+    )
+    handle = adapter.start_backtest(run)
+    outcome = adapter.wait(handle, timeout_s=900)
+    log = handle.log_path.read_text(encoding="utf-8", errors="replace")
+    assert outcome.state is RunState.SUCCEEDED, log[-3000:]
+    line = re.search(r"QL_ML (.*)", log)
+    assert line, log[-3000:]
+    found = dict(item.split("=") for item in line[1].split())
+    assert found["bars"] == "120" and found["torch"] == "True" and found["network"] == "MyCnn"
+    value = float(found["value"])
+    assert 0.0 < value < 1.0
+
+    # The same bars, through the same loader, in this process.
+    (history,) = (tmp_path / "run").rglob("history.csv")
+    bars = pd.read_csv(history, index_col=0, parse_dates=True)
+    sys.path[:0] = [str(LIBRARY), str(STUB)]
+    try:
+        from quantlab_lean.ml import load_ml_model
+
+        assert load_ml_model(str(target)).predict_latest(bars) == pytest.approx(value, abs=1e-6)
+    finally:
+        del sys.path[:2]

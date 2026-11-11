@@ -587,7 +587,11 @@ export interface DeploymentLog {
 export interface MlModel {
   id: string; name: string; version: number; kind: string; dataset: string; dataset_version: string;
   data_provenance: string; created_at: string;
-  metrics: { accuracy: number; baseline_accuracy: number; roc_auc: number | null; samples: number; scope: string };
+  metrics: {
+    task?: "classification" | "regression"; samples: number; scope: string;
+    accuracy?: number; baseline_accuracy?: number; roc_auc?: number | null;
+    rmse?: number; baseline_rmse?: number; rank_ic?: number | null;
+  };
 }
 export interface AiStatus { provider: string; model: string | null; roles: string[]; tools: { name: string; capability: string }[] }
 export interface AiAnswer { text: string; tool_calls: string[]; turns: number; stopped_early: boolean }

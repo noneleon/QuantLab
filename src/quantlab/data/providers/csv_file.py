@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
@@ -168,6 +169,24 @@ class CsvFileProvider:
         if request.end is not None:
             out = out[out["ts"] <= pd.Timestamp(request.end)]
         return RawBars(out[list(BAR_COLUMNS)].reset_index(drop=True), f"file:{self.path.name}", tuple(notes))
+
+
+class FrameProvider(CsvFileProvider):
+    """The same normalisation for a pandas DataFrame already in memory (Python API, SDK-001)."""
+
+    name = "dataframe"
+
+    def __init__(self, frame: pd.DataFrame, **options: Any) -> None:
+        super().__init__(Path("dataframe"), **options)
+        self._frame = frame
+
+    def _read(self) -> pd.DataFrame:
+        frame = self._frame
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            raise ProviderError("expected a non-empty pandas DataFrame")
+        if not isinstance(frame.index, pd.RangeIndex):  # a date index becomes a column
+            frame = frame.reset_index()
+        return frame.copy()
 
 
 _ACTION_ALIASES = {

@@ -16,6 +16,15 @@ def _isolated_env(monkeypatch, tmp_path):
     return home
 
 
+@pytest.fixture(autouse=True)
+def _no_leftover_plugins():
+    """User extensions registered by one test never reach the next."""
+    from quantlab.core import plugins
+
+    yield
+    plugins.reset_for_tests()
+
+
 @pytest.fixture
 def ql_home(_isolated_env):
     return _isolated_env

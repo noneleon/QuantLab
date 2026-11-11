@@ -1119,3 +1119,32 @@ m-c, m-f).
 Not re-reviewed by the reviewer. Nothing has run against a real gateway.
 Tests: Python 1080 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 Result: PASS (fake client) · Regression status: PASS
+
+### CHANGE-0066 — Open extension points, deep learning, a Python SDK and the user manual
+Date: 2026-11-11 · Modules: core (plugins, paths, config), ml, data (providers), sdk (new), cli, bootstrap, engine (quantlab_lean), strategies (template), web, docs · Decision: DEC-0043
+Owner's request: more room for deep learning and quantitative work, extension by code instead of fixed choices, easier use from Python, a manual.
+- EXT-001: `core/plugins.py` — named registries; plugins from `QUANTLAB_HOME/plugins/*.py`, from installed packages (entry point group
+  `quantlab.plugins`) or from a notebook. A failing plugin is reported and skipped. `quantlab plugin new|list`.
+- ML-007: feature sets, labels and model kinds are registry entries (`ml/registry.py`, `ml/builtins.py`, `ml/pipeline.py`). The fixed
+  `KINDS` and `LABELS` tuples are gone. New: regression labels and scores (`forward_return`, `ridge`, RMSE, IC, rank IC), `lookback`
+  (sequence samples), `--features`, `--param`, `--label-param`. A feature function that looks ahead is refused before training.
+- ML-003: PyTorch (`ml/deep.py`, extra `dl`): `TorchEstimator` and the kinds `torch_mlp`, `torch_lstm`, `torch_gru`, `torch_transformer`.
+- ML-005: a model now carries its feature code, the plugin files its pickle needs and QuantLab's PyTorch wrapper, each with a checksum.
+  Training proves that the stored feature code reproduces the training features and that the saved model predicts like the fitted one.
+  `quantlab_lean/ml.py` loads all of it without QuantLab being installed.
+- DATA-023: historical data providers are registry entries; `market_data.historical` accepts a plugin's name.
+- SDK-001: `quantlab.sdk` and `import quantlab as ql` (`ql.open()`: data incl. DataFrame import, ML, strategies, backtests, research).
+  No order entry on purpose. Import contracts: `quantlab.sdk` may not reach brokers or live.
+- STR-005: template `ml_signal`; `quantlab strategy new --template`.
+- UI: the model table shows regression models.
+- `docs/USER_MANUAL.md` (Chinese).
+Behaviour kept: existing artifacts load unchanged (no `feature_function` means `features_for_symbol`); the 69 earlier ML and CLI tests pass
+unchanged. Changed on purpose: `predict` and `drift` now compute features with the code stored in the model, not today's.
+Verified on real LEAN (native): a model with plugin features and a plugin PyTorch network predicts inside LEAN what QuantLab predicts for the
+same bars (`test_a_deep_model_from_a_plugin_predicts_inside_real_lean`); the manual's walk-through (data, plugins, training, `ml_signal`,
+backtest) ran end to end in a scratch home on synthetic data. Found by these runs and fixed: the stand-in `quantlab` module answered
+`__file__`, which broke PyTorch's source inspection.
+Not verified: GPU training (CPU build here), deep models in the Docker image, a really installed plugin package. Not reviewed by the
+trading-safety reviewer: no file under oms, risk, brokers, portfolio or live changed; `bootstrap.py` gained `load_plugins` only.
+Tests: Python 1142 tests: the last full run had 1141 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU installed). The failure was `test_drawdown_properties` (analytics, untouched): Hypothesis' input-generation time check on a busy machine (KI-0103); it passes alone and with the same seed, and the full run before it, which differed only by the coverage `omit` setting, had 1142 passed. Web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
+Result: PASS · Regression status: PASS except one timing-dependent test (KI-0103)

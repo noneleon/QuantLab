@@ -118,7 +118,7 @@ def test_archived_is_read_only_and_size_limit(ws):
 
 def test_create_from_template(db_session, tmp_path):
     templates = list_templates(bundled_templates_dir())
-    assert set(templates) == {"momentum_rotation", "rsi_mean_reversion", "pairs_zscore"}
+    assert set(templates) == {"ml_signal", "momentum_rotation", "rsi_mean_reversion", "pairs_zscore"}
     w = StrategyWorkspace(StrategyRegistry())
     s = w.create_from_template(db_session, "my-rsi", templates["rsi_mean_reversion"], tmp_path / "home")
     assert s.directory == (tmp_path / "home" / "my-rsi").resolve() and (s.directory / "main.py").is_file()

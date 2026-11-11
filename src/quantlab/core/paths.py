@@ -84,6 +84,11 @@ class HomeLayout:
         return self.root / "models"
 
     @property
+    def plugins_dir(self) -> Path:
+        """User extensions: every ``*.py`` here is a plugin (feature sets, labels, models, data providers)."""
+        return self.root / "plugins"
+
+    @property
     def logs_dir(self) -> Path:
         return self.root / "logs"
 
@@ -100,6 +105,7 @@ class HomeLayout:
             self.strategies_dir,
             self.golden_dir,
             self.models_dir,
+            self.plugins_dir,
             self.logs_dir,
             self.backups_dir,
         )

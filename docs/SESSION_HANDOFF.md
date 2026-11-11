@@ -1,10 +1,13 @@
 # Session Handoff
 
-**Last session:** 2026-11-11 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0065
+**Last session:** 2026-11-11 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0066
 
 ## Latest session (owner's Windows PC)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).
-- Tests actually run: Python 1080 passed, 5 skipped (coverage 88 %, native LEAN tests included, Docker e2e run separately in CHANGE-0063), web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
+- CHANGE-0066: plugins (EXT-001), open ML with PyTorch and regression (ML-007), Python SDK (SDK-001), plugin data providers
+  (DATA-023), `ml_signal` template, `docs/USER_MANUAL.md` (Chinese). PyTorch 2.15 CPU was installed into `.venv` with `uv pip install`
+  (extra `dl`; `uv sync` without `--extra dl` may remove it).
+- Tests actually run: Python 1142 tests: the last full run had 1141 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU installed). The failure was `test_drawdown_properties` (analytics, untouched): Hypothesis' input-generation time check on a busy machine (KI-0103); it passes alone and with the same seed, and the full run before it, which differed only by the coverage `omit` setting, had 1142 passed. Web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 - The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
   says `launcher = "docker"`, and its database migrates to 0011 the next time new code opens it.
 - The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
@@ -12,7 +15,8 @@
 
 ## Next recommended task
 **Before any real-money activation:** run the IBKR adapters against an IB Gateway paper login (KI-0075, KI-0095). Still needs the owner: a real AI
-provider (key or Ollama). Not built: per-run performance history, PyTorch/TensorFlow models, live strategy deployment. Blocked: RES-003. Needs licensed
+provider (key or Ollama). Not built: per-run performance history, TensorFlow models, optimisation from the SDK, live strategy deployment. Unverified from CHANGE-0066: GPU
+training, deep models in the Docker image (KI-0087, KI-0099). Blocked: RES-003. Needs licensed
 data or accounts: DATA-014, DATA-015, BRK-006.
 
 ---

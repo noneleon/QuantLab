@@ -3,7 +3,7 @@
 A backup is one zip file with a ``manifest.json`` holding the sha256 of every member:
 
 * the metadata database, copied with SQLite's online backup API, so a running server cannot tear it;
-* configuration, risk limits, paper broker state, strategies, golden cases, models;
+* configuration, risk limits, paper broker state, strategies, golden cases, models, plugins;
 * optionally run artifacts (``--no-runs``) and market data (``--no-data``, which can be large or licensed).
 
 Not included: the engine install and logs (recreated), earlier backups, ``run/`` (live process state) and
@@ -30,7 +30,7 @@ from typing import Any
 FORMAT_VERSION = 1
 MANIFEST = "manifest.json"
 DB_MEMBER = "db/quantlab.sqlite"
-_CORE_TREES = ("strategies", "golden", "models", "paper")
+_CORE_TREES = ("strategies", "golden", "models", "plugins", "paper")
 _CORE_FILES = ("quantlab.toml", "risk_limits.toml", "risk_limits.live.toml", "risk_reference.toml")
 _CHUNK = 1 << 20
 
