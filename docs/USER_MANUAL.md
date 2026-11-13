@@ -540,6 +540,26 @@ uv run quantlab risk kill-switch engage              # 紧急停止：拒绝所�
 
 **现在不要用真钱。** 实盘代码只在模拟的盈透客户端上测试过，从未连接过真实的 IB Gateway（见第 12 节）。
 
+**先用盈透模拟账户实测。** QuantLab 里关于盈透的行为目前都来自文档和模拟客户端，下面这个命令会在真实的 TWS / IB Gateway 上逐项核对：
+
+1. 启动 TWS，用**模拟账户**（Paper Trading）登录。
+2. 在 TWS 里打开 API：File → Global Configuration → API → Settings，勾选 “Enable ActiveX and Socket Clients”，取消 “Read-Only API”，Socket port 用 7497。
+3. 运行检查（TWS 模拟端口 7497，IB Gateway 模拟端口 4002）：
+
+```bash
+uv run quantlab paper ibkr-check --port 7497
+```
+
+```bash
+uv run quantlab paper ibkr-check --port 7497 --orders
+```
+
+```bash
+uv run quantlab paper ibkr-check --port 7497 --orders --fill
+```
+
+第一条只读。`--orders` 会下一张 1 股、价格 1.00 的买入限价单（不可能成交），用第二个连接确认能看到它并尝试撤掉。`--fill` 会在开盘时间按市价买 1 股再卖出，用来核对成交和佣金回报。命令拒绝实盘端口和非模拟账户（账户号不是 DU 开头），下的测试单无论结果如何都会被撤掉。
+
 实盘默认关闭。开启需要你本人在交互式终端里完成：设置口令（`live set-passphrase`）、通过全部安全检查（`live check`）、限时激活（`live activate`）。激活有时限，到期自动失效。
 任何账实不符都会触发紧急停止。`quantlab live --help` 列出全部命令。
 

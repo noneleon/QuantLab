@@ -557,6 +557,45 @@ def paper_size(
         typer.echo(f"note: {proposal.note}")
 
 
+@paper_app.command("ibkr-check")
+def paper_ibkr_check(
+    port: Annotated[
+        int | None,
+        typer.Option(help="API socket port of the PAPER login (TWS paper: 7497, IB Gateway paper: 4002)."),
+    ] = None,
+    account: Annotated[
+        str | None, typer.Option(help="Paper account id (DU...); default: the only one.")
+    ] = None,
+    symbol: Annotated[str, typer.Option(help="US stock used for the test orders.")] = "SPY",
+    orders: Annotated[
+        bool, typer.Option("--orders", help="Place one resting 1-share PAPER order and cancel it again.")
+    ] = False,
+    fill: Annotated[
+        bool, typer.Option("--fill", help="With --orders: also buy 1 share at market and sell it (PAPER).")
+    ] = False,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Check the IBKR connection against a real PAPER login, fact by fact. Refuses live ports and accounts.
+
+    Read-only unless --orders is given. Nothing is recorded in QuantLab's own books."""
+    if fill and not orders:
+        fail("--fill needs --orders")
+    with context(home) as ctx:
+        checks = ctx.ibkr_paper_check(
+            port=port, account=account, symbol=symbol.upper(), place_orders=orders, fill=fill
+        )
+    if as_json:
+        emit_json(checks)
+    else:
+        colours = {"ok": typer.colors.GREEN, "fail": typer.colors.RED}
+        for c in checks:
+            typer.secho(f"[PAPER] {c['status']:<8}", fg=colours.get(c["status"]), nl=False)
+            typer.echo(f"{c['name']}: {c['detail']}")
+    if any(c["status"] == "fail" for c in checks):
+        raise typer.Exit(1)
+
+
 @paper_app.command("reconcile")
 def paper_reconcile(home: HomeOpt = None, as_json: JsonOpt = False) -> None:
     """Compare the OMS with the paper broker: fills, unknown submissions, positions, cash, open orders."""

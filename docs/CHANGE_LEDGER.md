@@ -1193,3 +1193,18 @@ port 8766 and opened in their default browser.
 Tests: `tests/unit/cli/test_cli.py` 23 passed; web 45 passed; ruff, mypy clean. The full suite was not run again for this change. The QuickEdit
 switch itself has no test: it needs a real console window.
 Result: PASS (the demo ran) · Regression status: not re-run in full
+
+### CHANGE-0069 — A check of the IBKR client against a real paper login (tool only; not yet run on a gateway)
+Date: 2026-11-14 · Modules: brokers (`ibkr_check.py`), bootstrap, cli (`paper ibkr-check`) · Decision: DEC-0042 (unchanged)
+Owner's choice for the live work: first test with an IBKR paper account, before anything else is built on the live path.
+- `quantlab paper ibkr-check [--port] [--account] [--orders] [--fill]`: runs the trading client against TWS / IB Gateway and reports each
+  fact QuantLab only assumed so far (KI-0075, KI-0095): connection, account ids, cash, positions, open orders from a fresh request,
+  executions; with `--orders` one resting 1-share order (buy limit 1.00) that a second client id must see and tries to cancel; with `--fill`
+  1 share bought at market and sold again for execution and commission reports.
+- Refuses the live ports (the configured one, 4001 and 7496) before connecting, and any login whose accounts are not all `DU...`. Check
+  orders carry the reference prefix `qlcheck-` and are cancelled in every outcome, also after an error. Nothing is written to the OMS.
+State of the owner's machine: TWS 10.39 is installed (`C:\Jts`), not running; no API port listens. The command was run here and reports the
+refused connection and refuses port 7496. **No check has run against a gateway yet**: that needs the owner to log in to a paper account.
+Tests: `tests/unit/trading/test_ibkr_check.py` 15 passed (a simulated gateway shared by client ids); trading, CLI and bootstrap tests 456
+passed, 1 skipped; ruff, mypy, 7 import contracts clean. The full suite was not run.
+Result: PASS (tool) · the real-gateway run is pending · Regression status: partial run only

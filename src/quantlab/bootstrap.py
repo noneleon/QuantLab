@@ -443,6 +443,41 @@ class AppContext:
             expected_account=self.settings.paper.ibkr_account,
         )
 
+    def ibkr_paper_check(
+        self,
+        *,
+        port: int | None = None,
+        account: str | None = None,
+        symbol: str = "SPY",
+        place_orders: bool = False,
+        fill: bool = False,
+        make_client: Any = None,
+    ) -> list[dict[str, str]]:
+        """Run the IBKR client against a real paper login and report what the gateway does (KI-0075).
+
+        Paper port and paper accounts (DU...) only; ``make_client`` is for tests."""
+        from quantlab.brokers.ibkr_check import run_paper_checks
+
+        if make_client is None:
+            from quantlab.brokers.ib_async_trading import IbAsyncTradingClient
+
+            make_client = IbAsyncTradingClient
+        ib = self.settings.brokers.ibkr
+        checks = run_paper_checks(
+            make_client,
+            host=ib.host,
+            port=port if port is not None else ib.port_paper,
+            live_port=ib.port_live,
+            client_id=ib.client_id,
+            second_client_id=self.settings.live.supervisor_client_id,
+            expected_account=account or self.settings.paper.ibkr_account,
+            symbol=symbol,
+            place_orders=place_orders,
+            fill=fill,
+            run_id=secrets.token_hex(4),
+        )
+        return [{"name": c.name, "status": c.status, "detail": c.detail} for c in checks]
+
     # ---- AI (AI-*): read and propose only; keys are read here, quantlab.ai never sees the secret store
     def ai_provider(self) -> Provider:
         cfg = self.settings.ai
