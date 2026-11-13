@@ -1231,3 +1231,18 @@ cancels leftover check orders first and verifies at the end from a fresh respons
 Tests: 19 for the check tool; trading, CLI, bootstrap, market-data tests 492 passed, 1 skipped; ruff, mypy, 7 import contracts clean.
 The full suite was not run. Not reviewed by the trading-safety reviewer. The live port was never contacted.
 Result: PASS on the paper gateway (exit 0, all checks ok) · Regression status: partial run only
+
+### CHANGE-0071 — IBKR minute history in 20-session windows; the owner's strategy backtested on this year's minute data
+Date: 2026-11-14 · Modules: data (`providers/ibkr.py`) · Decision: —
+- `IBKRProvider._minutes` asked for one session per request ("1 D"). A year of six symbols was over 1,500 requests, more than four hours at
+  the historical pacing. It now asks for up to 20 sessions per request ("<calendar days> D" ending at the window's last close), keeps only
+  bars inside those sessions, and notes sessions that got no bars. Checked on the owner's TWS paper login first: "1 M" of SPY 1-minute bars
+  came back in 2.5 s.
+- Real run: NVDA, TSLA, AMD, SPY, XE, INTC, 2025-10-15..2026-11-12, 583,394 bars in about two minutes (dataset `us-tech-1m`, provenance
+  real_historical, in a separate home because the owner's `quantlab.toml` does not load). XE has no IBKR history before about April 2026.
+- The owner's strategy (`cash-v2`, their code with the period changed to 2026-01-02..2026-11-12) ran on native LEAN: return -4.88 %,
+  max drawdown 40.24 %, 24 orders, cross-checks with LEAN's statistics match. Caveat for the owner: IBKR gave trade bars only, so LEAN had no
+  quote data; the strategy's spread filter could not reject anything and its limit prices were padded from the last trade.
+Tests: `tests/unit/market/test_ibkr.py` 23 passed (one test rewritten for windows, one added for a year with gaps); ruff, mypy clean. The
+full suite was not run.
+Result: PASS · Regression status: partial run only

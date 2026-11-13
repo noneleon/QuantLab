@@ -1,6 +1,6 @@
 # Session Handoff
 
-**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0070
+**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0071
 
 ## Latest session (owner's Windows PC)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).

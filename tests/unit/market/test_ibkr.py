@@ -264,17 +264,25 @@ def test_daily_history_windows_and_session_close_timestamps():
     assert any("split-adjusted" in n for n in raw.notes)
 
 
-def minute_reply(symbol, end, duration, bar_size):
-    assert (duration, bar_size) == ("1 D", "1 min")
-    start = end - timedelta(minutes=390 if end.hour == 20 else 210)
-    bars = [
-        IBBar(start + timedelta(minutes=i), 10.0, 10.1, 9.9, 10.0, 5.0)
-        for i in range(int((end - start).seconds / 60))
-    ]
-    return [IBBar(start - timedelta(days=1), 10.0, 10.1, 9.9, 10.0, 5.0), *bars]  # one bar of another day
+def minute_reply(symbol, end, duration, bar_size, skip=()):
+    """Every regular session of the ``<n> D`` calendar-day window ending at ``end``, plus one bar of the day
+    before the window (a gateway's window can reach further back)."""
+    from quantlab.data.calendars import session_bounds
+
+    days, unit = duration.split()
+    assert unit == "D" and bar_size == "1 min"
+    first = (end - timedelta(days=int(days) - 1)).date()
+    bars = []
+    for day, open_utc, close_utc in session_bounds("XNYS", first, end.date()):
+        if day in skip:
+            continue
+        minutes = int((close_utc - open_utc).total_seconds() / 60)
+        bars += [IBBar(open_utc + timedelta(minutes=i), 10.0, 10.1, 9.9, 10.0, 5.0) for i in range(minutes)]
+    before = datetime.combine(first - timedelta(days=1), datetime.min.time(), UTC) + timedelta(hours=15)
+    return [IBBar(before, 10.0, 10.1, 9.9, 10.0, 5.0), *bars]
 
 
-def test_minute_history_per_session_bar_end_and_early_close():
+def test_minute_history_windows_bar_end_and_early_close():
     fake = FakeIB()
     fake.history_reply = minute_reply
     raw = provider(fake).fetch_bars(
@@ -282,10 +290,28 @@ def test_minute_history_per_session_bar_end_and_early_close():
             ("SPY",), Resolution.MINUTE, datetime(2024, 7, 2, tzinfo=UTC), datetime(2024, 7, 3, tzinfo=UTC)
         )
     )
-    assert len(fake.history) == 2 and len(raw.frame) == 390 + 210
+    assert [h[2:4] for h in fake.history] == [("2 D", "1 min")] and len(raw.frame) == 390 + 210
     assert raw.frame["ts"].min() == datetime(2024, 7, 2, 13, 31, tzinfo=UTC)
     assert raw.frame["ts"].max() == datetime(2024, 7, 3, 17, 0, tzinfo=UTC)  # 13:00 ET early close
     assert any("outside the requested sessions ignored" in n for n in raw.notes)
+
+
+def test_a_year_of_minutes_takes_one_request_per_twenty_sessions_and_reports_gaps():
+    fake = FakeIB()
+    missing = {date(2024, 3, 5), date(2024, 9, 17)}
+    fake.history_reply = lambda symbol, end, duration, bar_size: minute_reply(
+        symbol, end, duration, bar_size, skip=missing
+    )
+    raw = provider(fake).fetch_bars(
+        BarRequest(
+            ("SPY",), Resolution.MINUTE, datetime(2024, 1, 2, tzinfo=UTC), datetime(2024, 12, 31, tzinfo=UTC)
+        )
+    )
+    assert len(fake.history) == 13  # 252 sessions in 2024
+    assert raw.frame["ts"].is_unique
+    days = set(raw.frame["ts"].dt.tz_convert("America/New_York").dt.date)
+    assert len(days) == 252 - 2 and not missing & days
+    assert any("no bars from IBKR for 2 session(s): 2024-03-05, 2024-09-17" in n for n in raw.notes)
 
 
 def test_pacing_violation_is_retried_then_fails_clearly():

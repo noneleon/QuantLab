@@ -63,6 +63,7 @@ CONNECTIVITY_LOST = 1100
 RESTORED_DATA_LOST = 1101  # connectivity restored, market data subscriptions lost -> resubscribe
 RESTORED_DATA_KEPT = 1102
 NO_SECURITY_DEFINITION = 200
+MINUTE_WINDOW_SESSIONS = 20  # one historical request of 1-minute bars covers this many sessions
 HISTORICAL_ERROR = 162  # includes pacing violations and "query returned no data"
 NOT_SUBSCRIBED = 354
 DELAYED_DISPLAYED = 10167
@@ -502,20 +503,33 @@ class IBKRProvider:
         return self._frame(rows)
 
     def _minutes(self, symbol: str, first: date, last: date) -> pd.DataFrame:
-        """One request per regular session ("1 D" ending at the close); bar start + 1 min = bar end."""
+        """Windows of up to MINUTE_WINDOW_SESSIONS regular sessions, each one request ("<n> D" ending at the
+        window's last close); bar start + 1 min = bar end. A year of one symbol is about 13 requests: one per
+        session took a year of six symbols over four hours at IB's historical pacing (CHANGE-0071)."""
+        bounds = session_bounds(self.calendar, first, last)
         rows = []
         dropped = 0
-        for _day, open_utc, close_utc in session_bounds(self.calendar, first, last):
-            for bar in self._request(symbol, close_utc, "1 D", "1 min"):
+        empty: list[date] = []
+        for at in range(0, len(bounds), MINUTE_WINDOW_SESSIONS):
+            window = bounds[at : at + MINUTE_WINDOW_SESSIONS]
+            span = (window[-1][0] - window[0][0]).days + 1  # calendar days; anything older is dropped below
+            seen: set[date] = set()
+            for bar in self._request(symbol, window[-1][2], f"{span} D", "1 min"):
                 if not isinstance(bar.date, datetime) or bar.date.tzinfo is None:
                     raise ProviderError("IBKR minute bars must carry UTC timestamps (formatDate=2)")
                 start = bar.date.astimezone(UTC)
-                if not open_utc <= start < close_utc:
-                    dropped += 1  # another session's bar (the "1 D" window can reach back)
+                day = next((d for d, open_utc, close_utc in window if open_utc <= start < close_utc), None)
+                if day is None:
+                    dropped += 1  # outside the window's sessions (the duration can reach further back)
                     continue
+                seen.add(day)
                 rows.append(self._row(symbol, start + timedelta(minutes=1), bar))
+            empty += [d for d, _, _ in window if d not in seen]
         if dropped:
             self._notes.append(f"{symbol}: {dropped} bar(s) outside the requested sessions ignored")
+        if empty:
+            shown = ", ".join(d.isoformat() for d in empty[:5]) + (" ..." if len(empty) > 5 else "")
+            self._notes.append(f"{symbol}: no bars from IBKR for {len(empty)} session(s): {shown}")
         return self._frame(rows)
 
     def _daily_end(self, day: date) -> datetime:
