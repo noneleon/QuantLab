@@ -16,6 +16,8 @@ Examples::
 from __future__ import annotations
 
 import json
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -231,11 +233,56 @@ def research(
     raise typer.Exit(code)
 
 
+def keep_console_from_pausing() -> Callable[[], None]:
+    """Windows pauses a console program while text is selected in its window (QuickEdit). A paused server
+    answers nothing, and selecting the printed link to copy it is exactly what pauses it. Switch that off
+    for this console; the returned function restores the previous mode."""
+    if sys.platform != "win32":
+        return lambda: None
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+    mode = ctypes.c_uint32()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return lambda: None  # no console (redirected, service): nothing can pause it this way
+    quick_edit, extended_flags = 0x0040, 0x0080
+    if not mode.value & quick_edit:
+        return lambda: None
+    kernel32.SetConsoleMode(handle, (mode.value & ~quick_edit) | extended_flags)
+    previous = mode.value
+
+    def restore() -> None:
+        kernel32.SetConsoleMode(handle, previous)
+
+    return restore
+
+
+def port_in_use(host: str, port: int) -> bool:
+    """Whether something already listens there. Checked before the link is printed: a link to a port that
+    another (possibly hung) server holds opens that server, not this one."""
+    import socket
+
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return True
+    return False
+
+
 @app.command()
 def serve(
     home: HomeOpt = None,
     host: Annotated[str | None, typer.Option(help="Override server.host (validated).")] = None,
     port: Annotated[int | None, typer.Option(help="Override server.port.")] = None,
+    open_browser: Annotated[
+        bool | None,
+        typer.Option(
+            "--open/--no-open", help="Open the web UI in the browser (default: when run in a terminal)."
+        ),
+    ] = None,
 ) -> None:
     """Run the local API server (127.0.0.1 by default, token required)."""
     import uvicorn
@@ -255,14 +302,28 @@ def serve(
         fail("no API token configured; run `quantlab init` (or set QUANTLAB_SECRET__API__TOKEN)")
     ui_dir = ctx.settings.server.ui_dir or default_ui_dir()
     server = ctx.settings.server
+    if port_in_use(server.host, server.port):
+        ctx.close()
+        fail(
+            f"port {server.port} on {server.host} is already in use, probably by another `quantlab serve`. "
+            f"Close that window first, or use another port: quantlab serve --port {server.port + 1}"
+        )
     display_host = f"[{server.host}]" if ":" in server.host else server.host  # IPv6 literal
     scheme = "https" if server.tls_cert else "http"
     base = f"{scheme}://{display_host}:{server.port}"
     if ui_dir is not None and (ui_dir / "index.html").is_file():
         # The token travels in the URL fragment, which browsers never send to the server (not logged).
-        typer.echo(f"QuantLab UI: {base}/#token={token.get_secret_value()}")
+        link = f"{base}/#token={token.get_secret_value()}"
+        typer.echo(f"QuantLab UI: {link}")
+        if open_browser if open_browser is not None else sys.stdout.isatty():
+            import threading
+            import webbrowser
+
+            threading.Timer(1.5, webbrowser.open, [link]).start()  # once the server is listening
+            typer.echo("Opening it in your browser. Keep this window open; Ctrl+C stops the server.")
     else:
         typer.echo(f"QuantLab API: {base}/api/  (web UI not built: cd web && npm ci && npm run build)")
+    restore_console = keep_console_from_pausing()
     try:
         uvicorn.run(
             create_app(ctx, ui_dir),
@@ -273,6 +334,7 @@ def serve(
             ssl_keyfile=str(server.tls_key) if server.tls_key else None,
         )
     finally:
+        restore_console()
         ctx.close()
 
 

@@ -108,6 +108,30 @@ def test_api_token_commands(home):
     assert ql("api", "token", "--show").stdout.strip() != token
 
 
+def test_serve_refuses_a_port_that_is_taken_before_printing_a_link(home, monkeypatch):
+    """A link to a port another (hung) server holds opens that server: the owner's link "did not work"."""
+    import socket
+
+    from quantlab.cli import main
+
+    started = []
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: started.append(k))
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        assert main.port_in_use("127.0.0.1", port) is True
+        r = ql("serve", "--port", port)
+        assert r.exit_code == 1 and f"port {port}" in r.output and "already in use" in r.output
+        assert f"--port {port + 1}" in r.output and "token=" not in r.output and started == []
+    assert main.port_in_use("127.0.0.1", port) is False
+    opened = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    r = ql("serve", "--port", port)  # not a terminal: the browser is left alone
+    assert r.exit_code == 0 and started and started[0]["port"] == port and opened == []
+    assert callable(main.keep_console_from_pausing()) and main.keep_console_from_pausing()() is None
+
+
 def test_serve_refuses_non_loopback_without_remote_access(home):
     r = ql("serve", "--host", "0.0.0.0")
     assert r.exit_code == 1 and "remote_access" in r.output

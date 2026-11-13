@@ -1174,3 +1174,22 @@ unmounted while their page refreshed, which dropped the result notice. The CSV f
 dialog. The download form was not run in the browser (API test with a plugin provider only).
 Tests: Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 Result: PASS · Regression status: PASS except one load-dependent real-LEAN test (KI-0106)
+
+### CHANGE-0068 — `quantlab serve`: a link that works, and a demo on the owner's home
+Date: 2026-11-14 · Modules: cli (serve), web (strategy list) · Decision: —
+Owner's report: "the link with the token still does not work; run it and show me. You are authorised."
+Diagnosis: the owner's `quantlab serve` (started 00:58, port 8765) was still running but answered nothing, not even `/api/health`; its
+connections sat in CloseWait. A second `serve` printed its link and only then failed to bind, so the printed link led to the hung server.
+Most likely cause of the hang, not proven: Windows pauses a console program while text is selected in its window (QuickEdit), and selecting the
+link to copy it is what pauses it. The process could not be inspected further, and this session was not allowed to stop it.
+- `serve` checks the port before printing anything and says how to use another one.
+- `serve` switches QuickEdit off for its console while it runs and restores it afterwards.
+- `serve` opens the UI in the browser when run in a terminal (`--open/--no-open`), so the link need not be copied.
+- The Run link in the Strategy Library is next to the strategy name (it was the last column, out of view in a narrow window).
+On the owner's home, with their authorisation: `launcher` changed from `docker` to `native` (copy kept as `quantlab.toml.bak-before-native`);
+one backtest of their strategy `best` on LEAN sample data, started from the browser, succeeded (run 01M7AY72Q6NJ8J4NJ8AQG658JA). That demo ran
+on a second server with a throwaway token held in memory; the owner's token was not read into the session. Their own server was started on
+port 8766 and opened in their default browser.
+Tests: `tests/unit/cli/test_cli.py` 23 passed; web 45 passed; ruff, mypy clean. The full suite was not run again for this change. The QuickEdit
+switch itself has no test: it needs a real console window.
+Result: PASS (the demo ran) · Regression status: not re-run in full

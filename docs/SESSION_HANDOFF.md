@@ -1,6 +1,6 @@
 # Session Handoff
 
-**Last session:** 2026-11-13 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0067
+**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0068
 
 ## Latest session (owner's Windows PC)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).
@@ -10,7 +10,9 @@
 - CHANGE-0067: the console runs strategies and sets up research (UI-009, DEC-0044); "Run & Jobs" is in the sidebar. The owner's home
   still needs `launcher = "native"` before any run works there (KI-0104); rebuild the UI (`cd web && npm run build`) and restart
   `quantlab serve` to see the new pages.
-- Tests actually run: Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
+- CHANGE-0068: `serve` checks its port, switches off the console pause and opens the browser. The owner's home now uses the native
+  engine (KI-0104 resolved). A hung `serve` from before may still hold port 8765 (KI-0107); the owner's server ran on 8766.
+- Tests actually run (CHANGE-0067; CHANGE-0068 ran the CLI and web tests only): Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 - The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
   says `launcher = "docker"`, and its database migrates to 0011 the next time new code opens it.
 - The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
