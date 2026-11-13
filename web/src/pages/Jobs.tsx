@@ -1,12 +1,26 @@
 // Background jobs (CORE-007, DEC-0036): start backtests and optimizations of your strategies, follow them and
 // cancel them. Research only: nothing on this page can trade or deploy.
 import { useContext, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
-import { apiGet, apiSend, type Job, type Strategy } from "../api";
+import { apiGet, apiSend, type Dataset, type Job, type Strategy } from "../api";
 import { ErrorBox, Loading } from "../components/States";
 import { dateTime } from "../format";
 import { TokenContext, useApi, useEvents } from "../hooks";
+import { EngineStatusLine } from "./Research";
+
+/** Declared defaults as editable text: "fast=10, slow=30". */
+export function defaultsText(parameters: Record<string, string> | undefined): string {
+  return Object.entries(parameters ?? {}).map(([k, v]) => `${k}=${v}`).join(", ");
+}
+
+/** Where a finished job's result is shown. */
+export function resultLink(job: Job): string {
+  if (job.kind === "backtest") return `/backtests/${job.result_id}`;
+  if (job.kind === "optimization") return `/optimizations/${job.result_id}`;
+  if (job.kind === "data") return `/data/${encodeURIComponent(job.result_id ?? "")}`;
+  return "/ml";
+}
 
 /** "key=value" per line (or comma separated) → object. Throws on a malformed entry. */
 export function parsePairs(text: string): Record<string, string> {
@@ -43,9 +57,18 @@ function useSubmit(onQueued: (job: Job) => void) {
   return { busy, error, submit };
 }
 
-export function BacktestForm({ strategies, onQueued }: { strategies: string[]; onQueued: (job: Job) => void }) {
-  const [strategy, setStrategy] = useState(strategies[0] ?? "");
-  const [params, setParams] = useState("");
+interface BacktestFormProps {
+  strategies: string[];
+  onQueued: (job: Job) => void;
+  initial?: string; // strategy chosen when the page is opened from a "Run" link
+  defaults?: Record<string, Record<string, string>>; // strategy -> parameters declared in strategy.toml
+  datasets?: string[]; // offered as a list; free text when absent
+}
+
+export function BacktestForm({ strategies, onQueued, initial, defaults, datasets }: BacktestFormProps) {
+  const first = initial && strategies.includes(initial) ? initial : (strategies[0] ?? "");
+  const [strategy, setStrategy] = useState(first);
+  const [params, setParams] = useState(defaultsText(defaults?.[first]));
   const [dataset, setDataset] = useState("");
   const [models, setModels] = useState("");
   const { busy, error, submit } = useSubmit(onQueued);
@@ -58,10 +81,16 @@ export function BacktestForm({ strategies, onQueued }: { strategies: string[]; o
       }));
     }}>
       <h2>Run a backtest</h2>
-      <label>Strategy <select aria-label="strategy" value={strategy} onChange={(e) => setStrategy(e.target.value)}>
+      <label>Strategy <select aria-label="strategy" value={strategy} onChange={(e) => { setStrategy(e.target.value); setParams(defaultsText(defaults?.[e.target.value])); }}>
         {strategies.map((s) => <option key={s}>{s}</option>)}</select></label>
-      <label>Parameters <input aria-label="parameters" placeholder="fast=10, slow=30 (default: strategy.toml)" value={params} onChange={(e) => setParams(e.target.value)} /></label>
-      <label>Dataset <input aria-label="dataset" placeholder="empty: LEAN sample data" value={dataset} onChange={(e) => setDataset(e.target.value)} /></label>
+      <label>Parameters (the strategy&apos;s own defaults; change the values you want) <input aria-label="parameters" placeholder="fast=10, slow=30 (default: strategy.toml)" value={params} onChange={(e) => setParams(e.target.value)} /></label>
+      {datasets ? (
+        <label>Data <select aria-label="dataset" value={dataset} onChange={(e) => setDataset(e.target.value)}>
+          <option value="">LEAN sample data (labelled sample)</option>
+          {datasets.map((d) => <option key={d}>{d}</option>)}</select></label>
+      ) : (
+        <label>Dataset <input aria-label="dataset" placeholder="empty: LEAN sample data" value={dataset} onChange={(e) => setDataset(e.target.value)} /></label>
+      )}
       <label>Execution models <input aria-label="models" placeholder="e.g. slippage=constant, slippage_percent=0.001" value={models} onChange={(e) => setModels(e.target.value)} /></label>
       <button type="submit" disabled={busy || !strategy}>{busy ? "Starting…" : "Run backtest"}</button>
       {error ? <div className="error" role="alert">{error}</div> : null}
@@ -131,7 +160,7 @@ export function JobsTable({ jobs, onCancel }: { jobs: Job[]; onCancel: (id: stri
               {j.state}{j.cancel_requested && ACTIVE.has(j.state) ? " · cancelling" : ""}</span></td>
             <td>{dateTime(j.created_at)}</td>
             <td>{j.finished_at ? dateTime(j.finished_at) : "–"}</td>
-            <td>{j.result_id ? <Link to={j.kind === "backtest" ? `/backtests/${j.result_id}` : `/optimizations/${j.result_id}`}>{j.result_id}</Link>
+            <td>{j.result_id ? <Link to={resultLink(j)}>{j.kind === "ml" ? "model registered" : j.result_id}</Link>
               : j.error ? <span className="error-text">{j.error}</span> : "–"}</td>
             <td>{ACTIVE.has(j.state) && !j.cancel_requested
               ? <button type="button" className="action" onClick={() => onCancel(j.id)}>Cancel</button> : null}</td>
@@ -145,6 +174,8 @@ export function JobsTable({ jobs, onCancel }: { jobs: Job[]; onCancel: (id: stri
 export function JobsPage() {
   const token = useContext(TokenContext);
   const strategies = useApi<Strategy[]>("/api/strategies");
+  const datasets = useApi<Dataset[]>("/api/datasets");
+  const [search] = useSearchParams();
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [tick, setTick] = useState(0);
@@ -163,6 +194,7 @@ export function JobsPage() {
   if (strategies.error) return <ErrorBox error={strategies.error} />;
   if (strategies.loading || !strategies.data) return <Loading />;
   const names = strategies.data.map((s) => s.name);
+  const defaults = Object.fromEntries(strategies.data.map((s) => [s.name, s.parameters ?? {}]));
   const refresh = () => setTick((t) => t + 1);
   async function cancel(id: string) {
     try { await apiSend("POST", `/api/jobs/${id}/cancel`, {}, token); } catch (e) { setError(e as Error); }
@@ -170,12 +202,15 @@ export function JobsPage() {
   }
   return (
     <section>
-      <h1>Jobs</h1>
+      <h1>Run &amp; Jobs</h1>
       <p className="muted">Backtests and optimizations started here run in the QuantLab server, one at a time by default
-        (<code>[server] max_jobs</code>). Results are stored like CLI runs; the job list itself is kept until the server stops.</p>
-      {names.length === 0 ? <p className="muted">Add a strategy first (Strategy Library).</p> : (
+        (<code>[server] max_jobs</code>). Results are stored like CLI runs; the job list itself is kept until the server stops.
+        Model training and data downloads (started on their own pages) are listed here too.</p>
+      <EngineStatusLine />
+      {names.length === 0 ? <p className="muted">There is no strategy yet: create or register one in the <Link to="/strategies">Strategy Library</Link>.</p> : (
         <div className="forms">
-          <BacktestForm strategies={names} onQueued={refresh} />
+          <BacktestForm key={search.get("strategy") ?? ""} strategies={names} onQueued={refresh} initial={search.get("strategy") ?? undefined}
+            defaults={defaults} datasets={(datasets.data ?? []).map((d) => d.name)} />
           <OptimizationForm strategies={names} onQueued={refresh} />
         </div>
       )}

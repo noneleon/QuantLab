@@ -1148,3 +1148,29 @@ Not verified: GPU training (CPU build here), deep models in the Docker image, a 
 trading-safety reviewer: no file under oms, risk, brokers, portfolio or live changed; `bootstrap.py` gained `load_plugins` only.
 Tests: Python 1142 tests: the last full run had 1141 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU installed). The failure was `test_drawdown_properties` (analytics, untouched): Hypothesis' input-generation time check on a busy machine (KI-0103); it passes alone and with the same seed, and the full run before it, which differed only by the coverage `omit` setting, had 1142 passed. Web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 Result: PASS · Regression status: PASS except one timing-dependent test (KI-0103)
+
+### CHANGE-0067 — Running strategies and setting up research from the web console
+Date: 2026-11-13 · Modules: api, web, core (jobs), data (FrameProvider label) · Decision: DEC-0044
+Owner's report: "I cannot run strategies and the like in the web console."
+Diagnosis (before changing anything): the run page (`/jobs`, CHANGE-0051) existed but was not in the sidebar, which lists `MODULES` only, so
+it could be reached only by typing the address. Data import and model training had no web path at all. Separately, the owner's home still
+says `launcher = "docker"` with no image, so a run started there fails until the configuration names an engine (KI-0104).
+- Navigation: "Run & Jobs" is the second sidebar entry. Run links on the Strategy Library, the editor and the backtest list open the run
+  form on that strategy with its declared parameters filled in and the datasets as a list.
+- `GET /api/engine`: whether a backtest can run now; when it cannot, the reason and the exact configuration change. The run page shows it.
+- `GET /api/extensions`: everything usable by name, and plugins that failed to load.
+- Strategies: `POST /api/strategies/register` (an existing folder), `POST /api/strategies/{name}/models` (attach a model); the strategy list
+  carries the parameter defaults of `strategy.toml`.
+- Data: `POST /api/datasets`, `POST /api/datasets/{name}/import` (CSV text, same validation and versioning as the CLI),
+  `POST /api/jobs/data-fetch`.
+- ML: `POST /api/jobs/ml-train`; the ML page has the training form (the owner's kinds, labels and feature sets in its lists) and the attach
+  form. `/api/ml` stays read-only.
+- Jobs have the kinds `ml` and `data`; each links to its result.
+- Type checking no longer depends on PyTorch being installed (it had been removed from `.venv` by a later `uv sync`; reinstalled).
+Unchanged: no order entry, no deployment, no kill-switch release, no limits or configuration writes (DEC-0028; a test lists every write route).
+Verified in a real browser against a scratch home on native LEAN, with a throwaway token: create a strategy from a template, run it from the
+editor's Run link on a dataset (succeeded), train `torch_lstm`, attach it, create a dataset, import a CSV. Found there and fixed: the forms were
+unmounted while their page refreshed, which dropped the result notice. The CSV file was attached to the page by script, not through the file
+dialog. The download form was not run in the browser (API test with a plugin provider only).
+Tests: Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
+Result: PASS · Regression status: PASS except one load-dependent real-LEAN test (KI-0106)

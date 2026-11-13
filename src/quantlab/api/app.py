@@ -6,9 +6,10 @@ Security model (docs/SECURITY_POLICY.md):
   in the OS keyring (``secret://quantlab/api/token``, created by ``quantlab init``). If no token is
   configured the API **fails closed** (503) instead of running unauthenticated.
 * Host-header allow-list (DNS-rebinding protection for a localhost service). No CORS.
-* Changes are limited to: strategy files (editor), engaging the kill switch (DEC-0028) and background research
-  jobs — backtests and optimizations of the owner's strategies (CORE-007, DEC-0036). Nothing here can trade,
-  deploy, disengage the kill switch or change risk limits.
+* Changes are limited to: strategy files (editor, registering a folder, attaching a model), engaging the kill
+  switch (DEC-0028), background research jobs — backtests, optimizations, model training and data downloads
+  (CORE-007, DEC-0036, DEC-0044) — and creating and importing datasets. Nothing here can trade, deploy,
+  disengage the kill switch, change risk limits or edit the configuration.
 * Serves the built web UI (``web/dist``) same-origin (DEC-0018) with a strict Content-Security-Policy; the UI
   receives the token through a URL fragment printed by ``quantlab serve`` and sends it as a bearer header.
 """
@@ -50,7 +51,18 @@ from quantlab.bootstrap import AiNotConfigured, AppContext
 from quantlab.core.events import EventBus
 from quantlab.core.jobs import JobError, JobRunner
 from quantlab.core.logging import redact
-from quantlab.data.catalog import DataError
+from quantlab.core.plugins import REGISTRIES
+from quantlab.data.calendars import CalendarError
+from quantlab.data.catalog import DataError, DataValidationError
+from quantlab.data.factory import historical_provider
+from quantlab.data.providers.base import BarRequest, LicenseInfo, ProviderError
+from quantlab.data.providers.csv_file import FrameProvider
+from quantlab.data.providers.registry import providers
+from quantlab.data.schema import AssetClass, PriceAdjustment, Provenance, Resolution
+from quantlab.engine import EngineError
+from quantlab.ml.registry import feature_sets, labels
+from quantlab.ml.registry import models as model_kinds
+from quantlab.ml.service import MLError, TrainSpec
 from quantlab.oms import queries as oms_queries
 from quantlab.oms.models import Order as OmsOrder
 from quantlab.ops.backup import list_backups
@@ -64,6 +76,7 @@ from quantlab.strategies.snapshot import SnapshotError
 from quantlab.strategies.workspace import ConflictError, bundled_templates_dir, list_templates
 
 LOCAL_HOSTS = ["127.0.0.1", "localhost", "[::1]", "::1"]
+MAX_IMPORT_CHARS = 64 * 1024 * 1024  # an uploaded CSV, as text
 
 
 class BacktestJobIn(BaseModel):
@@ -100,6 +113,64 @@ class WalkForwardJobIn(SweepJobIn):
     end_param: str = Field(default="end", max_length=64)
 
 
+class RegisterStrategyIn(BaseModel):
+    name: str = Field(max_length=100)
+    path: str = Field(min_length=1, max_length=1000)  # a folder on this computer
+
+
+class AttachModelIn(BaseModel):
+    model: str = Field(min_length=1, max_length=120)  # id, name or name:version
+
+
+class DatasetCreateIn(BaseModel):
+    name: str = Field(max_length=80)
+    provenance: Literal["real_historical", "live_recorded", "synthetic", "sample"]  # no default on purpose
+    source: str = Field(min_length=1, max_length=300)
+    asset_class: Literal["equity", "index", "forex", "crypto"] = "equity"
+    market: str = Field(default="usa", max_length=40)
+    resolution: Literal["daily", "hour", "minute", "second"] = "daily"
+    price_adjustment: Literal["raw", "split_adjusted", "split_dividend_adjusted"] = "raw"
+    calendar: str | None = Field(default=None, max_length=40)
+    description: str = Field(default="", max_length=500)
+    license_terms: str = Field(default="user-supplied data; licence not stated", max_length=300)
+    redistribution_allowed: bool = False
+
+
+class DatasetImportIn(BaseModel):
+    filename: str = Field(default="upload.csv", max_length=200)
+    content: str = Field(min_length=1, max_length=MAX_IMPORT_CHARS)  # the CSV text
+    symbol: str | None = Field(default=None, max_length=32)
+    timezone: str = Field(default="UTC", max_length=64)
+    bar_start: bool = False
+    on_conflict: Literal["reject", "replace"] = "reject"
+
+
+class DataFetchJobIn(BaseModel):
+    dataset: str = Field(max_length=80)
+    symbols: list[str] = Field(min_length=1, max_length=500)
+    start: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    provider: str | None = Field(default=None, max_length=40)
+    on_conflict: Literal["reject", "replace"] = "reject"
+
+
+class MlTrainJobIn(BaseModel):
+    name: str = Field(max_length=80)
+    dataset: str = Field(max_length=80)
+    kind: str = Field(default="gradient_boosting", max_length=40)
+    label: str = Field(default="forward_sign", max_length=40)
+    feature_set: str = Field(default="default", max_length=40)
+    horizon: int = Field(default=5, ge=1, le=1000)
+    lookback: int = Field(default=1, ge=1, le=500)
+    params: dict[str, Any] = Field(default_factory=dict)
+    label_params: dict[str, Any] = Field(default_factory=dict)
+    search: dict[str, list[Any]] = Field(default_factory=dict)
+    symbols: list[str] | None = Field(default=None, max_length=500)
+    splits: int = Field(default=5, ge=2, le=20)
+    embargo: float = Field(default=0.01, ge=0, lt=1)
+    seed: int = 7
+
+
 class EngageRequest(BaseModel):
     reason: str = Field(max_length=500)
     confirm: str = Field(max_length=64)
@@ -115,6 +186,7 @@ class StrategyOut(BaseModel):
     description: str
     archived: bool
     stage: str = "research"  # lifecycle stage (STR-004)
+    parameters: dict[str, str] = Field(default_factory=dict)  # defaults declared in strategy.toml
 
 
 UI_CSP = (
@@ -260,8 +332,13 @@ class SaveFileIn(BaseModel):
 
 
 def _strategy_out(s: Any, stage: str = "research") -> StrategyOut:
+    try:
+        parameters = dict(load_manifest(s.directory).parameters)
+    except (StrategyError, OSError):  # a broken or missing manifest must not hide the strategy
+        parameters = {}
     return StrategyOut(
         stage=stage,
+        parameters=parameters,
         id=s.id,
         name=s.name,
         path=s.path,
@@ -1144,6 +1221,221 @@ def create_app(ctx: AppContext, ui_dir: Path | None = None) -> FastAPI:
             return jobs.cancel(job_id).as_dict()
         except JobError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+    # ---- research set-up from the console (DEC-0044): engine state, extensions, data, models -----------
+    @app.get("/api/engine", dependencies=auth)
+    def engine_status() -> dict[str, Any]:
+        """Whether a backtest can run right now, and what to change when it cannot. Changes nothing."""
+        lean = ctx.settings.engine.lean
+        native_dir = ctx.settings.lean_native_dir
+        try:
+            info = ctx.engine.probe()
+        except EngineError as exc:
+            hint = ""
+            if lean.launcher == "docker" and (native_dir / "lean-native.json").is_file():
+                hint = (
+                    f'A native LEAN engine is installed in {native_dir}. To use it, set launcher = "native" '
+                    f"under [engine.lean] in {ctx.settings.layout.config_file} and restart `quantlab serve`."
+                )
+            return {
+                "ready": False,
+                "launcher": lean.launcher,
+                "build": None,
+                "detail": str(exc),
+                "hint": hint,
+            }
+        return {"ready": True, "launcher": info.launcher, "build": info.image, "detail": "", "hint": ""}
+
+    @app.get("/api/extensions", dependencies=auth)
+    def extensions() -> dict[str, Any]:
+        """Feature sets, labels, model kinds and data providers usable by name, built in and the owner's."""
+        loads = ctx.load_plugins()
+        return {
+            "folder": str(ctx.settings.layout.plugins_dir),
+            "extensions": [e.describe() for r in REGISTRIES.values() for e in r.all()],
+            "plugins": [{"origin": r.origin, "module": r.module, "error": r.error} for r in loads],
+        }
+
+    @app.post("/api/strategies/register", dependencies=auth, status_code=status.HTTP_201_CREATED)
+    def register_strategy(body: RegisterStrategyIn) -> StrategyOut:
+        """Register a strategy folder that already exists on this computer (the files stay where they are)."""
+        with ctx.sessions() as session:
+            try:
+                s = ctx.registry.register(session, body.name, Path(body.path).expanduser())
+            except (StrategyError, SnapshotError, OSError) as exc:
+                session.rollback()
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+            session.commit()
+            return _strategy_out(s)
+
+    @app.post("/api/strategies/{name}/models", dependencies=auth, status_code=status.HTTP_201_CREATED)
+    def attach_model(name: str, body: AttachModelIn) -> dict[str, Any]:
+        """Copy a verified model into the strategy folder (``models/<model name>/``); changes its version."""
+        with ctx.sessions() as session:
+            try:
+                strategy = ctx.registry.get(session, name)
+            except StrategyError as exc:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+            if strategy.archived:
+                raise HTTPException(status.HTTP_409_CONFLICT, f"strategy {name!r} is archived")
+            directory = strategy.directory
+        try:
+            target = ctx.ml().attach(body.model, directory)
+        except MLError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        return {"strategy": name, "model": body.model, "path": str(target)}
+
+    @app.post("/api/datasets", dependencies=auth, status_code=status.HTTP_201_CREATED)
+    def create_dataset(body: DatasetCreateIn) -> DatasetOut:
+        with ctx.sessions() as session:
+            try:
+                dataset = ctx.data.create_dataset(
+                    session,
+                    body.name,
+                    asset_class=AssetClass(body.asset_class),
+                    market=body.market,
+                    resolution=Resolution(body.resolution),
+                    provenance=Provenance(body.provenance),
+                    price_adjustment=PriceAdjustment(body.price_adjustment),
+                    source=body.source,
+                    license=LicenseInfo(body.license_terms, body.redistribution_allowed),
+                    calendar=body.calendar,
+                    description=body.description,
+                    actor="owner (web console)",
+                )
+            except (DataError, CalendarError, ValueError) as exc:
+                session.rollback()
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+            session.commit()
+            return DatasetOut(**_dataset_out(dataset, []))
+
+    @app.post("/api/datasets/{name}/import", dependencies=auth)
+    def import_dataset(name: str, body: DatasetImportIn) -> dict[str, Any]:
+        """Validate uploaded CSV text and publish it as a new version, like ``quantlab data import``."""
+        import io
+
+        import pandas as pd
+
+        with ctx.sessions() as session:
+            try:
+                dataset = ctx.data.get(session, name)
+            except DataError as exc:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+            try:
+                frame = pd.read_csv(
+                    io.StringIO(body.content),
+                    dtype=str,
+                    keep_default_na=False,
+                    na_values=["", "NaN", "nan", "null"],
+                )
+                provider = FrameProvider(
+                    frame,
+                    label=Path(body.filename).name or "upload.csv",
+                    calendar=dataset.calendar,
+                    symbol=body.symbol or None,
+                    timezone=body.timezone,
+                    timestamp_is_bar_start=body.bar_start,
+                )
+                raw = provider.fetch_bars(BarRequest((), Resolution(dataset.resolution)))
+                result = ctx.data.import_bars(
+                    session, name, provider, raw, on_conflict=body.on_conflict, actor="owner (web console)"
+                )
+            except DataValidationError as exc:
+                session.rollback()
+                issues = "; ".join(
+                    f"{i.check} ({i.symbol or '*'}, {i.count}): {i.message}" for i in exc.report.issues[:8]
+                )
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{exc}. {issues}") from exc
+            except (DataError, ProviderError, CalendarError, ValueError) as exc:
+                session.rollback()
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"could not import: {exc}") from exc
+            session.commit()
+            version = result.version
+            return {
+                "dataset": name,
+                "created": result.created,
+                "version": version.content_hash[:20] if version else None,
+                "rows": version.row_count if version else 0,
+                "warnings": [f"{i.check}: {i.count} ({i.symbol or '*'})" for i in result.report.warnings],
+                "notes": list(result.notes),
+            }
+
+    @app.post("/api/jobs/data-fetch", dependencies=auth, status_code=status.HTTP_201_CREATED)
+    def start_data_fetch(body: DataFetchJobIn) -> dict[str, Any]:
+        """Download bars from a provider into a dataset, as a background job."""
+        ctx.load_plugins()
+        choice = body.provider or ctx.settings.market_data.historical
+        if choice not in providers:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"unknown data provider {choice!r} (available: {', '.join(providers.names())})",
+            )
+        with ctx.sessions() as session:
+            try:
+                ctx.data.get(session, body.dataset)
+            except DataError as exc:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+        def day(value: str | None) -> datetime | None:
+            return None if value is None else datetime.fromisoformat(value).replace(tzinfo=UTC)
+
+        def run(_cancel: threading.Event) -> str:
+            with ctx.sessions() as session:
+                dataset = ctx.data.get(session, body.dataset)
+                source = historical_provider(ctx.settings, ctx.secrets, dataset.calendar, choice)
+                request = BarRequest(
+                    tuple(body.symbols), Resolution(dataset.resolution), day(body.start), day(body.end)
+                )
+                ctx.data.fetch(
+                    session, body.dataset, source, request, on_conflict=body.on_conflict,
+                    actor="owner (web console)",
+                )  # fmt: skip
+                session.commit()
+            return body.dataset
+
+        title = f"fetch {', '.join(body.symbols[:5])} into {body.dataset}"
+        return jobs.submit("data", title, body.model_dump(), run).as_dict()
+
+    @app.post("/api/jobs/ml-train", dependencies=auth, status_code=status.HTTP_201_CREATED)
+    def start_ml_training(body: MlTrainJobIn) -> dict[str, Any]:
+        """Train and register a model version, as a background job. Scores are out-of-fold, as on the CLI."""
+        ctx.load_plugins()
+        for registry, chosen in (
+            (model_kinds, body.kind),
+            (labels, body.label),
+            (feature_sets, body.feature_set),
+        ):
+            if chosen not in registry:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"unknown {registry.kind} {chosen!r} (available: {', '.join(registry.names())})",
+                )
+        with ctx.sessions() as session:
+            try:
+                ctx.data.get(session, body.dataset)
+            except DataError as exc:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        spec = TrainSpec(
+            body.name,
+            body.dataset,
+            kind=body.kind,
+            label=body.label,
+            horizon=body.horizon,
+            symbols=tuple(body.symbols) if body.symbols else None,
+            n_splits=body.splits,
+            embargo=body.embargo,
+            seed=body.seed,
+            params=tuple(body.params.items()),
+            search=tuple((k, tuple(v)) for k, v in body.search.items()),
+            feature_set=body.feature_set,
+            lookback=body.lookback,
+            label_params=tuple(body.label_params.items()),
+        )
+
+        def run(_cancel: threading.Event) -> str:
+            return ctx.ml().train(spec).id
+
+        return jobs.submit("ml", f"train {body.name} ({body.kind})", body.model_dump(), run).as_dict()
 
     # The web UI's catch-all route comes last: every /api route must be registered before it.
     if ui_dir is not None and (ui_dir / "index.html").is_file():

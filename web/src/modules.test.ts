@@ -2,12 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import { MODULES } from "./modules";
 
-const ROUTED = new Set(["/", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring", "/settings", "/projects", "/analytics", "/live"]);
+const ROUTED = new Set(["/", "/jobs", "/data", "/backtests", "/strategies", "/editor", "/optimizations", "/portfolio", "/orders", "/risk", "/deployments", "/ml", "/assistant", "/monitoring", "/settings", "/projects", "/analytics", "/live"]);
 
 describe("workstation modules (UI-008)", () => {
-  it("lists all 18 modules from the master prompt exactly once", () => {
-    expect(MODULES).toHaveLength(18);
-    expect(new Set(MODULES.map((m) => m.id)).size).toBe(18);
+  it("lists the 18 modules from the master prompt and the run page, each once", () => {
+    expect(MODULES).toHaveLength(19);
+    expect(new Set(MODULES.map((m) => m.id)).size).toBe(19);
+  });
+
+  it("running a backtest is in the navigation, right after the dashboard", () => {
+    // It was reachable only by typing /jobs: the owner could not find how to run a strategy.
+    expect(MODULES[1]).toMatchObject({ id: "run", route: "/jobs", status: "available" });
   });
 
   it("marks a module available only if it has a real page", () => {

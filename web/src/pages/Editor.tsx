@@ -127,6 +127,8 @@ export function EditorPage() {
                 <span className={dirty ? "badge-warn" : "muted"}>{dirty ? "unsaved changes" : "saved"}</span>
                 <button type="button" onClick={save} disabled={!dirty || saving}>{saving ? "Saving…" : "Save (Ctrl+S)"}</button>
                 <button type="button" onClick={() => load(open.path)} disabled={open.sha256 === null}>Reload</button>
+                {dirty ? <span className="muted">save before running</span>
+                  : <Link className="run-link" to={`/jobs?strategy=${encodeURIComponent(name)}`}>Run backtest</Link>}
               </div>
               {notice ? <p className="notice" role="status">{notice}</p> : null}
               <CodeEditor docKey={open.key} value={open.text} path={open.path}

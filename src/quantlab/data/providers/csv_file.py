@@ -176,8 +176,9 @@ class FrameProvider(CsvFileProvider):
 
     name = "dataframe"
 
-    def __init__(self, frame: pd.DataFrame, **options: Any) -> None:
-        super().__init__(Path("dataframe"), **options)
+    def __init__(self, frame: pd.DataFrame, *, label: str = "dataframe", **options: Any) -> None:
+        """``label``: what the data is called in the version's source note (e.g. an uploaded file's name)."""
+        super().__init__(Path(label), **options)
         self._frame = frame
 
     def _read(self) -> pd.DataFrame:

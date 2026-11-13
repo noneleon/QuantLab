@@ -429,3 +429,16 @@ Date: 2026-11-11 · Status: accepted (owner's request) · Change: CHANGE-0066
   the strategy-side loader therefore work unchanged for them.
 - `market_data.historical` is free text, checked when used, because plugins are not loaded while the configuration is read.
 - The Python SDK calls the same services as the CLI and has no order entry.
+
+### DEC-0044 — The web console sets up and runs research; trading writes stay out
+Date: 2026-11-13 · Status: accepted (owner: "I cannot run strategies in the web console"; extends DEC-0036, leaves DEC-0028 unchanged)
+- The console may: register a strategy folder, attach a model to a strategy, create a dataset, import CSV text into it, and start four kinds
+  of background job (backtest, optimization, model training, data download). Each goes through the same service as the CLI, with the same
+  validation, versioning, provenance labels and audit entries (actor "owner (web console)" for data).
+- Requests are checked before anything is queued (strategy, dataset, model kind, label, feature set, provider).
+- Training and downloads load the owner's plugins inside the API server process. That process serves the console and the kill-switch engage
+  route; it places no orders. A plugin that fails to import is reported, not raised.
+- A new dataset's provenance has no default in the console either.
+- Still not possible from the console: placing, changing or cancelling orders, deploying, releasing the kill switch, changing risk limits,
+  editing the configuration (the engine notice says what to change; the owner changes it), anything live.
+- The run page is part of the navigation. A page that exists but cannot be found counts as missing.

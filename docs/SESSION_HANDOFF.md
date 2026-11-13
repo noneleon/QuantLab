@@ -1,13 +1,16 @@
 # Session Handoff
 
-**Last session:** 2026-11-11 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0066
+**Last session:** 2026-11-13 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0067
 
 ## Latest session (owner's Windows PC)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).
 - CHANGE-0066: plugins (EXT-001), open ML with PyTorch and regression (ML-007), Python SDK (SDK-001), plugin data providers
   (DATA-023), `ml_signal` template, `docs/USER_MANUAL.md` (Chinese). PyTorch 2.15 CPU was installed into `.venv` with `uv pip install`
   (extra `dl`; `uv sync` without `--extra dl` may remove it).
-- Tests actually run: Python 1142 tests: the last full run had 1141 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU installed). The failure was `test_drawdown_properties` (analytics, untouched): Hypothesis' input-generation time check on a busy machine (KI-0103); it passes alone and with the same seed, and the full run before it, which differed only by the coverage `omit` setting, had 1142 passed. Web 36, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
+- CHANGE-0067: the console runs strategies and sets up research (UI-009, DEC-0044); "Run & Jobs" is in the sidebar. The owner's home
+  still needs `launcher = "native"` before any run works there (KI-0104); rebuild the UI (`cd web && npm run build`) and restart
+  `quantlab serve` to see the new pages.
+- Tests actually run: Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
 - The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
   says `launcher = "docker"`, and its database migrates to 0011 the next time new code opens it.
 - The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.

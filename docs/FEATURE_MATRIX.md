@@ -106,4 +106,5 @@ QuantLab needs no QuantConnect account or plan; it runs only the open-source LEA
 | Multi-strategy portfolios | BT-009, PORT-005 | Computed from recorded equity; no netting or shared cash |
 | Machine learning | ML-001..007 | scikit-learn, LightGBM, XGBoost, PyTorch; own features, labels and models through plugins (EXT-001); verified on native LEAN, CPU only |
 | Python API | SDK-001 | `import quantlab as ql`; no order entry |
+| Web console: run and set up research | UI-009 | Backtests, optimizations, model training, data import and download from the browser; no order entry |
 | Mia / AI assistant | AI-001..005 | Read and propose only; real providers not yet exercised |

@@ -112,6 +112,8 @@ export interface Strategy {
   archived: boolean;
   /** Lifecycle stage (STR-004): research, backtested, validated, paper, live_candidate, retired. */
   stage: string;
+  /** Parameter defaults declared in strategy.toml. */
+  parameters?: Record<string, string>;
 }
 
 export interface Dataset {
@@ -219,6 +221,16 @@ export interface BacktestDetail extends BacktestSummary {
   metrics: Record<string, number | string | null> | null;
   cross_checks: CrossCheck[] | null;
   manifest: Record<string, unknown>;
+}
+
+/** GET /api/engine: whether a backtest can run now, and what to change when it cannot. */
+export interface EngineStatus { ready: boolean; launcher: string; build: string | null; detail: string; hint: string }
+
+/** GET /api/extensions: everything usable by name (built in and the owner's plugins). */
+export interface Extensions {
+  folder: string;
+  extensions: { kind: string; name: string; origin: string; task?: string; tasks?: string[]; needs?: string }[];
+  plugins: { origin: string; module: string; error: string | null }[];
 }
 
 export interface StrategyTemplate {
@@ -534,7 +546,7 @@ export interface SupervisorStatus {
 
 export interface Job {
   id: string;
-  kind: "backtest" | "optimization";
+  kind: "backtest" | "optimization" | "ml" | "data";
   title: string;
   params: Record<string, unknown>;
   state: "queued" | "running" | "succeeded" | "failed" | "cancelled";

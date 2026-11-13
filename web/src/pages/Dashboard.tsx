@@ -67,7 +67,7 @@ export function Dashboard() {
           </tbody>
         </table>
       ) : (
-        <p className="muted">No backtests yet. Run one with <code>quantlab backtest run &lt;strategy&gt;</code>.</p>
+        <p className="muted">No backtests yet. <Link to="/jobs">Run one here</Link>, or with <code>quantlab backtest run &lt;strategy&gt;</code>.</p>
       )}
     </section>
   );

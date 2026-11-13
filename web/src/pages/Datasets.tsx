@@ -1,22 +1,24 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
-import type { BarsResponse, Dataset, DatasetDetail } from "../api";
+import type { BarsResponse, Dataset, DatasetDetail, Extensions } from "../api";
 import { ProvenanceBadge } from "../components/Badges";
 import { PriceChart } from "../components/PriceChart";
 import { Empty, ErrorBox, Loading } from "../components/States";
 import { dateTime, pct, shortHash } from "../format";
 import { useApi } from "../hooks";
+import { FetchForm, ImportForm, NewDatasetForm, namesOf } from "./Research";
 
 export function DatasetList() {
-  const { data, error, loading } = useApi<Dataset[]>("/api/datasets");
+  const [version, setVersion] = useState(0);
+  const { data, error } = useApi<Dataset[]>("/api/datasets", version);
   if (error) return <ErrorBox error={error} />;
-  if (loading || !data) return <Loading />;
+  if (!data) return <Loading />; // keep the page (and its forms) while a refresh is loading
   return (
     <section>
       <h1>Market Data</h1>
-      <p className="muted">Read-only. Create and import with <code>quantlab data create</code> / <code>quantlab data import</code>.</p>
-      {data.length === 0 ? <Empty>No datasets yet.</Empty> : (
+      <p className="muted">Every import is validated and stored as a new, immutable version. Open a dataset to import a file or download into it.</p>
+      {data.length === 0 ? <Empty>No datasets yet. Create one below, then import a CSV file into it.</Empty> : (
         <table>
           <thead><tr><th>Dataset</th><th>Type</th><th>Provenance</th><th>Adjustment</th><th>Latest version</th>
             <th className="num">Rows</th><th>Range</th><th>Validation</th></tr></thead>
@@ -36,22 +38,26 @@ export function DatasetList() {
           </tbody>
         </table>
       )}
+      <div className="forms"><NewDatasetForm onDone={() => setVersion((v) => v + 1)} /></div>
     </section>
   );
 }
 
 export function DatasetDetailPage() {
   const name = useParams().name ?? "";
-  const { data, error, loading } = useApi<DatasetDetail>(`/api/datasets/${encodeURIComponent(name)}`);
+  const [version, setVersion] = useState(0);
+  const { data, error } = useApi<DatasetDetail>(`/api/datasets/${encodeURIComponent(name)}`, version);
+  const extensions = useApi<Extensions>("/api/extensions");
   const latest = data?.version_history[data.version_history.length - 1];
   const symbols = latest?.symbols ?? [];
   const [chosen, setChosen] = useState<string | null>(null);
   const symbol = chosen ?? symbols[0] ?? null;
   const bars = useApi<BarsResponse>(
     symbol ? `/api/datasets/${encodeURIComponent(name)}/bars?symbol=${encodeURIComponent(symbol)}` : null,
+    version,
   );
   if (error) return <ErrorBox error={error} />;
-  if (loading || !data) return <Loading />;
+  if (!data) return <Loading />; // keep the page (and its forms) while a refresh is loading
   return (
     <section>
       <p><Link to="/data">← Market Data</Link></p>
@@ -62,6 +68,10 @@ export function DatasetDetailPage() {
         <dt>Source</dt><dd>{data.source}</dd>
         <dt>Licence</dt><dd>{data.license_terms}{data.redistribution_allowed ? "" : " (no redistribution)"}</dd>
       </dl>
+      <div className="forms">
+        <ImportForm dataset={data.name} onDone={() => setVersion((v) => v + 1)} />
+        <FetchForm dataset={data.name} providers={namesOf(extensions.data, "data provider")} onQueued={() => undefined} />
+      </div>
       {latest ? (
         <>
           <h2>Prices</h2>

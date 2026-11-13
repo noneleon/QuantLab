@@ -1,8 +1,11 @@
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from quantlab.api.app import create_app
 from quantlab.bootstrap import AppContext, initialize
+from quantlab.core.audit import AuditEntry
 from quantlab.core.secret_store import SecretStore
 from tests.fixtures.m1 import EXAMPLE_STRATEGY, configure_fake_engine
 
@@ -407,7 +410,6 @@ def test_paper_and_risk_endpoints_are_read_only(ctx, client, tmp_path):
 
 def test_web_console_can_only_engage_the_kill_switch(ctx, client):
     """DEC-0028: the one trading write in the API reduces risk; disengage, orders and limits stay CLI-only."""
-    from quantlab.core.audit import AuditEntry
 
     h = auth(ctx)
     path = "/api/risk/kill-switch/engage"
@@ -661,3 +663,257 @@ def test_ai_ask_runs_the_assistant(ctx, client, monkeypatch):
 def test_unknown_proposal_is_404(ctx, client):
     assert client.get("/api/ai/proposals/01J0000000000000000000000A", headers=auth(ctx)).status_code == 404
     assert client.get("/api/portfolio/combine?runs=a,b", headers=auth(ctx)).status_code == 400
+
+
+# ---- research set-up from the console (DEC-0044) ---------------------------------------------------
+def _long_csv(n=420, seed=2):
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    close = 100 * np.exp(np.cumsum(rng.normal(0.0003, 0.012, n)))
+    lines = ["date,open,high,low,close,volume"]
+    for day, c in zip(pd.bdate_range("2021-01-04", periods=n), close, strict=True):
+        lines.append(
+            f"{day.date().isoformat()},{c:.4f},{c * 1.01:.4f},{c * 0.99:.4f},{c:.4f},{1000 + int(c)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+NEW_WRITES = [
+    ("/api/strategies/register", {"name": "x", "path": "."}),
+    ("/api/strategies/x/models", {"model": "m"}),
+    ("/api/datasets", {"name": "d", "provenance": "synthetic", "source": "t"}),
+    ("/api/datasets/d/import", {"content": "a,b\n"}),
+    ("/api/jobs/data-fetch", {"dataset": "d", "symbols": ["SPY"]}),
+    ("/api/jobs/ml-train", {"name": "m", "dataset": "d"}),
+]
+
+
+def test_console_set_up_routes_need_the_token(ctx, client):
+    for path in ("/api/engine", "/api/extensions"):
+        assert client.get(path).status_code == 401
+    for path, body in NEW_WRITES:
+        assert client.post(path, json=body).status_code == 401, path
+
+
+def test_engine_status_says_what_to_change(ctx, client, ql_home, memory_keyring):
+    h = auth(ctx)
+    ready = client.get("/api/engine", headers=h).json()
+    assert ready["ready"] is True and ready["launcher"] == "docker" and ready["hint"] == ""
+
+    config = ql_home / "quantlab.toml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        "\n".join(line for line in text.splitlines() if not line.startswith(("image", "docker_command")))
+    )
+    plain = AppContext.open(configure_logging=False)
+    try:
+        other = TestClient(create_app(plain), base_url="http://127.0.0.1")
+        status = other.get("/api/engine", headers=h).json()
+        assert status["ready"] is False and "engine.lean.image is not set" in status["detail"]
+        assert status["hint"] == ""  # nothing else is installed
+        native = ql_home / "engine" / "lean-native"
+        native.mkdir(parents=True)
+        (native / "lean-native.json").write_text("{}", encoding="utf-8")
+        hint = other.get("/api/engine", headers=h).json()["hint"]
+        assert 'launcher = "native"' in hint and str(config) in hint and "restart" in hint
+        assert config.read_text(encoding="utf-8") == "\n".join(
+            line for line in text.splitlines() if not line.startswith(("image", "docker_command"))
+        )  # reading the status changes nothing
+    finally:
+        plain.close()
+
+
+def test_strategies_carry_their_parameters_and_a_folder_can_be_registered(ctx, client, tmp_path):
+    h = auth(ctx)
+    made = client.post(
+        "/api/strategies/register", headers=h, json={"name": "sma", "path": str(EXAMPLE_STRATEGY)}
+    )
+    assert made.status_code == 201 and made.json()["name"] == "sma"
+    assert made.json()["parameters"]["fast"] and made.json()["parameters"]["slow"]
+    listed = client.get("/api/strategies", headers=h).json()
+    assert listed[0]["parameters"] == made.json()["parameters"]
+    again = client.post(
+        "/api/strategies/register", headers=h, json={"name": "sma", "path": str(EXAMPLE_STRATEGY)}
+    )
+    assert again.status_code == 400 and "already" in again.json()["detail"]
+    missing = client.post(
+        "/api/strategies/register", headers=h, json={"name": "nope", "path": str(tmp_path / "no")}
+    )
+    assert missing.status_code == 400
+    with ctx.sessions() as s:
+        assert [e.action for e in s.query(AuditEntry).filter(AuditEntry.action.like("strategy.%"))]
+
+
+def test_datasets_are_created_and_imported_from_the_console(ctx, client):
+    from tests.unit.data.conftest import csv_text, daily_rows
+
+    h = auth(ctx)
+    assert client.post("/api/datasets", headers=h, json={"name": "spy", "source": "t"}).status_code == 422
+    bad = client.post(
+        "/api/datasets", headers=h, json={"name": "Bad Name", "provenance": "synthetic", "source": "t"}
+    )
+    assert bad.status_code == 400
+    made = client.post(
+        "/api/datasets", headers=h, json={"name": "spy", "provenance": "synthetic", "source": "console test"}
+    )
+    assert (
+        made.status_code == 201 and made.json()["provenance"] == "synthetic" and made.json()["versions"] == 0
+    )
+    assert made.json()["calendar"] == "XNYS"
+    assert (
+        client.post("/api/datasets", headers=h, json=made.json() | {"source": "x"}).status_code == 400
+    )  # exists
+
+    body = {"filename": "C:\\Users\\me\\spy.csv", "content": csv_text(daily_rows()), "symbol": "SPY"}
+    done = client.post("/api/datasets/spy/import", headers=h, json=body)
+    assert done.status_code == 200, done.text
+    assert done.json()["created"] is True and done.json()["rows"] == 6
+    assert any("ignored" in note for note in done.json()["notes"])  # the adjusted-close column
+    assert client.post("/api/datasets/spy/import", headers=h, json=body).json()["created"] is False
+    detail = client.get("/api/datasets/spy", headers=h).json()
+    assert detail["latest_rows"] == 6 and detail["version_history"][-1]["symbols"] == ["SPY"]
+
+    broken = csv_text(["2024-07-10,10,5,9,9.5,9.5,100"])  # high below low
+    refused = client.post("/api/datasets/spy/import", headers=h, json=body | {"content": broken})
+    assert refused.status_code == 422 and "high" in refused.json()["detail"].lower()
+    assert client.get("/api/datasets/spy", headers=h).json()["latest_rows"] == 6  # nothing half imported
+    no_symbol = client.post("/api/datasets/spy/import", headers=h, json={"content": csv_text(daily_rows())})
+    assert no_symbol.status_code == 400 and "symbol" in no_symbol.json()["detail"]
+    assert client.post("/api/datasets/nope/import", headers=h, json=body).status_code == 404
+    with ctx.sessions() as s:
+        actors = {e.actor for e in s.query(AuditEntry).filter(AuditEntry.action.like("dataset.%"))}
+    assert actors == {"owner (web console)"}
+
+
+def test_models_are_trained_and_attached_from_the_console(ctx, client, ql_home):
+    h = auth(ctx)
+    new = {"name": "syn", "provenance": "synthetic", "source": "t", "calendar": "weekdays"}
+    assert client.post("/api/datasets", headers=h, json=new).status_code == 201
+    loaded = client.post(
+        "/api/datasets/syn/import", headers=h, json={"content": _long_csv(), "symbol": "AAA"}
+    )
+    assert loaded.json()["rows"] == 420
+    (ql_home / "plugins" / "mine.py").write_text(
+        "import pandas as pd\nimport quantlab as ql\n\n@ql.feature_set('mine')\ndef mine(bars):\n"
+        "    close = bars['close'].astype(float)\n"
+        "    ret = close.pct_change()\n"
+        "    return pd.DataFrame({'mom_5': close.pct_change(5), 'vol_10': ret.rolling(10).std()})\n",
+        encoding="utf-8",
+    )
+    (ql_home / "plugins" / "broken.py").write_text("1 / 0\n", encoding="utf-8")
+    ext = client.get("/api/extensions", headers=h).json()
+    names = {(e["kind"], e["name"]): e["origin"] for e in ext["extensions"]}
+    assert (
+        names[("feature set", "mine")] == "quantlab_plugins.mine"
+        and names[("model kind", "ridge")] == "built-in"
+    )
+    assert names[("data provider", "tiingo")] == "built-in"
+    assert [p["error"] for p in ext["plugins"] if p["error"]] and ext["folder"] == str(ql_home / "plugins")
+
+    base = {"name": "web-model", "dataset": "syn", "kind": "logistic", "feature_set": "mine", "splits": 3}
+    for change, code, text in (
+        ({"kind": "magic"}, 400, "unknown model kind 'magic'"),
+        ({"label": "magic"}, 400, "unknown label 'magic'"),
+        ({"feature_set": "magic"}, 400, "unknown feature set 'magic'"),
+        ({"dataset": "nope"}, 404, "unknown dataset"),
+    ):
+        refused = client.post("/api/jobs/ml-train", headers=h, json=base | change)
+        assert refused.status_code == code and text in refused.json()["detail"]
+    assert client.post("/api/jobs/ml-train", headers=h, json=base | {"lookback": 0}).status_code == 422
+    assert client.get("/api/jobs", headers=h).json() == []  # nothing was queued
+
+    started = client.post("/api/jobs/ml-train", headers=h, json=base | {"lookback": 2, "params": {"C": 0.5}})
+    assert started.status_code == 201 and started.json()["kind"] == "ml"
+    job = _wait_job(client, ctx, started.json()["id"], timeout=180)
+    assert job["state"] == "succeeded", job
+    (model,) = client.get("/api/ml/models", headers=h).json()
+    assert (
+        model["id"] == job["result_id"]
+        and model["name"] == "web-model"
+        and model["data_provenance"] == "synthetic"
+    )
+    assert model["metrics"]["scope"].startswith("out-of-fold")
+    with ctx.sessions() as s:
+        assert s.query(AuditEntry).filter_by(action="ml.train").count() == 1
+
+    failed = client.post("/api/jobs/ml-train", headers=h, json=base | {"name": "bad", "kind": "ridge"})
+    done = _wait_job(client, ctx, failed.json()["id"], timeout=180)
+    assert done["state"] == "failed" and "does regression" in done["error"]
+
+    made = client.post("/api/strategies", headers=h, json={"name": "my-ml", "template": "ml_signal"}).json()
+    attached = client.post("/api/strategies/my-ml/models", headers=h, json={"model": "web-model"})
+    assert attached.status_code == 201, attached.text
+    assert (Path(made["path"]) / "models" / "web-model" / "model.joblib").is_file()
+    again = client.post("/api/strategies/my-ml/models", headers=h, json={"model": "web-model"})
+    assert again.status_code == 409 and "never overwritten" in again.json()["detail"]
+    assert client.post("/api/strategies/my-ml/models", headers=h, json={"model": "nope"}).status_code == 409
+    assert (
+        client.post("/api/strategies/nope/models", headers=h, json={"model": "web-model"}).status_code == 404
+    )
+
+
+def test_data_is_fetched_from_a_provider_as_a_job(ctx, client, ql_home):
+    h = auth(ctx)
+    (ql_home / "plugins" / "vendor.py").write_text(
+        "import pandas as pd\nimport quantlab as ql\n"
+        "from quantlab.data.providers.base import LicenseInfo, RawBars\n\n"
+        "class Walk:\n    name = 'walk'\n    license = LicenseInfo('generated for a test', False)\n\n"
+        "    def fetch_bars(self, request):\n"
+        "        ts = pd.date_range('2024-07-01 20:00', periods=3, freq='D', tz='UTC')\n"
+        "        rows = [{'symbol': s, 'ts': t, 'open': 10.0, 'high': 11.0, 'low': 9.0, 'close': 10.5,\n"
+        "                 'volume': 100.0} for s in request.symbols for t in ts]\n"
+        "        return RawBars(pd.DataFrame(rows), source='walk')\n\n"
+        "@ql.data_provider('walk')\ndef walk(ctx):\n    return Walk()\n",
+        encoding="utf-8",
+    )
+    client.post(
+        "/api/datasets", headers=h, json={"name": "fetched", "provenance": "synthetic", "source": "walk"}
+    )
+    body = {"dataset": "fetched", "symbols": ["SPY", "QQQ"], "provider": "walk", "start": "2024-07-01"}
+    unknown = client.post("/api/jobs/data-fetch", headers=h, json=body | {"provider": "nope"})
+    assert unknown.status_code == 400 and "unknown data provider 'nope'" in unknown.json()["detail"]
+    assert client.post("/api/jobs/data-fetch", headers=h, json=body | {"dataset": "nope"}).status_code == 404
+    assert client.post("/api/jobs/data-fetch", headers=h, json=body | {"start": "July"}).status_code == 422
+    started = client.post("/api/jobs/data-fetch", headers=h, json=body)
+    assert started.status_code == 201 and started.json()["kind"] == "data"
+    job = _wait_job(client, ctx, started.json()["id"])
+    assert job["state"] == "succeeded" and job["result_id"] == "fetched", job
+    assert client.get("/api/datasets/fetched", headers=h).json()["latest_rows"] == 6
+    # The default provider (tiingo) has no key in this home: the job fails and says why.
+    keyless = client.post("/api/jobs/data-fetch", headers=h, json={"dataset": "fetched", "symbols": ["SPY"]})
+    failed = _wait_job(client, ctx, keyless.json()["id"])
+    assert failed["state"] == "failed" and "tiingo/api-key" in failed["error"]
+
+
+def test_the_console_still_cannot_trade_or_change_safety_settings(ctx, client):
+    """DEC-0028 and DEC-0044: the new writes are research set-up only."""
+    routes = {(m, r.path) for r in client.app.routes for m in getattr(r, "methods", None) or ()}
+    writes = sorted(p for m, p in routes if m in {"POST", "PUT", "PATCH", "DELETE"})
+    assert writes == [
+        "/api/ai/ask",
+        "/api/datasets",
+        "/api/datasets/{name}/import",
+        "/api/jobs/backtest",
+        "/api/jobs/data-fetch",
+        "/api/jobs/ml-train",
+        "/api/jobs/sweep",
+        "/api/jobs/walk-forward",
+        "/api/jobs/{job_id}/cancel",
+        "/api/risk/kill-switch/engage",
+        "/api/strategies",
+        "/api/strategies/register",
+        "/api/strategies/{name}/files/{path:path}",
+        "/api/strategies/{name}/models",
+    ]
+    forbidden = (
+        "/api/paper",
+        "/api/live",
+        "/api/settings",
+        "/api/ml",
+        "/api/ops",
+        "/api/secret",
+        "/api/engine",
+    )
+    assert not [p for p in writes if p.startswith(forbidden)]

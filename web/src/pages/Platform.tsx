@@ -3,24 +3,36 @@
 import { useContext, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
-import { apiSend, type LiveStatus, type BacktestSummary, type Strategy, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
+import { apiSend, type LiveStatus, type BacktestSummary, type Dataset, type Extensions, type Strategy, type AiAnswer, type AiProposal, type AiStatus, type MlModel, type OpsStatus, type PortfolioResult } from "../api";
 import { ProvenanceBadge } from "../components/Badges";
 import { ErrorBox, Loading } from "../components/States";
 import { TimeSeriesChart, type ChartSeries } from "../components/TimeSeriesChart";
 import { num, pct } from "../format";
-import { TokenContext, useApi } from "../hooks";
+import { TokenContext, useApi, useEvents } from "../hooks";
+import { AttachForm, TrainForm } from "./Research";
 
 export function MlPage() {
-  const { data, error, loading } = useApi<MlModel[]>("/api/ml/models");
+  const [version, setVersion] = useState(0);
+  const { data, error } = useApi<MlModel[]>("/api/ml/models", version);
+  const datasets = useApi<Dataset[]>("/api/datasets");
+  const strategies = useApi<Strategy[]>("/api/strategies");
+  const extensions = useApi<Extensions>("/api/extensions");
+  useEvents((topic) => { if (topic === "job" || topic === "*") setVersion((v) => v + 1); }); // a finished training
   if (error) return <ErrorBox error={error} />;
-  if (loading || !data) return <Loading />;
+  if (!data) return <Loading />; // keep the page (and its forms) while a refresh is loading
   return (
     <section>
       <h1>Machine Learning</h1>
       <p className="muted">
-        Scores are out-of-fold from purged, embargoed cross-validation. Model kinds, labels and feature sets are open: add your own with <code>quantlab plugin new</code>. Train with <code>quantlab ml train</code>; check drift with{" "}
-        <code>quantlab ml drift</code>; add a model to a strategy with <code>quantlab ml attach</code>.
+        Scores are out-of-fold from purged, embargoed cross-validation, next to a baseline that knows only the training data.
+        Model kinds, labels and feature sets are open: files in <code>{extensions.data?.folder ?? "QUANTLAB_HOME/plugins"}</code> appear
+        in the lists below (start one with <code>quantlab plugin new</code>). Check drift with <code>quantlab ml drift</code>.
       </p>
+      <div className="forms">
+        <TrainForm key={datasets.data?.length ?? -1} datasets={(datasets.data ?? []).map((d) => d.name)} extensions={extensions.data} onQueued={() => undefined} />
+        <AttachForm key={`${data.length}:${strategies.data?.length ?? 0}`} models={data} strategies={strategies.data ?? []} onDone={() => undefined} />
+      </div>
+      <h2>Models</h2>
       {data.length === 0 ? <p className="empty muted">No models yet.</p> : (
         <table>
           <thead><tr><th>Model</th><th>Kind</th><th>Data</th><th>Task</th><th className="num">Score</th><th className="num">Baseline</th><th className="num">AUC / rank IC</th><th className="num">Samples</th></tr></thead>

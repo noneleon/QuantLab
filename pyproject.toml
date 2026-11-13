@@ -111,6 +111,11 @@ plugins = ["pydantic.mypy"]
 module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "exchange_calendars", "exchange_calendars.*", "duckdb", "sklearn", "sklearn.*", "joblib", "psutil", "lightgbm", "xgboost", "torch", "torch.*"]
 ignore_missing_imports = true
 
+# Without the optional `dl` extra torch is untyped, and the network classes subclass torch.nn.Module.
+[[tool.mypy.overrides]]
+module = ["quantlab.ml.deep"]
+disallow_subclassing_any = false
+
 [tool.coverage.run]
 source = ["quantlab"]
 branch = true

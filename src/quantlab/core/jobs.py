@@ -1,4 +1,5 @@
-"""Background jobs (CORE-007): long runs started from the web console (backtests, optimizations).
+"""Background jobs (CORE-007): long runs started from the web console (backtests, optimizations, model
+training, data downloads).
 
 A job is a function run on a worker thread of the API server. It receives a ``threading.Event`` that is
 set when the owner cancels; the function passes it to the service, which stops the engine (backtest) or
@@ -33,7 +34,7 @@ class JobError(RuntimeError):
 @dataclass
 class Job:
     id: str
-    kind: str  # "backtest" | "optimization"
+    kind: str  # "backtest" | "optimization" | "ml" | "data"
     title: str
     params: dict[str, Any]
     state: str = "queued"  # queued | running | succeeded | failed | cancelled
