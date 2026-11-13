@@ -106,6 +106,23 @@ def working(gw):
     return [o.order_ref for o in gw.orders.values() if o.status in ("Submitted", "PreSubmitted")]
 
 
+def test_total_cash_reads_what_a_real_paper_login_reports():
+    """Rows as TWS 10.39 sent them: TotalCashValue has the base currency's name, not BASE."""
+    from quantlab.brokers.ib_async_trading import total_cash
+
+    real = [
+        ("AccruedCash", "BASE", "0.00"), ("CashBalance", "USD", "12.50"),
+        ("TotalCashBalance", "USD", "12.50"),
+        ("TotalCashBalance", "BASE", "1012.50"), ("TotalCashValue", "USD", "1000.00"),
+    ]  # fmt: skip
+    assert total_cash(real) == 1012.50
+    assert total_cash([("TotalCashValue", "USD", "1000.00")]) == 1000.00  # no per-currency rows
+    assert total_cash([("TotalCashValue-S", "USD", "5"), ("NetLiquidation", "USD", "9")]) is None
+    assert total_cash([("TotalCashBalance", "BASE", "nan"), ("TotalCashValue", "USD", "7")]) == 7.0
+    assert total_cash([("TotalCashBalance", "BASE", "")]) is None
+    assert total_cash([("TotalCashBalance", "BASE", "0.00")]) == 0.0  # an empty account is not "unknown"
+
+
 @pytest.mark.parametrize("port", [4001, 7496, 5000])
 def test_a_live_port_is_refused_before_anything_connects(port):
     gw = Gateway()
@@ -145,6 +162,73 @@ def test_a_gateway_that_is_not_running_is_explained():
     assert checks[-1].status == "fail" and "Enable ActiveX and Socket Clients" in checks[-1].detail
 
 
+def test_an_order_the_gateway_never_acknowledges_is_a_failure_and_is_cancelled():
+    """Seen on a real TWS (CHANGE-0070): the order stayed ApiPending with permId 0."""
+    gw = Gateway()
+
+    class Unacknowledged(Client):
+        def place(self, order, account):
+            gw.placed.append((self.client_id, order))
+            gw.owner[order.order_id] = self.client_id
+            gw.orders[order.order_id] = IBOrderRecord(
+                order.order_id, 0, "ApiPending", account, reason="321: read-only"
+            )
+
+        def cancel(self, order_ref):
+            gw.orders[order_ref] = replace(gw.orders[order_ref], status="ApiCancelled")
+            return True
+
+    def make():
+        client = Unacknowledged(gw)
+        gw.clients.append(client)
+        return client
+
+    checks = run_paper_checks(
+        make, host="127.0.0.1", port=7497, live_port=4001, client_id=17, second_client_id=20,
+        expected_account=None, place_orders=True, fill=True, wait_s=1.0,
+    )  # fmt: skip
+    by_name = {c.name: c for c in checks}
+    last = by_name["place a resting order"]
+    assert last.status == "fail" and checks[-1].name == "no check order left working"
+    assert checks[-1].status == "ok"  # cancelled, and verified at the broker
+    assert (
+        "did not take the order" in last.detail
+        and "321: read-only" in last.detail
+        and "Read-Only API" in last.detail
+    )
+    assert len(gw.placed) == 1 and [o.status for o in gw.orders.values()] == ["ApiCancelled"]
+
+
+def test_check_orders_left_by_an_earlier_run_are_cancelled_first():
+    """Seen on a real TWS: a check order cancelled while unacknowledged went live afterwards."""
+    gw = Gateway()
+    gw.orders["qlcheck-old-rest"] = IBOrderRecord("qlcheck-old-rest", 5, "Submitted", ACCOUNT)
+    gw.owner["qlcheck-old-rest"] = 17
+    gw.orders["manual"] = IBOrderRecord("", 6, "Submitted", ACCOUNT)  # placed by hand: never touched
+    gw.owner["manual"] = 0
+    by_name, _ = run(gw)
+    assert by_name["check orders left by an earlier run"].status == "ok"
+    assert gw.orders["qlcheck-old-rest"].status == "Cancelled" and gw.orders["manual"].status == "Submitted"
+    assert gw.placed == [] and "no check order left working" not in by_name  # nothing placed this time
+
+
+def test_an_order_that_will_not_go_away_is_reported_loudly():
+    gw = Gateway()
+    stuck = Client(gw)
+    stuck.cancel = lambda ref: True  # the request is sent, the broker ignores it
+    gw.clients.append(stuck)
+    checks = run_paper_checks(
+        lambda: stuck, host="127.0.0.1", port=7497, live_port=4001, client_id=17, second_client_id=20,
+        expected_account=None, place_orders=True, wait_s=1.0,
+    )  # fmt: skip
+    last = checks[-1]
+    assert (
+        last.name == "no check order left working"
+        and last.status == "fail"
+        and "cancel in TWS" in last.detail
+    )
+
+
 def test_the_default_run_reads_and_places_nothing():
     gw = Gateway()
     by_name, checks = run(gw)
@@ -160,8 +244,8 @@ def test_orders_run_places_one_resting_share_and_answers_the_second_client_quest
     assert client_id == 17 and order.order_id == f"{PREFIX}t-rest" and order.quantity == 1.0
     assert (order.side, order.order_type, order.limit_price) == (Side.BUY, OrderType.LIMIT, 1.0)
     for name in ("place a resting order", "fresh open orders show it", "second client id connects",
-                 "second client sees the order", "cancel from the second client id",
-                 "cancelled order leaves the open orders", "orderRef on the finished order"):  # fmt: skip
+                 "second client sees the order", "cancelled order leaves the open orders",
+                 "orderRef on the finished order", "no check order left working"):  # fmt: skip
         assert by_name[name].status == "ok", name
     assert "A different client id can cancel" in by_name["cancel from the second client id"].detail
     assert by_name["fill"].status == "skipped" and working(gw) == []
@@ -172,7 +256,7 @@ def test_when_another_client_id_cannot_cancel_it_says_so_and_still_cleans_up():
     gw = Gateway(cancel_by_others=False)
     by_name, _ = run(gw, place_orders=True)
     other = by_name["cancel from the second client id"]
-    assert other.status == "fail" and "can NOT cancel" in other.detail
+    assert other.status == "info" and "can NOT cancel" in other.detail and "live.client_id" in other.detail
     assert by_name["cancel from the placing client id"].status == "ok" and working(gw) == []
 
 

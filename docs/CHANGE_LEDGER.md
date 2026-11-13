@@ -1208,3 +1208,26 @@ refused connection and refuses port 7496. **No check has run against a gateway y
 Tests: `tests/unit/trading/test_ibkr_check.py` 15 passed (a simulated gateway shared by client ids); trading, CLI and bootstrap tests 456
 passed, 1 skipped; ruff, mypy, 7 import contracts clean. The full suite was not run.
 Result: PASS (tool) · the real-gateway run is pending · Regression status: partial run only
+
+### CHANGE-0070 — First run against a real IBKR gateway (TWS 10.39, paper login), and two fixes it found
+Date: 2026-11-14 · Modules: brokers (`ib_async_trading.py`, `ibkr_check.py`) · Decision: DEC-0042 (unchanged)
+The owner logged in to TWS with a paper account (DU...) and opened the API on port 7497. `quantlab paper ibkr-check --orders --fill` ran
+during US market hours. Facts the live path relied on, now observed on a real gateway:
+- Connection with client id 17 and, at the same time, client id 20: both work.
+- A second client id **sees** another client's open order in a fresh `reqAllOpenOrders` (with its `orderRef`), and sees its executions.
+- A second client id **cannot cancel** another client's order (IB answers 10147; the order stays Submitted). QuantLab's kill switch,
+  `cancel-all` and the cancel at activation end already use the placing id (`live.client_id`) and verify the result with a fresh request.
+- `orderRef` is kept on cancelled and filled orders; a cancelled order leaves the fresh open-order list.
+- A market order of 1 SPY filled within seconds; the execution carries the `orderRef`.
+Found and fixed:
+- **Cash was never read**: the code wanted `TotalCashValue` in currency `BASE`; TWS reports `TotalCashValue` only in `USD` and
+  `TotalCashBalance` in `BASE`. `cash()` returned None on every real login, which the live activation gate and reconciliation would have
+  met as "cash unknown". Now `TotalCashBalance/BASE`, falling back to `TotalCashValue` (`total_cash`, tested with the rows TWS sent).
+- **Commissions were never read**: fills returned by `reqExecutions` carry no commission yet; the reports arrive right after and update
+  the session's cached fills. Executions now take the commission from those (waiting up to about a second). Verified on the gateway.
+Found, not changed in the live path (KI-0108): on the first run TWS held the order as `ApiPending` (permId 0, probably behind a dialog);
+it was missing from the fresh open-order list, a cancel was reported as done, and the order went live afterwards. The check tool now
+cancels leftover check orders first and verifies at the end from a fresh response; the leftover order was cancelled from client 17.
+Tests: 19 for the check tool; trading, CLI, bootstrap, market-data tests 492 passed, 1 skipped; ruff, mypy, 7 import contracts clean.
+The full suite was not run. Not reviewed by the trading-safety reviewer. The live port was never contacted.
+Result: PASS on the paper gateway (exit 0, all checks ok) · Regression status: partial run only

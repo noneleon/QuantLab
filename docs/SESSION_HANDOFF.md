@@ -1,6 +1,6 @@
 # Session Handoff
 
-**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0069
+**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0070
 
 ## Latest session (owner's Windows PC)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).
@@ -12,6 +12,11 @@
   `quantlab serve` to see the new pages.
 - CHANGE-0068: `serve` checks its port, switches off the console pause and opens the browser. The owner's home now uses the native
   engine (KI-0104 resolved). A hung `serve` from before may still hold port 8765 (KI-0107); the owner's server ran on 8766.
+- CHANGE-0070: first run on the owner's TWS paper login; cash and commission reading fixed; a second client id cannot cancel
+  (QuantLab already cancels with the placing id); unacknowledged orders are invisible (KI-0108). Next on the paper login: run
+  `paper order` / `paper reconcile` with `[paper] broker = "ibkr"`, then limit/stop/bracket orders and modifications.
+  The owner's `quantlab.toml` was rewritten outside QuantLab with `trading.mode = "live"` and `live.enabled = true` without an account:
+  it does not load until those are reverted (owner's decision).
 - CHANGE-0069: `quantlab paper ibkr-check` is ready; the owner chose to test on an IBKR paper login first. Next: the owner starts TWS
   (paper login, API enabled, port 7497), then run the check read-only, then `--orders`, then `--fill` in market hours, and record what
   the gateway did against KI-0075 / KI-0095.

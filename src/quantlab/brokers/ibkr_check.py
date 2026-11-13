@@ -25,7 +25,10 @@ from quantlab.brokers.ibkr import IBTradingClient
 
 PREFIX = "qlcheck-"
 TWS_LIVE_PORTS = frozenset({7496, 4001})  # IBKR's default live ports, refused whatever the configuration says
-WORKING = frozenset({"PreSubmitted", "Submitted", "PendingSubmit", "ApiPending"})
+WORKING = frozenset({"PreSubmitted", "Submitted"})  # the gateway has the order
+# Not yet acknowledged by the gateway. Seen on a real TWS: an order it refuses to take (read-only API, a
+# confirmation dialog) stays "ApiPending" with permId 0. It may still be cancellable, so it is cleaned up too.
+UNCONFIRMED = frozenset({"PendingSubmit", "ApiPending"})
 DONE = frozenset({"Cancelled", "ApiCancelled", "Inactive", "Filled"})
 
 
@@ -54,6 +57,17 @@ class _Run:
 
 def _status(client: IBTradingClient, ref: str) -> str | None:
     return next((o.status for o in client.orders() if o.order_ref == ref), None)
+
+
+def _still_open(client: IBTradingClient, refs: set[str], wait_s: float) -> set[str]:
+    """Which of ``refs`` the broker still lists as open, polling a fresh response for up to ``wait_s``."""
+    left = refs & {r for r, _ in client.open_refs()}
+    for _ in range(max(1, int(wait_s / 0.5))):
+        if not left:
+            break
+        client.wait(0.5)
+        left = refs & {r for r, _ in client.open_refs()}
+    return left
 
 
 def _wait_for(client: IBTradingClient, ref: str, wanted: frozenset[str], wait_s: float) -> str | None:
@@ -120,7 +134,7 @@ def run_paper_checks(
         run.add(
             "cash",
             "ok" if cash is not None else "fail",
-            f"TotalCashValue (BASE) = {cash}" if cash is not None else "no TotalCashValue in BASE currency",
+            f"total cash in the base currency = {cash}" if cash is not None else "no total cash reported",
         )
         positions = first.positions(account)
         run.add(
@@ -141,6 +155,18 @@ def run_paper_checks(
         execs = first.executions(account)
         missing = sum(1 for e in execs if e.commission is None)
         run.add("executions today", "info", f"{len(execs)}; {missing} without a commission report yet")
+        stale = [r for r, _ in fresh if r.startswith(PREFIX)]
+        if stale:
+            # Seen on a real TWS: an order cancelled while still unacknowledged went live afterwards.
+            for old in stale:
+                with contextlib.suppress(Exception):
+                    first.cancel(old)
+            left = _still_open(first, set(stale), wait_s)
+            run.add(
+                "check orders left by an earlier run",
+                "ok" if not left else "fail",
+                f"found {stale}; " + ("cancelled" if not left else f"still working: {sorted(left)}"),
+            )
 
         if not place_orders:
             run.add("orders", "skipped", "read-only run; add --orders to place one resting 1-share order")
@@ -156,7 +182,13 @@ def run_paper_checks(
         status = _wait_for(first, ref, WORKING | DONE, wait_s)
         if status not in WORKING:
             reason = next((o.reason for o in first.orders() if o.order_ref == ref), "")
-            run.stop("place a resting order", f"status {status!r} after {wait_s:.0f}s {reason}".strip())
+            run.stop(
+                "place a resting order",
+                f"the gateway did not take the order: status {status!r} after {wait_s:.0f}s. "
+                + (f"It said: {reason}. " if reason else "It gave no reason. ")
+                + "In TWS check API Settings: 'Read-Only API' must be off; and look for a confirmation "
+                "dialog waiting in TWS.",
+            )
         run.add(
             "place a resting order", "ok", f"BUY 1 {symbol} LMT 1.00 DAY -> status {status!r}, orderRef kept"
         )
@@ -191,12 +223,14 @@ def run_paper_checks(
             cancelled = status in ("Cancelled", "ApiCancelled")
             run.add(
                 "cancel from the second client id",
-                "ok" if cancelled else "fail",
+                "info",
                 f"cancel sent: {sent}; status seen by the placing client: {status!r}. "
                 + (
                     "A different client id can cancel."
                     if cancelled
-                    else "A different client id can NOT cancel: the kill switch must use the placing id."
+                    else "A different client id can NOT cancel. QuantLab's kill switch and cancel-all use "
+                    "the "
+                    "placing client id (live.client_id), so they do not depend on this."
                 ),
             )
         if _status(first, ref) in WORKING:
@@ -267,12 +301,25 @@ def run_paper_checks(
     except _Stop:
         return run.checks
     finally:
-        if first is not None:
+        if first is not None and placed:
             for ref in placed:  # whatever happened: leave no check order working
                 with contextlib.suppress(Exception):
-                    if _status(first, ref) in WORKING:
+                    if _status(first, ref) in WORKING | UNCONFIRMED:
                         first.cancel(ref)
                         first.wait(1.0)
+            # Verified from a fresh broker response, not from the client's own idea of the status.
+            try:
+                left = _still_open(first, set(placed), wait_s)
+            except Exception as exc:
+                run.add("no check order left working", "fail", f"could not verify ({exc}); check TWS")
+            else:
+                run.add(
+                    "no check order left working",
+                    "ok" if not left else "fail",
+                    "none open at the broker"
+                    if not left
+                    else f"STILL WORKING, cancel in TWS: {sorted(left)}",
+                )
         for client in (second, first):
             if client is not None:
                 with contextlib.suppress(Exception):

@@ -45,6 +45,24 @@ def _set_prices(ib_order: Any, order: BrokerOrder) -> None:
         ib_order.auxPrice = order.stop_price
 
 
+def total_cash(values: list[tuple[str, str, str]]) -> float | None:
+    """Total cash in the account's base currency from IB account values ``(tag, currency, value)``.
+
+    Seen on a real TWS paper login (2026-11-14, CHANGE-0070): ``TotalCashBalance`` is reported per currency
+    and once with currency ``BASE`` (all currencies converted); ``TotalCashValue`` carries the name of the
+    base currency (``USD``), never ``BASE``. The first is the one asked for; the second is the fallback."""
+    for tag, currency in (("TotalCashBalance", "BASE"), ("TotalCashValue", None)):
+        for name, unit, value in values:
+            if name == tag and (currency is None or unit == currency):
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(number):
+                    return number
+    return None
+
+
 def _utc(t: Any) -> datetime:
     if not isinstance(t, datetime):
         return datetime.now(UTC)
@@ -157,16 +175,32 @@ class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / T
             for t in self._ib.trades()
         ]
 
+    def _commissions(self) -> dict[str, float]:
+        """execId -> commission from the session's fills. Seen on a real TWS paper login (CHANGE-0070): the
+        fills ``reqExecutions`` returns carry no commission yet; the reports arrive right after and update
+        the session's cached fills, so they are read from there."""
+        out: dict[str, float] = {}
+        for f in self._ib.fills():
+            c = f.commissionReport
+            if c is not None and c.execId and c.commission is not None and math.isfinite(c.commission):
+                out[str(c.execId)] = float(c.commission)
+        return out
+
     def executions(self, account: str) -> list[IBExecRecord]:
         fills = self._ib.reqExecutions(self._lib.ExecutionFilter(acctCode=account))
+        wanted = {str(f.execution.execId) for f in fills if f.contract.secType == "STK"}
+        reports = self._commissions()
+        for _ in range(10):  # up to about one second for reports that are on their way
+            if wanted <= set(reports):
+                break
+            self._ib.sleep(0.1)
+            reports = self._commissions()
         out = []
         for f in fills:
             if f.contract.secType != "STK":
                 continue  # QuantLab trades US stocks only; other instruments are not mapped by symbol
-            e, c = f.execution, f.commissionReport
-            commission = c.commission if c is not None and c.execId else None
-            if commission is not None and not math.isfinite(commission):
-                commission = None
+            e = f.execution
+            commission = reports.get(str(e.execId))  # None: not reported yet; the OMS waits for it
             out.append(
                 IBExecRecord(
                     exec_id=str(e.execId),
@@ -190,10 +224,7 @@ class IbAsyncTradingClient:  # pragma: no cover - needs a running IB Gateway / T
         ]
 
     def cash(self, account: str) -> float | None:
-        for v in self._ib.accountValues(account):
-            if v.tag == "TotalCashValue" and v.currency == "BASE":
-                return float(v.value)
-        return None
+        return total_cash([(v.tag, v.currency, v.value) for v in self._ib.accountValues(account)])
 
     def wait(self, timeout: float) -> None:
         self._ib.waitOnUpdate(timeout=timeout)
