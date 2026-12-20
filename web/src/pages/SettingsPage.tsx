@@ -2,11 +2,16 @@ import { useEffect, useState } from "react";
 
 import {
   api,
+  DEFAULT_IBKR_CONFIG,
   fmtAdapterStatus,
+  fmtUsd,
   type AdapterDescriptor,
   type HealthInfo,
+  type IbkrConfig,
+  type IbkrConnectionStatus,
   type RiskConfig,
 } from "../api";
+import { IconCheck } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
 export function SettingsPage() {
@@ -14,14 +19,24 @@ export function SettingsPage() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [adapters, setAdapters] = useState<AdapterDescriptor[]>([]);
   const [risk, setRisk] = useState<RiskConfig | null>(null);
+  const [ibkr, setIbkr] = useState<IbkrConfig>(DEFAULT_IBKR_CONFIG);
+  const [probe, setProbe] = useState<IbkrConnectionStatus | null>(null);
+  const [probeErr, setProbeErr] = useState("");
+  const [probing, setProbing] = useState(false);
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    Promise.all([api.health(), api.adapters(), api.getRiskDefaults()])
-      .then(([h, a, r]) => {
+    Promise.all([
+      api.health(),
+      api.adapters(),
+      api.getRiskDefaults(),
+      api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
+    ])
+      .then(([h, a, r, ib]) => {
         setHealth(h);
         setAdapters(a.adapters);
         setRisk(r);
+        setIbkr(ib);
       })
       .catch((e: Error) => notify(e.message, "err"));
   }, [notify]);
@@ -37,24 +52,61 @@ export function SettingsPage() {
     }
   };
 
+  const saveIbkr = async () => {
+    try {
+      const saved = await api.putIbkrDefaults(ibkr);
+      setIbkr(saved);
+      setNotice("Default IBKR TWS / IB Gateway socket parameters persisted to SQLite.");
+      notify("IBKR TWS / Gateway defaults saved", "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const runProbe = async () => {
+    setProbing(true);
+    setProbe(null);
+    setProbeErr("");
+    try {
+      const res = await api.checkIbkrConnection(ibkr);
+      setProbe(res);
+      notify(
+        `IBKR TWS/Gateway connected: ${res.verified_account} (Server v${res.server_version}, ${res.latency_ms.toFixed(1)}ms)`,
+        "ok"
+      );
+    } catch (e) {
+      const msg = (e as Error).message;
+      setProbeErr(msg);
+      notify(msg, "err");
+    } finally {
+      setProbing(false);
+    }
+  };
+
   return (
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>Engine Telemetry, Pluggable Adapters &amp; Global Risk Gate</h1>
+          <h1>Engine Telemetry, IBKR Broker Gateway &amp; Global Risk Gate</h1>
           <div className="muted">
-            Inspect Rust millisecond engine health, runtime workers, pluggable market data / broker adapters, and default pre-trade risk limits
+            Inspect Rust millisecond engine health, configure native Interactive Brokers TWS / IB Gateway v157..176 TCP sockets, and enforce default pre-trade risk limits
           </div>
         </div>
       </div>
 
-      {notice && <div className="card" style={{ color: "var(--ok)", marginBottom: 12 }}>{notice}</div>}
+      {notice && (
+        <div className="card" style={{ color: "var(--ok)", marginBottom: 12 }}>
+          {notice}
+        </div>
+      )}
 
       {health && (
         <div className="kpi-grid" style={{ marginBottom: 14 }}>
           <div className="kpi-box">
             <div className="kpi-label">Engine Build</div>
-            <div className="kpi-val" style={{ fontSize: 13 }}>{health.engine}</div>
+            <div className="kpi-val" style={{ fontSize: 13 }}>
+              {health.engine}
+            </div>
             <div className="kpi-sub">{health.cpu_cores} CPU Cores (Rayon Ready)</div>
           </div>
           <div className="kpi-box">
@@ -64,10 +116,21 @@ export function SettingsPage() {
           </div>
           <div className="kpi-box">
             <div className="kpi-label">Python QCAlgorithm Worker</div>
-            <div className={`kpi-val ${health.runtimes.python.available ? "num-pos" : "num-neg"}`}>
+            <div
+              className={`kpi-val ${
+                health.runtimes.python.available ? "num-pos" : "num-neg"
+              }`}
+            >
               {health.runtimes.python.available ? "ONLINE" : "NOT DETECTED"}
             </div>
             <div className="kpi-sub">{health.runtimes.python.latency_class}</div>
+          </div>
+          <div className="kpi-box">
+            <div className="kpi-label">Native IBKR Socket</div>
+            <div className="kpi-val num-pos">READY</div>
+            <div className="kpi-sub">
+              {health.runtimes.ibkr_tws_socket?.protocol ?? "v157..176 native Rust TCP"}
+            </div>
           </div>
           <div className="kpi-box">
             <div className="kpi-label">Workspace Inventory</div>
@@ -78,6 +141,231 @@ export function SettingsPage() {
           </div>
         </div>
       )}
+
+      <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="card-title">
+          <span>Interactive Brokers TWS / IB Gateway Socket Defaults &amp; Live Diagnostic</span>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => setIbkr({ ...ibkr, mode: "paper", port: 7497, arm_live_trading: false })}
+            >
+              Preset: TWS Paper (7497)
+            </button>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => setIbkr({ ...ibkr, mode: "paper", port: 4002, arm_live_trading: false })}
+            >
+              Preset: Gateway Paper (4002)
+            </button>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => setIbkr({ ...ibkr, mode: "live", port: 7496, arm_live_trading: false })}
+            >
+              Preset: TWS Live (7496)
+            </button>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => setIbkr({ ...ibkr, mode: "live", port: 4001, arm_live_trading: false })}
+            >
+              Preset: Gateway Live (4001)
+            </button>
+          </div>
+        </div>
+
+        <div className="muted" style={{ fontSize: 12 }}>
+          QuantLab connects directly to your locally logged-in TWS or IB Gateway via IBKR&apos;s binary TCP wire protocol — no API keys or passwords are ever stored in QuantLab. In TWS/Gateway, open{" "}
+          <code className="mono">File → Global Configuration → API → Settings</code>, check{" "}
+          <strong>Enable ActiveX and Socket Clients</strong>, and uncheck{" "}
+          <strong>Read-Only API</strong> when order execution is desired.
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
+            gap: 8,
+          }}
+        >
+          <div className="form-row">
+            <label>Default Mode</label>
+            <select
+              value={ibkr.mode}
+              onChange={(e) => {
+                const mode = e.target.value as "paper" | "live";
+                setIbkr({
+                  ...ibkr,
+                  mode,
+                  arm_live_trading: false,
+                  port:
+                    mode === "paper"
+                      ? ibkr.port === 7496 || ibkr.port === 4001
+                        ? 7497
+                        : ibkr.port
+                      : ibkr.port === 7497 || ibkr.port === 4002
+                        ? 7496
+                        : ibkr.port,
+                });
+              }}
+            >
+              <option value="paper">Paper (DU* Isolated)</option>
+              <option value="live">Live (Disarmed Default)</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Host</label>
+            <input
+              value={ibkr.host}
+              onChange={(e) => setIbkr({ ...ibkr, host: e.target.value })}
+            />
+          </div>
+          <div className="form-row">
+            <label>Socket Port</label>
+            <input
+              type="number"
+              value={ibkr.port}
+              onChange={(e) => setIbkr({ ...ibkr, port: Number(e.target.value) })}
+            />
+          </div>
+          <div className="form-row">
+            <label>Client ID</label>
+            <input
+              type="number"
+              value={ibkr.client_id}
+              onChange={(e) => setIbkr({ ...ibkr, client_id: Number(e.target.value) })}
+            />
+          </div>
+          <div className="form-row">
+            <label>Expected Account</label>
+            <input
+              value={ibkr.expected_account}
+              onChange={(e) =>
+                setIbkr({ ...ibkr, expected_account: e.target.value })
+              }
+              placeholder={ibkr.mode === "live" ? "U1234567" : "Auto DU*"}
+            />
+          </div>
+          <div className="form-row">
+            <label>Default SecType</label>
+            <select
+              value={ibkr.sec_type}
+              onChange={(e) => setIbkr({ ...ibkr, sec_type: e.target.value })}
+            >
+              <option value="STK">STK</option>
+              <option value="CASH">CASH</option>
+              <option value="FUT">FUT</option>
+              <option value="CRYPTO">CRYPTO</option>
+              <option value="CFD">CFD</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Exchange</label>
+            <input
+              value={ibkr.exchange}
+              onChange={(e) => setIbkr({ ...ibkr, exchange: e.target.value })}
+            />
+          </div>
+          <div className="form-row">
+            <label>Currency</label>
+            <input
+              value={ibkr.currency}
+              onChange={(e) => setIbkr({ ...ibkr, currency: e.target.value })}
+            />
+          </div>
+          <div className="form-row">
+            <label>Market Data Type</label>
+            <select
+              value={ibkr.market_data_type}
+              onChange={(e) =>
+                setIbkr({ ...ibkr, market_data_type: Number(e.target.value) })
+              }
+            >
+              <option value={3}>3 · Live + Delayed</option>
+              <option value={1}>1 · Real-Time Only</option>
+              <option value={4}>4 · Delayed Frozen</option>
+            </select>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <button className="btn-primary" onClick={() => void saveIbkr()}>
+            Save IBKR Defaults
+          </button>
+          <button
+            className="btn-accent"
+            disabled={probing}
+            onClick={() => void runProbe()}
+          >
+            {probing ? "Probing TWS Socket..." : "Probe TWS / Gateway Socket"}
+          </button>
+          {ibkr.mode === "live" && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={ibkr.arm_live_trading}
+                onChange={(e) =>
+                  setIbkr({ ...ibkr, arm_live_trading: e.target.checked })
+                }
+              />
+              Temporarily arm Live Probe (never persisted to disk)
+            </label>
+          )}
+        </div>
+
+        {probe && (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              border: "1px solid var(--ok)",
+              background: "var(--panel)",
+              fontSize: 12,
+            }}
+          >
+            <div style={{ fontWeight: 700, marginBottom: 4 }} className="num-pos">
+              <IconCheck size={13} /> Connected to {probe.host}:{probe.port} in{" "}
+              {probe.latency_ms.toFixed(1)} ms (Server v{probe.server_version})
+            </div>
+            <div>
+              Verified Account: <code className="mono">{probe.verified_account}</code> ·
+              Managed Accounts: <code className="mono">{probe.managed_accounts.join(", ")}</code>{" "}
+              · Next Valid Order ID: <code className="mono">{probe.next_valid_order_id}</code>
+            </div>
+            <div style={{ marginTop: 4 }}>
+              Net Liquidation:{" "}
+              <strong>
+                {probe.net_liquidation != null ? fmtUsd(probe.net_liquidation) : "—"}
+              </strong>{" "}
+              · Total Cash:{" "}
+              <strong>{probe.total_cash != null ? fmtUsd(probe.total_cash) : "—"}</strong>{" "}
+              · Buying Power:{" "}
+              <strong>
+                {probe.buying_power != null ? fmtUsd(probe.buying_power) : "—"}
+              </strong>{" "}
+              · Open Positions: <strong>{probe.positions.length}</strong> · Open Orders:{" "}
+              <strong>{probe.open_orders.length}</strong>
+            </div>
+          </div>
+        )}
+
+        {probeErr && (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              border: "1px solid var(--warn)",
+              background: "var(--panel)",
+              fontSize: 12,
+            }}
+          >
+            <strong>Socket Probe Diagnostic:</strong> {probeErr}
+          </div>
+        )}
+      </div>
 
       <div className="grid-2">
         <div className="card">
@@ -95,11 +383,20 @@ export function SettingsPage() {
                     background: "var(--panel)",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 4,
+                    }}
+                  >
                     <strong>{a.name}</strong>
                     <span className={`badge ${st.badgeClass}`}>{st.label}</span>
                   </div>
-                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>{a.description}</div>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                    {a.description}
+                  </div>
                   <div className="mono muted" style={{ fontSize: 11 }}>
                     Latency: {a.latency_class} · Endpoint: {a.endpoint}
                   </div>
@@ -118,7 +415,9 @@ export function SettingsPage() {
                 <input
                   type="number"
                   value={risk.max_order_qty}
-                  onChange={(e) => setRisk({ ...risk, max_order_qty: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setRisk({ ...risk, max_order_qty: Number(e.target.value) })
+                  }
                 />
               </div>
               <div className="form-row">
@@ -126,7 +425,9 @@ export function SettingsPage() {
                 <input
                   type="number"
                   value={risk.max_order_notional}
-                  onChange={(e) => setRisk({ ...risk, max_order_notional: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setRisk({ ...risk, max_order_notional: Number(e.target.value) })
+                  }
                 />
               </div>
               <div className="form-row">
@@ -135,7 +436,9 @@ export function SettingsPage() {
                   type="number"
                   step="0.1"
                   value={risk.max_position_weight}
-                  onChange={(e) => setRisk({ ...risk, max_position_weight: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setRisk({ ...risk, max_position_weight: Number(e.target.value) })
+                  }
                 />
               </div>
               <div className="form-row">
@@ -143,7 +446,9 @@ export function SettingsPage() {
                 <input
                   type="number"
                   value={risk.max_drawdown_pct}
-                  onChange={(e) => setRisk({ ...risk, max_drawdown_pct: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setRisk({ ...risk, max_drawdown_pct: Number(e.target.value) })
+                  }
                 />
               </div>
               <div className="form-row">
@@ -151,7 +456,9 @@ export function SettingsPage() {
                 <input
                   type="number"
                   value={risk.fat_finger_bps}
-                  onChange={(e) => setRisk({ ...risk, fat_finger_bps: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setRisk({ ...risk, fat_finger_bps: Number(e.target.value) })
+                  }
                 />
               </div>
               <button className="btn-primary" onClick={() => void saveRisk()}>

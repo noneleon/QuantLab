@@ -14,7 +14,7 @@ import { CandlestickTradesChart } from "../components/Charts";
 import { IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
-type PublicProvider = "binance" | "yahoo" | "coinbase";
+type PublicProvider = "binance" | "yahoo" | "coinbase" | "ibkr";
 
 const PUBLIC_PRESETS: {
   label: string;
@@ -47,6 +47,9 @@ export function DataCatalogPage() {
   const [dlSymbol, setDlSymbol] = useState("BTCUSDT");
   const [dlInterval, setDlInterval] = useState("1h");
   const [dlLimit, setDlLimit] = useState(500);
+  const [ibkrDuration, setIbkrDuration] = useState("5 D");
+  const [ibkrBarSize, setIbkrBarSize] = useState("1 hour");
+  const [ibkrWhat, setIbkrWhat] = useState("TRADES");
   const [dlLoading, setDlLoading] = useState(false);
 
   const [genMode, setGenMode] = useState<"bars" | "ticks">("ticks");
@@ -112,12 +115,20 @@ export function DataCatalogPage() {
         setDlSymbol(symbol);
         setDlInterval(interval);
       }
-      const info = await api.fetchPublicDataset({
-        provider,
-        symbol,
-        interval,
-        limit: dlLimit,
-      });
+      const info =
+        provider === "ibkr"
+          ? await api.fetchIbkrDataset({
+              symbol,
+              duration_str: ibkrDuration,
+              bar_size: ibkrBarSize,
+              what_to_show: ibkrWhat,
+            })
+          : await api.fetchPublicDataset({
+              provider,
+              symbol,
+              interval,
+              limit: dlLimit,
+            });
       notify(
         `Fetched historical market data: ${info.name} (${info.row_count.toLocaleString()} bars)`,
         "ok"
@@ -300,15 +311,15 @@ export function DataCatalogPage() {
           </div>
         </div>
 
-        {/* 2. Keyless Global Historical Downloader */}
+        {/* 2. Keyless Global & IBKR Historical Downloader */}
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div className="card-title">
-            <span>2. Keyless Historical Market Data</span>
+            <span>2. Public &amp; IBKR Historical Market Data</span>
             <span className="badge badge-ok">Real Historical</span>
           </div>
           <div className="grid-2">
             <div className="form-row">
-              <label>Public Data Source</label>
+              <label>Historical Data Source</label>
               <select
                 value={dlProvider}
                 onChange={(e) => {
@@ -316,6 +327,7 @@ export function DataCatalogPage() {
                   setDlProvider(p);
                   if (p === "binance") setDlSymbol("BTCUSDT");
                   else if (p === "coinbase") setDlSymbol("BTC-USD");
+                  else if (p === "ibkr") setDlSymbol("AAPL");
                   else {
                     setDlSymbol("SPY");
                     setDlInterval("1d");
@@ -325,6 +337,7 @@ export function DataCatalogPage() {
                 <option value="binance">Binance Vision (Global Crypto)</option>
                 <option value="yahoo">Yahoo Finance (US Equities &amp; ETFs)</option>
                 <option value="coinbase">Coinbase Exchange (Spot Candles)</option>
+                <option value="ibkr">IBKR TWS / Gateway (Socket Bars)</option>
               </select>
             </div>
             <div className="form-row">
@@ -337,36 +350,78 @@ export function DataCatalogPage() {
                     ? "BTCUSDT / ETHUSDT"
                     : dlProvider === "coinbase"
                       ? "BTC-USD / ETH-USD"
-                      : "SPY / AAPL / NVDA"
+                      : "AAPL / SPY / EURUSD"
                 }
               />
             </div>
           </div>
-          <div className="grid-2">
-            <div className="form-row">
-              <label>Interval</label>
-              <select
-                value={dlInterval}
-                onChange={(e) => setDlInterval(e.target.value)}
-              >
-                <option value="1m">1m (1-Minute)</option>
-                <option value="5m">5m (5-Minute)</option>
-                <option value="15m">15m (15-Minute)</option>
-                <option value="1h">1h (1-Hour)</option>
-                <option value="1d">1d (Daily)</option>
-              </select>
+          {dlProvider === "ibkr" ? (
+            <div className="grid-3">
+              <div className="form-row">
+                <label>Bar Size</label>
+                <select
+                  value={ibkrBarSize}
+                  onChange={(e) => setIbkrBarSize(e.target.value)}
+                >
+                  <option value="1 min">1 min</option>
+                  <option value="5 mins">5 mins</option>
+                  <option value="15 mins">15 mins</option>
+                  <option value="1 hour">1 hour</option>
+                  <option value="1 day">1 day</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Duration</label>
+                <select
+                  value={ibkrDuration}
+                  onChange={(e) => setIbkrDuration(e.target.value)}
+                >
+                  <option value="1 D">1 Day</option>
+                  <option value="5 D">5 Days</option>
+                  <option value="1 M">1 Month</option>
+                  <option value="6 M">6 Months</option>
+                  <option value="1 Y">1 Year</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Show</label>
+                <select
+                  value={ibkrWhat}
+                  onChange={(e) => setIbkrWhat(e.target.value)}
+                >
+                  <option value="TRADES">TRADES</option>
+                  <option value="MIDPOINT">MIDPOINT</option>
+                  <option value="BID_ASK">BID_ASK</option>
+                </select>
+              </div>
             </div>
-            <div className="form-row">
-              <label>Max Bars</label>
-              <input
-                type="number"
-                min={50}
-                max={2000}
-                value={dlLimit}
-                onChange={(e) => setDlLimit(Number(e.target.value))}
-              />
+          ) : (
+            <div className="grid-2">
+              <div className="form-row">
+                <label>Interval</label>
+                <select
+                  value={dlInterval}
+                  onChange={(e) => setDlInterval(e.target.value)}
+                >
+                  <option value="1m">1m (1-Minute)</option>
+                  <option value="5m">5m (5-Minute)</option>
+                  <option value="15m">15m (15-Minute)</option>
+                  <option value="1h">1h (1-Hour)</option>
+                  <option value="1d">1d (Daily)</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Max Bars</label>
+                <input
+                  type="number"
+                  min={50}
+                  max={2000}
+                  value={dlLimit}
+                  onChange={(e) => setDlLimit(Number(e.target.value))}
+                />
+              </div>
             </div>
-          </div>
+          )}
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
             <span className="muted" style={{ fontSize: 10.5 }}>1-Click:</span>
             {PUBLIC_PRESETS.map((pr) => (

@@ -4,17 +4,22 @@ import { useSearchParams } from "react-router-dom";
 import {
   api,
   DEFAULT_EXECUTION,
+  DEFAULT_IBKR_CONFIG,
+  fmtExecutionVenue,
   fmtLatencyUs,
   fmtTimeShort,
   fmtUsd,
   wsUrl,
+  type ExecutionVenue,
+  type IbkrConfig,
+  type IbkrConnectionStatus,
   type PaperSessionSnapshot,
   type Position,
   type RiskConfig,
   type StrategyProject,
 } from "../api";
 import { LivePaperMiniChart } from "../components/Charts";
-import { IconPlay, IconShield, IconZap } from "../components/Icons";
+import { IconCheck, IconPlay, IconShield, IconZap } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
 export function PaperTradingPage() {
@@ -29,16 +34,22 @@ export function PaperTradingPage() {
   >([]);
 
   const [projectId, setProjectId] = useState("");
+  const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [feedSource, setFeedSource] = useState<"simulated_tick" | "binance_ws">("simulated_tick");
   const [tickMs, setTickMs] = useState(50);
   const [startPx, setStartPx] = useState(68500);
 
+  const [ibkrCfg, setIbkrCfg] = useState<IbkrConfig>(DEFAULT_IBKR_CONFIG);
+  const [ibkrProbe, setIbkrProbe] = useState<IbkrConnectionStatus | null>(null);
+  const [ibkrProbeErr, setIbkrProbeErr] = useState<string>("");
+  const [probing, setProbing] = useState(false);
+
   const [ordSide, setOrdSide] = useState<"buy" | "sell">("buy");
   const [ordType, setOrdType] = useState<
     "market" | "limit" | "stop" | "trailing_stop"
   >("market");
-  const [ordQty, setOrdQty] = useState(0.2);
+  const [ordQty, setOrdQty] = useState(1);
   const [ordPrice, setOrdPrice] = useState("");
   const [trailPct, setTrailPct] = useState("0.5");
   const [bracketTp, setBracketTp] = useState("");
@@ -47,9 +58,16 @@ export function PaperTradingPage() {
   const [riskDraft, setRiskDraft] = useState<RiskConfig | null>(null);
 
   const refreshSessions = async () => {
-    const [projs, sess] = await Promise.all([api.listProjects(), api.listPaperSessions()]);
+    const [projs, sess, savedIbkr] = await Promise.all([
+      api.listProjects(),
+      api.listPaperSessions(),
+      api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
+    ]);
     setProjects(projs);
     setSessions(sess);
+    setIbkrCfg((prev) =>
+      prev === DEFAULT_IBKR_CONFIG ? { ...savedIbkr, arm_live_trading: false } : prev
+    );
     if (!projectId && projs[0]) setProjectId(projs[0].id);
     if (!activeId && sess[0]) {
       setActiveId(sess[0].id);
@@ -105,31 +123,107 @@ export function PaperTradingPage() {
     return () => ws?.close();
   }, [activeId]);
 
+  const handleVenueChange = (nextVenue: ExecutionVenue) => {
+    setVenue(nextVenue);
+    setIbkrProbe(null);
+    setIbkrProbeErr("");
+    if (nextVenue === "ibkr_paper") {
+      if (symbol === "BTCUSDT" && ibkrCfg.sec_type === "STK") {
+        setSymbol("AAPL");
+        setStartPx(225);
+        setOrdQty(10);
+      }
+      setIbkrCfg((prev) => ({
+        ...prev,
+        mode: "paper",
+        arm_live_trading: false,
+        port: prev.port === 7496 || prev.port === 4001 ? 7497 : prev.port,
+      }));
+    } else if (nextVenue === "ibkr_live") {
+      if (symbol === "BTCUSDT" && ibkrCfg.sec_type === "STK") {
+        setSymbol("AAPL");
+        setStartPx(225);
+        setOrdQty(10);
+      }
+      setIbkrCfg((prev) => ({
+        ...prev,
+        mode: "live",
+        arm_live_trading: false,
+        port: prev.port === 7497 || prev.port === 4002 ? 7496 : prev.port,
+      }));
+    }
+  };
+
+  const handleProbeIbkr = async () => {
+    setProbing(true);
+    setIbkrProbe(null);
+    setIbkrProbeErr("");
+    try {
+      const payload: IbkrConfig = {
+        ...ibkrCfg,
+        mode: venue === "ibkr_live" ? "live" : "paper",
+      };
+      const status = await api.checkIbkrConnection(payload);
+      setIbkrProbe(status);
+      notify(
+        `IBKR TWS connected (${status.verified_account}, Server v${status.server_version}, ${status.latency_ms.toFixed(1)}ms)`,
+        "ok"
+      );
+    } catch (e) {
+      const msg = (e as Error).message;
+      setIbkrProbeErr(msg);
+      notify(msg, "err");
+    } finally {
+      setProbing(false);
+    }
+  };
+
   const handleDeploy = async () => {
     if (!projectId) return;
+    if (venue === "ibkr_live") {
+      if (!ibkrCfg.arm_live_trading) {
+        notify("Arm the Live Trading Safety Lock before deploying to an IBKR Live port.", "err");
+        return;
+      }
+      if (!ibkrCfg.expected_account.trim()) {
+        notify("Enter your exact IBKR Live Account ID (e.g. U1234567) to prevent mis-routing.", "err");
+        return;
+      }
+    }
     try {
       const validation = await api.validateProject(projectId);
       if (!validation.ok) {
         const msg = validation.diagnostics[0]?.message ?? "Strategy syntax validation failed";
-        notify(`Cannot deploy paper session: ${msg}`, "err");
+        notify(`Cannot deploy execution session: ${msg}`, "err");
         return;
       }
       const proj = projects.find((p) => p.id === projectId);
+      const effectiveIbkr: IbkrConfig = {
+        ...ibkrCfg,
+        mode: venue === "ibkr_live" ? "live" : "paper",
+      };
       const snap = await api.deployPaper({
         project_id: projectId,
         symbol: symbol.trim().toUpperCase(),
-        feed_source: feedSource,
+        execution_venue: venue,
+        feed_source: venue === "local_paper" ? feedSource : "ibkr_tws",
         tick_interval_ms: tickMs,
         start_price: startPx,
         parameters: proj?.manifest.parameters ?? {},
-        execution: DEFAULT_EXECUTION,
+        execution: {
+          ...DEFAULT_EXECUTION,
+          brokerage_preset:
+            venue === "local_paper" ? DEFAULT_EXECUTION.brokerage_preset : "interactive_brokers",
+        },
+        ibkr: effectiveIbkr,
       });
       setActiveId(snap.id);
       setLive(snap);
       setLiveHistory([]);
       setRiskDraft(snap.risk_config);
       await refreshSessions();
-      notify(`Deployed ${snap.project_name} to Live Paper Engine`, "ok");
+      const vBadge = fmtExecutionVenue(snap.execution_venue);
+      notify(`Deployed ${snap.project_name} to ${vBadge.label}`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -140,7 +234,7 @@ export function PaperTradingPage() {
     try {
       await api.stopPaper(activeId);
       await refreshSessions();
-      notify("Paper trading session stopped", "info");
+      notify("Execution session stopped", "info");
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -152,7 +246,7 @@ export function PaperTradingPage() {
       await api.paperKillSwitch(activeId, next);
       notify(
         next
-          ? "EMERGENCY KILL SWITCH ARMED: All orders cancelled & all positions flattened!"
+          ? "EMERGENCY KILL SWITCH ARMED: Resting orders cancelled & open positions flattened!"
           : "Kill Switch disarmed — order submission resumed",
         next ? "err" : "ok"
       );
@@ -178,7 +272,7 @@ export function PaperTradingPage() {
         take_profit: tp,
         stop_loss: sl,
       });
-      notify("Order routed to Pre-Trade Risk Gate & OMS", "ok");
+      notify("Order routed through Pre-Trade Risk Gate to active OMS", "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -193,7 +287,10 @@ export function PaperTradingPage() {
         order_type: "market",
         quantity: Math.abs(pos.quantity),
       });
-      notify(`Submitted market flatten order for ${pos.symbol} (${Math.abs(pos.quantity).toFixed(4)})`, "ok");
+      notify(
+        `Submitted market flatten order for ${pos.symbol} (${Math.abs(pos.quantity).toFixed(4)})`,
+        "ok"
+      );
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -215,13 +312,19 @@ export function PaperTradingPage() {
     ...(live?.orderbook?.asks.map((a) => a.size) ?? [])
   );
 
+  const liveVenueBadge = fmtExecutionVenue(live?.execution_venue);
+  const isIbkrVenue = venue === "ibkr_paper" || venue === "ibkr_live";
+  const deployDisabled =
+    venue === "ibkr_live" &&
+    (!ibkrCfg.arm_live_trading || ibkrCfg.expected_account.trim().length === 0);
+
   return (
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>Live Millisecond Paper Trading &amp; Risk Console</h1>
+          <h1>Live Broker (IBKR TWS / Gateway) &amp; Millisecond Paper Execution</h1>
           <div className="muted">
-            Stream dynamic Rhai or Python strategies in real time with dual-axis telemetry, 5-level L2 OrderBook, Trailing/Bracket OCO tickets, per-position Flatten, and instant Kill Switch
+            Execute dynamic Rhai or Python QCAlgorithm strategies on the local Rust Paper Matcher, Interactive Brokers TWS/Gateway Paper (7497/4002), or Armed IBKR Live (7496/4001) behind a hardware-grade Pre-Trade Risk Gate &amp; Kill Switch
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -242,15 +345,29 @@ export function PaperTradingPage() {
 
       {live?.kill_switch_active && (
         <div className="kill-banner" style={{ marginBottom: 12 }}>
-          <span>KILL SWITCH ACTIVE: All resting orders cancelled, all positions flattened, and new order flow blocked!</span>
+          <span>
+            KILL SWITCH ACTIVE: Resting QuantLab orders cancelled, open positions flattened, and all new order flow blocked!
+          </span>
           <button className="btn-sm" onClick={() => void handleKillSwitch(false)}>
             Resume Trading
           </button>
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 14 }}>
+      <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <div className="form-row" style={{ minWidth: 235 }}>
+            <label>Execution Venue</label>
+            <select
+              value={venue}
+              onChange={(e) => handleVenueChange(e.target.value as ExecutionVenue)}
+            >
+              <option value="local_paper">Local Rust Paper Matcher (Sim / Binance WS)</option>
+              <option value="ibkr_paper">IBKR TWS / Gateway — Paper (7497 / 4002 · DU* Safe)</option>
+              <option value="ibkr_live">IBKR TWS / Gateway — LIVE Real-Money (7496 / 4001)</option>
+            </select>
+          </div>
+
           <div className="form-row" style={{ minWidth: 190 }}>
             <label>Dynamic Strategy</label>
             <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
@@ -261,32 +378,39 @@ export function PaperTradingPage() {
               ))}
             </select>
           </div>
+
           <div className="form-row" style={{ width: 110 }}>
             <label>Symbol</label>
             <input value={symbol} onChange={(e) => setSymbol(e.target.value)} />
           </div>
-          <div className="form-row" style={{ minWidth: 210 }}>
-            <label>Market Data Feed</label>
-            <select
-              value={feedSource}
-              onChange={(e) =>
-                setFeedSource(e.target.value as "simulated_tick" | "binance_ws")
-              }
-            >
-              <option value="simulated_tick">Local Millisecond Sim Tick/L2</option>
-              <option value="binance_ws">Binance Vision Live WebSocket</option>
-            </select>
-          </div>
-          <div className="form-row" style={{ width: 96 }}>
-            <label>Cadence (ms)</label>
-            <input
-              type="number"
-              min={10}
-              max={2000}
-              value={tickMs}
-              onChange={(e) => setTickMs(Number(e.target.value))}
-            />
-          </div>
+
+          {!isIbkrVenue && (
+            <>
+              <div className="form-row" style={{ minWidth: 195 }}>
+                <label>Market Data Feed</label>
+                <select
+                  value={feedSource}
+                  onChange={(e) =>
+                    setFeedSource(e.target.value as "simulated_tick" | "binance_ws")
+                  }
+                >
+                  <option value="simulated_tick">Local Millisecond Sim Tick/L2</option>
+                  <option value="binance_ws">Binance Vision Live WebSocket</option>
+                </select>
+              </div>
+              <div className="form-row" style={{ width: 92 }}>
+                <label>Cadence (ms)</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={2000}
+                  value={tickMs}
+                  onChange={(e) => setTickMs(Number(e.target.value))}
+                />
+              </div>
+            </>
+          )}
+
           <div className="form-row" style={{ width: 100 }}>
             <label>Ref Price</label>
             <input
@@ -295,12 +419,22 @@ export function PaperTradingPage() {
               onChange={(e) => setStartPx(Number(e.target.value))}
             />
           </div>
-          <button className="btn-primary" onClick={() => void handleDeploy()}>
-            <IconPlay size={13} /> Deploy Paper Session
+
+          <button
+            className={venue === "ibkr_live" ? "btn-danger" : "btn-primary"}
+            disabled={deployDisabled}
+            onClick={() => void handleDeploy()}
+          >
+            <IconPlay size={13} />{" "}
+            {venue === "ibkr_live"
+              ? "Deploy IBKR LIVE Session"
+              : venue === "ibkr_paper"
+                ? "Deploy IBKR Paper Session"
+                : "Deploy Paper Session"}
           </button>
 
           {sessions.length > 0 && (
-            <div className="form-row" style={{ marginLeft: "auto", minWidth: 210 }}>
+            <div className="form-row" style={{ marginLeft: "auto", minWidth: 220 }}>
               <label>Active Sessions</label>
               <select
                 value={activeId}
@@ -316,32 +450,317 @@ export function PaperTradingPage() {
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.running ? "● " : "○ "}
-                    {s.project_name} · {s.symbol}
+                    [{fmtExecutionVenue(s.execution_venue).label}] {s.project_name} · {s.symbol}
                   </option>
                 ))}
               </select>
             </div>
           )}
         </div>
+
+        {/* Native Rust IBKR TWS / IB Gateway Socket Configuration Drawer */}
+        {isIbkrVenue && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border:
+                venue === "ibkr_live"
+                  ? "1px solid var(--bad)"
+                  : "1px solid var(--border)",
+              background: "var(--panel)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className={`badge ${venue === "ibkr_live" ? "badge-bad" : "badge-python"}`}>
+                  {venue === "ibkr_live" ? "IBKR LIVE REAL-MONEY" : "IBKR PAPER (DU* ISOLATED)"}
+                </span>
+                <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  Native Rust TWS / IB Gateway Socket Protocol (v157..176)
+                </span>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  Port Presets:
+                </span>
+                {venue === "ibkr_paper" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => setIbkrCfg({ ...ibkrCfg, port: 7497 })}
+                    >
+                      7497 (TWS Paper)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => setIbkrCfg({ ...ibkrCfg, port: 4002 })}
+                    >
+                      4002 (Gateway Paper)
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => setIbkrCfg({ ...ibkrCfg, port: 7496 })}
+                    >
+                      7496 (TWS Live)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => setIbkrCfg({ ...ibkrCfg, port: 4001 })}
+                    >
+                      4001 (Gateway Live)
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="btn-sm btn-accent"
+                disabled={probing}
+                onClick={() => void handleProbeIbkr()}
+              >
+                {probing ? "Probing TWS Socket..." : "Test TWS / Gateway Connection"}
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(125px, 1fr))",
+                gap: 8,
+              }}
+            >
+              <div className="form-row">
+                <label>Host</label>
+                <input
+                  value={ibkrCfg.host}
+                  onChange={(e) => setIbkrCfg({ ...ibkrCfg, host: e.target.value })}
+                />
+              </div>
+              <div className="form-row">
+                <label>Socket Port</label>
+                <input
+                  type="number"
+                  value={ibkrCfg.port}
+                  onChange={(e) => setIbkrCfg({ ...ibkrCfg, port: Number(e.target.value) })}
+                />
+              </div>
+              <div className="form-row">
+                <label>Client ID</label>
+                <input
+                  type="number"
+                  value={ibkrCfg.client_id}
+                  onChange={(e) =>
+                    setIbkrCfg({ ...ibkrCfg, client_id: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="form-row">
+                <label>
+                  {venue === "ibkr_live"
+                    ? "Live Account ID (Required)"
+                    : "Paper Account (Optional DU*)"}
+                </label>
+                <input
+                  value={ibkrCfg.expected_account}
+                  onChange={(e) =>
+                    setIbkrCfg({ ...ibkrCfg, expected_account: e.target.value })
+                  }
+                  placeholder={venue === "ibkr_live" ? "U1234567" : "Auto-pick DU*"}
+                />
+              </div>
+              <div className="form-row">
+                <label>Security Type</label>
+                <select
+                  value={ibkrCfg.sec_type}
+                  onChange={(e) => {
+                    const st = e.target.value;
+                    const ex =
+                      st === "CASH"
+                        ? "IDEALPRO"
+                        : st === "CRYPTO"
+                          ? "PAXOS"
+                          : st === "FUT"
+                            ? "CME"
+                            : "SMART";
+                    setIbkrCfg({ ...ibkrCfg, sec_type: st, exchange: ex });
+                  }}
+                >
+                  <option value="STK">STK (Equities / ETFs)</option>
+                  <option value="CASH">CASH (Forex IDEALPRO)</option>
+                  <option value="FUT">FUT (Futures)</option>
+                  <option value="CRYPTO">CRYPTO (PAXOS)</option>
+                  <option value="CFD">CFD</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Exchange</label>
+                <input
+                  value={ibkrCfg.exchange}
+                  onChange={(e) => setIbkrCfg({ ...ibkrCfg, exchange: e.target.value })}
+                />
+              </div>
+              <div className="form-row">
+                <label>Currency</label>
+                <input
+                  value={ibkrCfg.currency}
+                  onChange={(e) => setIbkrCfg({ ...ibkrCfg, currency: e.target.value })}
+                />
+              </div>
+              <div className="form-row">
+                <label>Market Data Stream</label>
+                <select
+                  value={ibkrCfg.market_data_type}
+                  onChange={(e) =>
+                    setIbkrCfg({ ...ibkrCfg, market_data_type: Number(e.target.value) })
+                  }
+                >
+                  <option value={3}>Live + Delayed Fallback (3)</option>
+                  <option value={1}>Real-Time Subscription Only (1)</option>
+                  <option value={4}>Delayed Frozen (4)</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={ibkrCfg.outside_rth}
+                  onChange={(e) =>
+                    setIbkrCfg({ ...ibkrCfg, outside_rth: e.target.checked })
+                  }
+                />
+                Allow trading outside Regular Trading Hours (Outside RTH)
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={ibkrCfg.global_cancel_on_kill_switch}
+                  onChange={(e) =>
+                    setIbkrCfg({
+                      ...ibkrCfg,
+                      global_cancel_on_kill_switch: e.target.checked,
+                    })
+                  }
+                />
+                Include IBKR Global Cancel on Emergency Kill Switch (also cancels manual TWS orders)
+              </label>
+            </div>
+
+            {venue === "ibkr_live" && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  border: "1px solid var(--bad)",
+                  background: "var(--bg-elevated)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  id="arm-ibkr-live-checkbox"
+                  checked={ibkrCfg.arm_live_trading}
+                  onChange={(e) =>
+                    setIbkrCfg({ ...ibkrCfg, arm_live_trading: e.target.checked })
+                  }
+                />
+                <label htmlFor="arm-ibkr-live-checkbox" style={{ fontWeight: 600, cursor: "pointer" }}>
+                  ARM LIVE REAL-MONEY EXECUTION: I confirm TWS/IB Gateway is logged into live account{" "}
+                  <code className="mono">{ibkrCfg.expected_account.trim() || "UXXXXXXX"}</code> and Pre-Trade Risk Gate limits are verified.
+                </label>
+              </div>
+            )}
+
+            {ibkrProbe && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  border: "1px solid var(--ok)",
+                  background: "var(--bg-elevated)",
+                  fontSize: 12,
+                }}
+              >
+                <span className="num-pos" style={{ fontWeight: 700 }}>
+                  <IconCheck size={13} /> TWS Socket Verified:
+                </span>{" "}
+                Account <code className="mono">{ibkrProbe.verified_account}</code> · Server v
+                {ibkrProbe.server_version} · NextOrderId{" "}
+                <code className="mono">{ibkrProbe.next_valid_order_id}</code> · Handshake{" "}
+                {ibkrProbe.latency_ms.toFixed(1)} ms
+                {ibkrProbe.net_liquidation != null && (
+                  <> · NetLiq <strong>{fmtUsd(ibkrProbe.net_liquidation)}</strong></>
+                )}
+                {ibkrProbe.total_cash != null && (
+                  <> · Cash <strong>{fmtUsd(ibkrProbe.total_cash)}</strong></>
+                )}
+                {" · "}Positions: {ibkrProbe.positions.length} · Open Orders:{" "}
+                {ibkrProbe.open_orders.length}
+              </div>
+            )}
+
+            {ibkrProbeErr && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  border: "1px solid var(--warn)",
+                  background: "var(--bg-elevated)",
+                  fontSize: 12,
+                }}
+              >
+                <strong>Socket Diagnostic:</strong> {ibkrProbeErr}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {!live ? (
         <div className="card muted" style={{ textAlign: "center", padding: 40 }}>
-          Select any dynamic strategy above and click &ldquo;Deploy Paper Session&rdquo; to launch live millisecond matching, L2 depth, and risk monitoring
+          Choose an Execution Venue above (Local Rust Paper Matcher, IBKR TWS Paper, or Armed IBKR Live) and click Deploy to start real-time execution &amp; pre-trade risk monitoring
         </div>
       ) : (
         <>
           <div className="kpi-grid" style={{ marginBottom: 14 }}>
             <div className="kpi-box">
-              <div className="kpi-label">Status / Symbol</div>
+              <div className="kpi-label">Venue / Symbol</div>
               <div className="kpi-val" style={{ fontSize: 14 }}>
-                <span className={`badge ${live.running ? "badge-ok" : "badge-muted"}`}>
-                  {live.running ? "LIVE PAPER" : "STOPPED"}
+                <span
+                  className={`badge ${
+                    live.running ? liveVenueBadge.badgeClass : "badge-muted"
+                  }`}
+                >
+                  {live.running ? liveVenueBadge.label : "STOPPED"}
                 </span>{" "}
                 {live.symbol}
               </div>
               <div className="kpi-sub">
-                {live.project_name} ({live.language.toUpperCase()})
+                {live.broker_account
+                  ? `${live.broker_account} · ${live.broker_endpoint ?? ""}`
+                  : `${live.project_name} (${live.language.toUpperCase()})`}
               </div>
             </div>
             <div className="kpi-box">
@@ -373,12 +792,12 @@ export function PaperTradingPage() {
                       ((live.last_tick.ask - live.last_tick.bid) / live.last_tick.price) *
                       10000
                     ).toFixed(2)} bps`
-                  : "Waiting for feed..."}
+                  : "Waiting for market stream..."}
               </div>
             </div>
             <div className="kpi-box">
               <div className="kpi-label">
-                <IconZap size={11} /> Tick-to-Order Latency
+                <IconZap size={11} /> Tick-to-Decision Latency
               </div>
               <div className="kpi-val num-pos">{fmtLatencyUs(live.latency.p50_us)}</div>
               <div className="kpi-sub">
@@ -406,8 +825,12 @@ export function PaperTradingPage() {
           >
             <div className="card">
               <div className="card-title">
-                <span>L2 OrderBook Depth ({live.symbol})</span>
-                <span className="mono muted">{live.tick_interval_ms}ms cadence</span>
+                <span>OrderBook Depth ({live.symbol})</span>
+                <span className="mono muted">
+                  {live.feed_source === "ibkr_tws"
+                    ? "IBKR TWS L1 Stream"
+                    : `${live.tick_interval_ms}ms cadence`}
+                </span>
               </div>
               {live.orderbook ? (
                 <div>
@@ -446,7 +869,7 @@ export function PaperTradingPage() {
                   ))}
                 </div>
               ) : (
-                <div className="muted">Waiting for orderbook depth...</div>
+                <div className="muted">Waiting for market quotes...</div>
               )}
             </div>
 
@@ -551,11 +974,20 @@ export function PaperTradingPage() {
                   onClick={() =>
                     api
                       .paperCancelAll(live.id)
-                      .then(() => notify("Cancelled all open resting orders", "info"))
+                      .then(() =>
+                        notify(
+                          live.execution_venue && live.execution_venue !== "local_paper"
+                            ? "Cancelled all QuantLab-owned open IBKR orders"
+                            : "Cancelled all open resting orders",
+                          "info"
+                        )
+                      )
                       .catch((e: Error) => notify(e.message, "err"))
                   }
                 >
-                  Cancel All
+                  {live.execution_venue && live.execution_venue !== "local_paper"
+                    ? "Cancel Own"
+                    : "Cancel All"}
                 </button>
               </div>
             </div>
@@ -637,24 +1069,28 @@ export function PaperTradingPage() {
           <div className="grid-2">
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="card-title">
-                <span>Open Positions, Resting Orders ({live.open_orders.length}) &amp; Recent Fills</span>
+                <span>
+                  Open Positions, Resting Orders ({live.open_orders.length}) &amp; Recent Fills
+                </span>
               </div>
 
               {live.open_orders.length > 0 && (
                 <table className="data-table">
                   <thead>
                     <tr>
+                      <th>Order ID</th>
                       <th>Type</th>
                       <th>Side</th>
                       <th>Qty</th>
                       <th>Limit/Stop</th>
-                      <th>OCO Group</th>
+                      <th>Tag / OCO</th>
                       <th></th>
                     </tr>
                   </thead>
                   <tbody>
                     {live.open_orders.map((o) => (
                       <tr key={o.id}>
+                        <td className="mono">{o.id}</td>
                         <td className="mono">{o.order_type}</td>
                         <td>
                           <span
@@ -669,7 +1105,7 @@ export function PaperTradingPage() {
                         <td className="mono">
                           {(o.limit_price ?? o.stop_price ?? 0).toFixed(2)}
                         </td>
-                        <td className="mono muted">{o.oco_group ?? "—"}</td>
+                        <td className="mono muted">{o.oco_group ?? o.tag ?? "—"}</td>
                         <td>
                           <button
                             className="btn-sm"
@@ -739,6 +1175,7 @@ export function PaperTradingPage() {
                       <th>Side</th>
                       <th>Qty</th>
                       <th>Fill Price</th>
+                      <th>Fee</th>
                       <th>Realized PnL</th>
                     </tr>
                   </thead>
@@ -757,6 +1194,7 @@ export function PaperTradingPage() {
                         </td>
                         <td className="mono">{f.quantity.toFixed(4)}</td>
                         <td className="mono">{f.price.toFixed(2)}</td>
+                        <td className="mono muted">{fmtUsd(f.fee)}</td>
                         <td className={f.realized_pnl >= 0 ? "num-pos" : "num-neg"}>
                           {f.realized_pnl === 0 ? "—" : fmtUsd(f.realized_pnl)}
                         </td>
@@ -768,7 +1206,7 @@ export function PaperTradingPage() {
             </div>
 
             <div className="card">
-              <div className="card-title">Live Strategy &amp; Risk Event Console</div>
+              <div className="card-title">Live Strategy, Broker OMS &amp; Risk Event Console</div>
               <div className="console-box" style={{ maxHeight: 350 }}>
                 {live.logs.slice(-80).map((l, idx) => (
                   <div className="log-line" key={idx}>

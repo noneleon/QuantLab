@@ -9,6 +9,90 @@ export type BrokeragePreset =
   | "binance_futures"
   | "zero_commission";
 export type AccountType = "margin" | "cash";
+export type ExecutionVenue = "local_paper" | "ibkr_paper" | "ibkr_live";
+export type IbkrTradingMode = "paper" | "live";
+
+export interface IbkrConfig {
+  host: string;
+  port: number;
+  client_id: number;
+  mode: IbkrTradingMode;
+  expected_account: string;
+  arm_live_trading: boolean;
+  sec_type: string;
+  exchange: string;
+  primary_exchange: string;
+  currency: string;
+  contract_month: string;
+  market_data_type: number;
+  outside_rth: boolean;
+  global_cancel_on_kill_switch: boolean;
+}
+
+export interface IbkrOpenOrderSummary {
+  order_id: number;
+  perm_id: number;
+  client_id: number;
+  account: string;
+  symbol: string;
+  sec_type: string;
+  action: string;
+  quantity: number;
+  order_type: string;
+  limit_price: number | null;
+  aux_price: number | null;
+  status: string;
+  order_ref: string;
+}
+
+export interface IbkrPositionSummary {
+  account: string;
+  symbol: string;
+  sec_type: string;
+  currency: string;
+  quantity: number;
+  avg_cost: number;
+}
+
+export interface IbkrConnectionStatus {
+  connected: boolean;
+  host: string;
+  port: number;
+  client_id: number;
+  mode: IbkrTradingMode;
+  server_version: number;
+  connection_time: string;
+  managed_accounts: string[];
+  verified_account: string;
+  next_valid_order_id: number;
+  account_values: Record<string, string>;
+  net_liquidation: number | null;
+  total_cash: number | null;
+  buying_power: number | null;
+  unrealized_pnl: number | null;
+  realized_pnl: number | null;
+  positions: IbkrPositionSummary[];
+  open_orders: IbkrOpenOrderSummary[];
+  warnings: string[];
+  latency_ms: number;
+}
+
+export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
+  host: "127.0.0.1",
+  port: 7497,
+  client_id: 17,
+  mode: "paper",
+  expected_account: "",
+  arm_live_trading: false,
+  sec_type: "STK",
+  exchange: "SMART",
+  primary_exchange: "",
+  currency: "USD",
+  contract_month: "",
+  market_data_type: 3,
+  outside_rth: false,
+  global_cancel_on_kill_switch: false,
+};
 
 export interface HealthInfo {
   status: string;
@@ -16,6 +100,7 @@ export interface HealthInfo {
   runtimes: {
     rhai: { available: boolean; latency_class: string };
     python: { available: boolean; executable: string | null; latency_class: string };
+    ibkr_tws_socket?: { available: boolean; protocol: string };
   };
   counts: {
     projects: number;
@@ -489,10 +574,15 @@ export interface PaperSessionSnapshot {
   project_name: string;
   language: StrategyLanguage;
   symbol: string;
-  feed_source: "simulated_tick" | "binance_ws";
+  execution_venue?: ExecutionVenue;
+  feed_source: "simulated_tick" | "binance_ws" | "ibkr_tws";
   tick_interval_ms: number;
   running: boolean;
   kill_switch_active: boolean;
+  broker_connected?: boolean;
+  broker_account?: string | null;
+  broker_endpoint?: string | null;
+  broker_server_version?: number | null;
   risk_config: RiskConfig;
   portfolio: PortfolioSnapshot;
   last_tick: Tick | null;
@@ -554,6 +644,19 @@ export const api = {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cfg),
+    }),
+  getIbkrDefaults: () => req<IbkrConfig>("/api/settings/ibkr"),
+  putIbkrDefaults: (cfg: IbkrConfig) =>
+    req<IbkrConfig>("/api/settings/ibkr", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+  checkIbkrConnection: (cfg?: IbkrConfig) =>
+    req<IbkrConnectionStatus>("/api/ibkr/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: cfg ? JSON.stringify(cfg) : undefined,
     }),
 
   listTemplates: () => req<StrategyProject[]>("/api/templates"),
@@ -634,6 +737,20 @@ export const api = {
     dataset_name?: string;
   }) =>
     req<DatasetInfo>("/api/datasets/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  fetchIbkrDataset: (body: {
+    symbol: string;
+    duration_str: string;
+    bar_size: string;
+    what_to_show?: string;
+    use_rth?: boolean;
+    dataset_name?: string;
+    ibkr?: IbkrConfig;
+  }) =>
+    req<DatasetInfo>("/api/datasets/ibkr", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -752,11 +869,14 @@ export const api = {
   deployPaper: (body: {
     project_id: string;
     symbol: string;
-    feed_source: "simulated_tick" | "binance_ws";
+    execution_venue?: ExecutionVenue;
+    feed_source: "simulated_tick" | "binance_ws" | "ibkr_tws";
     tick_interval_ms: number;
     start_price: number;
     parameters: Record<string, unknown>;
     execution: ExecutionConfig;
+    risk?: RiskConfig;
+    ibkr?: IbkrConfig;
   }) =>
     req<PaperSessionSnapshot>("/api/paper", {
       method: "POST",
@@ -879,6 +999,20 @@ export function fmtAdapterStatus(status: string): { label: string; badgeClass: s
       return { label: "Scaffold", badgeClass: "badge-warn" };
     default:
       return { label: status, badgeClass: "badge-muted" };
+  }
+}
+
+export function fmtExecutionVenue(venue?: ExecutionVenue): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (venue) {
+    case "ibkr_live":
+      return { label: "IBKR LIVE", badgeClass: "badge-bad" };
+    case "ibkr_paper":
+      return { label: "IBKR PAPER", badgeClass: "badge-python" };
+    default:
+      return { label: "LOCAL PAPER", badgeClass: "badge-ok" };
   }
 }
 

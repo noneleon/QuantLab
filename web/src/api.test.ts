@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   fmtAdapterStatus,
+  fmtExecutionVenue,
   fmtLatencyUs,
   fmtPct,
   fmtProvenance,
@@ -26,6 +27,9 @@ describe("formatters & diagnostics", () => {
     expect(fmtProvenance("synthetic")).toBe("Synthetic Sim");
     expect(fmtAdapterStatus("pluggable_ready").label).toBe("Ready");
     expect(fmtAdapterStatus("pluggable_scaffold").label).toBe("Scaffold");
+    expect(fmtExecutionVenue("local_paper").label).toBe("LOCAL PAPER");
+    expect(fmtExecutionVenue("ibkr_paper").label).toBe("IBKR PAPER");
+    expect(fmtExecutionVenue("ibkr_live").label).toBe("IBKR LIVE");
   });
 
   it("extracts error line numbers from Python and Rhai diagnostics", () => {

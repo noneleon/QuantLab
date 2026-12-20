@@ -262,16 +262,27 @@ Navigate to `/research` to run interactive multi-asset quantitative analysis wit
 
 ---
 
-## 13. Live Millisecond Paper Trading, Pre-Trade Risk Gate & Kill Switch
+## 13. Live Broker (IBKR TWS / IB Gateway) & Millisecond Paper Execution
 
-- **Deploying a Session (`/paper`)**:
-  - Choose any validated Rhai or Python strategy, pick **`Local Millisecond Sim Tick/L2`** or **`Binance Vision Live WebSocket`**, and click **`Deploy Paper Session`**.
-- **Real-Time Operator Controls**:
-  - Inspect live Tick-to-Order P50/P99 latency, streaming dual-axis Price & Equity chart, and 5-level L2 OrderBook depth.
-  - Submit manual `Market`, `Limit`, `Stop`, `TrailingStop`, or OCO `Bracket` orders, or click **`Flatten`** next to any open position to close it immediately at market.
+- **Three Execution Venues (`/paper`)**:
+  1. **`Local Rust Paper Matcher`**: In-process microsecond simulated L1/L2 matching engine driven by `Local Millisecond Sim Tick/L2` or `Binance Vision Live WebSocket`.
+  2. **`IBKR TWS / Gateway — Paper (7497 / 4002 · DU* Safe)`**: Speaks IBKR's native binary v157..176 TCP wire protocol directly from Rust to your locally logged-in Trader Workstation (`127.0.0.1:7497`) or IB Gateway (`127.0.0.1:4002`). Automatically verifies that all managed accounts start with `DU*` / `DF*` and refuses live ports (`7496` / `4001`).
+  3. **`IBKR TWS / Gateway — LIVE Real-Money (7496 / 4001)`**: Connects to live TWS (`127.0.0.1:7496`) or IB Gateway (`127.0.0.1:4001`) behind four independent safety locks:
+     - Refuses standard paper ports (`7497` / `4002`) and rejects any `DU*` / `DF*` paper account.
+     - Requires an explicit matching Live Account ID (e.g., `U1234567`).
+     - Requires per-session operator arming (`ARM LIVE REAL-MONEY EXECUTION`, never persisted as `true` on disk).
+     - Routes every strategy and manual order through QuantLab's centralized Pre-Trade `RiskGate` before transmitting `PLACE_ORDER` over the socket.
+- **TWS / IB Gateway API Configuration**:
+  - In Trader Workstation or IB Gateway, navigate to `File -> Global Configuration -> API -> Settings`.
+  - Check **Enable ActiveX and Socket Clients** and confirm the **Socket Port** (`7497` TWS Paper, `4002` Gateway Paper, `7496` TWS Live, `4001` Gateway Live).
+  - Uncheck **Read-Only API** when order execution is desired, and click **`Test TWS / Gateway Connection`** in `/paper` or `/settings` to verify handshake latency, `NetLiquidation`, `TotalCashValue`, positions, and open orders.
+- **Own-Order Isolation & Native OCO Brackets**:
+  - Outbound orders carry `orderRef = ql:<session_short>:<seq>` (including linked parent + Take-Profit / Stop-Loss OCO child orders). Clicking **`Cancel Own`** cancels only QuantLab-placed orders while leaving manual TWS orders untouched.
 - **Centralized Pre-Trade `RiskGate` & `EMERGENCY KILL SWITCH`**:
   - Every strategy and manual order is checked against `max_order_qty`, `max_order_notional`, `max_position_weight`, `max_drawdown_pct`, and `fat_finger_bps`.
-  - Clicking **`EMERGENCY KILL SWITCH`** immediately cancels all open orders, liquidates all positions, and blocks all new order submissions until explicitly disarmed.
+  - Clicking **`EMERGENCY KILL SWITCH`** immediately cancels open QuantLab orders (plus optional IBKR `GlobalCancel`), transmits opposing market flatten orders for open positions, and blocks all new order submissions until explicitly disarmed.
+- **Direct IBKR Historical Bar Import (`/data`)**:
+  - Choose **`IBKR TWS / Gateway (Socket Bars)`** in Data Center to import `1 min`, `5 mins`, `15 mins`, `1 hour`, or `1 day` historical OHLCV bars (`TRADES`, `MIDPOINT`, `BID_ASK`) straight into Snappy Apache Parquet (`Real Historical` provenance).
 
 ---
 

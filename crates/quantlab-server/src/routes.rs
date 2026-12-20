@@ -15,10 +15,11 @@ use quantlab_core::{
 };
 use quantlab_data::{DataCatalog, SyntheticBarSpec, SyntheticTickSpec};
 use quantlab_engine::{
-    adapters::list_available_adapters, combine_backtest_portfolios, render_backtest_html_report,
-    run_backtest, run_monte_carlo, run_optimization, run_quantbook_research, BacktestRequest,
-    EngineStreamEvent, ManualOrderRequest, OptimizationRequest, PaperDeployRequest,
-    PaperEngineManager, PortfolioCombineRequest, ResearchRequest,
+    adapters::list_available_adapters, check_ibkr_connection, combine_backtest_portfolios,
+    fetch_ibkr_historical_bars, render_backtest_html_report, run_backtest, run_monte_carlo,
+    run_optimization, run_quantbook_research, BacktestRequest, EngineStreamEvent, IbkrConfig,
+    IbkrConnectionStatus, IbkrHistoricalRequest, ManualOrderRequest, OptimizationRequest,
+    PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -70,6 +71,8 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/adapters", get(get_adapters))
         .route("/api/indicators", get(get_indicators))
         .route("/api/settings/risk", get(get_risk_defaults).put(put_risk_defaults))
+        .route("/api/settings/ibkr", get(get_ibkr_defaults).put(put_ibkr_defaults))
+        .route("/api/ibkr/check", post(probe_ibkr_connection))
         // Strategy Projects (Dynamic, Zero Hardcoding)
         .route("/api/templates", get(list_templates))
         .route("/api/projects", get(list_projects).post(create_project))
@@ -89,6 +92,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/datasets", get(list_datasets))
         .route("/api/datasets/upload", post(upload_dataset))
         .route("/api/datasets/fetch", post(fetch_public_dataset))
+        .route("/api/datasets/ibkr", post(fetch_ibkr_dataset))
         .route("/api/datasets/synthetic/bars", post(generate_synth_bars))
         .route("/api/datasets/synthetic/ticks", post(generate_synth_ticks))
         .route("/api/datasets/{name}", get(get_dataset_summary).delete(delete_dataset))
@@ -131,10 +135,11 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Millisecond Engine v2.2 (QuantConnect Local Parity)",
+        "engine": "QuantLab Rust Millisecond Engine v2.4 (QuantConnect Parity + Native IBKR Live)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
-            "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" }
+            "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
+            "ibkr_tws_socket": { "available": true, "protocol": "v157..176 native Rust TCP" }
         },
         "counts": {
             "projects": projects_count,
@@ -165,6 +170,27 @@ async fn put_risk_defaults(
 ) -> ApiResult<RiskConfig> {
     st.db.set_default_risk(&cfg)?;
     Ok(Json(cfg))
+}
+
+async fn get_ibkr_defaults(State(st): State<Arc<AppState>>) -> Json<IbkrConfig> {
+    Json(st.db.get_default_ibkr())
+}
+
+async fn put_ibkr_defaults(
+    State(st): State<Arc<AppState>>,
+    Json(cfg): Json<IbkrConfig>,
+) -> ApiResult<IbkrConfig> {
+    let saved = st.db.set_default_ibkr(&cfg)?;
+    Ok(Json(saved))
+}
+
+async fn probe_ibkr_connection(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<IbkrConfig>>,
+) -> ApiResult<IbkrConnectionStatus> {
+    let cfg = body.map(|Json(c)| c).unwrap_or_else(|| st.db.get_default_ibkr());
+    let status = check_ibkr_connection(&cfg).await?;
+    Ok(Json(status))
 }
 
 // --- Strategy Projects ---
@@ -735,6 +761,87 @@ async fn fetch_public_dataset(
         }
         other => Err(anyhow::anyhow!("Unsupported public data provider: {other}").into()),
     }
+}
+
+#[derive(Deserialize)]
+struct FetchIbkrDatasetReq {
+    pub symbol: String,
+    #[serde(default = "default_ibkr_duration")]
+    pub duration_str: String,
+    #[serde(default = "default_ibkr_bar_size")]
+    pub bar_size: String,
+    #[serde(default = "default_ibkr_what")]
+    pub what_to_show: String,
+    #[serde(default)]
+    pub use_rth: bool,
+    #[serde(default)]
+    pub dataset_name: Option<String>,
+    #[serde(default)]
+    pub ibkr: Option<IbkrConfig>,
+}
+
+fn default_ibkr_duration() -> String {
+    "5 D".into()
+}
+fn default_ibkr_bar_size() -> String {
+    "1 hour".into()
+}
+fn default_ibkr_what() -> String {
+    "TRADES".into()
+}
+
+async fn fetch_ibkr_dataset(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<FetchIbkrDatasetReq>,
+) -> ApiResult<Value> {
+    let raw_sym = req.symbol.trim().to_uppercase();
+    if raw_sym.is_empty() {
+        return Err(anyhow::anyhow!("Symbol cannot be empty").into());
+    }
+    let cfg = req.ibkr.unwrap_or_else(|| st.db.get_default_ibkr());
+    let hist_req = IbkrHistoricalRequest {
+        symbol: raw_sym.clone(),
+        duration_str: req.duration_str.clone(),
+        bar_size: req.bar_size.clone(),
+        what_to_show: req.what_to_show.clone(),
+        use_rth: req.use_rth,
+    };
+    let bars = fetch_ibkr_historical_bars(&cfg, &hist_req).await?;
+
+    let bar_lower = req.bar_size.to_ascii_lowercase();
+    let resolution = if bar_lower.contains("day") || bar_lower.contains("week") || bar_lower.contains("month") {
+        Resolution::Daily
+    } else if bar_lower.contains("hour") {
+        Resolution::Hour
+    } else if bar_lower.contains("sec") {
+        Resolution::Second
+    } else {
+        Resolution::Minute
+    };
+    let asset_class = match cfg.sec_type.trim().to_uppercase().as_str() {
+        "CASH" => AssetClass::Forex,
+        "FUT" => AssetClass::Futures,
+        "CRYPTO" => AssetClass::Crypto,
+        _ => AssetClass::Equity,
+    };
+    let tag_bar = bar_lower.replace(' ', "");
+    let ds_name = req
+        .dataset_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ibkr-{}-{tag_bar}", raw_sym.to_lowercase().replace(['/', '_'], "-")));
+
+    let info = st.catalog.store_bars(
+        &ds_name,
+        &format!(
+            "IBKR TWS/Gateway historical OHLCV bars ({} {}, duration={}, what={})",
+            raw_sym, req.bar_size, req.duration_str, req.what_to_show
+        ),
+        asset_class,
+        resolution,
+        DataProvenance::RealHistorical,
+        bars,
+    )?;
+    Ok(Json(json!(info)))
 }
 
 async fn upload_dataset(

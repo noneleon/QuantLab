@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod analytics;
 pub mod backtest;
+pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;
 pub mod optimizer;
@@ -14,6 +15,10 @@ pub mod risk;
 pub use adapters::{AdapterDescriptor, MarketFeedSource};
 pub use backtest::{
     run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
+};
+pub use ibkr::{
+    check_ibkr_connection, fetch_ibkr_historical_bars, ExecutionVenue, IbkrConfig,
+    IbkrConnectionStatus, IbkrHistoricalRequest, IbkrTradingMode,
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{

@@ -9,6 +9,7 @@ use tokio_tungstenite::connect_async;
 pub enum MarketFeedSource {
     SimulatedTick,
     BinanceWs,
+    IbkrTws,
 }
 
 impl Default for MarketFeedSource {
@@ -61,10 +62,10 @@ pub fn list_available_adapters() -> Vec<AdapterDescriptor> {
             id: "ibkr-gateway".into(),
             name: "Interactive Brokers TWS / IB Gateway".into(),
             category: "broker_and_data".into(),
-            status: "pluggable_scaffold".into(),
-            latency_class: "5–50 ms (local TWS socket)".into(),
-            description: "Pluggable broker adapter boundary for IBKR TWS/IB Gateway (127.0.0.1:7497 paper / 7496 live behind hardware risk gate).".into(),
-            endpoint: "tcp://127.0.0.1:7497".into(),
+            status: "active".into(),
+            latency_class: "1–15 ms (native Rust v100+ TCP socket)".into(),
+            description: "Native pure-Rust IBKR TWS & IB Gateway binary socket client (Paper 7497/4002 & Armed Live 7496/4001) with DU* account isolation, pre-trade risk gate, L1 streaming, bracket orders, historical bar import, and instant kill switch.".into(),
+            endpoint: "tcp://127.0.0.1:7497 (Paper) | 7496 (Live)".into(),
         },
     ]
 }

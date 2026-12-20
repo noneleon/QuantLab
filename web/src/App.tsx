@@ -56,7 +56,7 @@ const NAV_GROUPS = [
   {
     section: "Execution & Docs",
     items: [
-      { to: "/paper", title: "Live Paper & Risk", icon: IconActivity },
+      { to: "/paper", title: "Live & Paper", icon: IconActivity },
       { to: "/object-store", title: "Object Store", icon: IconBox },
       { to: "/settings", title: "Engine & Settings", icon: IconSettings },
       { to: "/manual", title: "User Manual", icon: IconBook },
@@ -106,13 +106,13 @@ function AppInner() {
       <div className={`app-shell ${expanded ? "nav-expanded" : ""}`}>
         <nav className="nav-rail" aria-label="Primary Navigation">
           <div className="brand-row">
-            <div className="brand-mark" title="QuantLab v2.3 · Rust Millisecond Engine">
+            <div className="brand-mark" title="QuantLab v2.4 · Rust Millisecond Engine + IBKR Live">
               Q
             </div>
             {expanded && (
               <div className="brand-text">
                 <span className="brand-title">QuantLab</span>
-                <span className="brand-caption">Rust Local v2.3</span>
+                <span className="brand-caption">Rust Local v2.4</span>
               </div>
             )}
           </div>
@@ -222,7 +222,7 @@ function AppInner() {
                   {health.runtimes.python.available && (
                     <span className="badge badge-python">PYTHON QCAlgorithm</span>
                   )}
-                  <span className="badge badge-ok">PAPER SAFE</span>
+                  <span className="badge badge-ok">IBKR + PAPER</span>
                 </>
               ) : (
                 <span className="badge badge-warn">CONNECTING...</span>

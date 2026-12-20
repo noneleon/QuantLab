@@ -1,0 +1,753 @@
+use quantlab_core::{
+    ExecutionConfig, OrderSide, OrderStatus, OrderType, RiskConfig, StrategyLanguage,
+};
+use quantlab_engine::ibkr::{
+    check_ibkr_connection, encode_place_order_fields, fetch_ibkr_historical_bars,
+    validate_pre_connect_safety, ExecutionVenue, IbkrConfig, IbkrContractSpec,
+    IbkrHistoricalRequest, IbkrSocket, IbkrTradingMode, IbkrWireOrder,
+};
+use quantlab_engine::{
+    ManualOrderRequest, MarketFeedSource, PaperDeployRequest, PaperEngineManager,
+};
+use quantlab_runtime::StrategyProjectStore;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+async fn mock_write_frame(stream: &mut TcpStream, fields: &[&str]) {
+    let total_len: usize = fields.iter().map(|s| s.len() + 1).sum();
+    let mut buf = Vec::with_capacity(4 + total_len);
+    buf.extend_from_slice(&(total_len as u32).to_be_bytes());
+    for f in fields {
+        buf.extend_from_slice(f.as_bytes());
+        buf.push(0);
+    }
+    stream.write_all(&buf).await.unwrap();
+}
+
+async fn mock_read_frame(stream: &mut TcpStream) -> Option<Vec<String>> {
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).await.is_err() {
+        return None;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; len];
+    if stream.read_exact(&mut payload).await.is_err() {
+        return None;
+    }
+    if payload.last() == Some(&0) {
+        payload.pop();
+    }
+    Some(
+        payload
+            .split(|&b| b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
+    )
+}
+
+async fn mock_accept_v100_handshake(
+    stream: &mut TcpStream,
+    accounts_csv: &str,
+    next_valid_id: i64,
+) {
+    let mut magic = [0u8; 4];
+    stream.read_exact(&mut magic).await.unwrap();
+    assert_eq!(&magic, b"API\0", "Expected IBKR v100+ API\\0 greeting");
+
+    let ver_frame = mock_read_frame(stream).await.unwrap();
+    assert_eq!(ver_frame, vec!["v157..176"]);
+
+    // Server greeting: [server_version, connection_time]
+    mock_write_frame(stream, &["176", "20261220 09:30:00 America/New_York"]).await;
+
+    // Client START_API (71)
+    let start_api = mock_read_frame(stream).await.unwrap();
+    assert_eq!(start_api[0], "71");
+    assert_eq!(start_api[1], "2");
+
+    // Send informational farm status + MANAGED_ACCOUNTS (15) + NEXT_VALID_ID (9)
+    mock_write_frame(
+        stream,
+        &[
+            "4",
+            "2",
+            "-1",
+            "2104",
+            "Market data farm connection is OK:usfarm",
+            "",
+        ],
+    )
+    .await;
+    mock_write_frame(stream, &["15", "1", accounts_csv]).await;
+    mock_write_frame(stream, &["9", "1", &next_valid_id.to_string()]).await;
+}
+
+#[test]
+fn place_order_field_count_matches_ib_async_v176_wire_spec() {
+    let cfg = IbkrConfig::default();
+    let contract = IbkrContractSpec::from_config("AAPL", &cfg);
+    let order = IbkrWireOrder {
+        order_id: 101,
+        action: "BUY".into(),
+        total_quantity: 25.0,
+        order_type: "LMT".into(),
+        lmt_price: Some(220.5),
+        aux_price: None,
+        trailing_percent: None,
+        tif: "GTC".into(),
+        oca_group: String::new(),
+        oca_type: 0,
+        account: "DU1234567".into(),
+        order_ref: "ql:test1234:1".into(),
+        transmit: true,
+        parent_id: 0,
+        outside_rth: false,
+    };
+    let fields = encode_place_order_fields(176, &contract, &order);
+    // Exact v176 non-BAG PLACE_ORDER field count verified against ib_async/client.py: 115 fields!
+    assert_eq!(fields.len(), 115);
+    assert_eq!(fields[0], "3");
+    assert_eq!(fields[1], "101");
+    assert_eq!(fields[3], "AAPL");
+    assert_eq!(fields[4], "STK");
+    assert_eq!(fields[16], "BUY");
+    assert_eq!(fields[17], "25");
+    assert_eq!(fields[18], "LMT");
+    assert_eq!(fields[19], "220.5");
+    assert_eq!(fields[23], "DU1234567");
+    assert_eq!(fields[26], "ql:test1234:1");
+    assert_eq!(fields[27], "1"); // transmit = True
+}
+
+#[tokio::test]
+async fn ibkr_safety_locks_reject_misconfigured_live_and_paper_accounts() {
+    // 1. Live mode disarmed -> rejected pre-connect
+    let mut disarmed_live = IbkrConfig {
+        mode: IbkrTradingMode::Live,
+        port: 7496,
+        expected_account: "U1234567".into(),
+        arm_live_trading: false,
+        ..IbkrConfig::default()
+    };
+    assert!(validate_pre_connect_safety(&disarmed_live)
+        .unwrap_err()
+        .to_string()
+        .contains("disarmed"));
+
+    // 2. Live mode armed on standard Paper port 7497 -> rejected pre-connect
+    disarmed_live.arm_live_trading = true;
+    disarmed_live.port = 7497;
+    assert!(validate_pre_connect_safety(&disarmed_live)
+        .unwrap_err()
+        .to_string()
+        .contains("Paper port 7497"));
+
+    // 3. Live mode armed with DU* paper account -> rejected pre-connect
+    disarmed_live.port = 7496;
+    disarmed_live.expected_account = "DU7654321".into();
+    assert!(validate_pre_connect_safety(&disarmed_live)
+        .unwrap_err()
+        .to_string()
+        .contains("refuses paper account"));
+
+    // 4. Paper mode targeting standard Live port 7496 -> rejected pre-connect
+    let bad_paper = IbkrConfig {
+        mode: IbkrTradingMode::Paper,
+        port: 7496,
+        ..IbkrConfig::default()
+    };
+    assert!(validate_pre_connect_safety(&bad_paper)
+        .unwrap_err()
+        .to_string()
+        .contains("Live port 7496"));
+
+    // 5. Post-handshake guard: Live session sees DU* paper account from Gateway -> immediately disconnects!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU9999999", 100).await;
+    });
+    let live_cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port,
+        mode: IbkrTradingMode::Live,
+        expected_account: "U8888888".into(),
+        arm_live_trading: true,
+        ..IbkrConfig::default()
+    };
+    let err = IbkrSocket::connect_and_handshake(&live_cfg, Duration::from_secs(3))
+        .await
+        .err()
+        .expect("Live session must reject DU* paper gateway");
+    assert!(err.to_string().contains("detected paper account"));
+
+    // 6. Post-handshake guard: Paper session sees live U* account from Gateway -> immediately disconnects!
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "U8888888", 100).await;
+    });
+    let paper_cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port: port2,
+        mode: IbkrTradingMode::Paper,
+        ..IbkrConfig::default()
+    };
+    let err2 = IbkrSocket::connect_and_handshake(&paper_cfg, Duration::from_secs(3))
+        .await
+        .err()
+        .expect("Paper session must reject non-DU* live gateway");
+    assert!(err2.to_string().contains("non-paper live account"));
+}
+
+#[tokio::test]
+async fn ibkr_wire_handshake_account_probe_and_historical_bars_work() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        // Connection 1: check_ibkr_connection
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU1234567", 500).await;
+
+        while let Some(frame) = mock_read_frame(&mut sock).await {
+            match frame.first().map(|s| s.as_str()) {
+                Some("5") => {
+                    // REQ_OPEN_ORDERS -> send OPEN_ORDER_END (53)
+                    mock_write_frame(&mut sock, &["53", "1"]).await;
+                }
+                Some("61") => {
+                    // REQ_POSITIONS -> send POSITION (61) + POSITION_END (62)
+                    mock_write_frame(
+                        &mut sock,
+                        &[
+                            "61",
+                            "3",
+                            "DU1234567",
+                            "265598",
+                            "AAPL",
+                            "STK",
+                            "",
+                            "0.0",
+                            "",
+                            "",
+                            "SMART",
+                            "USD",
+                            "AAPL",
+                            "NMS",
+                            "50",
+                            "210.25",
+                        ],
+                    )
+                    .await;
+                    mock_write_frame(&mut sock, &["62", "1"]).await;
+                }
+                Some("6") => {
+                    if frame.get(2).map(|s| s.as_str()) == Some("1") {
+                        mock_write_frame(
+                            &mut sock,
+                            &["6", "2", "NetLiquidation", "254320.75", "USD", "DU1234567"],
+                        )
+                        .await;
+                        mock_write_frame(
+                            &mut sock,
+                            &["6", "2", "TotalCashValue", "149200.50", "USD", "DU1234567"],
+                        )
+                        .await;
+                        mock_write_frame(
+                            &mut sock,
+                            &["6", "2", "BuyingPower", "596802.00", "USD", "DU1234567"],
+                        )
+                        .await;
+                        mock_write_frame(&mut sock, &["54", "1", "DU1234567"]).await;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Connection 2: fetch_ibkr_historical_bars
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock2, "DU1234567", 510).await;
+        if let Some(frame) = mock_read_frame(&mut sock2).await {
+            assert_eq!(frame[0], "20"); // REQ_HISTORICAL_DATA
+            let req_id = &frame[1];
+            mock_write_frame(
+                &mut sock2,
+                &[
+                    "17",
+                    req_id,
+                    "20261218 09:30:00",
+                    "20261220 16:00:00",
+                    "3",
+                    "1734600000",
+                    "220.0",
+                    "222.5",
+                    "219.5",
+                    "221.8",
+                    "14500",
+                    "221.1",
+                    "120",
+                    "1734603600",
+                    "221.8",
+                    "224.0",
+                    "221.2",
+                    "223.4",
+                    "18200",
+                    "222.9",
+                    "154",
+                    "1734607200",
+                    "223.4",
+                    "225.1",
+                    "222.9",
+                    "224.9",
+                    "21000",
+                    "224.2",
+                    "180",
+                ],
+            )
+            .await;
+        }
+    });
+
+    let cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 19,
+        mode: IbkrTradingMode::Paper,
+        ..IbkrConfig::default()
+    };
+
+    let probe = check_ibkr_connection(&cfg).await.unwrap();
+    assert!(probe.connected);
+    assert_eq!(probe.server_version, 176);
+    assert_eq!(probe.verified_account, "DU1234567");
+    assert_eq!(probe.next_valid_order_id, 500);
+    assert_eq!(probe.net_liquidation, Some(254_320.75));
+    assert_eq!(probe.total_cash, Some(149_200.50));
+    assert_eq!(probe.positions.len(), 1);
+    assert_eq!(probe.positions[0].symbol, "AAPL");
+    assert_eq!(probe.positions[0].quantity, 50.0);
+
+    let bars = fetch_ibkr_historical_bars(
+        &cfg,
+        &IbkrHistoricalRequest {
+            symbol: "AAPL".into(),
+            duration_str: "3 D".into(),
+            bar_size: "1 hour".into(),
+            what_to_show: "TRADES".into(),
+            use_rth: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bars.len(), 3);
+    assert_eq!(bars[0].symbol, "AAPL");
+    assert!((bars[2].close - 224.9).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_and_kill_switch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let placed_orders: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancelled_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let placed_clone = placed_orders.clone();
+    let cancel_clone = cancelled_ids.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU7777777", 700).await;
+
+        while let Some(frame) = mock_read_frame(&mut sock).await {
+            match frame.first().map(|s| s.as_str()) {
+                Some("1") => {
+                    // REQ_MKT_DATA -> stream Bid / Ask / Last ticks for reqId = 1001
+                    let req_id = frame[2].clone();
+                    mock_write_frame(&mut sock, &["1", "6", &req_id, "1", "225.00", "100", "0"])
+                        .await;
+                    mock_write_frame(&mut sock, &["1", "6", &req_id, "2", "225.10", "100", "0"])
+                        .await;
+                    mock_write_frame(&mut sock, &["1", "6", &req_id, "4", "225.05", "25", "0"])
+                        .await;
+                }
+                Some("5") => {
+                    mock_write_frame(&mut sock, &["53", "1"]).await;
+                }
+                Some("61") => {
+                    mock_write_frame(&mut sock, &["62", "1"]).await;
+                }
+                Some("6") => {
+                    if frame.get(2).map(|s| s.as_str()) == Some("1") {
+                        mock_write_frame(
+                            &mut sock,
+                            &["6", "2", "TotalCashValue", "100000.00", "USD", "DU7777777"],
+                        )
+                        .await;
+                        mock_write_frame(&mut sock, &["54", "1", "DU7777777"]).await;
+                    }
+                }
+                Some("3") => {
+                    // PLACE_ORDER received from QuantLab!
+                    placed_clone.lock().await.push(frame.clone());
+                    let ord_id = frame[1].clone();
+                    let sym = frame[3].clone();
+                    let action = frame[16].clone();
+                    let qty = frame[17].clone();
+                    let ord_type = frame[18].clone();
+                    let ord_ref = frame[26].clone();
+
+                    if ord_type == "MKT" {
+                        let exec_side = if action == "SELL" { "SLD" } else { "BOT" };
+                        let exec_id = format!("exec-{ord_id}");
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "3", &ord_id, "Filled", &qty, "0", "225.10", "9001", "0", "225.10",
+                                "17", "", "0",
+                            ],
+                        )
+                        .await;
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "11",
+                                "1",
+                                &ord_id,
+                                "265598",
+                                &sym,
+                                "STK",
+                                "",
+                                "0.0",
+                                "",
+                                "",
+                                "SMART",
+                                "USD",
+                                &sym,
+                                "NMS",
+                                &exec_id,
+                                "20261220 09:31:00",
+                                "DU7777777",
+                                "SMART",
+                                exec_side,
+                                &qty,
+                                "225.10",
+                                "9001",
+                                "17",
+                                "0",
+                                &qty,
+                                "225.10",
+                                &ord_ref,
+                                "",
+                                "0",
+                                "",
+                                "1",
+                            ],
+                        )
+                        .await;
+                        mock_write_frame(
+                            &mut sock,
+                            &["59", "1", &exec_id, "1.25", "USD", "0.0", "0.0", "0"],
+                        )
+                        .await;
+                    } else {
+                        // Limit order stays resting ("Submitted") until cancelled
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "3",
+                                &ord_id,
+                                "Submitted",
+                                "0",
+                                &qty,
+                                "0",
+                                "9002",
+                                "0",
+                                "0",
+                                "17",
+                                "",
+                                "0",
+                            ],
+                        )
+                        .await;
+                    }
+                }
+                Some("4") => {
+                    // CANCEL_ORDER
+                    let cancel_id = frame[2].clone();
+                    cancel_clone.lock().await.push(cancel_id.clone());
+                    mock_write_frame(
+                        &mut sock,
+                        &[
+                            "3",
+                            &cancel_id,
+                            "Cancelled",
+                            "0",
+                            "0",
+                            "0",
+                            "9002",
+                            "0",
+                            "0",
+                            "17",
+                            "",
+                            "0",
+                        ],
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Create a dynamic Rhai strategy that buys 10 shares of AAPL when price > 220
+    let store = StrategyProjectStore::open(&repo_root()).unwrap();
+    let proj_name = format!("test-ibkr-live-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let proj = store
+        .create_project(&proj_name, "ibkr e2e test", StrategyLanguage::Rhai, None)
+        .unwrap();
+    let script = r#"
+        fn initialize(ctx) {
+            ctx.state_set("fired", 0);
+        }
+        fn on_tick(ctx, tick) {
+            if ctx.state_int("fired", 0) == 0 && tick.price > 220.0 {
+                ctx.state_set("fired", 1);
+                ctx.market_order("AAPL", 10.0);
+            }
+        }
+    "#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+    let runtime_dir = repo_root().join("runtime");
+
+    let manager = PaperEngineManager::new();
+    let mut risk = RiskConfig::default();
+    risk.max_order_qty = 500.0;
+
+    let snap = manager
+        .deploy(
+            proj.clone(),
+            proj_dir,
+            runtime_dir,
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "AAPL".into(),
+                execution_venue: ExecutionVenue::IbkrPaper,
+                feed_source: MarketFeedSource::IbkrTws,
+                tick_interval_ms: 50,
+                start_price: 225.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk,
+                ibkr: IbkrConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    client_id: 17,
+                    mode: IbkrTradingMode::Paper,
+                    ..IbkrConfig::default()
+                },
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(snap.broker_connected);
+    assert_eq!(snap.broker_account.as_deref(), Some("DU7777777"));
+
+    // Wait briefly for tick -> Rhai strategy -> PLACE_ORDER(700) -> Filled + Exec + Commission
+    let mut filled_ok = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cur = manager.get(&snap.id).unwrap();
+        if cur.recent_fills.len() == 1
+            && (cur.recent_fills[0].fee - 1.25).abs() < 1e-6
+            && cur
+                .portfolio
+                .positions
+                .get("AAPL")
+                .map(|p| (p.quantity - 10.0).abs() < 1e-6)
+                .unwrap_or(false)
+        {
+            filled_ok = true;
+            break;
+        }
+    }
+    assert!(
+        filled_ok,
+        "Expected IBKR strategy market order fill + commission sync"
+    );
+
+    // Submit an oversized manual order (qty = 10_000 > max_order_qty = 500) -> RiskGate must block BEFORE socket!
+    manager
+        .submit_manual_order(
+            &snap.id,
+            ManualOrderRequest {
+                symbol: "AAPL".into(),
+                side: OrderSide::Buy,
+                order_type: OrderType::Market,
+                quantity: 10_000.0,
+                limit_price: None,
+                stop_price: None,
+                trailing_pct: None,
+                take_profit: None,
+                stop_loss: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        placed_orders.lock().await.len(),
+        1,
+        "Oversized order must be blocked by Pre-Trade RiskGate before reaching IBKR TCP socket"
+    );
+    let cur_after_rej = manager.get(&snap.id).unwrap();
+    assert!(cur_after_rej
+        .recent_orders
+        .iter()
+        .any(|o| o.status == OrderStatus::RiskRejected));
+
+    // Submit a valid resting Limit order (BUY 5 AAPL @ 215.00) -> ibOrderId = 701
+    manager
+        .submit_manual_order(
+            &snap.id,
+            ManualOrderRequest {
+                symbol: "AAPL".into(),
+                side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: 5.0,
+                limit_price: Some(215.0),
+                stop_price: None,
+                trailing_pct: None,
+                take_profit: None,
+                stop_loss: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if manager.get(&snap.id).unwrap().open_orders.len() == 1 {
+            break;
+        }
+    }
+    assert_eq!(manager.get(&snap.id).unwrap().open_orders.len(), 1);
+
+    // Trigger Emergency Kill Switch -> cancels resting Limit order 701 AND sends SELL 10 AAPL MKT flatten order 702!
+    manager.set_kill_switch(&snap.id, true).await.unwrap();
+
+    let mut flattened_ok = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cur = manager.get(&snap.id).unwrap();
+        if cur.kill_switch_active
+            && cur.open_orders.is_empty()
+            && !cur.portfolio.positions.contains_key("AAPL")
+        {
+            flattened_ok = true;
+            break;
+        }
+    }
+    assert!(
+        flattened_ok,
+        "Expected Emergency Kill Switch to cancel resting IBKR order and flatten open AAPL position"
+    );
+    assert!(cancelled_ids.lock().await.contains(&"701".to_string()));
+    assert_eq!(placed_orders.lock().await.len(), 3); // 700 (strategy buy), 701 (manual limit), 702 (kill-switch flatten sell)
+
+    manager.stop(&snap.id).await.unwrap();
+    let _ = store.delete_project(&proj.id);
+}
+
+#[tokio::test]
+async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU5555555", 800).await;
+
+        while let Some(frame) = mock_read_frame(&mut sock).await {
+            if frame.first().map(|s| s.as_str()) == Some("1") {
+                let req_id = frame[2].clone();
+                for i in 0..25 {
+                    let px = format!("{:.2}", 220.0 + (i as f64) * 0.5);
+                    mock_write_frame(&mut sock, &["1", "6", &req_id, "4", &px, "10", "0"]).await;
+                }
+            }
+        }
+    });
+
+    let store = StrategyProjectStore::open(&repo_root()).unwrap();
+    let proj = store.get_project("bollinger_breakout_python").unwrap();
+    let proj_dir = store.project_dir("bollinger_breakout_python").unwrap();
+    let runtime_dir = repo_root().join("runtime");
+
+    let manager = PaperEngineManager::new();
+    let snap = manager
+        .deploy(
+            proj.clone(),
+            proj_dir,
+            runtime_dir,
+            PaperDeployRequest {
+                project_id: proj.id,
+                symbol: "AAPL".into(),
+                execution_venue: ExecutionVenue::IbkrPaper,
+                feed_source: MarketFeedSource::IbkrTws,
+                tick_interval_ms: 50,
+                start_price: 220.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: RiskConfig::default(),
+                ibkr: IbkrConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    client_id: 21,
+                    mode: IbkrTradingMode::Paper,
+                    ..IbkrConfig::default()
+                },
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if manager.get(&snap.id).unwrap().ticks_processed >= 25 {
+            break;
+        }
+    }
+    let final_snap = manager.get(&snap.id).unwrap();
+    assert_eq!(final_snap.ticks_processed, 25);
+    assert!(
+        !final_snap.logs.iter().any(|l| l.level == "ERROR"),
+        "Expected 0 Python runtime errors on IBKR TickData stream, got: {:?}",
+        final_snap.logs
+    );
+    manager.stop(&snap.id).await.unwrap();
+}

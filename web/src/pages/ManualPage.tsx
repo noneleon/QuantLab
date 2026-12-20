@@ -22,7 +22,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
     badge: "01 · GETTING STARTED",
     title: "Quick Start, Architecture & Theme Modes",
     summary:
-      "QuantLab v2.3 is a 100% self-hosted quantitative research, backtesting, optimization, portfolio construction, and live paper trading workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
+      "QuantLab v2.4 is a 100% self-hosted quantitative research, backtesting, optimization, portfolio construction, and live IBKR / paper execution workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
     keywords: "quickstart start.ps1 rust architecture light dark theme shortcuts ctrl+k f5 port 8765",
     bullets: [
       "Zero Cloud Lock-In: All strategies, Snappy Apache Parquet datasets, SQLite backtest archives, and persistent Object Store keys remain strictly on your local disk.",
@@ -233,7 +233,31 @@ class BollingerBreakout(QCAlgorithm):
       "Live Dual-Axis Chart & 1-Click Flatten: Monitor streaming Mid-Price (left axis) vs Portfolio Equity (right axis), inspect 5-level L2 depth, submit manual Trailing/Bracket OCO tickets, or click `Flatten` on any open position row.",
       "Pre-Trade Risk Gate & Emergency Kill Switch: Hot-reload limits for Max Order Quantity, Max Notional ($), Max Leverage (x), Max Drawdown Circuit Breaker (%), and Fat-Finger Price Deviation (bps). Triggering `EMERGENCY KILL SWITCH` atomically cancels all resting orders, flattens all open positions, and blocks all subsequent order flow until disarmed.",
     ],
-    route: { label: "Open Live Paper Console", to: "/paper" },
+    route: { label: "Open Live & Paper Console", to: "/paper" },
+  },
+  {
+    id: "ibkr-live",
+    badge: "09 · IBKR TWS / GATEWAY LIVE",
+    title: "Interactive Brokers (IBKR TWS & IB Gateway) Live & Paper Execution",
+    summary:
+      "QuantLab speaks IBKR's binary v157..176 length-prefixed TCP socket protocol natively in pure Rust — zero external Python broker wrappers or cloud relays required.",
+    keywords: "ibkr interactive brokers tws ib gateway 7497 7496 4002 4001 live trading paper account DU arm_live_trading orderRef kill switch historical",
+    bullets: [
+      "TWS / IB Gateway Setup: Open File -> Global Configuration -> API -> Settings in Trader Workstation or IB Gateway. Check 'Enable ActiveX and Socket Clients', set the Socket Port (7497 TWS Paper, 4002 Gateway Paper, 7496 TWS Live, 4001 Gateway Live), and uncheck 'Read-Only API' when order routing is desired.",
+      "Hardware-Grade Port & Account Isolation: IBKR Paper venue refuses live ports (7496/4001) and disconnects immediately if any non-DU*/DF* real account is returned in managedAccounts. Conversely, IBKR Live venue refuses paper ports (7497/4002), rejects DU*/DF* paper accounts, requires an explicit matching Live Account ID (e.g. U1234567), and requires the per-session 'ARM LIVE REAL-MONEY EXECUTION' lock (never persisted as true on disk).",
+      "Own-Order Isolation via orderRef: Every order routed by QuantLab is tagged with `orderRef = ql:<session>:<seq>` (including native parent/child OCO Take-Profit & Stop-Loss bracket legs). Clicking `Cancel Own` cancels only QuantLab-submitted orders while leaving your manual TWS orders untouched.",
+      "Direct IBKR Historical Bar Import (/data): Select 'IBKR TWS / Gateway (Socket Bars)' in Data Center to pull 1m/5m/15m/1h/1d TRADES, MIDPOINT, or BID_ASK bars straight from your logged-in TWS/Gateway into Snappy Parquet.",
+    ],
+    table: {
+      headers: ["Venue / Application", "Default Socket Port", "Account Prefix & Safety Rule"],
+      rows: [
+        ["TWS Paper Trading", "127.0.0.1:7497", "DU* / DF* only (auto-detected; blocks U* live accounts)"],
+        ["IB Gateway Paper", "127.0.0.1:4002", "DU* / DF* only (auto-detected; blocks U* live accounts)"],
+        ["TWS Live Real-Money", "127.0.0.1:7496", "Explicit U* live account + arm_live_trading required"],
+        ["IB Gateway Live", "127.0.0.1:4001", "Explicit U* live account + arm_live_trading required"],
+      ],
+    },
+    route: { label: "Configure & Probe IBKR Socket", to: "/settings" },
   },
 ];
 
@@ -271,7 +295,7 @@ export function ManualPage() {
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>QuantLab v2.3 User Manual &amp; Developer Guide</h1>
+          <h1>QuantLab v2.4 User Manual &amp; Developer Guide</h1>
           <div className="muted">
             Complete operational reference for Strategy IDE, Rhai &amp; Python QCAlgorithm APIs, 21 Rust Indicators, Data Center, Portfolio Lab, and Live Paper Risk Controls (also saved at <code className="mono">docs/USER_MANUAL.md</code>)
           </div>

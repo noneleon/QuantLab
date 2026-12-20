@@ -4,18 +4,18 @@ use parking_lot::RwLock;
 use quantlab_core::{
     now_ns, ConsolidatorRegistry, ExecutionConfig, Fill, IndicatorRegistry, LatencyReport,
     LatencyTracker, LogEntry, MarketEvent, Order, OrderBookLevel, OrderBookSnapshot, OrderRequest,
-    OrderSide, OrderType, PortfolioSnapshot, RiskConfig, StrategyActionKind, StrategyLanguage,
-    Tick, TimeInForce,
+    OrderSide, OrderStatus, OrderType, PortfolioSnapshot, RiskConfig, StrategyAction,
+    StrategyActionKind, StrategyLanguage, Tick, TimeInForce,
 };
 use quantlab_runtime::{
-    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject,
+    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
 };
 use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,11 @@ use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::adapters::{stream_binance_book_ticker, MarketFeedSource};
+use crate::ibkr::{
+    build_ibkr_wire_orders, is_informational_ibkr_code, make_ibkr_position,
+    map_ibkr_status_to_quantlab, ExecutionVenue, IbkrConfig, IbkrContractSpec, IbkrInboundEvent,
+    IbkrSocket, IbkrTradingMode,
+};
 use crate::matching::MatchingEngine;
 use crate::portfolio::PortfolioAccountant;
 use crate::risk::RiskGate;
@@ -31,6 +36,8 @@ use crate::risk::RiskGate;
 pub struct PaperDeployRequest {
     pub project_id: String,
     pub symbol: String,
+    #[serde(default)]
+    pub execution_venue: ExecutionVenue,
     #[serde(default)]
     pub feed_source: MarketFeedSource,
     #[serde(default = "default_tick_ms")]
@@ -43,6 +50,8 @@ pub struct PaperDeployRequest {
     pub execution: ExecutionConfig,
     #[serde(default)]
     pub risk: RiskConfig,
+    #[serde(default)]
+    pub ibkr: IbkrConfig,
 }
 
 fn default_tick_ms() -> u64 {
@@ -77,10 +86,20 @@ pub struct PaperSessionSnapshot {
     pub project_name: String,
     pub language: StrategyLanguage,
     pub symbol: String,
+    #[serde(default)]
+    pub execution_venue: ExecutionVenue,
     pub feed_source: MarketFeedSource,
     pub tick_interval_ms: u64,
     pub running: bool,
     pub kill_switch_active: bool,
+    #[serde(default)]
+    pub broker_connected: bool,
+    #[serde(default)]
+    pub broker_account: Option<String>,
+    #[serde(default)]
+    pub broker_endpoint: Option<String>,
+    #[serde(default)]
+    pub broker_server_version: Option<i32>,
     pub risk_config: RiskConfig,
     pub portfolio: PortfolioSnapshot,
     pub last_tick: Option<Tick>,
@@ -148,14 +167,14 @@ impl PaperEngineManager {
         self.sessions
             .get(id)
             .map(|e| e.value().snapshot.read().clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))
     }
 
     pub fn subscribe(&self, id: &str) -> Result<broadcast::Receiver<PaperWsEvent>> {
         self.sessions
             .get(id)
             .map(|e| e.value().ws_tx.subscribe())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))
     }
 
     pub async fn deploy(
@@ -168,6 +187,33 @@ impl PaperEngineManager {
     ) -> Result<PaperSessionSnapshot> {
         let id = Uuid::new_v4().to_string();
         let symbol = req.symbol.trim().to_uppercase();
+        if symbol.is_empty() {
+            return Err(anyhow!("Target symbol cannot be empty"));
+        }
+
+        let venue = req.execution_venue;
+        let mut ibkr_cfg = req.ibkr.clone();
+        match venue {
+            ExecutionVenue::LocalPaper => {}
+            ExecutionVenue::IbkrPaper => {
+                ibkr_cfg.mode = IbkrTradingMode::Paper;
+                ibkr_cfg.arm_live_trading = false;
+            }
+            ExecutionVenue::IbkrLive => {
+                ibkr_cfg.mode = IbkrTradingMode::Live;
+            }
+        }
+
+        // If an IBKR venue was selected, establish & safety-verify the TWS/Gateway socket
+        // BEFORE spawning the session so misconfigured ports, disarmed live mode, or
+        // mismatched DU* vs Live accounts fail fast and safely.
+        let connected_ibkr = match venue {
+            ExecutionVenue::LocalPaper => None,
+            ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                Some(IbkrSocket::connect_and_handshake(&ibkr_cfg, Duration::from_secs(5)).await?)
+            }
+        };
+
         let mut merged_params: HashMap<String, Value> = project
             .manifest
             .parameters
@@ -184,7 +230,7 @@ impl PaperEngineManager {
         let mut indicators = IndicatorRegistry::new();
         let mut consolidators = ConsolidatorRegistry::new();
         let mut schedules: Vec<(usize, String)> = Vec::new();
-        let mut object_store = initial_object_store;
+        let object_store = initial_object_store;
         let init_actions = {
             let mut init_ctx = StrategyInitContext {
                 parameters: &merged_params,
@@ -206,18 +252,58 @@ impl PaperEngineManager {
                 });
             }
         }
-        logs.push(LogEntry {
-            ts_ns: now_ns(),
-            level: "INFO".into(),
-            message: format!(
-                "Deployed '{}' ({}) on {} [feed={:?}, cadence={}ms]",
-                project.manifest.name,
-                project.manifest.language.as_str(),
-                symbol,
-                req.feed_source,
-                req.tick_interval_ms
-            ),
-        });
+
+        let effective_feed = match venue {
+            ExecutionVenue::LocalPaper => match req.feed_source {
+                MarketFeedSource::IbkrTws => MarketFeedSource::SimulatedTick,
+                other => other,
+            },
+            ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => MarketFeedSource::IbkrTws,
+        };
+
+        let (broker_connected, broker_account, broker_endpoint, broker_server_version) =
+            if let Some(ref sock) = connected_ibkr {
+                for warn in &sock.startup_warnings {
+                    logs.push(LogEntry {
+                        ts_ns: now_ns(),
+                        level: "INFO".into(),
+                        message: format!("IBKR Gateway notice: {warn}"),
+                    });
+                }
+                let ep = format!("tcp://{}:{}", ibkr_cfg.host.trim(), ibkr_cfg.port);
+                logs.push(LogEntry {
+                    ts_ns: now_ns(),
+                    level: "INFO".into(),
+                    message: format!(
+                        "Connected to IBKR TWS/Gateway ({:?}) at {} [serverVer={}, verifiedAccount={}, nextOrderId={}]",
+                        ibkr_cfg.mode,
+                        ep,
+                        sock.server_version,
+                        sock.verified_account,
+                        sock.next_valid_id
+                    ),
+                });
+                (
+                    true,
+                    Some(sock.verified_account.clone()),
+                    Some(ep),
+                    Some(sock.server_version),
+                )
+            } else {
+                logs.push(LogEntry {
+                    ts_ns: now_ns(),
+                    level: "INFO".into(),
+                    message: format!(
+                        "Deployed '{}' ({}) on {} [venue=local_paper, feed={:?}, cadence={}ms]",
+                        project.manifest.name,
+                        project.manifest.language.as_str(),
+                        symbol,
+                        effective_feed,
+                        req.tick_interval_ms
+                    ),
+                });
+                (false, None, None, None)
+            };
 
         let exec_cfg = req.execution.normalized();
         let portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
@@ -227,10 +313,15 @@ impl PaperEngineManager {
             project_name: project.manifest.name.clone(),
             language: project.manifest.language,
             symbol: symbol.clone(),
-            feed_source: req.feed_source,
+            execution_venue: venue,
+            feed_source: effective_feed,
             tick_interval_ms: req.tick_interval_ms.clamp(10, 5_000),
             running: true,
             kill_switch_active: req.risk.kill_switch_active,
+            broker_connected,
+            broker_account,
+            broker_endpoint,
+            broker_server_version,
             risk_config: req.risk.clone(),
             portfolio: portfolio.snapshot(now_ns()),
             last_tick: None,
@@ -245,7 +336,7 @@ impl PaperEngineManager {
         };
 
         let shared_snap = Arc::new(RwLock::new(init_snap.clone()));
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (ws_tx, _) = broadcast::channel::<PaperWsEvent>(128);
 
@@ -259,337 +350,46 @@ impl PaperEngineManager {
             },
         );
 
-        let tick_interval_ms = req.tick_interval_ms.clamp(10, 5_000);
-        let feed_source = req.feed_source;
-        let start_price = req.start_price.max(0.01);
-        let risk_cfg = req.risk.clone();
-        let session_id = id.clone();
-
-        tokio::spawn(async move {
-            let (tick_tx, mut tick_rx) = mpsc::channel::<Tick>(512);
-            let feed_stop = stop_rx.clone();
-            let feed_sym = symbol.clone();
-
-            tokio::spawn(async move {
-                match feed_source {
-                    MarketFeedSource::BinanceWs => {
-                        if let Err(err) = stream_binance_book_ticker(
-                            feed_sym.clone(),
-                            tick_tx.clone(),
-                            feed_stop.clone(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                "Binance WS failed ({err}), falling back to simulated feed"
-                            );
-                            run_sim_tick_feed(
-                                feed_sym,
-                                start_price,
-                                tick_interval_ms,
-                                tick_tx,
-                                feed_stop,
-                            )
-                            .await;
-                        }
-                    }
-                    MarketFeedSource::SimulatedTick => {
-                        run_sim_tick_feed(
-                            feed_sym,
-                            start_price,
-                            tick_interval_ms,
-                            tick_tx,
-                            feed_stop,
-                        )
-                        .await;
-                    }
-                }
-            });
-
-            let mut portfolio = portfolio;
-            let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
-            let mut matcher = MatchingEngine::new(exec_cfg);
-            let mut last_prices: HashMap<String, f64> = HashMap::new();
-            let mut tracker = LatencyTracker::new(20_000);
-            let mut ticks_processed = 0u64;
-            let mut last_broadcast = Instant::now();
-
-            let mut bar_window_start_sec: i64 = 0;
-            let mut cur_bar: Option<quantlab_core::Bar> = None;
-
-            loop {
-                tokio::select! {
-                    Some(cmd) = cmd_rx.recv() => {
-                        match cmd {
-                            SessionCommand::Stop => {
-                                let _ = stop_tx.send(true);
-                                break;
-                            }
-                            SessionCommand::SetKillSwitch(active) => {
-                                risk.config.kill_switch_active = active;
-                                let ts = now_ns();
-                                if active {
-                                    matcher.cancel_all(None, ts);
-                                    let open_pos: Vec<(String, f64)> = portfolio.positions.iter().map(|(k, p)| (k.clone(), p.quantity)).collect();
-                                    for (psym, qty) in open_pos {
-                                        if qty.abs() <= 1e-12 { continue; }
-                                        let px = last_prices.get(&psym).copied().unwrap_or(start_price);
-                                        let orig = risk.config.kill_switch_active;
-                                        risk.config.kill_switch_active = false;
-                                        let mut flatten = OrderRequest::simple(
-                                            psym,
-                                            if qty > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
-                                            OrderType::Market,
-                                            qty.abs(),
-                                        );
-                                        flatten.time_in_force = TimeInForce::Ioc;
-                                        flatten.tag = "kill-switch-flatten".into();
-                                        matcher.submit_order(flatten, ts, px, None, &risk, &mut portfolio);
-                                        risk.config.kill_switch_active = orig;
-                                    }
-                                    logs.push(LogEntry {
-                                        ts_ns: ts,
-                                        level: "ERROR".into(),
-                                        message: "EMERGENCY KILL SWITCH ACTIVATED — cancelled all open orders and flattened positions!".into(),
-                                    });
-                                } else {
-                                    logs.push(LogEntry {
-                                        ts_ns: ts,
-                                        level: "WARN".into(),
-                                        message: "Kill switch reset by operator — order flow re-enabled.".into(),
-                                    });
-                                }
-                            }
-                            SessionCommand::UpdateRisk(new_risk) => {
-                                risk.config = new_risk;
-                                logs.push(LogEntry {
-                                    ts_ns: now_ns(),
-                                    level: "INFO".into(),
-                                    message: "Updated live pre-trade risk limits.".into(),
-                                });
-                            }
-                            SessionCommand::CancelOrder(oid) => {
-                                if matcher.cancel_order(&oid, now_ns()).is_some() {
-                                    logs.push(LogEntry {
-                                        ts_ns: now_ns(),
-                                        level: "INFO".into(),
-                                        message: format!("Cancelled order {oid}."),
-                                    });
-                                }
-                            }
-                            SessionCommand::CancelAll => {
-                                let c = matcher.cancel_all(None, now_ns());
-                                logs.push(LogEntry {
-                                    ts_ns: now_ns(),
-                                    level: "INFO".into(),
-                                    message: format!("Cancelled {} open order(s).", c.len()),
-                                });
-                            }
-                            SessionCommand::ManualOrder(mreq) => {
-                                let ts = now_ns();
-                                let ms = mreq.symbol.to_uppercase();
-                                let ref_px = last_prices.get(&ms).copied().unwrap_or(start_price);
-                                let mut req = OrderRequest::simple(ms, mreq.side, mreq.order_type, mreq.quantity);
-                                req.limit_price = mreq.limit_price;
-                                req.stop_price = mreq.stop_price;
-                                req.trailing_pct = mreq.trailing_pct;
-                                req.take_profit = mreq.take_profit;
-                                req.stop_loss = mreq.stop_loss;
-                                req.tag = "manual".into();
-                                let (ord, _) = matcher.submit_order(req, ts, ref_px, None, &risk, &mut portfolio);
-                                logs.push(LogEntry {
-                                    ts_ns: ts,
-                                    level: if ord.reject_reason.is_some() { "WARN".into() } else { "INFO".into() },
-                                    message: format!(
-                                        "Manual {:?} {:?} {} qty={} -> {:?}{}",
-                                        ord.order_type,
-                                        ord.side,
-                                        ord.symbol,
-                                        ord.quantity,
-                                        ord.status,
-                                        ord.reject_reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default()
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    Some(tick) = tick_rx.recv() => {
-                        let t0 = Instant::now();
-                        ticks_processed += 1;
-                        let ts_ns = tick.ts_ns;
-                        last_prices.insert(tick.symbol.clone(), tick.price);
-                        indicators.update_price(&tick.symbol, tick.price, tick.size);
-
-                        let tick_evt = MarketEvent::Tick(tick.clone());
-                        matcher.match_resting_orders(&tick_evt, &mut portfolio);
-                        portfolio.mark_to_market(&last_prices);
-                        let snap = portfolio.snapshot(ts_ns);
-                        risk.update_equity(snap.equity);
-
-                        let mut all_actions = {
-                            let view = RuntimeContextView {
-                                ts_ns,
-                                is_warming_up: false,
-                                portfolio: &snap,
-                                indicators: &indicators,
-                                last_prices: &last_prices,
-                                object_store: &object_store,
-                            };
-                            match runtime.on_tick(&tick, &view) {
-                                Ok(acts) => acts,
-                                Err(e) => {
-                                    logs.push(LogEntry { ts_ns, level: "ERROR".into(), message: e.to_string() });
-                                    Vec::new()
-                                }
-                            }
-                        };
-
-                        let sec = ts_ns / 1_000_000_000;
-                        if bar_window_start_sec == 0 {
-                            bar_window_start_sec = sec;
-                            cur_bar = Some(quantlab_core::Bar {
-                                symbol: tick.symbol.clone(),
-                                ts_ns,
-                                open: tick.price,
-                                high: tick.price,
-                                low: tick.price,
-                                close: tick.price,
-                                volume: tick.size,
-                            });
-                        } else if sec > bar_window_start_sec {
-                            if let Some(finished_bar) = cur_bar.take() {
-                                let view = RuntimeContextView {
-                                    ts_ns,
-                                    is_warming_up: false,
-                                    portfolio: &snap,
-                                    indicators: &indicators,
-                                    last_prices: &last_prices,
-                                    object_store: &object_store,
-                                };
-                                match runtime.on_bar(&finished_bar, &view) {
-                                    Ok(acts) => all_actions.extend(acts),
-                                    Err(e) => logs.push(LogEntry { ts_ns, level: "ERROR".into(), message: e.to_string() }),
-                                }
-                            }
-                            bar_window_start_sec = sec;
-                            cur_bar = Some(quantlab_core::Bar {
-                                symbol: tick.symbol.clone(),
-                                ts_ns,
-                                open: tick.price,
-                                high: tick.price,
-                                low: tick.price,
-                                close: tick.price,
-                                volume: tick.size,
-                            });
-                        } else if let Some(b) = cur_bar.as_mut() {
-                            b.high = b.high.max(tick.price);
-                            b.low = b.low.min(tick.price);
-                            b.close = tick.price;
-                            b.volume += tick.size;
-                        }
-
-                        for act in all_actions {
-                            match act.kind {
-                                StrategyActionKind::SubmitOrder { request } => {
-                                    let ref_px = last_prices.get(&request.symbol.to_uppercase()).copied().unwrap_or(tick.price);
-                                    let (ord, _) = matcher.submit_order(request, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
-                                    if let Some(reason) = &ord.reject_reason {
-                                        logs.push(LogEntry { ts_ns, level: "WARN".into(), message: format!("Risk rejected {}: {}", ord.symbol, reason) });
-                                    }
-                                }
-                                StrategyActionKind::SetHoldings { symbol: s, target_weight, tag } => {
-                                    if let Some(oreq) = MatchingEngine::build_target_weight_order(&s, target_weight, tag, &portfolio, &last_prices) {
-                                        let ref_px = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
-                                        matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
-                                    }
-                                }
-                                StrategyActionKind::RebalancePortfolio { targets, tag } => {
-                                    for oreq in MatchingEngine::build_portfolio_rebalance_orders(&targets, &tag, &portfolio, &last_prices) {
-                                        let ref_px = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
-                                        matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
-                                    }
-                                }
-                                StrategyActionKind::Liquidate { symbol: s, tag } => {
-                                    let targets: Vec<(String, f64)> = match s {
-                                        Some(sym_u) => portfolio.positions.get(&sym_u.to_uppercase()).map(|p| vec![(sym_u.to_uppercase(), p.quantity)]).unwrap_or_default(),
-                                        None => portfolio.positions.iter().map(|(k, p)| (k.clone(), p.quantity)).collect(),
-                                    };
-                                    for (tsym, q) in targets {
-                                        if q.abs() <= 1e-12 { continue; }
-                                        let mut oreq = OrderRequest::simple(
-                                            tsym.clone(),
-                                            if q > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
-                                            OrderType::Market,
-                                            q.abs(),
-                                        );
-                                        oreq.tag = tag.clone();
-                                        let ref_px = last_prices.get(&tsym).copied().unwrap_or(tick.price);
-                                        matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
-                                    }
-                                }
-                                StrategyActionKind::CancelOrder { order_id } => {
-                                    matcher.cancel_order(&order_id, ts_ns);
-                                }
-                                StrategyActionKind::CancelAll { symbol: s } => {
-                                    matcher.cancel_all(s.as_deref(), ts_ns);
-                                }
-                                StrategyActionKind::Log { level, message } => {
-                                    logs.push(LogEntry { ts_ns, level, message });
-                                }
-                                StrategyActionKind::StoreSet { key, value } => {
-                                    object_store.insert(key, value);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        portfolio.mark_to_market(&last_prices);
-                        tracker.record_ns(t0.elapsed().as_nanos() as u64);
-
-                        if logs.len() > 250 {
-                            let drain_n = logs.len() - 250;
-                            logs.drain(0..drain_n);
-                        }
-
-                        let ob = synthesize_l2_book(&tick);
-                        let snapshot_now = {
-                            let mut g = shared_snap.write();
-                            g.running = true;
-                            g.kill_switch_active = risk.config.kill_switch_active;
-                            g.risk_config = risk.config.clone();
-                            g.portfolio = portfolio.snapshot(ts_ns);
-                            g.last_tick = Some(tick);
-                            g.orderbook = Some(ob);
-                            g.open_orders = matcher.open_orders.clone();
-                            g.recent_orders = matcher.all_orders.iter().rev().take(50).cloned().collect();
-                            g.recent_fills = matcher.fills.iter().rev().take(50).cloned().collect();
-                            g.logs = logs.clone();
-                            g.latency = tracker.report();
-                            g.ticks_processed = ticks_processed;
-                            g.clone()
-                        };
-
-                        if last_broadcast.elapsed() >= Duration::from_millis(100) {
-                            let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: snapshot_now });
-                            last_broadcast = Instant::now();
-                        }
-                    }
-                    else => break,
-                }
-            }
-
-            let _ = runtime.shutdown();
-            {
-                let mut g = shared_snap.write();
-                g.running = false;
-                g.logs.push(LogEntry {
-                    ts_ns: now_ns(),
-                    level: "INFO".into(),
-                    message: format!("Paper session {} stopped.", session_id),
-                });
-                let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: g.clone() });
-            }
-        });
+        if let Some(ibkr_sock) = connected_ibkr {
+            tokio::spawn(run_ibkr_broker_session(
+                id,
+                symbol,
+                ibkr_cfg,
+                ibkr_sock,
+                runtime,
+                indicators,
+                object_store,
+                portfolio,
+                exec_cfg,
+                req.risk,
+                req.start_price.max(0.01),
+                logs,
+                shared_snap,
+                cmd_rx,
+                stop_tx,
+                ws_tx,
+            ));
+        } else {
+            tokio::spawn(run_local_paper_session(
+                id,
+                symbol,
+                effective_feed,
+                req.tick_interval_ms.clamp(10, 5_000),
+                req.start_price.max(0.01),
+                runtime,
+                indicators,
+                object_store,
+                portfolio,
+                exec_cfg,
+                req.risk,
+                logs,
+                shared_snap,
+                cmd_rx,
+                stop_tx,
+                stop_rx,
+                ws_tx,
+            ));
+        }
 
         Ok(init_snap)
     }
@@ -599,10 +399,10 @@ impl PaperEngineManager {
             .sessions
             .get(id)
             .map(|e| e.value().cmd_tx.clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))?;
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::ManualOrder(req))
             .await
-            .map_err(|_| anyhow!("Paper session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
     pub async fn cancel_order(&self, id: &str, order_id: String) -> Result<()> {
@@ -610,10 +410,10 @@ impl PaperEngineManager {
             .sessions
             .get(id)
             .map(|e| e.value().cmd_tx.clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))?;
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::CancelOrder(order_id))
             .await
-            .map_err(|_| anyhow!("Paper session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
     pub async fn set_kill_switch(&self, id: &str, active: bool) -> Result<()> {
@@ -621,10 +421,10 @@ impl PaperEngineManager {
             .sessions
             .get(id)
             .map(|e| e.value().cmd_tx.clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))?;
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::SetKillSwitch(active))
             .await
-            .map_err(|_| anyhow!("Paper session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
     pub async fn update_risk(&self, id: &str, cfg: RiskConfig) -> Result<()> {
@@ -632,10 +432,10 @@ impl PaperEngineManager {
             .sessions
             .get(id)
             .map(|e| e.value().cmd_tx.clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))?;
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::UpdateRisk(cfg))
             .await
-            .map_err(|_| anyhow!("Paper session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
     pub async fn cancel_all(&self, id: &str) -> Result<()> {
@@ -643,10 +443,10 @@ impl PaperEngineManager {
             .sessions
             .get(id)
             .map(|e| e.value().cmd_tx.clone())
-            .ok_or_else(|| anyhow!("Paper session not found: {id}"))?;
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::CancelAll)
             .await
-            .map_err(|_| anyhow!("Paper session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
@@ -655,8 +455,1367 @@ impl PaperEngineManager {
             let _ = entry.value().cmd_tx.send(SessionCommand::Stop).await;
             Ok(())
         } else {
-            Err(anyhow!("Paper session not found: {id}"))
+            Err(anyhow!("Execution session not found: {id}"))
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_paper_session(
+    session_id: String,
+    symbol: String,
+    feed_source: MarketFeedSource,
+    tick_interval_ms: u64,
+    start_price: f64,
+    mut runtime: Box<dyn StrategyRuntime>,
+    mut indicators: IndicatorRegistry,
+    mut object_store: HashMap<String, String>,
+    mut portfolio: PortfolioAccountant,
+    exec_cfg: ExecutionConfig,
+    risk_cfg: RiskConfig,
+    mut logs: Vec<LogEntry>,
+    shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    ws_tx: broadcast::Sender<PaperWsEvent>,
+) {
+    let (tick_tx, mut tick_rx) = mpsc::channel::<Tick>(512);
+    let feed_stop = stop_rx.clone();
+    let feed_sym = symbol.clone();
+
+    tokio::spawn(async move {
+        match feed_source {
+            MarketFeedSource::BinanceWs => {
+                if let Err(err) =
+                    stream_binance_book_ticker(feed_sym.clone(), tick_tx.clone(), feed_stop.clone())
+                        .await
+                {
+                    tracing::warn!("Binance WS failed ({err}), falling back to simulated feed");
+                    run_sim_tick_feed(feed_sym, start_price, tick_interval_ms, tick_tx, feed_stop)
+                        .await;
+                }
+            }
+            MarketFeedSource::SimulatedTick | MarketFeedSource::IbkrTws => {
+                run_sim_tick_feed(feed_sym, start_price, tick_interval_ms, tick_tx, feed_stop)
+                    .await;
+            }
+        }
+    });
+
+    let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
+    let mut matcher = MatchingEngine::new(exec_cfg);
+    let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut tracker = LatencyTracker::new(20_000);
+    let mut ticks_processed = 0u64;
+    let mut last_broadcast = Instant::now();
+
+    let mut bar_window_start_sec: i64 = 0;
+    let mut cur_bar: Option<quantlab_core::Bar> = None;
+
+    loop {
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    SessionCommand::Stop => {
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                    SessionCommand::SetKillSwitch(active) => {
+                        risk.config.kill_switch_active = active;
+                        let ts = now_ns();
+                        if active {
+                            matcher.cancel_all(None, ts);
+                            let open_pos: Vec<(String, f64)> = portfolio
+                                .positions
+                                .iter()
+                                .map(|(k, p)| (k.clone(), p.quantity))
+                                .collect();
+                            for (psym, qty) in open_pos {
+                                if qty.abs() <= 1e-12 {
+                                    continue;
+                                }
+                                let px = last_prices.get(&psym).copied().unwrap_or(start_price);
+                                let orig = risk.config.kill_switch_active;
+                                risk.config.kill_switch_active = false;
+                                let mut flatten = OrderRequest::simple(
+                                    psym,
+                                    if qty > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
+                                    OrderType::Market,
+                                    qty.abs(),
+                                );
+                                flatten.time_in_force = TimeInForce::Ioc;
+                                flatten.tag = "kill-switch-flatten".into();
+                                matcher.submit_order(flatten, ts, px, None, &risk, &mut portfolio);
+                                risk.config.kill_switch_active = orig;
+                            }
+                            logs.push(LogEntry {
+                                ts_ns: ts,
+                                level: "ERROR".into(),
+                                message: "EMERGENCY KILL SWITCH ACTIVATED — cancelled all open orders and flattened positions!".into(),
+                            });
+                        } else {
+                            logs.push(LogEntry {
+                                ts_ns: ts,
+                                level: "WARN".into(),
+                                message: "Kill switch reset by operator — order flow re-enabled.".into(),
+                            });
+                        }
+                    }
+                    SessionCommand::UpdateRisk(new_risk) => {
+                        risk.config = new_risk;
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: "Updated live pre-trade risk limits.".into(),
+                        });
+                    }
+                    SessionCommand::CancelOrder(oid) => {
+                        if matcher.cancel_order(&oid, now_ns()).is_some() {
+                            logs.push(LogEntry {
+                                ts_ns: now_ns(),
+                                level: "INFO".into(),
+                                message: format!("Cancelled order {oid}."),
+                            });
+                        }
+                    }
+                    SessionCommand::CancelAll => {
+                        let c = matcher.cancel_all(None, now_ns());
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: format!("Cancelled {} open order(s).", c.len()),
+                        });
+                    }
+                    SessionCommand::ManualOrder(mreq) => {
+                        let ts = now_ns();
+                        let ms = mreq.symbol.to_uppercase();
+                        let ref_px = last_prices.get(&ms).copied().unwrap_or(start_price);
+                        let mut req = OrderRequest::simple(ms, mreq.side, mreq.order_type, mreq.quantity);
+                        req.limit_price = mreq.limit_price;
+                        req.stop_price = mreq.stop_price;
+                        req.trailing_pct = mreq.trailing_pct;
+                        req.take_profit = mreq.take_profit;
+                        req.stop_loss = mreq.stop_loss;
+                        req.tag = "manual".into();
+                        let (ord, _) = matcher.submit_order(req, ts, ref_px, None, &risk, &mut portfolio);
+                        logs.push(LogEntry {
+                            ts_ns: ts,
+                            level: if ord.reject_reason.is_some() { "WARN".into() } else { "INFO".into() },
+                            message: format!(
+                                "Manual {:?} {:?} {} qty={} -> {:?}{}",
+                                ord.order_type,
+                                ord.side,
+                                ord.symbol,
+                                ord.quantity,
+                                ord.status,
+                                ord.reject_reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default()
+                            ),
+                        });
+                    }
+                }
+            }
+            Some(tick) = tick_rx.recv() => {
+                let t0 = Instant::now();
+                ticks_processed += 1;
+                let ts_ns = tick.ts_ns;
+                last_prices.insert(tick.symbol.clone(), tick.price);
+                indicators.update_price(&tick.symbol, tick.price, tick.size);
+
+                let tick_evt = MarketEvent::Tick(tick.clone());
+                matcher.match_resting_orders(&tick_evt, &mut portfolio);
+                portfolio.mark_to_market(&last_prices);
+                let snap = portfolio.snapshot(ts_ns);
+                risk.update_equity(snap.equity);
+
+                let all_actions = evaluate_strategy_tick_and_bar(
+                    runtime.as_mut(),
+                    &tick,
+                    &snap,
+                    &indicators,
+                    &last_prices,
+                    &object_store,
+                    &mut bar_window_start_sec,
+                    &mut cur_bar,
+                    &mut logs,
+                );
+
+                for act in all_actions {
+                    match act.kind {
+                        StrategyActionKind::SubmitOrder { request } => {
+                            let ref_px = last_prices.get(&request.symbol.to_uppercase()).copied().unwrap_or(tick.price);
+                            let (ord, _) = matcher.submit_order(request, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
+                            if let Some(reason) = &ord.reject_reason {
+                                logs.push(LogEntry { ts_ns, level: "WARN".into(), message: format!("Risk rejected {}: {}", ord.symbol, reason) });
+                            }
+                        }
+                        StrategyActionKind::SetHoldings { symbol: s, target_weight, tag } => {
+                            if let Some(oreq) = MatchingEngine::build_target_weight_order(&s, target_weight, tag, &portfolio, &last_prices) {
+                                let ref_px = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
+                                matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
+                            }
+                        }
+                        StrategyActionKind::RebalancePortfolio { targets, tag } => {
+                            for oreq in MatchingEngine::build_portfolio_rebalance_orders(&targets, &tag, &portfolio, &last_prices) {
+                                let ref_px = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
+                                matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
+                            }
+                        }
+                        StrategyActionKind::Liquidate { symbol: s, tag } => {
+                            let targets: Vec<(String, f64)> = match s {
+                                Some(sym_u) => portfolio.positions.get(&sym_u.to_uppercase()).map(|p| vec![(sym_u.to_uppercase(), p.quantity)]).unwrap_or_default(),
+                                None => portfolio.positions.iter().map(|(k, p)| (k.clone(), p.quantity)).collect(),
+                            };
+                            for (tsym, q) in targets {
+                                if q.abs() <= 1e-12 { continue; }
+                                let mut oreq = OrderRequest::simple(
+                                    tsym.clone(),
+                                    if q > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
+                                    OrderType::Market,
+                                    q.abs(),
+                                );
+                                oreq.tag = tag.clone();
+                                let ref_px = last_prices.get(&tsym).copied().unwrap_or(tick.price);
+                                matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), &risk, &mut portfolio);
+                            }
+                        }
+                        StrategyActionKind::CancelOrder { order_id } => {
+                            matcher.cancel_order(&order_id, ts_ns);
+                        }
+                        StrategyActionKind::CancelAll { symbol: s } => {
+                            matcher.cancel_all(s.as_deref(), ts_ns);
+                        }
+                        StrategyActionKind::Log { level, message } => {
+                            logs.push(LogEntry { ts_ns, level, message });
+                        }
+                        StrategyActionKind::StoreSet { key, value } => {
+                            object_store.insert(key, value);
+                        }
+                        _ => {}
+                    }
+                }
+
+                portfolio.mark_to_market(&last_prices);
+                tracker.record_ns(t0.elapsed().as_nanos() as u64);
+
+                trim_logs(&mut logs);
+
+                let ob = synthesize_l2_book(&tick);
+                let snapshot_now = {
+                    let mut g = shared_snap.write();
+                    g.running = true;
+                    g.kill_switch_active = risk.config.kill_switch_active;
+                    g.risk_config = risk.config.clone();
+                    g.portfolio = portfolio.snapshot(ts_ns);
+                    g.last_tick = Some(tick);
+                    g.orderbook = Some(ob);
+                    g.open_orders = matcher.open_orders.clone();
+                    g.recent_orders = matcher.all_orders.iter().rev().take(50).cloned().collect();
+                    g.recent_fills = matcher.fills.iter().rev().take(50).cloned().collect();
+                    g.logs = logs.clone();
+                    g.latency = tracker.report();
+                    g.ticks_processed = ticks_processed;
+                    g.clone()
+                };
+
+                if last_broadcast.elapsed() >= Duration::from_millis(100) {
+                    let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: snapshot_now });
+                    last_broadcast = Instant::now();
+                }
+            }
+            else => break,
+        }
+    }
+
+    let _ = runtime.shutdown();
+    {
+        let mut g = shared_snap.write();
+        g.running = false;
+        g.logs.push(LogEntry {
+            ts_ns: now_ns(),
+            level: "INFO".into(),
+            message: format!("Paper session {} stopped.", session_id),
+        });
+        let _ = ws_tx.send(PaperWsEvent::Snapshot {
+            snapshot: g.clone(),
+        });
+    }
+}
+
+struct IbkrSessionOmsState {
+    session_short: String,
+    order_seq: u64,
+    orders_by_ib_id: BTreeMap<i64, Order>,
+    rejected_local_orders: Vec<Order>,
+    own_ib_ids: HashSet<i64>,
+    ql_id_to_ib_id: HashMap<String, i64>,
+    fills: Vec<Fill>,
+    exec_id_to_idx: HashMap<String, usize>,
+}
+
+impl IbkrSessionOmsState {
+    fn new(session_id: &str) -> Self {
+        let short: String = session_id.chars().take(8).collect();
+        Self {
+            session_short: short,
+            order_seq: 0,
+            orders_by_ib_id: BTreeMap::new(),
+            rejected_local_orders: Vec::new(),
+            own_ib_ids: HashSet::new(),
+            ql_id_to_ib_id: HashMap::new(),
+            fills: Vec::new(),
+            exec_id_to_idx: HashMap::new(),
+        }
+    }
+
+    fn open_orders_vec(&self) -> Vec<Order> {
+        self.orders_by_ib_id
+            .values()
+            .filter(|o| o.status.is_open())
+            .cloned()
+            .collect()
+    }
+
+    fn recent_orders_vec(&self) -> Vec<Order> {
+        let mut all: Vec<Order> = self
+            .orders_by_ib_id
+            .values()
+            .cloned()
+            .chain(self.rejected_local_orders.iter().cloned())
+            .collect();
+        all.sort_by(|a, b| b.updated_ts_ns.cmp(&a.updated_ts_ns));
+        all.truncate(50);
+        all
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_order_via_ibkr(
+    req: OrderRequest,
+    ref_price: f64,
+    bypass_risk_for_flatten: bool,
+    ibkr_cfg: &IbkrConfig,
+    sock: &mut IbkrSocket,
+    risk: &RiskGate,
+    portfolio: &PortfolioAccountant,
+    oms: &mut IbkrSessionOmsState,
+    logs: &mut Vec<LogEntry>,
+) {
+    let ts_ns = now_ns();
+    let sym = req.symbol.trim().to_uppercase();
+    let snap = portfolio.snapshot(ts_ns);
+
+    if !bypass_risk_for_flatten {
+        let decision = risk.check_order(&req, ref_price, &snap);
+        if !decision.approved {
+            oms.order_seq += 1;
+            let rej_id = format!("ql-rej-{}", oms.order_seq);
+            let reason = decision
+                .reason
+                .unwrap_or_else(|| "Blocked by pre-trade RiskGate".into());
+            logs.push(LogEntry {
+                ts_ns,
+                level: "WARN".into(),
+                message: format!("Pre-Trade RiskGate blocked IBKR order on {sym}: {reason}"),
+            });
+            oms.rejected_local_orders.push(Order {
+                id: rej_id.clone(),
+                client_order_id: req.client_order_id.unwrap_or(rej_id),
+                symbol: sym,
+                side: req.side,
+                order_type: req.order_type,
+                quantity: req.quantity,
+                filled_qty: 0.0,
+                avg_fill_price: 0.0,
+                limit_price: req.limit_price,
+                stop_price: req.stop_price,
+                trailing_amount: req.trailing_amount,
+                trailing_pct: req.trailing_pct,
+                oco_group: req.oco_group,
+                time_in_force: req.time_in_force,
+                status: OrderStatus::RiskRejected,
+                fee: 0.0,
+                slippage: 0.0,
+                created_ts_ns: ts_ns,
+                updated_ts_ns: ts_ns,
+                reject_reason: Some(reason),
+                tag: req.tag,
+            });
+            return;
+        }
+    }
+
+    oms.order_seq += 1;
+    let seq = oms.order_seq;
+    let order_ref_base = format!("ql:{}:{}", oms.session_short, seq);
+    let acct = sock.verified_account.clone();
+    let contract = IbkrContractSpec::from_config(&sym, ibkr_cfg);
+    let wire_orders = build_ibkr_wire_orders(
+        &mut sock.next_valid_id,
+        req.side,
+        req.order_type,
+        req.quantity,
+        req.limit_price,
+        req.stop_price,
+        req.trailing_amount,
+        req.trailing_pct,
+        req.take_profit,
+        req.stop_loss,
+        req.time_in_force,
+        &acct,
+        &order_ref_base,
+        ibkr_cfg.outside_rth,
+    );
+
+    for wo in wire_orders {
+        let ord_id_str = format!("ib-{}", wo.order_id);
+        let side = if wo.action == "SELL" {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let otype = match wo.order_type.as_str() {
+            "LMT" => OrderType::Limit,
+            "STP" => OrderType::Stop,
+            "STP LMT" => OrderType::StopLimit,
+            "TRAIL" => OrderType::TrailingStop,
+            _ => OrderType::Market,
+        };
+        let client_id_str = req
+            .client_order_id
+            .clone()
+            .unwrap_or_else(|| wo.order_ref.clone());
+
+        match sock.place_order(&contract, &wo).await {
+            Ok(()) => {
+                oms.own_ib_ids.insert(wo.order_id);
+                oms.ql_id_to_ib_id.insert(ord_id_str.clone(), wo.order_id);
+                oms.ql_id_to_ib_id
+                    .insert(wo.order_id.to_string(), wo.order_id);
+                oms.ql_id_to_ib_id
+                    .insert(wo.order_ref.clone(), wo.order_id);
+                oms.orders_by_ib_id.insert(
+                    wo.order_id,
+                    Order {
+                        id: ord_id_str,
+                        client_order_id: client_id_str,
+                        symbol: sym.clone(),
+                        side,
+                        order_type: otype,
+                        quantity: wo.total_quantity,
+                        filled_qty: 0.0,
+                        avg_fill_price: 0.0,
+                        limit_price: wo.lmt_price,
+                        stop_price: wo.aux_price,
+                        trailing_amount: None,
+                        trailing_pct: wo.trailing_percent,
+                        oco_group: if wo.oca_group.is_empty() {
+                            None
+                        } else {
+                            Some(wo.oca_group.clone())
+                        },
+                        time_in_force: req.time_in_force,
+                        status: OrderStatus::PendingSubmit,
+                        fee: 0.0,
+                        slippage: 0.0,
+                        created_ts_ns: ts_ns,
+                        updated_ts_ns: ts_ns,
+                        reject_reason: None,
+                        tag: if req.tag.is_empty() {
+                            wo.order_ref.clone()
+                        } else {
+                            req.tag.clone()
+                        },
+                    },
+                );
+                logs.push(LogEntry {
+                    ts_ns,
+                    level: "INFO".into(),
+                    message: format!(
+                        "Routed {} {} {} {} to IBKR [acct={}, ibOrderId={}, ref={}]",
+                        wo.action,
+                        wo.total_quantity,
+                        sym,
+                        wo.order_type,
+                        acct,
+                        wo.order_id,
+                        wo.order_ref
+                    ),
+                });
+            }
+            Err(err) => {
+                logs.push(LogEntry {
+                    ts_ns,
+                    level: "ERROR".into(),
+                    message: format!(
+                        "IBKR socket write failed while placing order {} on {}: {}",
+                        wo.order_id, sym, err
+                    ),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ibkr_broker_session(
+    session_id: String,
+    symbol: String,
+    ibkr_cfg: IbkrConfig,
+    mut sock: IbkrSocket,
+    mut runtime: Box<dyn StrategyRuntime>,
+    mut indicators: IndicatorRegistry,
+    mut object_store: HashMap<String, String>,
+    mut portfolio: PortfolioAccountant,
+    exec_cfg: ExecutionConfig,
+    risk_cfg: RiskConfig,
+    fallback_price: f64,
+    mut logs: Vec<LogEntry>,
+    shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    stop_tx: watch::Sender<bool>,
+    ws_tx: broadcast::Sender<PaperWsEvent>,
+) {
+    let verified_account = sock.verified_account.clone();
+    let primary_contract = IbkrContractSpec::from_config(&symbol, &ibkr_cfg);
+    let mkt_req_id: i32 = 1001;
+
+    let _ = sock.req_market_data_type(ibkr_cfg.market_data_type).await;
+    let _ = sock.req_mkt_data(mkt_req_id, &primary_contract, false).await;
+    let _ = sock.req_account_updates(true, &verified_account).await;
+    let _ = sock.req_positions().await;
+    let _ = sock.req_open_orders().await;
+
+    let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
+    let mut oms = IbkrSessionOmsState::new(&session_id);
+    let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut tracker = LatencyTracker::new(20_000);
+    let mut ticks_processed = 0u64;
+    let mut last_broadcast = Instant::now();
+
+    let mut l1_bid: f64 = 0.0;
+    let mut l1_ask: f64 = 0.0;
+    let mut l1_last: f64 = 0.0;
+    let mut l1_bid_size: f64 = 1.0;
+    let mut l1_ask_size: f64 = 1.0;
+    let mut l1_last_size: f64 = 1.0;
+    let mut latest_tick: Option<Tick> = None;
+
+    let mut bar_window_start_sec: i64 = 0;
+    let mut cur_bar: Option<quantlab_core::Bar> = None;
+
+    loop {
+        let mut force_broadcast = false;
+
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                force_broadcast = true;
+                match cmd {
+                    SessionCommand::Stop => {
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                    SessionCommand::UpdateRisk(new_risk) => {
+                        risk.config = new_risk;
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: "Updated live pre-trade risk limits on IBKR session.".into(),
+                        });
+                    }
+                    SessionCommand::CancelOrder(oid) => {
+                        let resolved = oms
+                            .ql_id_to_ib_id
+                            .get(&oid)
+                            .copied()
+                            .or_else(|| oid.strip_prefix("ib-").and_then(|s| s.parse::<i64>().ok()))
+                            .or_else(|| oid.parse::<i64>().ok());
+                        if let Some(ib_id) = resolved {
+                            if let Err(e) = sock.cancel_order(ib_id).await {
+                                logs.push(LogEntry {
+                                    ts_ns: now_ns(),
+                                    level: "ERROR".into(),
+                                    message: format!("Failed sending IBKR cancelOrder({ib_id}): {e}"),
+                                });
+                            } else {
+                                logs.push(LogEntry {
+                                    ts_ns: now_ns(),
+                                    level: "INFO".into(),
+                                    message: format!("Sent IBKR cancelOrder for ib-{ib_id}."),
+                                });
+                            }
+                        } else {
+                            logs.push(LogEntry {
+                                ts_ns: now_ns(),
+                                level: "WARN".into(),
+                                message: format!("Unknown IBKR order reference '{oid}' — cannot cancel."),
+                            });
+                        }
+                    }
+                    SessionCommand::CancelAll => {
+                        let open_own: Vec<i64> = oms
+                            .orders_by_ib_id
+                            .iter()
+                            .filter(|(id, o)| oms.own_ib_ids.contains(id) && o.status.is_open())
+                            .map(|(id, _)| *id)
+                            .collect();
+                        for ib_id in &open_own {
+                            let _ = sock.cancel_order(*ib_id).await;
+                        }
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: format!(
+                                "Sent IBKR cancelOrder for {} QuantLab-owned open order(s) (manual TWS orders untouched).",
+                                open_own.len()
+                            ),
+                        });
+                    }
+                    SessionCommand::SetKillSwitch(active) => {
+                        risk.config.kill_switch_active = active;
+                        let ts = now_ns();
+                        if active {
+                            let open_own: Vec<i64> = oms
+                                .orders_by_ib_id
+                                .iter()
+                                .filter(|(id, o)| oms.own_ib_ids.contains(id) && o.status.is_open())
+                                .map(|(id, _)| *id)
+                                .collect();
+                            for ib_id in &open_own {
+                                let _ = sock.cancel_order(*ib_id).await;
+                            }
+                            if ibkr_cfg.global_cancel_on_kill_switch {
+                                let _ = sock.req_global_cancel().await;
+                            }
+
+                            let open_pos: Vec<(String, f64)> = portfolio
+                                .positions
+                                .iter()
+                                .map(|(k, p)| (k.clone(), p.quantity))
+                                .collect();
+                            for (psym, qty) in open_pos {
+                                if qty.abs() <= 1e-12 {
+                                    continue;
+                                }
+                                let px = last_prices.get(&psym).copied().unwrap_or(fallback_price);
+                                let mut flatten = OrderRequest::simple(
+                                    psym,
+                                    if qty > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
+                                    OrderType::Market,
+                                    qty.abs(),
+                                );
+                                flatten.time_in_force = TimeInForce::Day;
+                                flatten.tag = "kill-switch-flatten".into();
+                                route_order_via_ibkr(
+                                    flatten,
+                                    px,
+                                    true,
+                                    &ibkr_cfg,
+                                    &mut sock,
+                                    &risk,
+                                    &portfolio,
+                                    &mut oms,
+                                    &mut logs,
+                                )
+                                .await;
+                            }
+
+                            logs.push(LogEntry {
+                                ts_ns: ts,
+                                level: "ERROR".into(),
+                                message: format!(
+                                    "EMERGENCY IBKR KILL SWITCH ACTIVATED — cancelled {} own order(s){} and transmitted market flatten orders!",
+                                    open_own.len(),
+                                    if ibkr_cfg.global_cancel_on_kill_switch {
+                                        " + IBKR GlobalCancel"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                            });
+                        } else {
+                            logs.push(LogEntry {
+                                ts_ns: ts,
+                                level: "WARN".into(),
+                                message: "IBKR Kill Switch reset by operator — new order routing re-enabled.".into(),
+                            });
+                        }
+                    }
+                    SessionCommand::ManualOrder(mreq) => {
+                        let ms = mreq.symbol.trim().to_uppercase();
+                        let ref_px = last_prices.get(&ms).copied().unwrap_or(fallback_price);
+                        let mut req = OrderRequest::simple(ms, mreq.side, mreq.order_type, mreq.quantity);
+                        req.limit_price = mreq.limit_price;
+                        req.stop_price = mreq.stop_price;
+                        req.trailing_pct = mreq.trailing_pct;
+                        req.take_profit = mreq.take_profit;
+                        req.stop_loss = mreq.stop_loss;
+                        req.tag = "manual-ibkr".into();
+                        route_order_via_ibkr(
+                            req,
+                            ref_px,
+                            false,
+                            &ibkr_cfg,
+                            &mut sock,
+                            &risk,
+                            &portfolio,
+                            &mut oms,
+                            &mut logs,
+                        )
+                        .await;
+                    }
+                }
+            }
+            evt_res = sock.recv_event() => {
+                let evt = match evt_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "ERROR".into(),
+                            message: format!("IBKR TWS/Gateway socket disconnected: {err}"),
+                        });
+                        break;
+                    }
+                };
+
+                match evt {
+                    IbkrInboundEvent::TickPrice { req_id, tick_type, price, size } if req_id == mkt_req_id && price > 0.0 => {
+                        let t0 = Instant::now();
+                        match tick_type {
+                            1 | 66 => {
+                                l1_bid = price;
+                                if size > 0.0 { l1_bid_size = size; }
+                            }
+                            2 | 67 => {
+                                l1_ask = price;
+                                if size > 0.0 { l1_ask_size = size; }
+                            }
+                            4 | 68 | 9 | 75 => {
+                                l1_last = price;
+                                if size > 0.0 { l1_last_size = size; }
+                            }
+                            _ => {}
+                        }
+
+                        let mid_or_last = if l1_last > 0.0 {
+                            l1_last
+                        } else if l1_bid > 0.0 && l1_ask > 0.0 {
+                            (l1_bid + l1_ask) * 0.5
+                        } else {
+                            l1_bid.max(l1_ask)
+                        };
+
+                        if mid_or_last > 0.0 {
+                            ticks_processed += 1;
+                            let bid = if l1_bid > 0.0 { l1_bid } else { mid_or_last * 0.9999 };
+                            let ask = if l1_ask > 0.0 { l1_ask } else { mid_or_last * 1.0001 };
+                            let tick = Tick {
+                                symbol: symbol.clone(),
+                                ts_ns: now_ns(),
+                                price: mid_or_last,
+                                size: l1_last_size.max(1.0),
+                                bid,
+                                ask,
+                                bid_size: l1_bid_size.max(1.0),
+                                ask_size: l1_ask_size.max(1.0),
+                            };
+                            let ts_ns = tick.ts_ns;
+                            last_prices.insert(symbol.clone(), tick.price);
+                            indicators.update_price(&symbol, tick.price, tick.size);
+                            portfolio.mark_to_market(&last_prices);
+                            let snap = portfolio.snapshot(ts_ns);
+                            risk.update_equity(snap.equity);
+
+                            let all_actions = evaluate_strategy_tick_and_bar(
+                                runtime.as_mut(),
+                                &tick,
+                                &snap,
+                                &indicators,
+                                &last_prices,
+                                &object_store,
+                                &mut bar_window_start_sec,
+                                &mut cur_bar,
+                                &mut logs,
+                            );
+
+                            for act in all_actions {
+                                match act.kind {
+                                    StrategyActionKind::SubmitOrder { request } => {
+                                        let rpx = last_prices
+                                            .get(&request.symbol.to_uppercase())
+                                            .copied()
+                                            .unwrap_or(tick.price);
+                                        route_order_via_ibkr(
+                                            request,
+                                            rpx,
+                                            false,
+                                            &ibkr_cfg,
+                                            &mut sock,
+                                            &risk,
+                                            &portfolio,
+                                            &mut oms,
+                                            &mut logs,
+                                        )
+                                        .await;
+                                    }
+                                    StrategyActionKind::SetHoldings { symbol: s, target_weight, tag } => {
+                                        if let Some(oreq) = MatchingEngine::build_target_weight_order(
+                                            &s,
+                                            target_weight,
+                                            tag,
+                                            &portfolio,
+                                            &last_prices,
+                                        ) {
+                                            let rpx = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
+                                            route_order_via_ibkr(
+                                                oreq,
+                                                rpx,
+                                                false,
+                                                &ibkr_cfg,
+                                                &mut sock,
+                                                &risk,
+                                                &portfolio,
+                                                &mut oms,
+                                                &mut logs,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    StrategyActionKind::RebalancePortfolio { targets, tag } => {
+                                        for oreq in MatchingEngine::build_portfolio_rebalance_orders(
+                                            &targets,
+                                            &tag,
+                                            &portfolio,
+                                            &last_prices,
+                                        ) {
+                                            let rpx = last_prices.get(&oreq.symbol).copied().unwrap_or(tick.price);
+                                            route_order_via_ibkr(
+                                                oreq,
+                                                rpx,
+                                                false,
+                                                &ibkr_cfg,
+                                                &mut sock,
+                                                &risk,
+                                                &portfolio,
+                                                &mut oms,
+                                                &mut logs,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    StrategyActionKind::Liquidate { symbol: s, tag } => {
+                                        let targets: Vec<(String, f64)> = match s {
+                                            Some(sym_u) => portfolio
+                                                .positions
+                                                .get(&sym_u.to_uppercase())
+                                                .map(|p| vec![(sym_u.to_uppercase(), p.quantity)])
+                                                .unwrap_or_default(),
+                                            None => portfolio
+                                                .positions
+                                                .iter()
+                                                .map(|(k, p)| (k.clone(), p.quantity))
+                                                .collect(),
+                                        };
+                                        for (tsym, q) in targets {
+                                            if q.abs() <= 1e-12 {
+                                                continue;
+                                            }
+                                            let mut oreq = OrderRequest::simple(
+                                                tsym.clone(),
+                                                if q > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
+                                                OrderType::Market,
+                                                q.abs(),
+                                            );
+                                            oreq.tag = tag.clone();
+                                            let rpx = last_prices.get(&tsym).copied().unwrap_or(tick.price);
+                                            route_order_via_ibkr(
+                                                oreq,
+                                                rpx,
+                                                false,
+                                                &ibkr_cfg,
+                                                &mut sock,
+                                                &risk,
+                                                &portfolio,
+                                                &mut oms,
+                                                &mut logs,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    StrategyActionKind::CancelOrder { order_id } => {
+                                        if let Some(&ib_id) = oms.ql_id_to_ib_id.get(&order_id) {
+                                            let _ = sock.cancel_order(ib_id).await;
+                                        }
+                                    }
+                                    StrategyActionKind::CancelAll { symbol: s } => {
+                                        let filter_sym = s.map(|v| v.to_uppercase());
+                                        let ids: Vec<i64> = oms
+                                            .orders_by_ib_id
+                                            .iter()
+                                            .filter(|(id, o)| {
+                                                oms.own_ib_ids.contains(id)
+                                                    && o.status.is_open()
+                                                    && filter_sym
+                                                        .as_ref()
+                                                        .map(|fs| &o.symbol == fs)
+                                                        .unwrap_or(true)
+                                            })
+                                            .map(|(id, _)| *id)
+                                            .collect();
+                                        for ib_id in ids {
+                                            let _ = sock.cancel_order(ib_id).await;
+                                        }
+                                    }
+                                    StrategyActionKind::Log { level, message } => {
+                                        logs.push(LogEntry { ts_ns, level, message });
+                                    }
+                                    StrategyActionKind::StoreSet { key, value } => {
+                                        object_store.insert(key, value);
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            latest_tick = Some(tick);
+                            tracker.record_ns(t0.elapsed().as_nanos() as u64);
+                        }
+                    }
+                    IbkrInboundEvent::TickSize { req_id, tick_type, size } if req_id == mkt_req_id && size > 0.0 => {
+                        match tick_type {
+                            0 | 69 => l1_bid_size = size,
+                            3 | 70 => l1_ask_size = size,
+                            5 | 71 => l1_last_size = size,
+                            _ => {}
+                        }
+                    }
+                    IbkrInboundEvent::OpenOrder(summary) => {
+                        force_broadcast = true;
+                        let ts_ns = now_ns();
+                        let mapped_status = map_ibkr_status_to_quantlab(&summary.status);
+                        if summary.order_ref.starts_with(&format!("ql:{}:", oms.session_short)) {
+                            oms.own_ib_ids.insert(summary.order_id);
+                        }
+                        oms.orders_by_ib_id
+                            .entry(summary.order_id)
+                            .and_modify(|existing| {
+                                existing.status = mapped_status;
+                                existing.updated_ts_ns = ts_ns;
+                            })
+                            .or_insert_with(|| {
+                                let ord_id_str = format!("ib-{}", summary.order_id);
+                                oms.ql_id_to_ib_id
+                                    .insert(ord_id_str.clone(), summary.order_id);
+                                Order {
+                                    id: ord_id_str,
+                                    client_order_id: if summary.order_ref.is_empty() {
+                                        format!("tws-perm-{}", summary.perm_id)
+                                    } else {
+                                        summary.order_ref.clone()
+                                    },
+                                    symbol: summary.symbol.to_uppercase(),
+                                    side: if summary.action == "SELL" {
+                                        OrderSide::Sell
+                                    } else {
+                                        OrderSide::Buy
+                                    },
+                                    order_type: match summary.order_type.as_str() {
+                                        "LMT" => OrderType::Limit,
+                                        "STP" => OrderType::Stop,
+                                        "STP LMT" => OrderType::StopLimit,
+                                        "TRAIL" => OrderType::TrailingStop,
+                                        _ => OrderType::Market,
+                                    },
+                                    quantity: summary.quantity,
+                                    filled_qty: 0.0,
+                                    avg_fill_price: 0.0,
+                                    limit_price: summary.limit_price,
+                                    stop_price: summary.aux_price,
+                                    trailing_amount: None,
+                                    trailing_pct: None,
+                                    oco_group: None,
+                                    time_in_force: TimeInForce::Gtc,
+                                    status: mapped_status,
+                                    fee: 0.0,
+                                    slippage: 0.0,
+                                    created_ts_ns: ts_ns,
+                                    updated_ts_ns: ts_ns,
+                                    reject_reason: None,
+                                    tag: if summary.order_ref.is_empty() {
+                                        "external-tws".into()
+                                    } else {
+                                        summary.order_ref
+                                    },
+                                }
+                            });
+                    }
+                    IbkrInboundEvent::OrderStatus {
+                        order_id,
+                        status,
+                        filled,
+                        avg_fill_price,
+                        ..
+                    } => {
+                        force_broadcast = true;
+                        let ts_ns = now_ns();
+                        let mapped = map_ibkr_status_to_quantlab(&status);
+                        if let Some(ord) = oms.orders_by_ib_id.get_mut(&order_id) {
+                            let prev = ord.status;
+                            ord.status = if mapped == OrderStatus::Accepted
+                                && filled > 0.0
+                                && filled + 1e-9 < ord.quantity
+                            {
+                                OrderStatus::PartiallyFilled
+                            } else {
+                                mapped
+                            };
+                            ord.filled_qty = filled;
+                            if avg_fill_price > 0.0 {
+                                ord.avg_fill_price = avg_fill_price;
+                            }
+                            ord.updated_ts_ns = ts_ns;
+                            if prev != ord.status {
+                                logs.push(LogEntry {
+                                    ts_ns,
+                                    level: "INFO".into(),
+                                    message: format!(
+                                        "IBKR order ib-{} ({} {:?} {}) -> {} (filled={}/{}, avgPx={:.4})",
+                                        order_id,
+                                        ord.symbol,
+                                        ord.side,
+                                        ord.quantity,
+                                        status,
+                                        ord.filled_qty,
+                                        ord.quantity,
+                                        ord.avg_fill_price
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::ExecutionData {
+                        order_id,
+                        symbol: esym,
+                        exec_id,
+                        side,
+                        shares,
+                        price,
+                        ..
+                    } => {
+                        force_broadcast = true;
+                        if !oms.exec_id_to_idx.contains_key(&exec_id) && shares > 0.0 {
+                            let ts_ns = now_ns();
+                            let oside = if side.eq_ignore_ascii_case("SLD") {
+                                OrderSide::Sell
+                            } else {
+                                OrderSide::Buy
+                            };
+                            let mut fill = Fill {
+                                fill_id: exec_id.clone(),
+                                order_id: format!("ib-{order_id}"),
+                                symbol: esym.to_uppercase(),
+                                side: oside,
+                                quantity: shares,
+                                price,
+                                fee: 0.0,
+                                slippage: 0.0,
+                                ts_ns,
+                                realized_pnl: 0.0,
+                            };
+                            portfolio.apply_fill(&mut fill);
+                            last_prices.insert(fill.symbol.clone(), price);
+                            let idx = oms.fills.len();
+                            oms.fills.push(fill.clone());
+                            oms.exec_id_to_idx.insert(exec_id.clone(), idx);
+                            logs.push(LogEntry {
+                                ts_ns,
+                                level: "INFO".into(),
+                                message: format!(
+                                    "IBKR execution {}: {:?} {} {} @ {:.4} (ib-{})",
+                                    exec_id, oside, shares, fill.symbol, price, order_id
+                                ),
+                            });
+                        }
+                    }
+                    IbkrInboundEvent::CommissionReport {
+                        exec_id,
+                        commission,
+                        realized_pnl,
+                        ..
+                    } => {
+                        force_broadcast = true;
+                        if let Some(&idx) = oms.exec_id_to_idx.get(&exec_id) {
+                            if let Some(fill) = oms.fills.get_mut(idx) {
+                                let delta_fee = (commission - fill.fee).max(0.0);
+                                fill.fee = commission;
+                                if realized_pnl.abs() > 1e-12 {
+                                    fill.realized_pnl = realized_pnl;
+                                }
+                                portfolio.total_fees += delta_fee;
+                                portfolio.cash -= delta_fee;
+                                if let Some(ib_id) = fill
+                                    .order_id
+                                    .strip_prefix("ib-")
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                {
+                                    if let Some(ord) = oms.orders_by_ib_id.get_mut(&ib_id) {
+                                        ord.fee += delta_fee;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::AccountValue {
+                        key,
+                        value,
+                        currency,
+                        account,
+                    } => {
+                        if (account.is_empty() || account.eq_ignore_ascii_case(&verified_account))
+                            && (currency.is_empty()
+                                || currency == "BASE"
+                                || currency.eq_ignore_ascii_case(&ibkr_cfg.currency))
+                        {
+                            if matches!(key.as_str(), "TotalCashValue" | "CashBalance") {
+                                if let Ok(cash_val) = value.parse::<f64>() {
+                                    portfolio.cash = cash_val;
+                                    force_broadcast = true;
+                                }
+                            } else if key == "NetLiquidation" {
+                                if let Ok(nlv) = value.parse::<f64>() {
+                                    risk.update_equity(nlv);
+                                    force_broadcast = true;
+                                }
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::PortfolioValue {
+                        symbol: psym,
+                        position,
+                        market_price,
+                        avg_cost,
+                        unrealized_pnl,
+                        realized_pnl,
+                        account,
+                        ..
+                    } => {
+                        if account.is_empty() || account.eq_ignore_ascii_case(&verified_account) {
+                            force_broadcast = true;
+                            let up_sym = psym.to_uppercase();
+                            if position.abs() <= 1e-12 {
+                                portfolio.positions.remove(&up_sym);
+                            } else {
+                                if market_price > 0.0 {
+                                    last_prices.insert(up_sym.clone(), market_price);
+                                }
+                                portfolio.positions.insert(
+                                    up_sym.clone(),
+                                    make_ibkr_position(
+                                        &up_sym,
+                                        position,
+                                        avg_cost,
+                                        market_price,
+                                        Some(unrealized_pnl),
+                                        realized_pnl,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::Position(p) => {
+                        if p.account.is_empty() || p.account.eq_ignore_ascii_case(&verified_account) {
+                            force_broadcast = true;
+                            let up_sym = p.symbol.to_uppercase();
+                            if p.quantity.abs() <= 1e-12 {
+                                portfolio.positions.remove(&up_sym);
+                            } else {
+                                let mpx = last_prices.get(&up_sym).copied().unwrap_or(p.avg_cost);
+                                portfolio.positions.insert(
+                                    up_sym.clone(),
+                                    make_ibkr_position(&up_sym, p.quantity, p.avg_cost, mpx, None, 0.0),
+                                );
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::Error { req_id, code, message } => {
+                        force_broadcast = true;
+                        let ts_ns = now_ns();
+                        if code == 202 && req_id > 0 {
+                            if let Some(ord) = oms.orders_by_ib_id.get_mut(&req_id) {
+                                ord.status = OrderStatus::Cancelled;
+                                ord.updated_ts_ns = ts_ns;
+                            }
+                            logs.push(LogEntry {
+                                ts_ns,
+                                level: "INFO".into(),
+                                message: format!("IBKR order ib-{req_id} cancelled: {message}"),
+                            });
+                        } else if is_informational_ibkr_code(code) {
+                            logs.push(LogEntry {
+                                ts_ns,
+                                level: "INFO".into(),
+                                message: format!("IBKR [{code}]: {message}"),
+                            });
+                        } else {
+                            if req_id > 0 {
+                                if let Some(ord) = oms.orders_by_ib_id.get_mut(&req_id) {
+                                    ord.status = OrderStatus::RiskRejected;
+                                    ord.reject_reason = Some(format!("[IBKR {code}] {message}"));
+                                    ord.updated_ts_ns = ts_ns;
+                                }
+                            }
+                            logs.push(LogEntry {
+                                ts_ns,
+                                level: "WARN".into(),
+                                message: format!("IBKR message [reqId={req_id}, code={code}]: {message}"),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        trim_logs(&mut logs);
+
+        let ts_ns = now_ns();
+        portfolio.mark_to_market(&last_prices);
+        let ob = latest_tick.as_ref().map(synthesize_l2_book);
+        let snapshot_now = {
+            let mut g = shared_snap.write();
+            g.running = true;
+            g.broker_connected = true;
+            g.kill_switch_active = risk.config.kill_switch_active;
+            g.risk_config = risk.config.clone();
+            g.portfolio = portfolio.snapshot(ts_ns);
+            g.last_tick = latest_tick.clone();
+            g.orderbook = ob;
+            g.open_orders = oms.open_orders_vec();
+            g.recent_orders = oms.recent_orders_vec();
+            g.recent_fills = oms.fills.iter().rev().take(50).cloned().collect();
+            g.logs = logs.clone();
+            g.latency = tracker.report();
+            g.ticks_processed = ticks_processed;
+            g.clone()
+        };
+
+        if force_broadcast || last_broadcast.elapsed() >= Duration::from_millis(100) {
+            let _ = ws_tx.send(PaperWsEvent::Snapshot {
+                snapshot: snapshot_now,
+            });
+            last_broadcast = Instant::now();
+        }
+    }
+
+    let _ = sock.cancel_mkt_data(mkt_req_id).await;
+    let _ = sock.req_account_updates(false, &verified_account).await;
+    let _ = sock.cancel_positions().await;
+    let _ = runtime.shutdown();
+    {
+        let mut g = shared_snap.write();
+        g.running = false;
+        g.broker_connected = false;
+        g.logs.push(LogEntry {
+            ts_ns: now_ns(),
+            level: "INFO".into(),
+            message: format!("IBKR execution session {} stopped cleanly.", session_id),
+        });
+        let _ = ws_tx.send(PaperWsEvent::Snapshot {
+            snapshot: g.clone(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_strategy_tick_and_bar(
+    runtime: &mut dyn StrategyRuntime,
+    tick: &Tick,
+    snap: &PortfolioSnapshot,
+    indicators: &IndicatorRegistry,
+    last_prices: &HashMap<String, f64>,
+    object_store: &HashMap<String, String>,
+    bar_window_start_sec: &mut i64,
+    cur_bar: &mut Option<quantlab_core::Bar>,
+    logs: &mut Vec<LogEntry>,
+) -> Vec<StrategyAction> {
+    let ts_ns = tick.ts_ns;
+    let mut all_actions = {
+        let view = RuntimeContextView {
+            ts_ns,
+            is_warming_up: false,
+            portfolio: snap,
+            indicators,
+            last_prices,
+            object_store,
+        };
+        match runtime.on_tick(tick, &view) {
+            Ok(acts) => acts,
+            Err(e) => {
+                logs.push(LogEntry {
+                    ts_ns,
+                    level: "ERROR".into(),
+                    message: e.to_string(),
+                });
+                Vec::new()
+            }
+        }
+    };
+
+    let sec = ts_ns / 1_000_000_000;
+    if *bar_window_start_sec == 0 {
+        *bar_window_start_sec = sec;
+        *cur_bar = Some(quantlab_core::Bar {
+            symbol: tick.symbol.clone(),
+            ts_ns,
+            open: tick.price,
+            high: tick.price,
+            low: tick.price,
+            close: tick.price,
+            volume: tick.size,
+        });
+    } else if sec > *bar_window_start_sec {
+        if let Some(finished_bar) = cur_bar.take() {
+            let view = RuntimeContextView {
+                ts_ns,
+                is_warming_up: false,
+                portfolio: snap,
+                indicators,
+                last_prices,
+                object_store,
+            };
+            match runtime.on_bar(&finished_bar, &view) {
+                Ok(acts) => all_actions.extend(acts),
+                Err(e) => logs.push(LogEntry {
+                    ts_ns,
+                    level: "ERROR".into(),
+                    message: e.to_string(),
+                }),
+            }
+        }
+        *bar_window_start_sec = sec;
+        *cur_bar = Some(quantlab_core::Bar {
+            symbol: tick.symbol.clone(),
+            ts_ns,
+            open: tick.price,
+            high: tick.price,
+            low: tick.price,
+            close: tick.price,
+            volume: tick.size,
+        });
+    } else if let Some(b) = cur_bar.as_mut() {
+        b.high = b.high.max(tick.price);
+        b.low = b.low.min(tick.price);
+        b.close = tick.price;
+        b.volume += tick.size;
+    }
+
+    all_actions
+}
+
+fn trim_logs(logs: &mut Vec<LogEntry>) {
+    if logs.len() > 250 {
+        let drain_n = logs.len() - 250;
+        logs.drain(0..drain_n);
     }
 }
 

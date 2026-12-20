@@ -131,6 +131,7 @@ class BarData:
         self.low: float = float(raw["low"])
         self.close: float = float(raw["close"])
         self.price: float = self.close
+        self.value: float = self.close
         self.volume: float = float(raw["volume"])
 
 
@@ -139,7 +140,13 @@ class TickData:
         self.symbol: str = str(raw["symbol"]).upper()
         self.ts_ns: int = int(raw["ts_ns"])
         self.price: float = float(raw["price"])
+        self.value: float = self.price
+        self.open: float = self.price
+        self.high: float = self.price
+        self.low: float = self.price
+        self.close: float = self.price
         self.size: float = float(raw["size"])
+        self.volume: float = self.size
         self.bid: float = float(raw["bid"])
         self.ask: float = float(raw["ask"])
         self.bid_size: float = float(raw["bid_size"])

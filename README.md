@@ -1,6 +1,6 @@
-# QuantLab v2.3 — Local Rust Millisecond Quant Workstation (QuantConnect Parity Edition)
+# QuantLab v2.4 — Local Rust Millisecond Quant Workstation (QuantConnect Parity + Native IBKR Live)
 
-A 100% self-hosted, local-first quantitative research, backtesting, multi-core optimization, portfolio construction, and live paper trading workstation powered by a **native Rust microsecond/millisecond engine** and an **institutional English Web IDE with full Light & Dark Mode support**.
+A 100% self-hosted, local-first quantitative research, backtesting, multi-core optimization, portfolio construction, and **native Rust Interactive Brokers (IBKR TWS / IB Gateway) Live & Paper trading** workstation powered by a **native Rust microsecond/millisecond engine** and an **institutional English Web IDE with full Light & Dark Mode support**.
 
 - **User Manual & API Reference**: [docs/USER_MANUAL.md](docs/USER_MANUAL.md) (also built into the Web Workstation at `http://127.0.0.1:8765/manual`)
 - **Architecture Deep Dive**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -20,8 +20,8 @@ A 100% self-hosted, local-first quantitative research, backtesting, multi-core o
   - Time-slice synchronized CAGR, Sharpe, Sortino, Calmar, **Alpha, Beta, Information Ratio**, **95% VaR & CVaR**, Ulcer Index, Expectancy, Payoff Ratio, **FIFO Round-Trips with Gross/Fee/Slippage attribution**, **Monthly Returns Heatmap**, Normalized vs Calendar Multi-Run Comparison, **1,000x Rust Bootstrap Monte Carlo**, and printable **HTML Tearsheet Export**.
 - **Pure Rust `QuantBook` Research Lab & Multi-Strategy Portfolio Lab**:
   - Multi-symbol correlation matrices, return distributions, custom 21-indicator builder, 1-click **Promote to Strategy IDE**, Rayon multi-core optimizer with 2D heatmaps & Walk-Forward OOS checks, and **Inverse-Volatility (Risk-Parity) Portfolio Combiner**.
-- **Multi-Market Data Center & Live Millisecond Paper Trading**:
-  - Local CSV & Snappy Apache Parquet import/export, keyless global historical data downloaders (**Binance Vision**, **Yahoo Finance**, **Coinbase Exchange**), live dual-axis Price/Equity streaming, 5-level L2 OrderBook, per-position `Flatten`, centralized pre-trade `RiskGate`, and emergency `KILL SWITCH`.
+- **Native Pure-Rust IBKR TWS / IB Gateway Live & Paper Execution + Data Center**:
+  - Speaks IBKR's binary v157..176 length-prefixed TCP wire protocol natively in Rust (`127.0.0.1:7497` / `4002` Paper with strict `DU*` account isolation, and `7496` / `4001` Live behind explicit account verification + per-session arming lock + pre-trade `RiskGate`), with real-time L1 quote streaming, native parent/child OCO brackets, `orderRef` own-order isolation, historical bar import into Snappy Parquet, keyless global historical downloaders (**Binance Vision**, **Yahoo Finance**, **Coinbase Exchange**), and emergency `KILL SWITCH`.
 
 ## Quick Start
 

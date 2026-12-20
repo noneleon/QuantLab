@@ -30,7 +30,7 @@ const PARITY_MODULES = [
   { name: "QuantBook Research Lab", qc: "Cloud Jupyter QuantBook", local: "Pure Rust correlation matrix, return distribution, skew/kurtosis & overlays", tag: "RESEARCH" },
   { name: "Institutional Tearsheet & Monte Carlo", qc: "Alpha/Beta & HTML Report", local: "Alpha/Beta/VaR/Monthly Matrix/Round-Trips/1,000x MC/HTML Export", tag: "ANALYTICS" },
   { name: "Portfolio Lab & Parallel Optimizer", qc: "Grid Optimizer & Alpha Streams", local: "Rayon multi-core Grid/Random + 2D Heatmap + Risk-Parity Combiner", tag: "PORTFOLIO" },
-  { name: "Live Paper & Pre-Trade Risk Gate", qc: "Cloud Paper Trading", local: "5-level L2 OrderBook + Pre-Trade Risk Gate + Instant Kill Switch", tag: "LIVE PAPER" },
+  { name: "IBKR Live & Millisecond Paper OMS", qc: "Cloud Live & Paper Brokerages", local: "Native Rust IBKR TWS/Gateway Socket (7497/4002 Paper & Armed 7496/4001 Live) + RiskGate + Kill Switch", tag: "IBKR LIVE" },
 ];
 
 export function DashboardPage() {
@@ -63,9 +63,9 @@ export function DashboardPage() {
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
             <span className="badge badge-rhai">
-              <IconZap size={11} /> RUST MILLISECOND ENGINE v2.3
+              <IconZap size={11} /> RUST MILLISECOND ENGINE v2.4
             </span>
-            <span className="badge badge-python">QUANTCONNECT LOCAL PARITY</span>
+            <span className="badge badge-python">QUANTCONNECT PARITY + IBKR LIVE</span>
           </div>
           <h1 style={{ margin: "0 0 5px", fontSize: 21 }}>
             QuantLab Local Institutional Quantitative Workstation

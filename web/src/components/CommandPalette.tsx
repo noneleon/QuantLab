@@ -46,7 +46,7 @@ export function CommandPalette({
       { id: "n-bt", label: "Backtest History, Tearsheets & HTML Reports", sub: "/backtests", badge: "BACKTEST", action: () => navigate("/backtests") },
       { id: "n-opt", label: "Rayon Parallel Parameter Optimizer", sub: "/optimizer", badge: "OPTIMIZE", action: () => navigate("/optimizer") },
       { id: "n-port", label: "Multi-Strategy Portfolio Combiner", sub: "/portfolio", badge: "PORTFOLIO", action: () => navigate("/portfolio") },
-      { id: "n-paper", label: "Live Millisecond Paper Trading & Kill Switch", sub: "/paper", badge: "LIVE PAPER", action: () => navigate("/paper") },
+      { id: "n-paper", label: "Live Broker (IBKR TWS / Gateway) & Millisecond Paper Execution", sub: "/paper", badge: "IBKR LIVE", action: () => navigate("/paper") },
       { id: "n-data", label: "Multi-Market Data Center (CSV / Parquet / Fetch)", sub: "/data", badge: "DATA", action: () => navigate("/data") },
       { id: "n-obj", label: "Object Store Persistent Key-Value Storage", sub: "/object-store", badge: "STORE", action: () => navigate("/object-store") },
       { id: "n-set", label: "Engine Telemetry, Adapters & Risk Gate Settings", sub: "/settings", badge: "SETTINGS", action: () => navigate("/settings") },

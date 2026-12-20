@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::RiskConfig;
-use quantlab_engine::{BacktestRunRecord, OptimizationResult};
+use quantlab_engine::{BacktestRunRecord, IbkrConfig, OptimizationResult};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -286,5 +286,33 @@ impl PlatformDb {
             params![json],
         )?;
         Ok(())
+    }
+
+    pub fn get_default_ibkr(&self) -> IbkrConfig {
+        let conn = self.conn.lock();
+        let mut cfg: IbkrConfig = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'default_ibkr'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Safety invariant: never leave live real-money execution passively armed across restarts.
+        cfg.arm_live_trading = false;
+        cfg
+    }
+
+    pub fn set_default_ibkr(&self, cfg: &IbkrConfig) -> Result<IbkrConfig> {
+        let mut sanitized = cfg.clone();
+        sanitized.arm_live_trading = false;
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(&sanitized)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('default_ibkr', ?1)",
+            params![json],
+        )?;
+        Ok(sanitized)
     }
 }
