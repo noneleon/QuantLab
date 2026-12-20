@@ -2350,9 +2350,16 @@ async fn run_sim_tick_feed(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut rng = ChaCha8Rng::seed_from_u64(now_ns() as u64);
-    let mut mid = start_price;
+    let mut mid = start_price.max(0.01);
     let mut latent_pressure = 0.0_f64;
     let mut prev_imb = 0.0_f64;
+    let mut prev_micro_shock = 0.0_f64;
+    let mut toxic_burst = 0usize;
+    let mut toxic_dir = 1.0_f64;
+    let mut base_bid_q = 9.0_f64;
+    let mut base_ask_q = 9.0_f64;
+    let half_spread_frac = 0.000075; // ~1.50 bps full top-of-book spread
+    let dt_scale = ((interval_ms.max(1) as f64) / 25.0).sqrt().clamp(0.35, 2.2);
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(1)));
 
     loop {
@@ -2363,27 +2370,60 @@ async fn run_sim_tick_feed(
                 }
             }
             _ = ticker.tick() => {
+                if toxic_burst == 0 && rng.gen_bool(0.0015) {
+                    toxic_burst = rng.gen_range(25..60);
+                    toxic_dir = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+                }
+                let in_toxic = toxic_burst > 0;
+                if in_toxic {
+                    toxic_burst -= 1;
+                }
+
                 let u1: f64 = rng.gen_range(1e-12..1.0);
                 let u2: f64 = rng.gen_range(0.0..1.0);
-                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                mid = (mid * (1.0 + prev_imb * 0.00004 + z * 0.00012)).max(0.01);
-                latent_pressure = (latent_pressure * 0.85 + z * 0.25).clamp(-1.0, 1.0);
-                let half_spread = mid * 0.00008 * rng.gen_range(0.75..1.35);
+                let z_flow = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                let u3: f64 = rng.gen_range(1e-12..1.0);
+                let u4: f64 = rng.gen_range(0.0..1.0);
+                let z_noise = (-2.0 * u3.ln()).sqrt() * (2.0 * std::f64::consts::PI * u4).cos();
+
+                // Realistic HFT order-book resilience: queue pressure leads short-horizon drift,
+                // while transient microstructure noise partially mean-reverts on the next tick.
+                let alpha_impact = prev_imb * half_spread_frac * 0.30;
+                let toxic_drift = if in_toxic { toxic_dir * half_spread_frac * 0.22 } else { 0.0 };
+                let micro_shock = z_noise * half_spread_frac * 0.32 * dt_scale;
+                let bounce = -0.24 * prev_micro_shock;
+                prev_micro_shock = micro_shock;
+                mid = (mid * (1.0 + alpha_impact + toxic_drift + micro_shock + bounce)).max(0.01);
+
+                let burst_push = if in_toxic { toxic_dir * 0.36 } else { 0.0 };
+                latent_pressure = (latent_pressure * 0.84 + z_flow * 0.28 + burst_push).clamp(-1.0, 1.0);
+
+                let spread_mult = if in_toxic {
+                    rng.gen_range(1.15..1.75)
+                } else {
+                    rng.gen_range(0.78..1.25)
+                };
+                let half_spread = mid * half_spread_frac * spread_mult;
                 let bid = mid - half_spread;
                 let ask = mid + half_spread;
-                let bid_size = (12.0 * (1.0 + 0.65 * latent_pressure) * rng.gen_range(0.7..1.3)).max(0.5);
-                let ask_size = (12.0 * (1.0 - 0.65 * latent_pressure) * rng.gen_range(0.7..1.3)).max(0.5);
-                prev_imb = (bid_size - ask_size) / (bid_size + ask_size);
-                let buy_hit = rng.gen_bool((0.5 + 0.35 * latent_pressure).clamp(0.08, 0.92));
+
+                let bid_target = (10.0 * (1.0 + 0.70 * latent_pressure)).max(0.6);
+                let ask_target = (10.0 * (1.0 - 0.70 * latent_pressure)).max(0.6);
+                base_bid_q = (base_bid_q * 0.55 + bid_target * 0.45 * rng.gen_range(0.75..1.28)).max(0.3);
+                base_ask_q = (base_ask_q * 0.55 + ask_target * 0.45 * rng.gen_range(0.75..1.28)).max(0.3);
+                prev_imb = (base_bid_q - base_ask_q) / (base_bid_q + base_ask_q);
+
+                let buy_hit = rng.gen_bool((0.5 + 0.36 * latent_pressure).clamp(0.07, 0.93));
+                let size_base = if in_toxic { rng.gen_range(0.9..3.6) } else { rng.gen_range(0.12..2.4) };
                 let tick = Tick {
                     symbol: symbol.clone(),
                     ts_ns: now_ns(),
                     price: if buy_hit { ask } else { bid },
-                    size: rng.gen_range(0.1..4.5),
+                    size: size_base * (1.0 + 0.4 * latent_pressure.abs()),
                     bid,
                     ask,
-                    bid_size,
-                    ask_size,
+                    bid_size: base_bid_q,
+                    ask_size: base_ask_q,
                 };
                 if tx.send(LiveMarketPacket { tick, orderbook: None }).await.is_err() {
                     break;

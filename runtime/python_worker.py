@@ -104,6 +104,7 @@ class PositionView:
         self.symbol: str = str(d.get("symbol", ""))
         self.quantity: float = float(d.get("quantity", 0.0))
         self.avg_cost: float = float(d.get("avg_cost", 0.0))
+        self.average_price: float = self.avg_cost
         self.market_price: float = float(d.get("market_price", 0.0))
         self.unrealized_pnl: float = float(d.get("unrealized_pnl", 0.0))
         self.realized_pnl: float = float(d.get("realized_pnl", 0.0))
@@ -112,6 +113,22 @@ class PositionView:
     @property
     def invested(self) -> bool:
         return abs(self.quantity) > 1e-9
+
+    @property
+    def Invested(self) -> bool:
+        return self.invested
+
+    @property
+    def Quantity(self) -> float:
+        return self.quantity
+
+    @property
+    def AveragePrice(self) -> float:
+        return self.avg_cost
+
+    @property
+    def Price(self) -> float:
+        return self.market_price
 
     @property
     def is_long(self) -> bool:

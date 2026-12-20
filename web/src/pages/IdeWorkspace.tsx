@@ -277,6 +277,25 @@ export function IdeWorkspace() {
         if (proj.manifest.default_dataset) {
           setSelectedDataset(proj.manifest.default_dataset);
         }
+        const isHft =
+          proj.manifest.tags?.some((t) => t.toLowerCase() === "hft") ?? false;
+        setExecCfg((prev) =>
+          isHft
+            ? {
+                ...prev,
+                brokerage_preset: "hft_maker_rebate",
+                queue_position_model: true,
+                simulated_latency_us: 25,
+              }
+            : prev.brokerage_preset === "hft_maker_rebate"
+              ? {
+                  ...prev,
+                  brokerage_preset: "custom",
+                  queue_position_model: false,
+                  simulated_latency_us: 0,
+                }
+              : prev
+        );
         const pMap: Record<string, string> = {};
         for (const [k, v] of Object.entries(proj.manifest.parameters ?? {})) {
           pMap[k] = String(v);

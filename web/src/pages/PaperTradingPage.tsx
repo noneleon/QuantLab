@@ -11,6 +11,7 @@ import {
   fmtUsd,
   wsUrl,
   type ExecutionVenue,
+  type BrokeragePreset,
   type IbkrConfig,
   type IbkrConnectionStatus,
   type PaperSessionSnapshot,
@@ -41,6 +42,8 @@ export function PaperTradingPage() {
   >("simulated_tick");
   const [tickMs, setTickMs] = useState(50);
   const [startPx, setStartPx] = useState(68500);
+  const [paperPreset, setPaperPreset] = useState<BrokeragePreset>("hft_maker_rebate");
+  const [fifoQueue, setFifoQueue] = useState<boolean>(true);
 
   const [ibkrCfg, setIbkrCfg] = useState<IbkrConfig>(DEFAULT_IBKR_CONFIG);
   const [ibkrProbe, setIbkrProbe] = useState<IbkrConnectionStatus | null>(null);
@@ -70,7 +73,14 @@ export function PaperTradingPage() {
     setIbkrCfg((prev) =>
       prev === DEFAULT_IBKR_CONFIG ? { ...savedIbkr, arm_live_trading: false } : prev
     );
-    if (!projectId && projs[0]) setProjectId(projs[0].id);
+    if (!projectId && projs[0]) {
+      const defProj =
+        projs.find((p) => p.manifest.tags?.some((t) => t.toLowerCase() === "hft")) ?? projs[0];
+      setProjectId(defProj.id);
+      const isHft = defProj.manifest.tags?.some((t) => t.toLowerCase() === "hft") ?? false;
+      setPaperPreset(isHft ? "hft_maker_rebate" : "zero_commission");
+      setFifoQueue(isHft);
+    }
     if (!activeId && sess[0]) {
       setActiveId(sess[0].id);
       setLive(sess[0]);
@@ -215,7 +225,10 @@ export function PaperTradingPage() {
         execution: {
           ...DEFAULT_EXECUTION,
           brokerage_preset:
-            venue === "local_paper" ? DEFAULT_EXECUTION.brokerage_preset : "interactive_brokers",
+            venue === "local_paper" ? paperPreset : "interactive_brokers",
+          queue_position_model: venue === "local_paper" ? fifoQueue : false,
+          simulated_latency_us:
+            venue === "local_paper" && paperPreset === "hft_maker_rebate" ? 25 : 0,
         },
         ibkr: effectiveIbkr,
       });
@@ -372,7 +385,20 @@ export function PaperTradingPage() {
 
           <div className="form-row" style={{ minWidth: 190 }}>
             <label>Dynamic Strategy</label>
-            <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+            <select
+              value={projectId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setProjectId(nextId);
+                const found = projects.find((p) => p.id === nextId);
+                if (found) {
+                  const isHft =
+                    found.manifest.tags?.some((t) => t.toLowerCase() === "hft") ?? false;
+                  setPaperPreset(isHft ? "hft_maker_rebate" : "interactive_brokers");
+                  setFifoQueue(isHft);
+                }
+              }}
+            >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.manifest.name} ({p.manifest.language.toUpperCase()})
@@ -405,7 +431,7 @@ export function PaperTradingPage() {
                   <option value="binance_ws">Binance Vision L1 bookTicker WS</option>
                 </select>
               </div>
-              <div className="form-row" style={{ width: 92 }}>
+              <div className="form-row" style={{ width: 84 }}>
                 <label>Cadence (ms)</label>
                 <input
                   type="number"
@@ -415,6 +441,37 @@ export function PaperTradingPage() {
                   onChange={(e) => setTickMs(Number(e.target.value))}
                 />
               </div>
+              <div className="form-row" style={{ minWidth: 195 }}>
+                <label>Fee / Rebate Model</label>
+                <select
+                  value={paperPreset}
+                  onChange={(e) => setPaperPreset(e.target.value as BrokeragePreset)}
+                >
+                  <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
+                  <option value="zero_commission">Zero Commission (0 / 0 bps)</option>
+                  <option value="binance_futures">Binance VIP / Futures</option>
+                  <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
+                  <option value="custom">Retail Custom (2.0 bps)</option>
+                </select>
+              </div>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: 12,
+                  paddingBottom: 6,
+                  cursor: "pointer",
+                }}
+                title="FIFO queue-ahead fill modeling for passive resting limit orders"
+              >
+                <input
+                  type="checkbox"
+                  checked={fifoQueue}
+                  onChange={(e) => setFifoQueue(e.target.checked)}
+                />
+                FIFO Queue
+              </label>
             </>
           )}
 
@@ -799,7 +856,15 @@ export function PaperTradingPage() {
               >
                 {fmtUsd(live.portfolio.unrealized_pnl + live.portfolio.realized_pnl)}
               </div>
-              <div className="kpi-sub">Fees {fmtUsd(live.portfolio.total_fees)}</div>
+              <div
+                className={`kpi-sub ${
+                  live.portfolio.total_fees < 0 ? "num-pos" : ""
+                }`}
+              >
+                {live.portfolio.total_fees < 0
+                  ? `Rebates +${fmtUsd(Math.abs(live.portfolio.total_fees))}`
+                  : `Fees ${fmtUsd(live.portfolio.total_fees)}`}
+              </div>
             </div>
             <div className="kpi-box">
               <div className="kpi-label">Last Price / Spread</div>

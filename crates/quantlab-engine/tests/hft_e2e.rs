@@ -149,6 +149,11 @@ fn rhai_avellaneda_stoikov_hft_market_maker_earns_maker_rebates_with_fifo_queue(
         "Expected net negative fees (Maker Rebates credited to cash!), got total_fees={}",
         rec.metrics.total_fees
     );
+    assert!(
+        rec.metrics.net_profit > 0.0,
+        "Expected positive net profit for Avellaneda-Stoikov HFT MM, got net_profit={}",
+        rec.metrics.net_profit
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -191,7 +196,12 @@ fn python_ofi_stat_arb_hft_sniper_and_rayon_latency_sweep_work() {
     assert_eq!(sweep.trials[2].latency_us, 5_000);
     assert!(
         sweep.trials[0].total_trades > 0,
-        "Expected Python OFI + Microprice HFT sniper to execute IOC/passive trades"
+        "Expected Python OFI + Microprice HFT strategy to execute trades"
+    );
+    assert!(
+        sweep.trials[0].net_profit > 0.0,
+        "Expected positive net profit at 0us co-located latency for Python OFI strategy, got {}",
+        sweep.trials[0].net_profit
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

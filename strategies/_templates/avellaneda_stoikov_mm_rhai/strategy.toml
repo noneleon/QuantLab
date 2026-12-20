@@ -8,11 +8,11 @@ tags = ["hft", "market-making", "avellaneda-stoikov", "vpin", "rhai"]
 [parameters]
 symbol = "BTCUSDT"
 quote_size = 0.05
-max_inventory = 0.40
-gamma_risk = 0.90
+max_inventory = 0.35
+gamma_risk = 1.15
 base_half_spread_bps = 0.68
-vol_spread_mult = 0.85
+vol_spread_mult = 1.55
 vpin_widen_threshold = 0.52
 vpin_halt_threshold = 0.72
-obi_adverse_guard = 0.34
+obi_adverse_guard = 0.30
 quote_tolerance_bps = 0.42

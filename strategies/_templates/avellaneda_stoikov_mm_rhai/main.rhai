@@ -2,9 +2,9 @@
 // Executes in-process inside the Rust engine (~5-12 us P50 tick-to-quote latency).
 //
 // Core Microstructure Equations:
-//   Alpha Fair Price:   P_fair   = P_micro * (1 + alpha_lead_bps / 10_000)
-//   Reservation Price:  r(s, q)  = P_fair  * (1 - inv_skew_bps   / 10_000)
-//   Optimal Half-Spread: delta   = max(base_half_spread, vol_mult * sigma_bps) * toxicity_mult
+//   Alpha Fair Price:    P_fair  = P_micro * (1 + alpha_lead_bps / 10_000)
+//   Reservation Price:   r(s, q) = P_fair  * (1 - inv_skew_bps   / 10_000)
+//   Optimal Half-Spread: delta   = max(base_hs, 0.50 * live_spread, vol_mult * sigma_bps) * tox_mult
 //   Adverse-Selection Shield: pulls vulnerable passive side during one-sided OBI/OFI sweeps
 //   FIFO Queue Preservation: ctx.quote_two_sided(...) keeps resting order & queue priority
 //                            whenever target price moves less than `quote_tolerance_bps`.
@@ -31,13 +31,13 @@ fn on_tick(ctx, tick) {
     }
 
     let quote_sz = ctx.param_float("quote_size", 0.05);
-    let max_inv = ctx.param_float("max_inventory", 0.40);
-    let gamma = ctx.param_float("gamma_risk", 0.90);
+    let max_inv = ctx.param_float("max_inventory", 0.35);
+    let gamma = ctx.param_float("gamma_risk", 1.15);
     let base_hs_bps = ctx.param_float("base_half_spread_bps", 0.68);
-    let vol_mult = ctx.param_float("vol_spread_mult", 0.85);
+    let vol_mult = ctx.param_float("vol_spread_mult", 1.55);
     let vpin_widen = ctx.param_float("vpin_widen_threshold", 0.52);
     let vpin_halt = ctx.param_float("vpin_halt_threshold", 0.72);
-    let obi_guard = ctx.param_float("obi_adverse_guard", 0.34);
+    let obi_guard = ctx.param_float("obi_adverse_guard", 0.30);
     let tol_bps = ctx.param_float("quote_tolerance_bps", 0.42);
 
     let vpin = ctx.vpin(sym);
@@ -45,6 +45,7 @@ fn on_tick(ctx, tick) {
     let ofi_z = ctx.ofi_zscore(sym);
     let micro_div = ctx.micro_div_bps(sym);
     let vol_bps = ctx.micro_vol_bps(sym);
+    let live_spread_bps = ctx.spread_bps(sym);
     let inv = ctx.position_qty(sym);
 
     // 1. VPIN Order-Flow Toxicity Circuit Breaker: pull resting quotes during toxic cascades
@@ -53,14 +54,18 @@ fn on_tick(ctx, tick) {
         return;
     }
 
-    // 2. Forward-Looking Reservation Price (Stoikov Microprice lead + Inventory mean-reversion skew)
+    // 2. Forward-Looking Reservation Price (Stoikov Microprice lead + strong inventory mean-reversion)
     let inv_ratio = inv / max_inv;
-    let alpha_lead_bps = 1.25 * micro_div + 0.22 * ofi_z;
-    let inv_skew_bps = inv_ratio * gamma * (vol_bps + 1.1);
+    let alpha_lead_bps = 1.30 * micro_div + 0.24 * ofi_z;
+    let inv_skew_bps = inv_ratio * gamma * (vol_bps + 1.15);
     let reservation_px = micro * (1.0 + (alpha_lead_bps - inv_skew_bps) / 10000.0);
 
-    // 3. Dynamic Half-Spread widened when VPIN approaches informed-trading regime
+    // 3. Volatility- & Spread-Adaptive Half-Spread (never quotes narrower than single-tick jump vol!)
     let half_spread_bps = base_hs_bps;
+    let spread_floor = live_spread_bps * 0.50;
+    if spread_floor > half_spread_bps {
+        half_spread_bps = spread_floor;
+    }
     let dyn_vol_hs = vol_mult * vol_bps;
     if dyn_vol_hs > half_spread_bps {
         half_spread_bps = dyn_vol_hs;
@@ -82,14 +87,13 @@ fn on_tick(ctx, tick) {
     }
 
     // 4. Asymmetric Adverse-Selection Shield + Hard Inventory Caps:
-    //    Do not leave passive Bid exposed to strong downward OBI/OFI sweeps (unless covering short),
-    //    and do not leave passive Ask exposed to strong upward OBI/OFI sweeps (unless reducing long).
+    //    Pull vulnerable passive side during directional OBI/OFI sweeps unless reducing inventory.
     let bid_sz = quote_sz;
     let ask_sz = quote_sz;
-    if inv >= max_inv || ((obi < -obi_guard || ofi_z < -1.45) && inv >= 0.0) {
+    if inv >= max_inv || ((obi < -obi_guard || ofi_z < -1.35) && inv >= 0.0) {
         bid_sz = 0.0;
     }
-    if inv <= -max_inv || ((obi > obi_guard || ofi_z > 1.45) && inv <= 0.0) {
+    if inv <= -max_inv || ((obi > obi_guard || ofi_z > 1.35) && inv <= 0.0) {
         ask_sz = 0.0;
     }
 
