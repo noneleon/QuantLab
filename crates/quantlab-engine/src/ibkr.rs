@@ -1297,7 +1297,7 @@ pub fn make_ibkr_position(
     }
 }
 
-fn parse_ibkr_bar_timestamp_ns(raw: &str) -> Option<i64> {
+pub fn parse_ibkr_bar_timestamp_ns(raw: &str) -> Option<i64> {
     let t = raw.trim();
     if t.is_empty() {
         return None;
