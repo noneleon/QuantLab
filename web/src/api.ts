@@ -1,364 +1,351 @@
-// QuantLab API client. The UI talks only to the local QuantLab API (same origin, DEC-0018).
-//
-// Token flow: `quantlab serve` prints http://127.0.0.1:<port>/#token=<token>. A URL fragment is never sent to the
-// server, so the token does not reach access logs. On load the token is moved into sessionStorage (cleared when the
-// tab closes) and removed from the address bar.
+export type StrategyLanguage = "rhai" | "python";
+export type Resolution = "tick" | "second" | "minute" | "hour" | "daily";
+export type AssetClass = "equity" | "crypto" | "futures" | "forex" | "custom";
+export type DataProvenance = "real_historical" | "live_recorded" | "synthetic" | "sample";
+export type BrokeragePreset =
+  | "custom"
+  | "interactive_brokers"
+  | "binance_spot"
+  | "binance_futures"
+  | "zero_commission";
+export type AccountType = "margin" | "cash";
 
-export const TOKEN_KEY = "quantlab.api-token";
-
-export interface TokenStorage {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-/** Extract `token` from a location hash like "#token=abc"; returns null if absent. */
-export function parseTokenFromHash(hash: string): string | null {
-  const params = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
-  const token = params.get("token");
-  return token && token.trim() ? token.trim() : null;
-}
-
-/** Move a token from the URL fragment into storage; returns the active token (fragment wins). */
-export function captureToken(hash: string, storage: TokenStorage, clearHash: () => void): string | null {
-  const fromHash = parseTokenFromHash(hash);
-  if (fromHash) {
-    storage.setItem(TOKEN_KEY, fromHash);
-    clearHash();
-    return fromHash;
-  }
-  return storage.getItem(TOKEN_KEY);
-}
-
-export class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ApiError";
-  }
-}
-
-export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
-
-export async function apiGet<T>(path: string, token: string | null, fetchImpl: Fetch = fetch): Promise<T> {
-  if (!path.startsWith("/api/")) throw new Error(`refusing non-API path: ${path}`);
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetchImpl(path, { headers, credentials: "omit", cache: "no-store" });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const body = (await response.json()) as { detail?: unknown };
-      if (typeof body.detail === "string") detail = body.detail;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new ApiError(response.status, detail || `HTTP ${response.status}`);
-  }
-  return (await response.json()) as T;
-}
-
-/** POST/PUT JSON to the API (strategy editor, UI-003). Same token handling and error mapping as apiGet. */
-export async function apiSend<T>(
-  method: "POST" | "PUT",
-  path: string,
-  body: unknown,
-  token: string | null,
-  fetchImpl: Fetch = fetch,
-): Promise<T> {
-  if (!path.startsWith("/api/")) throw new Error(`refusing non-API path: ${path}`);
-  const headers: Record<string, string> = { Accept: "application/json", "Content-Type": "application/json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetchImpl(path, { method, headers, body: JSON.stringify(body), credentials: "omit", cache: "no-store" });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const parsed = (await response.json()) as { detail?: unknown };
-      if (typeof parsed.detail === "string") detail = parsed.detail;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new ApiError(response.status, detail || `HTTP ${response.status}`);
-  }
-  return (await response.json()) as T;
-}
-
-/** GET a non-JSON API resource (e.g. the HTML report) as text, with the same token handling. */
-export async function apiGetText(path: string, token: string | null, fetchImpl: Fetch = fetch): Promise<string> {
-  if (!path.startsWith("/api/")) throw new Error(`refusing non-API path: ${path}`);
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetchImpl(path, { headers, credentials: "omit", cache: "no-store" });
-  if (!response.ok) throw new ApiError(response.status, response.statusText || `HTTP ${response.status}`);
-  return response.text();
-}
-
-// ---- response types (mirror src/quantlab/api/app.py) ------------------------------------------------------
-
-export interface Health {
+export interface HealthInfo {
   status: string;
-  version: string;
+  engine: string;
+  runtimes: {
+    rhai: { available: boolean; latency_class: string };
+    python: { available: boolean; executable: string | null; latency_class: string };
+  };
+  counts: {
+    projects: number;
+    datasets: number;
+    backtests: number;
+    active_paper_sessions: number;
+    indicators?: number;
+  };
+  cpu_cores: number;
 }
 
-export interface Strategy {
+export interface IndicatorDescriptor {
+  code: string;
+  name: string;
+  category: string;
+  overlay: boolean;
+  rhai_call: string;
+  python_call: string;
+  description: string;
+}
+
+export interface AdapterDescriptor {
   id: string;
   name: string;
-  path: string;
+  category: string;
+  status: string;
+  latency_class: string;
+  description: string;
+  endpoint: string;
+}
+
+export interface ProjectManifest {
+  name: string;
+  description: string;
+  language: StrategyLanguage;
   entry_file: string;
-  language: string;
-  description: string;
-  archived: boolean;
-  /** Lifecycle stage (STR-004): research, backtested, validated, paper, live_candidate, retired. */
-  stage: string;
-  /** Parameter defaults declared in strategy.toml. */
-  parameters?: Record<string, string>;
+  default_dataset: string;
+  parameters: Record<string, unknown>;
+  tags: string[];
+  updated_at: string;
 }
 
-export interface Dataset {
-  name: string;
-  asset_class: string;
-  market: string;
-  resolution: string;
-  calendar: string;
-  provenance: string;
-  price_adjustment: string;
-  source: string;
-  license_terms: string;
-  redistribution_allowed: boolean;
-  versions: number;
-  latest_version: string | null;
-  latest_rows: number | null;
-  latest_start: string | null;
-  latest_end: string | null;
-  latest_validation_ok: boolean | null;
-}
-
-export interface ValidationIssue {
-  severity: "error" | "warning";
-  check: string;
-  symbol: string | null;
-  count: number;
-  message: string;
-  examples: string[];
-}
-
-export interface DatasetVersion {
-  version: string;
-  created_at: string;
-  rows: number;
-  start: string;
-  end: string;
-  symbols: string[];
-  conflict_policy: string;
-  source: string;
-  notes: string[];
-  validation: { ok: boolean; issues: ValidationIssue[]; completeness: Record<string, number> };
-}
-
-export interface CorporateAction {
-  symbol: string;
-  ex_date: string;
-  kind: "split" | "dividend";
-  value: number;
-}
-
-export interface DatasetDetail extends Dataset {
-  version_history: DatasetVersion[];
-  corporate_actions: CorporateAction[];
-}
-
-export interface Bar {
-  ts: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number | null;
-}
-
-export interface BarsResponse {
-  dataset: string;
-  version: string;
-  provenance: string;
-  price_adjustment: string;
-  symbol: string;
-  truncated: boolean;
-  bars: Bar[];
-}
-
-export interface BacktestSummary {
-  id: string;
-  strategy_id: string;
-  status: string;
-  created_at: string;
-  finished_at: string | null;
-  data_provenance: string;
-  rerun_of: string | null;
-  total_return: number | null;
-  sharpe: number | null;
-  max_drawdown: number | null;
-}
-
-export interface CrossCheck {
-  metric: string;
-  engine_statistic: string;
-  quantlab: number | null;
-  engine: number | null;
-  tolerance: number;
-  status: "match" | "mismatch" | "unavailable";
-}
-
-export interface BacktestDetail extends BacktestSummary {
-  parameters: Record<string, string>;
-  engine_status: string | null;
-  runtime_error: string | null;
-  error: string | null;
-  inputs_hash: string;
-  result_hash: string | null;
-  engine_statistics: Record<string, string> | null;
-  metrics: Record<string, number | string | null> | null;
-  cross_checks: CrossCheck[] | null;
-  manifest: Record<string, unknown>;
-}
-
-/** GET /api/engine: whether a backtest can run now, and what to change when it cannot. */
-export interface EngineStatus { ready: boolean; launcher: string; build: string | null; detail: string; hint: string }
-
-/** GET /api/extensions: everything usable by name (built in and the owner's plugins). */
-export interface Extensions {
-  folder: string;
-  extensions: { kind: string; name: string; origin: string; task?: string; tasks?: string[]; needs?: string }[];
-  plugins: { origin: string; module: string; error: string | null }[];
-}
-
-export interface StrategyTemplate {
-  name: string;
-  description: string;
-  parameters: Record<string, string>;
-}
-
-export interface StrategyFileInfo {
+export interface ProjectFileInfo {
   path: string;
-  size: number;
+  size_bytes: number;
   sha256: string;
-  editable: boolean;
 }
 
-export interface StrategyFileContent {
+export interface StrategyProject {
+  id: string;
+  manifest: ProjectManifest;
+  files: ProjectFileInfo[];
+  tree_hash: string;
+}
+
+export interface ProjectFileContent {
   path: string;
   content: string;
   sha256: string;
 }
 
-export interface SaveResult {
-  path: string;
-  sha256: string;
-  created: boolean;
-  syntax_error: string | null;
+export interface ValidationOutcome {
+  ok: boolean;
+  language: StrategyLanguage;
+  compile_ms: number;
+  diagnostics: { file: string; severity: string; message: string }[];
 }
 
-export type Point = [string, number | null];
-
-export interface OptimizationSummaryRow {
+export interface DatasetInfo {
   id: string;
-  kind: "sweep" | "walk_forward";
-  strategy: string;
-  status: string;
+  name: string;
+  description: string;
+  asset_class: AssetClass;
+  resolution: Resolution;
+  provenance: DataProvenance;
+  is_tick: boolean;
+  symbols: string[];
+  row_count: number;
+  start_ts_ns: number | null;
+  end_ts_ns: number | null;
+  content_hash: string;
+  file_path: string;
   created_at: string;
-  finished_at: string | null;
-  objective: string | null;
-}
-
-export interface TrialView {
-  seq: number;
-  parameters: Record<string, string>;
-  objective: number | null;
-  run_id: string | null;
-  metrics: Record<string, number | null>;
-  objectives?: number[];
-}
-
-export interface OptimizationTrialRow {
-  seq: number;
-  window: number | null;
-  segment: "ALL" | "IS" | "OOS";
-  parameters: Record<string, string>;
-  run_id: string | null;
-  status: string;
-  objective: number | null;
-  metrics: Record<string, number | string | null>;
-}
-
-export interface WalkForwardWindow {
-  window: number;
-  is: [string, string];
-  oos: [string, string];
-  is_trials: number;
-  status?: string;
-  parameters?: Record<string, string>;
-  is_objective?: number | null;
-  oos_objective?: number | null;
-  is_cagr?: number | null;
-  oos_cagr?: number | null;
-  is_run?: string | null;
-  oos_run?: string | null;
-}
-
-export interface OptimizationDetail {
-  id: string;
-  kind: "sweep" | "walk_forward";
-  strategy: string;
-  status: string;
-  created_at: string;
-  finished_at: string | null;
-  error: string | null;
-  spec: Record<string, unknown> & { space: Record<string, string[]>; objective: string };
-  summary: {
-    objective: string;
-    warnings: string[];
-    dataset_version?: string | null;
-    // sweep
-    trials?: number;
-    method?: string;
-    status_counts?: Record<string, number>;
-    best?: TrialView | null;
-    top?: TrialView[];
-    pareto?: TrialView[] | null;
-    overfitting?: {
-      deflated_sharpe?: { probability: number; sharpe: number; sharpe_annual: number; expected_max_sharpe: number; trials: number; observations: number };
-      pbo?: { pbo: number; splits: number; blocks: number; trials: number };
-      deflated_sharpe_error?: string;
-      pbo_error?: string;
-    };
-    sensitivity?: {
-      parameters: string[];
-      marginal: Record<string, { value: string; mean: number; min: number; max: number; trials: number }[]>;
-      neighbourhood_ratio: number | null;
-    };
-    // walk-forward
-    windows?: WalkForwardWindow[];
-    oos_equity?: Point[];
-    oos_metrics?: Record<string, number | null>;
-    walk_forward_efficiency?: number | null;
-    parameter_changes?: number;
-    is_trials?: number;
-    oos_runs?: number;
-  } | null;
-  trials: OptimizationTrialRow[];
-}
-
-export interface CompareResult {
-  runs: { id: string; label: string; provenance: string | null; metrics: Record<string, number | string | null> }[];
-  equity: { id: string; label: string; equity: Point[] }[];
-  common_days: number;
-  correlation: (number | null)[][] | null;
-  conventions: string;
   warnings: string[];
 }
 
-export interface Percentiles {
+export interface Bar {
+  symbol: string;
+  ts_ns: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface Tick {
+  symbol: string;
+  ts_ns: number;
+  price: number;
+  size: number;
+  bid: number;
+  ask: number;
+  bid_size: number;
+  ask_size: number;
+}
+
+export interface DatasetSummary {
+  info: DatasetInfo;
+  preview_bars: Bar[];
+  preview_ticks: Tick[];
+}
+
+export interface ExecutionConfig {
+  initial_cash: number;
+  fee_bps: number;
+  min_fee: number;
+  slippage_bps: number;
+  spread_bps: number;
+  allow_short: boolean;
+  max_leverage: number;
+  brokerage_preset: BrokeragePreset;
+  account_type: AccountType;
+  warmup_bars: number;
+  start_ts_ns?: number | null;
+  end_ts_ns?: number | null;
+  max_events?: number | null;
+}
+
+export interface RiskConfig {
+  max_order_qty: number;
+  max_order_notional: number;
+  max_position_weight: number;
+  max_drawdown_pct: number;
+  fat_finger_bps: number;
+  kill_switch_active: boolean;
+}
+
+export interface LatencyBucket {
+  label: string;
+  upper_bound_us: number;
+  count: number;
+}
+
+export interface LatencyReport {
+  sample_count: number;
+  total_elapsed_ms: number;
+  events_per_sec: number;
+  min_us: number;
+  mean_us: number;
+  p50_us: number;
+  p95_us: number;
+  p99_us: number;
+  p999_us: number;
+  max_us: number;
+  sub_ms_pct: number;
+  buckets: LatencyBucket[];
+}
+
+export interface BacktestMetrics {
+  initial_cash: number;
+  final_equity: number;
+  net_profit: number;
+  total_return_pct: number;
+  cagr_pct: number;
+  sharpe_ratio: number;
+  sortino_ratio: number;
+  calmar_ratio: number;
+  max_drawdown_pct: number;
+  annualized_volatility_pct: number;
+  total_trades: number;
+  closed_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  avg_win: number;
+  avg_loss: number;
+  payoff_ratio: number;
+  expectancy: number;
+  max_consecutive_wins: number;
+  max_consecutive_losses: number;
+  avg_trade_duration_secs: number;
+  total_fees: number;
+  total_slippage: number;
+  turnover: number;
+  exposure_pct: number;
+  events_processed: number;
+  benchmark_return_pct: number | null;
+  alpha_pct: number;
+  beta: number;
+  information_ratio: number;
+  var_95_pct: number;
+  cvar_95_pct: number;
+  ulcer_index: number;
+  skewness: number;
+  kurtosis: number;
+  tail_ratio: number;
+}
+
+export interface EquityPoint {
+  ts_ns: number;
+  equity: number;
+  cash: number;
+  drawdown_pct: number;
+  benchmark: number | null;
+}
+
+export interface RoundTripTrade {
+  symbol: string;
+  direction: string;
+  entry_ts_ns: number;
+  exit_ts_ns: number;
+  duration_secs: number;
+  quantity: number;
+  entry_price: number;
+  exit_price: number;
+  gross_pnl: number;
+  net_pnl: number;
+  return_pct: number;
+  fees: number;
+}
+
+export interface MonthlyReturnCell {
+  year: number;
+  month: number;
+  return_pct: number;
+}
+
+export interface RollingMetricPoint {
+  ts_ns: number;
+  rolling_sharpe: number;
+  rolling_vol_pct: number;
+}
+
+export interface Order {
+  id: string;
+  client_order_id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  order_type: "market" | "limit" | "stop" | "stop_limit" | "trailing_stop";
+  quantity: number;
+  filled_qty: number;
+  avg_fill_price: number;
+  limit_price: number | null;
+  stop_price: number | null;
+  trailing_pct?: number | null;
+  oco_group?: string | null;
+  status: string;
+  fee: number;
+  slippage: number;
+  created_ts_ns: number;
+  updated_ts_ns: number;
+  reject_reason: string | null;
+  tag: string;
+}
+
+export interface Fill {
+  fill_id: string;
+  order_id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  quantity: number;
+  price: number;
+  fee: number;
+  slippage: number;
+  ts_ns: number;
+  realized_pnl: number;
+}
+
+export interface LogEntry {
+  ts_ns: number;
+  level: string;
+  message: string;
+}
+
+export interface PlotPoint {
+  ts_ns: number;
+  chart: string;
+  series: string;
+  value: number;
+}
+
+export interface BacktestRunRecord {
+  id: string;
+  project_id: string;
+  project_name: string;
+  language: StrategyLanguage;
+  strategy_hash: string;
+  dataset_name: string;
+  dataset_hash: string;
+  provenance: DataProvenance;
+  status: string;
+  error: string | null;
+  parameters: Record<string, unknown>;
+  execution: ExecutionConfig;
+  created_at: string;
+  metrics: BacktestMetrics;
+  latency: LatencyReport;
+  equity_curve: EquityPoint[];
+  chart_bars: Bar[];
+  orders: Order[];
+  fills: Fill[];
+  round_trips: RoundTripTrade[];
+  monthly_returns: MonthlyReturnCell[];
+  rolling_metrics: RollingMetricPoint[];
+  logs: LogEntry[];
+  plots: PlotPoint[];
+}
+
+export interface BacktestSummaryItem {
+  id: string;
+  project_id: string;
+  project_name: string;
+  language: string;
+  dataset_name: string;
+  provenance: string;
+  status: string;
+  created_at: string;
+  total_return_pct: number;
+  sharpe_ratio: number;
+  max_drawdown_pct: number;
+  total_trades: number;
+  p50_us: number;
+  p99_us: number;
+  events_per_sec: number;
+}
+
+export interface MonteCarloBandPoint {
+  step: number;
   p5: number;
   p25: number;
   p50: number;
@@ -366,259 +353,539 @@ export interface Percentiles {
   p95: number;
 }
 
-export interface RobustnessResult {
-  run_id: string;
-  warnings: string[];
-  note: string;
-  bootstrap?: { samples: number; mean_block: number; seed: number; total_return: Percentiles; sharpe_annual: Percentiles; max_drawdown: Percentiles; probability_of_loss: number };
-  bootstrap_error?: string;
-  trade_monte_carlo?: { samples: number; trades: number; max_drawdown_shuffled: Percentiles; net_pnl_resampled: Percentiles; probability_of_net_loss: number };
-  trade_monte_carlo_error?: string;
+export interface MonteCarloResult {
+  iterations: number;
+  horizon_steps: number;
+  initial_equity: number;
+  p5_final_equity: number;
+  p50_final_equity: number;
+  p95_final_equity: number;
+  prob_profit_pct: number;
+  prob_drawdown_gt_20_pct: number;
+  median_max_drawdown_pct: number;
+  p95_max_drawdown_pct: number;
+  fan_chart: MonteCarloBandPoint[];
 }
 
-export interface TradeStats {
-  basis: string;
-  trades: number;
-  wins: number;
-  losses: number;
-  win_rate: number | null;
-  profit_factor: number | null;
-  expectancy: number | null;
-  average_win: number | null;
-  average_loss: number | null;
-  largest_win: number | null;
-  largest_loss: number | null;
-  average_holding_days: number | null;
-  net_pnl: number;
+export interface SymbolResearchStats {
+  symbol: string;
+  bar_count: number;
+  start_price: number;
+  end_price: number;
+  total_return_pct: number;
+  annualized_vol_pct: number;
+  sharpe_est: number;
+  max_drawdown_pct: number;
+  skewness: number;
+  kurtosis: number;
+  var_95_pct: number;
+  autocorr_lag1: number;
 }
 
-export interface BenchmarkStats {
+export interface ResearchReport {
+  dataset: string;
+  primary_symbol: string;
+  symbols: string[];
+  primary_bars: Bar[];
+  symbol_stats: SymbolResearchStats[];
+  normalized_prices: { symbol: string; points: [number, number][] }[];
+  correlation_matrix: number[][];
+  return_histogram: { center_pct: number; label: string; count: number }[];
+  indicator_outputs: {
+    label: string;
+    overlay: boolean;
+    points: [number, number][];
+    aux_series: Record<string, [number, number][]>;
+  }[];
+  catalog_indicators: IndicatorDescriptor[];
+}
+
+export interface PortfolioCombineResult {
+  initial_capital: number;
+  mode: "equal_weight" | "inverse_volatility" | "custom";
+  allocations: {
+    run_id: string;
+    project_name: string;
+    weight: number;
+    standalone_return_pct: number;
+    standalone_sharpe: number;
+    standalone_max_dd_pct: number;
+  }[];
+  combined_equity: EquityPoint[];
+  metrics: BacktestMetrics;
+  correlation_matrix: number[][];
+  avg_standalone_dd_pct: number;
+  drawdown_reduction_pct: number;
+}
+
+export interface ParamRange {
   name: string;
-  common_days: number;
-  strategy_return: number;
-  benchmark_return: number;
-  excess_return: number;
-  beta: number | null;
-  alpha_annual: number | null;
-  correlation: number | null;
-  tracking_error: number | null;
-  information_ratio: number | null;
+  min: number;
+  max: number;
+  step: number;
+  is_int: boolean;
 }
 
-export interface EngineOrderOut {
-  id: number;
-  time: string | null;
-  symbol: string;
-  type: string;
-  direction: string;
-  quantity: number;
-  price: number;
-  status: string;
-  tag: string;
+export interface OptimizationTrial {
+  trial_index: number;
+  parameters: Record<string, unknown>;
+  objective_value: number;
+  total_return_pct: number;
+  sharpe_ratio: number;
+  sortino_ratio: number;
+  max_drawdown_pct: number;
+  win_rate_pct: number;
+  total_trades: number;
+  p99_us: number;
+  oos_return_pct: number | null;
+  oos_sharpe: number | null;
 }
 
-/** GET /api/backtests/{id}/charts (src/quantlab/analytics/charts.py). */
-export interface BacktestCharts {
-  run_id: string;
-  status: string;
-  data_provenance: string;
-  warnings: string[];
-  orders: EngineOrderOut[];
-  allocation?: Record<string, number>;
-  exposure: { average_long: number; average_short: number; average_gross: number; max_gross: number; time_in_market: number } | null;
-  engine_costs: { total_fees: number | null; average_daily_turnover: number | null; total_orders: number | null } | null;
-  charts: {
-    conventions: Record<string, string | number>;
-    equity: Point[];
-    drawdown: Point[];
-    monthly_returns: { year: number; month: number; return: number }[];
-    annual_returns: { year: number; return: number }[];
-    rolling_sharpe: Point[];
-    trades: Record<string, string | number>[];
-    trade_stats: TradeStats;
-    benchmark: { name: string; stats: BenchmarkStats; equity: Point[]; rebased_from: string } | null;
-  };
-}
-
-/** Real data is only ever real_historical or live_recorded; everything else must be labelled. */
-export function isRealProvenance(provenance: string): boolean {
-  return provenance === "real_historical" || provenance === "live_recorded";
-}
-
-// ---- paper trading console (UI-006): read-only, except engaging the kill switch (DEC-0028) ----
-export interface PaperOrderRow {
+export interface OptimizationResult {
   id: string;
-  client_order_key: string;
-  symbol: string;
-  side: string;
-  quantity: number;
-  order_type: string;
-  limit_price: number | null;
-  stop_price: number | null;
-  trail_amount?: number | null; // trailing stop (OMS-001)
-  trail_percent?: boolean | null;
-  time_in_force: string;
-  mode: string;
-  source: string;
-  state: string;
+  project_id: string;
+  project_name: string;
+  dataset_name: string;
+  method: "grid" | "random";
+  objective: string;
+  elapsed_ms: number;
+  trial_count: number;
   created_at: string;
+  best_trial: OptimizationTrial | null;
+  trials: OptimizationTrial[];
 }
 
-export interface RiskCheck {
-  check: string;
-  ok: boolean;
-  detail: string;
-}
-
-export interface OrderTerms {
-  quantity: number;
-  limit_price: number | null;
-  stop_price: number | null;
-  trail_amount: number | null;
-}
-
-export interface PaperOrderDetail {
-  order_id: string;
-  terms?: OrderTerms | null; // current terms after applied amendments (OMS-006)
-  amendments?: { amendment: string; status: string; quantity: number; limit_price: number | null; stop_price: number | null;
-    trail_amount: number | null; detail: Record<string, unknown>; at: string }[];
-  events: { seq: number; state: string; detail: Record<string, unknown>; at: string }[];
-  risk_decisions: { approved: boolean; checks: RiskCheck[]; limits_sha256: string | null; at: string }[];
-  fills: { exec_id: string; quantity: number; price: number; commission: number; at: string; price_state: string }[];
-}
-
-export interface PositionRow {
+export interface Position {
   symbol: string;
   quantity: number;
-  average_price: number;
+  avg_cost: number;
+  market_price: number;
+  unrealized_pnl: number;
   realized_pnl: number;
-  mark: number | null;
-  market_value: number | null;
-  unrealized_pnl: number | null;
+  market_value: number;
 }
 
-export interface PaperPortfolio {
-  account: string;
-  mode: string;
-  fill_price_states: string[];
-  warning: string | null;
-  starting_cash: number;
+export interface PortfolioSnapshot {
+  ts_ns: number;
   cash: number;
-  commissions: number;
+  equity: number;
+  holdings_value: number;
+  unrealized_pnl: number;
   realized_pnl: number;
-  positions: PositionRow[];
+  total_fees: number;
+  positions: Record<string, Position>;
 }
 
-export interface RiskStatus {
-  kill_switch: { engaged: boolean; reason: string | null; at: string | null };
-  limits: { valid: true; sha256: string; values: Record<string, unknown> } | { valid: false; error: string };
-  decisions: { order_id: string; approved: boolean; failed: RiskCheck[]; at: string }[];
+export interface OrderBookSnapshot {
+  symbol: string;
+  ts_ns: number;
+  bids: { price: number; size: number }[];
+  asks: { price: number; size: number }[];
 }
 
-export interface EngageResult {
-  engaged: boolean;
-  cancelled: Record<string, string> | null;
-  still_working: Record<string, string> | null;
-  error: string | null;
-  live_still_working?: Record<string, string> | null;
-  live_error?: string | null;
-}
-
-export const ENGAGE_CONFIRMATION = "ENGAGE KILL SWITCH";
-
-export interface SupervisorStatus {
-  running: boolean;
-  healthy: boolean;
-  error?: string;
-  heartbeat_age_s?: number | null;
-  status: {
-    account: string;
-    heartbeat_at: string | null;
-    ticks: number;
-    last_reconcile_at: string | null;
-    last_reconcile_clean: boolean | null;
-    last_reconcile_error: string | null;
-    last_equity: number | null;
-    kill_switch_engaged_by_supervisor: string | null;
-    errors: string[];
-  } | null;
-}
-
-export interface Job {
+export interface PaperSessionSnapshot {
   id: string;
-  kind: "backtest" | "optimization" | "ml" | "data";
-  title: string;
-  params: Record<string, unknown>;
-  state: "queued" | "running" | "succeeded" | "failed" | "cancelled";
-  created_at: string;
-  started_at: string | null;
-  finished_at: string | null;
-  result_id: string | null;
-  error: string | null;
-  cancel_requested: boolean;
-}
-
-export interface HealthCheck {
-  name: string;
-  status: "ok" | "warn" | "fail";
-  detail: string;
-}
-
-export interface HealthReport {
-  status: "ok" | "warn" | "fail";
-  checked_at: string;
-  checks: HealthCheck[];
-}
-
-export interface DeploymentRow {
-  deployment: string;
-  run: string;
-  strategy?: string;
-  tree_hash?: string;
-  account?: string;
-  state: string; // running | stopped | lost
+  project_id: string;
+  project_name: string;
+  language: StrategyLanguage;
+  symbol: string;
+  feed_source: "simulated_tick" | "binance_ws";
+  tick_interval_ms: number;
   running: boolean;
-  started_at?: string;
-  heartbeat_at?: string;
-  heartbeat_age_s?: number;
-  stopped_by?: string;
-  exit_code?: number | null;
-  data_states?: string[];
-  isolated?: boolean; // DEC-0035: strategy process without network (Linux / WSL2)
-  isolation?: string;
-  paused?: boolean; // DEC-0034: new orders refused (`quantlab paper pause` / `resume`)
-  pause_reason?: string | null;
+  kill_switch_active: boolean;
+  risk_config: RiskConfig;
+  portfolio: PortfolioSnapshot;
+  last_tick: Tick | null;
+  orderbook: OrderBookSnapshot | null;
+  open_orders: Order[];
+  recent_orders: Order[];
+  recent_fills: Fill[];
+  logs: LogEntry[];
+  latency: LatencyReport;
+  ticks_processed: number;
+  created_at: string;
 }
 
-export interface DeploymentLog {
-  deployment: string;
-  run: string;
-  lines: string[];
+export interface ObjectStoreItem {
+  key: string;
+  value: string;
+  updated_at: string;
 }
 
-export interface MlModel {
-  id: string; name: string; version: number; kind: string; dataset: string; dataset_version: string;
-  data_provenance: string; created_at: string;
-  metrics: {
-    task?: "classification" | "regression"; samples: number; scope: string;
-    accuracy?: number; baseline_accuracy?: number; roc_auc?: number | null;
-    rmse?: number; baseline_rmse?: number; rank_ic?: number | null;
-  };
+export const DEFAULT_EXECUTION: ExecutionConfig = {
+  initial_cash: 100000,
+  fee_bps: 2.0,
+  min_fee: 0.0,
+  slippage_bps: 1.5,
+  spread_bps: 1.0,
+  allow_short: true,
+  max_leverage: 2.0,
+  brokerage_preset: "custom",
+  account_type: "margin",
+  warmup_bars: 0,
+  start_ts_ns: null,
+  end_ts_ns: null,
+  max_events: null,
+};
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      const txt = await res.text();
+      if (txt) msg = txt;
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
 }
-export interface AiStatus { provider: string; model: string | null; roles: string[]; tools: { name: string; capability: string }[] }
-export interface AiAnswer { text: string; tool_calls: string[]; turns: number; stopped_early: boolean }
-export interface AiProposal {
-  id: string; status: string; strategy: string; path: string; author: string; rationale: string; diff: string;
-  checks: { syntax_error: string | null; warnings: string[] };
+
+export const api = {
+  health: () => req<HealthInfo>("/api/health"),
+  adapters: () => req<{ adapters: AdapterDescriptor[] }>("/api/adapters"),
+  indicators: () => req<IndicatorDescriptor[]>("/api/indicators"),
+  getRiskDefaults: () => req<RiskConfig>("/api/settings/risk"),
+  putRiskDefaults: (cfg: RiskConfig) =>
+    req<RiskConfig>("/api/settings/risk", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+
+  listTemplates: () => req<StrategyProject[]>("/api/templates"),
+  listProjects: () => req<StrategyProject[]>("/api/projects"),
+  getProject: (id: string) => req<StrategyProject>(`/api/projects/${encodeURIComponent(id)}`),
+  createProject: (body: {
+    name: string;
+    description: string;
+    language: StrategyLanguage;
+    template_id?: string | null;
+  }) =>
+    req<StrategyProject>("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  cloneProject: (id: string, new_name: string) =>
+    req<StrategyProject>(`/api/projects/${encodeURIComponent(id)}/clone`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_name }),
+    }),
+  resetProject: (id: string, template_id?: string | null) =>
+    req<StrategyProject>(`/api/projects/${encodeURIComponent(id)}/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ template_id: template_id ?? null }),
+    }),
+  deleteProject: (id: string) =>
+    req<{ deleted: string }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  updateManifest: (id: string, manifest: ProjectManifest) =>
+    req<StrategyProject>(`/api/projects/${encodeURIComponent(id)}/manifest`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(manifest),
+    }),
+  validateProject: (id: string) =>
+    req<ValidationOutcome>(`/api/projects/${encodeURIComponent(id)}/validate`, {
+      method: "POST",
+    }),
+  readFile: (id: string, path: string) =>
+    req<ProjectFileContent>(
+      `/api/projects/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`
+    ),
+  writeFile: (id: string, path: string, content: string) =>
+    req<ProjectFileContent>(`/api/projects/${encodeURIComponent(id)}/files`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, content }),
+    }),
+  renameFile: (id: string, old_path: string, new_path: string) =>
+    req<ProjectFileInfo>(`/api/projects/${encodeURIComponent(id)}/files/rename`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old_path, new_path }),
+    }),
+  deleteFile: (id: string, path: string) =>
+    req<{ deleted: string }>(
+      `/api/projects/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    ),
+
+  listDatasets: () => req<DatasetInfo[]>("/api/datasets"),
+  getDatasetSummary: (name: string) =>
+    req<DatasetSummary>(`/api/datasets/${encodeURIComponent(name)}`),
+  deleteDataset: (name: string) =>
+    req<{ deleted: string }>(`/api/datasets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  uploadDataset: (form: FormData) =>
+    req<{ dataset: DatasetInfo; validation: unknown }>("/api/datasets/upload", {
+      method: "POST",
+      body: form,
+    }),
+  fetchPublicDataset: (body: {
+    provider: "binance" | "yahoo" | "coinbase" | "stooq";
+    symbol: string;
+    interval: string;
+    limit: number;
+    dataset_name?: string;
+  }) =>
+    req<DatasetInfo>("/api/datasets/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  resampleDataset: (
+    name: string,
+    body: { period_secs: number; new_name?: string }
+  ) =>
+    req<DatasetInfo>(`/api/datasets/${encodeURIComponent(name)}/resample`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  generateSynthBars: (body: {
+    name: string;
+    description: string;
+    asset_class: AssetClass;
+    spec: {
+      symbols: string[];
+      resolution: Resolution;
+      count_per_symbol: number;
+      start_price: number;
+      annual_volatility: number;
+      annual_drift: number;
+      seed: number;
+    };
+  }) =>
+    req<DatasetInfo>("/api/datasets/synthetic/bars", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  generateSynthTicks: (body: {
+    name: string;
+    description: string;
+    asset_class: AssetClass;
+    spec: {
+      symbol: string;
+      count: number;
+      interval_ms: number;
+      start_price: number;
+      spread_bps: number;
+      seed: number;
+    };
+  }) =>
+    req<DatasetInfo>("/api/datasets/synthetic/ticks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  listBacktests: () => req<BacktestSummaryItem[]>("/api/backtests"),
+  getBacktest: (id: string) => req<BacktestRunRecord>(`/api/backtests/${encodeURIComponent(id)}`),
+  deleteBacktest: (id: string) =>
+    req<{ deleted: string }>(`/api/backtests/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runBacktest: (body: {
+    project_id: string;
+    dataset: string;
+    parameters: Record<string, unknown>;
+    execution: ExecutionConfig;
+  }) =>
+    req<BacktestRunRecord>("/api/backtests", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  runMonteCarlo: (id: string, iterations = 1000) =>
+    req<MonteCarloResult>(`/api/backtests/${encodeURIComponent(id)}/montecarlo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ iterations, seed: 42 }),
+    }),
+
+  runResearch: (body: {
+    dataset: string;
+    primary_symbol?: string;
+    indicators: { kind: string; period: number; param2: number }[];
+  }) =>
+    req<ResearchReport>("/api/research/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  combinePortfolios: (body: {
+    run_ids: string[];
+    mode: "equal_weight" | "inverse_volatility" | "custom";
+    custom_weights: number[];
+    initial_capital: number;
+  }) =>
+    req<PortfolioCombineResult>("/api/portfolio/combine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  listOptimizations: () => req<OptimizationResult[]>("/api/optimizations"),
+  runOptimization: (body: {
+    project_id: string;
+    dataset: string;
+    method: "grid" | "random";
+    param_ranges: ParamRange[];
+    max_trials: number;
+    objective: string;
+    walk_forward_split: number | null;
+    base_parameters: Record<string, unknown>;
+    execution: ExecutionConfig;
+  }) =>
+    req<OptimizationResult>("/api/optimizations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  listPaperSessions: () => req<PaperSessionSnapshot[]>("/api/paper"),
+  deployPaper: (body: {
+    project_id: string;
+    symbol: string;
+    feed_source: "simulated_tick" | "binance_ws";
+    tick_interval_ms: number;
+    start_price: number;
+    parameters: Record<string, unknown>;
+    execution: ExecutionConfig;
+  }) =>
+    req<PaperSessionSnapshot>("/api/paper", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  stopPaper: (id: string) =>
+    req<{ stopped: string }>(`/api/paper/${encodeURIComponent(id)}/stop`, { method: "POST" }),
+  paperManualOrder: (
+    id: string,
+    body: {
+      symbol: string;
+      side: "buy" | "sell";
+      order_type: "market" | "limit" | "stop" | "trailing_stop";
+      quantity: number;
+      limit_price?: number | null;
+      stop_price?: number | null;
+      trailing_pct?: number | null;
+      take_profit?: number | null;
+      stop_loss?: number | null;
+    }
+  ) =>
+    req<{ submitted: boolean }>(`/api/paper/${encodeURIComponent(id)}/order`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  paperCancelOrder: (id: string, orderId: string) =>
+    req<{ cancelled: string }>(
+      `/api/paper/${encodeURIComponent(id)}/cancel/${encodeURIComponent(orderId)}`,
+      { method: "POST" }
+    ),
+  paperCancelAll: (id: string) =>
+    req<{ cancelled: boolean }>(`/api/paper/${encodeURIComponent(id)}/cancel-all`, {
+      method: "POST",
+    }),
+  paperKillSwitch: (id: string, active: boolean) =>
+    req<{ kill_switch_active: boolean }>(`/api/paper/${encodeURIComponent(id)}/kill-switch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active }),
+    }),
+  paperUpdateRisk: (id: string, cfg: RiskConfig) =>
+    req<RiskConfig>(`/api/paper/${encodeURIComponent(id)}/risk`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+
+  listObjectStore: () => req<ObjectStoreItem[]>("/api/object-store"),
+  putObjectStore: (key: string, value: string) =>
+    req<ObjectStoreItem>("/api/object-store", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, value }),
+    }),
+  deleteObjectStore: (key: string) =>
+    req<{ deleted: string }>(`/api/object-store/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    }),
+};
+
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${path}`;
 }
-export interface OpsStatus {
-  resources: { sections: Record<string, number>; free_bytes: number; total_bytes: number; low_disk: boolean };
-  backups: { name: string; bytes: number }[];
+
+export function fmtUsd(v: number): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 2,
+  }).format(v);
 }
-export interface PortfolioResult {
-  method: string; weights_basis: string; runs: { id: string; label: string }[]; weights: number[]; risk_contribution: number[];
-  equity: [string, number][]; metrics: { total_return: number | null; sharpe: number | null; max_drawdown: number | null };
-  risk: { level: number; historical_var: number; historical_es: number };
-  worst_periods: { start: string; end: string; return: number }[]; limitations: string[]; warnings: string[];
+
+export function fmtPct(v: number, digits = 2): string {
+  const sign = v > 0 ? "+" : "";
+  return `${sign}${v.toFixed(digits)}%`;
 }
-export interface LiveStatus { configured: boolean; account: string | null; active: boolean; expires_at: string | null; reason: string }
+
+export function fmtLatencyUs(us: number): string {
+  if (us < 1000) return `${us.toFixed(1)} μs`;
+  return `${(us / 1000).toFixed(2)} ms`;
+}
+
+export function fmtTimeShort(tsNs: number): string {
+  if (!tsNs) return "--:--:--";
+  const d = new Date(Math.floor(tsNs / 1_000_000));
+  return d.toISOString().slice(11, 19);
+}
+
+export function fmtDateTime(tsNs: number): string {
+  if (!tsNs) return "—";
+  const d = new Date(Math.floor(tsNs / 1_000_000));
+  return d.toISOString().replace("T", " ").slice(0, 19);
+}
+
+export function fmtProvenance(p: string): string {
+  switch (p) {
+    case "real_historical":
+      return "Real Historical";
+    case "live_recorded":
+      return "Live Recorded";
+    case "synthetic":
+      return "Synthetic Sim";
+    case "sample":
+      return "Sample Data";
+    default:
+      return p;
+  }
+}
+
+export function fmtAdapterStatus(status: string): { label: string; badgeClass: string } {
+  switch (status) {
+    case "active":
+      return { label: "Active", badgeClass: "badge-ok" };
+    case "pluggable_ready":
+      return { label: "Ready", badgeClass: "badge-python" };
+    case "pluggable_scaffold":
+      return { label: "Scaffold", badgeClass: "badge-warn" };
+    default:
+      return { label: status, badgeClass: "badge-muted" };
+  }
+}
+
+export function parseDiagnosticLine(message: string): number | null {
+  if (!message) return null;
+  const m = message.match(/\bline\s+(\d+)\b/i) ?? message.match(/:(\d+):\d+/);
+  if (!m?.[1]) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 1 ? n : null;
+}

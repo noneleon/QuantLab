@@ -73,7 +73,7 @@ Last reviewed: 2026-11-07
 |---|---|---|---|
 | Web IDE, project management | C | UI-003, STR-001 | Monaco-based; strategies in user Git. |
 | Collaboration / multi-user orgs | N/A (later C) | — | Out of scope for MVP; single-owner platform. |
-| Object Store | C | — (not yet registered) | Local filesystem/DB equivalent; register when needed. |
+| Object Store | C | OBJ-001 | Persistent local `QUANTLAB_HOME/object_store/` shared across LEAN runs (`object-store-root`), Research, SDK, CLI and read-only API (CHANGE-0075). |
 | Mia / AI assistant | C | AI-001..005 | Provider-independent; local Ollama option. |
 | Alpha Streams / marketplace | N/A | — | Not applicable to a self-hosted platform. |
 | Cloud compute nodes for backtests | N/A → C | CORE-007 | Local process pool; optional remote worker later. |
@@ -97,7 +97,7 @@ QuantLab needs no QuantConnect account or plan; it runs only the open-source LEA
 | Reproducible backtest history | Immutable runs, snapshots, reruns, golden suite (BT-003, BT-010) | TESTED |
 | Cloud parameter optimization | Phase 4 (OPT-*) | PLANNED |
 | Live trading nodes | Phase 5 paper (OMS + risk gate), Phase 6 live behind safety gates (LIVE-003) | see IMPLEMENTATION_STATUS |
-| Object store | Per-run `/Storage` folder (LEAN, local) | IMPLEMENTED |
+| Object store | Persistent local `QUANTLAB_HOME/object_store/` mounted into LEAN + CLI/SDK/Research/API (OBJ-001) | TESTED |
 | `lean` CLI login-gated commands | Not used; QuantLab drives LEAN directly (DEC-0003) | n/a |
 
 ## Added 2026-11-09 (CHANGE-0053..0058)
@@ -105,6 +105,6 @@ QuantLab needs no QuantConnect account or plan; it runs only the open-source LEA
 |---|---|---|
 | Multi-strategy portfolios | BT-009, PORT-005 | Computed from recorded equity; no netting or shared cash |
 | Machine learning | ML-001..007 | scikit-learn, LightGBM, XGBoost, PyTorch; own features, labels and models through plugins (EXT-001); verified on native LEAN, CPU only |
-| Python API | SDK-001 | `import quantlab as ql`; no order entry |
-| Web console: run and set up research | UI-009 | Backtests, optimizations, model training, data import and download from the browser; no order entry |
+| Python API | SDK-001 | `import quantlab as ql` (data, ML, strategies, backtests, optimization, research); no order entry |
+| Web console: run and set up research | UI-009 | Backtests, optimizations, model training, data import and download (incl. `--quotes` for minute data) from the browser; no order entry |
 | Mia / AI assistant | AI-001..005 | Read and propose only; real providers not yet exercised |

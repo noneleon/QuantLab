@@ -1,0 +1,15 @@
+name = "Tick OrderBook Imbalance (Rhai HFT)"
+description = "Sub-millisecond tick-level order book imbalance & micro-EMA momentum strategy."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-ticks"
+tags = ["hft", "tick", "microstructure", "rhai"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+symbol = "BTCUSDT"
+fast_ticks = 20
+slow_ticks = 80
+imbalance_threshold = 0.18
+order_qty = 0.25
+cooldown_ticks = 30

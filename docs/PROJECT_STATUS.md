@@ -1,24 +1,23 @@
 # Project Status
 
-**Current phase:** Phase 2 — Market data & research (2a data foundation, 2b LEAN export/backtests on datasets, 2c research API + Jupyter, 2d web UI shell done; 2e corporate actions + Tiingo provider done; Phase 2 functionally complete except RES-003/005 and UI polish).
-Phase 1 code complete; **M1 acceptance (real LEAN on Docker) still pending.**
-**Last change:** CHANGE-0071 (2026-11-14)
-**Overall health:** Native LEAN verified on the owner's Windows PC (CHANGE-0053); Docker launcher and IBKR not. Core, LEAN engine adapter, strategies, backtests, analytics, CLI, read-only API and the data catalog are implemented and tested (CI green). No trading or portfolio yet; the web UI edits strategy files only (everything else read-only).
+**Current phase:** Platform core through Phase 8 implemented; QuantConnect local parity expanded (Object Store, IDE ops, backtest logs, research indicators); Phase 9 hardening & real-gateway IBKR paper verification in progress.
+**Last change:** CHANGE-0077 (2026-12-05)
+**Overall health:** Native and Docker LEAN launchers both verified on the owner's Windows 11 PC (CHANGE-0053, CHANGE-0063). First real TWS 10.39 paper-login check passed (CHANGE-0070); IBKR minute history + quote-bars support implemented (CHANGE-0071, CHANGE-0072), Python SDK extended with optimization and backtest evaluation (CHANGE-0073), split-aware jump validation and interrupted backtest recovery added (CHANGE-0074), QuantConnect-parity Object Store (`OBJ-001`), IDE delete/rename/clone/diff, parsed backtest logs (`KI-0016`) and QuantBook-style research indicators (`RES-002`) added (CHANGE-0075), strictly read-only Live Trading Console (`/live`, `/live/orders/:id`, `GET /api/live/*`) plus read-only live CLI inspection added (CHANGE-0076), and the Web UI redesigned into a modern QuantConnect-style dark-first workstation with light theme toggle, grouped icon nav rail, `Ctrl+K` top command bar, and dark-themed charts/CodeMirror IDE (CHANGE-0077). Live trading remains off by default and unverified against a real gateway (KI-0095).
 
 ## Phase progress
 | Phase | Name | Status |
 |---|---|---|
 | 0 | Repository & architecture audit | DONE — approved by owner 2026-11-06 |
-| 1 | Core infrastructure + M1 | IN PROGRESS — 1a (config, logging, paths, skeleton, CI) + 1b (DB, migrations, audit, ids/clock, secrets) + 1c (LEAN engine adapter) + 1d (strategies, backtests, metrics) + 1e (CLI, read-only API) done; M1 acceptance pending |
-| 2 | Market data & research | IN PROGRESS — 2a (providers, CSV import, validation, versioned catalog, export) + 2b (LEAN export, backtests on datasets) + 2c (research API, statistics, JupyterLab) + 2d (web UI shell, dataset/backtest views) + 2e (corporate actions, Tiingo provider) done |
-| 2f | Market-data migration (Tiingo → IBKR) | IN PROGRESS — slices A + B done (B tested with a fake client only; needs owner's IB Gateway); C in Phase 5 |
-| 3 | Backtesting depth | IN PROGRESS — 3a (charts, benchmark, report, UI) and 3b (quantlab_lean, execution models, templates; stub-tested) done; 3c part 1 (editor + library, golden suite) done; remaining 3c: native launcher + C# (need .NET, KI-0055) |
-| 4 | Optimization | DONE (engine-free parts) — 4a statistics, 4b Optuna/views/comparison, 4c lifecycle + notebook promotion; real-LEAN verification pending (KI-0002) |
-| 5 | Portfolio & paper | IN PROGRESS — 5a (OMS, risk gate, kill switch, paper broker, book, reconciliation) done; 5b-1 (drawdown, buying power, cooldown, cancel-all on kill) 5b-2 (web console, DEC-0028), 5b-3 (IBKR paper adapter, fake-client tested, DEC-0029) and 5b-4 (paper supervisor, DEC-0030) done; remaining: OMS-007 LEAN gateway (needs .NET), real IBKR paper check |
-| 6 | Live | IMPLEMENTED on a fake client only, off by default (DEC-0042). Do not activate before a paper-login run (KI-0095) |
-| 7 | Advanced | IN PROGRESS — BT-009, PORT-005, RISK-007, ML-001..007 (PyTorch, open feature sets/labels/models), EXT-001 (plugins), SDK-001 (Python SDK), DATA-023 done or partial; DATA-014/015 and BRK-006 need external data or accounts |
+| 1 | Core infrastructure + M1 | DONE — core, engine (Docker + native verified), strategies, backtests (incl. interrupted recovery), analytics, CLI, API/WS |
+| 2 | Market data & research | DONE (except RES-003 blocked) — catalog, validation (incl. split-aware jump check & quote bars), corporate actions, Tiingo (verified), LEAN export (trade + quote bars), research API, JupyterLab, web UI |
+| 2f | Market-data migration (Tiingo → IBKR) | IN PROGRESS — slices A + B done (IBKR minute history verified on TWS paper login, CHANGE-0071; quote bars golden/unit-tested, real gateway quote fetch pending KI-0109); C in Phase 5 |
+| 3 | Backtesting depth | DONE — charts, benchmark, HTML report, `quantlab_lean` + execution models (verified on Docker), templates, editor, golden suite, native launcher & C# (verified) |
+| 4 | Optimization | DONE — grid/random/Optuna TPE, walk-forward, robustness, DSR/PBO, UI views, lifecycle gates, notebook promotion, Python SDK (`lab.optimize`, CHANGE-0073) |
+| 5 | Portfolio & paper | IN PROGRESS — OMS (incl. modify/trailing/bracket/OCO), central risk gate (incl. stop policy, T+1 settlement, reference limits), kill switch, paper broker, IBKR paper adapter (partly verified on TWS paper login, CHANGE-0070), supervisor, LEAN gateway brokerage (verified on real LEAN), web console; remaining: fuller IBKR paper order-type/reconcile checks (KI-0075) |
+| 6 | Live | IMPLEMENTED on a fake client only, off by default (DEC-0042); read-only Live Trading Console & CLI inspection added (CHANGE-0076). Do not activate before a paper-login run (KI-0095) |
+| 7 | Advanced | IN PROGRESS — BT-009, PORT-005, RISK-007, ML-001..007 (PyTorch, open feature sets/labels/models), EXT-001 (plugins), SDK-001 (Python SDK incl. optimization), DATA-023 done; DATA-014/015 and BRK-006 need external data or accounts |
 | 8 | AI | IN PROGRESS — AI-001..005, SEC-005 done; real providers unverified (KI-0086) |
-| 9 | Hardening | IN PROGRESS — OPS-004 done, OPS-005 partial; SEC-004 and the security audit not started |
+| 9 | Hardening | IN PROGRESS — OPS-004/005, SEC-004 implemented; per-run performance history & security audit pending |
 
 ## What exists
 - Project memory: `CLAUDE.md`, `docs/*`, `.claude/commands`, `.claude/agents`.
@@ -34,7 +33,7 @@ Phase 1 code complete; **M1 acceptance (real LEAN on Docker) still pending.**
 - `web/` (UI-001/002/004/008): React UI served by `quantlab serve` (token URL printed at start).
 - Packaging: `pyproject.toml` + `uv.lock`, Python 3.11 (CORE-001). CI: `.github/workflows/ci.yml` (MEM-004, green on ubuntu + windows).
 - `tools/env_check.py` environment probe.
-- Tests: 929 Python passed, 5 skipped (Windows, including 8 real-LEAN), 34 web, 20 C#; 89 % coverage; 6 import-linter contracts.
+- Tests: last full suite 1149 Python (CHANGE-0067); CHANGE-0072..0074 verified 598 Python tests across all affected suites + 45 web tests + `ruff` / `mypy --strict` / 7 import-linter contracts + `vite build`.
 - PR noneleon/Quantlab#1 open from this branch (opened by owner).
 
 ## Decisions

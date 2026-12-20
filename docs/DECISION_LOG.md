@@ -442,3 +442,28 @@ Date: 2026-11-13 · Status: accepted (owner: "I cannot run strategies in the web
 - Still not possible from the console: placing, changing or cancelling orders, deploying, releasing the kill switch, changing risk limits,
   editing the configuration (the engine notice says what to change; the owner changes it), anything live.
 - The run page is part of the navigation. A page that exists but cannot be found counts as missing.
+
+### DEC-0045 — Quote bars are an optional part of a dataset version
+Date: 2026-11-14 · Status: accepted (owner: "加报价再测", after KI-0109 showed the strategy's spread filter had no data)
+- A minute or second dataset version may carry quote bars (bid and ask OHLC + sizes) in `_quotes.parquet`, beside the per-symbol trade
+  bar files, the same way corporate actions are carried. No separate quote dataset: a backtest binds one dataset version, and its LEAN export
+  then has both `_trade.zip` and `_quote.zip` files, so the binding, the reproduce check and the web console stay as they are.
+- The version hash includes the quotes only when there are some, so every existing version keeps its hash and its LEAN export.
+- Quotes are fetched only when asked for (`--quotes`), from providers that declare `supports_quotes` (IBKR so far). IB's historical
+  BID / ASK bars have no sizes: stored as NaN, written to LEAN as 0.
+- Research reads stay trade bars only; reading quotes in research is a later addition if needed.
+
+### DEC-0046 — Local QuantConnect parity: persistent Object Store, IDE file management, parsed backtest logs, research indicators
+Date: 2026-11-26 · Status: accepted (owner: "继续开发功能 我想具有quantconnected一样的功能 实现"; extends DEC-0024/DEC-0044)
+- Persistent Object Store (`OBJ-001`): `QUANTLAB_HOME/object_store/` is mounted/pointed as LEAN's `object-store-root` for backtests and
+  exposed via `quantlab object-store`, `lab.object_store`, `qr.object_store`, and read-only `GET /api/object-store[/{key}]`. Keys are
+  relative POSIX paths (no `..`, no symlinks), atomic writes, bounded size (100 MB default).
+- IDE parity (`UI-003`, `STR-001`, `STR-002`, `KI-0054`): `StrategyWorkspace` adds conflict-checked file delete/rename (refusing `entry_file`
+  and archived strategies), strategy `clone`, and snapshot `diff_directories`; API adds `POST /api/strategies/{name}/clone`,
+  `POST /api/strategies/{name}/files-rename`, and `DELETE /api/strategies/{name}/files/{path:path}` (strategy files only; trading/risk/live
+  boundaries of DEC-0028/DEC-0044 unchanged).
+- Parsed backtest logs (`KI-0016`): `quantlab.engine.logs.parse_engine_log` parses `engine.log` and `results/*log*.txt` (redacting tokens)
+  without coupling `backtest` to `engine.lean`; exposed via `quantlab backtest logs`, `GET /api/backtests/{id}/logs`, `run.logs()`, and the
+  Backtest Detail UI panel.
+- Research indicators (`RES-002`): pure analytics indicator library (`quantlab.analytics.indicators`) exposed on `Research.indicator()` /
+  `Research.indicators()`, strictly causal and preserving catalog provenance labels without requiring `quantconnect/research`.

@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""QuantLab v2 Resident Python Strategy Worker (Full QuantConnect Parity Edition)."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import json
+import os
+import sys
+import traceback
+import types
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass
+class IndicatorPoint:
+    value: float
+
+
+@dataclass
+class IndicatorHandle:
+    key: str
+    _algo: "QCAlgorithm"
+
+    @property
+    def is_ready(self) -> bool:
+        return bool(self._algo._indicators.get(self.key, {}).get("ready", False))
+
+    @property
+    def value(self) -> float:
+        return float(self._algo._indicators.get(self.key, {}).get("value", 0.0))
+
+    @property
+    def current(self) -> IndicatorPoint:
+        return IndicatorPoint(self.value)
+
+    def aux(self, name: str, default: float = 0.0) -> float:
+        return float(
+            self._algo._indicators.get(self.key, {})
+            .get("auxiliary", {})
+            .get(name, default)
+        )
+
+    @property
+    def upper_band(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("upper"))
+
+    @property
+    def middle_band(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("middle", self.value))
+
+    @property
+    def lower_band(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("lower"))
+
+    @property
+    def signal(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("signal"))
+
+    @property
+    def histogram(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("histogram"))
+
+    @property
+    def plus_di(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("plus_di"))
+
+    @property
+    def minus_di(self) -> IndicatorPoint:
+        return IndicatorPoint(self.aux("minus_di"))
+
+
+class PositionView:
+    def __init__(self, data: dict[str, Any] | None = None):
+        d = data or {}
+        self.symbol: str = str(d.get("symbol", ""))
+        self.quantity: float = float(d.get("quantity", 0.0))
+        self.avg_cost: float = float(d.get("avg_cost", 0.0))
+        self.market_price: float = float(d.get("market_price", 0.0))
+        self.unrealized_pnl: float = float(d.get("unrealized_pnl", 0.0))
+        self.realized_pnl: float = float(d.get("realized_pnl", 0.0))
+        self.market_value: float = float(d.get("market_value", 0.0))
+
+    @property
+    def invested(self) -> bool:
+        return abs(self.quantity) > 1e-9
+
+    @property
+    def is_long(self) -> bool:
+        return self.quantity > 1e-9
+
+    @property
+    def is_short(self) -> bool:
+        return self.quantity < -1e-9
+
+
+class PortfolioView:
+    def __init__(self, data: dict[str, Any] | None = None):
+        d = data or {}
+        self.cash: float = float(d.get("cash", 0.0))
+        self.equity: float = float(d.get("equity", 0.0))
+        self.total_portfolio_value: float = self.equity
+        self.holdings_value: float = float(d.get("holdings_value", 0.0))
+        self.unrealized_pnl: float = float(d.get("unrealized_pnl", 0.0))
+        self.realized_pnl: float = float(d.get("realized_pnl", 0.0))
+        self.total_fees: float = float(d.get("total_fees", 0.0))
+        self._positions: dict[str, PositionView] = {
+            k.upper(): PositionView(v) for k, v in (d.get("positions") or {}).items()
+        }
+
+    @property
+    def invested(self) -> bool:
+        return any(p.invested for p in self._positions.values())
+
+    def __getitem__(self, symbol: str) -> PositionView:
+        key = str(symbol).upper()
+        return self._positions.get(key, PositionView({"symbol": key}))
+
+    def keys(self):
+        return self._positions.keys()
+
+
+class BarData:
+    def __init__(self, raw: dict[str, Any]):
+        self.symbol: str = str(raw["symbol"]).upper()
+        self.ts_ns: int = int(raw["ts_ns"])
+        self.open: float = float(raw["open"])
+        self.high: float = float(raw["high"])
+        self.low: float = float(raw["low"])
+        self.close: float = float(raw["close"])
+        self.price: float = self.close
+        self.volume: float = float(raw["volume"])
+
+
+class TickData:
+    def __init__(self, raw: dict[str, Any]):
+        self.symbol: str = str(raw["symbol"]).upper()
+        self.ts_ns: int = int(raw["ts_ns"])
+        self.price: float = float(raw["price"])
+        self.size: float = float(raw["size"])
+        self.bid: float = float(raw["bid"])
+        self.ask: float = float(raw["ask"])
+        self.bid_size: float = float(raw["bid_size"])
+        self.ask_size: float = float(raw["ask_size"])
+        self.spread: float = self.ask - self.bid
+
+
+class SliceData(dict):
+    def __init__(self, bar: BarData | None = None, tick: TickData | None = None):
+        super().__init__()
+        self.bar = bar
+        self.tick = tick
+        if bar is not None:
+            self[bar.symbol] = bar
+        if tick is not None:
+            self[tick.symbol] = tick
+
+    def contains_key(self, symbol: str) -> bool:
+        return str(symbol).upper() in self
+
+    def __contains__(self, symbol: object) -> bool:
+        return super().__contains__(str(symbol).upper())
+
+    def __getitem__(self, symbol: str) -> Any:
+        return super().__getitem__(str(symbol).upper())
+
+
+class ObjectStoreView:
+    def __init__(self, algo: "QCAlgorithm"):
+        self._algo = algo
+
+    def contains_key(self, key: str) -> bool:
+        return key in self._algo._object_store
+
+    def read(self, key: str, default: str = "") -> str:
+        return self._algo._object_store.get(key, default)
+
+    def save(self, key: str, value: str) -> None:
+        self._algo._object_store[key] = str(value)
+        self._algo._actions.append({"action": "store_set", "key": key, "value": str(value)})
+
+
+class Resolution:
+    TICK = "tick"
+    SECOND = "second"
+    MINUTE = "minute"
+    HOUR = "hour"
+    DAILY = "daily"
+
+
+class QCAlgorithm:
+    """Base class for dynamic QuantLab Python strategies (QuantConnect-compatible API)."""
+
+    def __init__(self) -> None:
+        self._parameters: dict[str, Any] = {}
+        self._indicators: dict[str, dict[str, Any]] = {}
+        self._pending_indicators: list[dict[str, Any]] = []
+        self._actions: list[dict[str, Any]] = []
+        self._last_prices: dict[str, float] = {}
+        self._object_store: dict[str, str] = {}
+        self.portfolio: PortfolioView = PortfolioView()
+        self.object_store: ObjectStoreView = ObjectStoreView(self)
+        self.ts_ns: int = 0
+        self.is_warming_up: bool = False
+
+    def initialize(self) -> None:
+        pass
+
+    def on_data(self, data: SliceData) -> None:
+        pass
+
+    def on_bar(self, bar: BarData) -> None:
+        pass
+
+    def on_tick(self, tick: TickData) -> None:
+        pass
+
+    def on_consolidated_bar(self, period_secs: int, bar: BarData) -> None:
+        pass
+
+    def on_schedule(self, name: str) -> None:
+        pass
+
+    def on_order_event(self, order: dict[str, Any]) -> None:
+        pass
+
+    def on_end_of_algorithm(self) -> None:
+        pass
+
+    def get_parameter(self, key: str, default: Any = None) -> Any:
+        val = self._parameters.get(key)
+        return default if val is None else val
+
+    def add_equity(self, symbol: str, resolution: str = Resolution.MINUTE) -> str:
+        return symbol.upper()
+
+    def add_crypto(self, symbol: str, resolution: str = Resolution.MINUTE) -> str:
+        return symbol.upper()
+
+    # --- Consolidators & Schedules ---
+    def consolidate(self, symbol: str, period_secs: int) -> None:
+        self._actions.append(
+            {
+                "action": "register_consolidator",
+                "symbol": str(symbol).upper(),
+                "period_secs": max(1, int(period_secs)),
+            }
+        )
+
+    def schedule_every(self, every_n_bars: int, name: str = "rebalance") -> None:
+        self._actions.append(
+            {
+                "action": "schedule_interval",
+                "every_n_bars": max(1, int(every_n_bars)),
+                "name": str(name),
+            }
+        )
+
+    # --- 21 Native Rust Indicators ---
+    def _reg_p(self, kind: str, symbol: str, period: int) -> IndicatorHandle:
+        sym = symbol.upper()
+        p = max(1, int(period))
+        self._pending_indicators.append({"kind": kind, "symbol": sym, "period": p})
+        return IndicatorHandle(f"{kind}:{sym}:{p}", self)
+
+    def sma(self, symbol: str, period: int) -> IndicatorHandle:
+        return self._reg_p("sma", symbol, period)
+
+    def ema(self, symbol: str, period: int) -> IndicatorHandle:
+        return self._reg_p("ema", symbol, period)
+
+    def dema(self, symbol: str, period: int) -> IndicatorHandle:
+        return self._reg_p("dema", symbol, period)
+
+    def tema(self, symbol: str, period: int) -> IndicatorHandle:
+        return self._reg_p("tema", symbol, period)
+
+    def wma(self, symbol: str, period: int) -> IndicatorHandle:
+        return self._reg_p("wma", symbol, period)
+
+    def rsi(self, symbol: str, period: int = 14) -> IndicatorHandle:
+        return self._reg_p("rsi", symbol, period)
+
+    def stoch(self, symbol: str, period: int = 14, d_period: int = 3) -> IndicatorHandle:
+        sym = symbol.upper()
+        p, d = max(1, int(period)), max(1, int(d_period))
+        self._pending_indicators.append(
+            {"kind": "stoch", "symbol": sym, "period": p, "d_period": d}
+        )
+        return IndicatorHandle(f"stoch:{sym}:{p}:{d}", self)
+
+    def willr(self, symbol: str, period: int = 14) -> IndicatorHandle:
+        return self._reg_p("willr", symbol, period)
+
+    def cci(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("cci", symbol, max(2, int(period)))
+
+    def roc(self, symbol: str, period: int = 12) -> IndicatorHandle:
+        return self._reg_p("roc", symbol, period)
+
+    def mom(self, symbol: str, period: int = 10) -> IndicatorHandle:
+        return self._reg_p("mom", symbol, period)
+
+    def bb(self, symbol: str, period: int = 20, k: float = 2.0) -> IndicatorHandle:
+        sym = symbol.upper()
+        p = max(2, int(period))
+        kf = float(k)
+        self._pending_indicators.append({"kind": "bb", "symbol": sym, "period": p, "k": kf})
+        return IndicatorHandle(f"bb:{sym}:{p}:{kf:.2f}", self)
+
+    def keltner(self, symbol: str, period: int = 20, mult: float = 1.5) -> IndicatorHandle:
+        sym = symbol.upper()
+        p = max(2, int(period))
+        mf = float(mult)
+        self._pending_indicators.append({"kind": "keltner", "symbol": sym, "period": p, "k": mf})
+        return IndicatorHandle(f"keltner:{sym}:{p}:{mf:.2f}", self)
+
+    def donchian(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("donchian", symbol, period)
+
+    def macd(self, symbol: str, fast: int = 12, slow: int = 26, signal: int = 9) -> IndicatorHandle:
+        sym = symbol.upper()
+        f, s, sig = max(1, int(fast)), max(1, int(slow)), max(1, int(signal))
+        self._pending_indicators.append(
+            {"kind": "macd", "symbol": sym, "fast": f, "slow": s, "signal": sig}
+        )
+        return IndicatorHandle(f"macd:{sym}:{f}:{s}:{sig}", self)
+
+    def atr(self, symbol: str, period: int = 14) -> IndicatorHandle:
+        return self._reg_p("atr", symbol, period)
+
+    def adx(self, symbol: str, period: int = 14) -> IndicatorHandle:
+        return self._reg_p("adx", symbol, max(2, int(period)))
+
+    def stddev(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("stddev", symbol, max(2, int(period)))
+
+    def zscore(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("zscore", symbol, max(2, int(period)))
+
+    def vwap(self, symbol: str) -> IndicatorHandle:
+        sym = symbol.upper()
+        self._pending_indicators.append({"kind": "vwap", "symbol": sym})
+        return IndicatorHandle(f"vwap:{sym}", self)
+
+    def obv(self, symbol: str) -> IndicatorHandle:
+        sym = symbol.upper()
+        self._pending_indicators.append({"kind": "obv", "symbol": sym})
+        return IndicatorHandle(f"obv:{sym}", self)
+
+    # --- Trading & Advanced Orders ---
+    def set_holdings(self, symbol: str, target_weight: float, tag: str = "") -> None:
+        self._actions.append(
+            {
+                "action": "set_holdings",
+                "symbol": str(symbol).upper(),
+                "target_weight": float(target_weight),
+                "tag": str(tag),
+            }
+        )
+
+    def rebalance_portfolio(self, weights: dict[str, float], tag: str = "rebalance") -> None:
+        self._actions.append(
+            {
+                "action": "rebalance_portfolio",
+                "targets": {str(k).upper(): float(v) for k, v in weights.items()},
+                "tag": str(tag),
+            }
+        )
+
+    def _submit(
+        self,
+        symbol: str,
+        quantity: float,
+        order_type: str,
+        limit_price: float | None = None,
+        stop_price: float | None = None,
+        trailing_pct: float | None = None,
+        take_profit: float | None = None,
+        stop_loss: float | None = None,
+        tag: str = "",
+    ) -> None:
+        qty = float(quantity)
+        if abs(qty) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_order",
+                "request": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if qty > 0 else "sell",
+                    "order_type": order_type,
+                    "quantity": abs(qty),
+                    "limit_price": limit_price,
+                    "stop_price": stop_price,
+                    "trailing_pct": trailing_pct,
+                    "take_profit": take_profit,
+                    "stop_loss": stop_loss,
+                    "time_in_force": "gtc",
+                    "tag": str(tag),
+                },
+            }
+        )
+
+    def market_order(self, symbol: str, quantity: float, tag: str = "") -> None:
+        self._submit(symbol, quantity, "market", tag=tag)
+
+    def limit_order(self, symbol: str, quantity: float, limit_price: float, tag: str = "") -> None:
+        self._submit(symbol, quantity, "limit", limit_price=float(limit_price), tag=tag)
+
+    def stop_order(self, symbol: str, quantity: float, stop_price: float, tag: str = "") -> None:
+        self._submit(symbol, quantity, "stop", stop_price=float(stop_price), tag=tag)
+
+    def stop_limit_order(
+        self, symbol: str, quantity: float, stop_price: float, limit_price: float, tag: str = ""
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "stop_limit",
+            limit_price=float(limit_price),
+            stop_price=float(stop_price),
+            tag=tag,
+        )
+
+    def trailing_stop_order(
+        self, symbol: str, quantity: float, trailing_pct: float, tag: str = "trailing"
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "trailing_stop",
+            trailing_pct=abs(float(trailing_pct)),
+            tag=tag,
+        )
+
+    def bracket_order(
+        self,
+        symbol: str,
+        quantity: float,
+        take_profit: float,
+        stop_loss: float,
+        tag: str = "bracket",
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "market",
+            take_profit=float(take_profit),
+            stop_loss=float(stop_loss),
+            tag=tag,
+        )
+
+    def cancel_order(self, order_id: str) -> None:
+        self._actions.append({"action": "cancel_order", "order_id": str(order_id)})
+
+    def liquidate(self, symbol: str | None = None, tag: str = "") -> None:
+        self._actions.append(
+            {
+                "action": "liquidate",
+                "symbol": str(symbol).upper() if symbol else None,
+                "tag": str(tag),
+            }
+        )
+
+    def cancel_all(self, symbol: str | None = None) -> None:
+        self._actions.append(
+            {
+                "action": "cancel_all",
+                "symbol": str(symbol).upper() if symbol else None,
+            }
+        )
+
+    def log(self, message: str, level: str = "INFO") -> None:
+        self._actions.append({"action": "log", "level": str(level), "message": str(message)})
+
+    def debug(self, message: str) -> None:
+        self.log(message, "DEBUG")
+
+    def plot(self, chart: str, series: str, value: float) -> None:
+        v = float(value)
+        if v != v:
+            return
+        self._actions.append(
+            {"action": "plot", "chart": str(chart), "series": str(series), "value": v}
+        )
+
+    def last_price(self, symbol: str) -> float:
+        return float(self._last_prices.get(str(symbol).upper(), 0.0))
+
+
+def _install_sdk_modules() -> None:
+    sdk = types.ModuleType("quantlab")
+    sdk.QCAlgorithm = QCAlgorithm
+    sdk.Resolution = Resolution
+    sdk.BarData = BarData
+    sdk.TickData = TickData
+    sdk.SliceData = SliceData
+    sys.modules["quantlab"] = sdk
+    sys.modules["AlgorithmImports"] = sdk
+
+
+def _load_strategy_instance(project_dir: str, entry_file: str) -> QCAlgorithm:
+    sys.path.insert(0, project_dir)
+    entry_path = os.path.join(project_dir, entry_file)
+    spec = importlib.util.spec_from_file_location("user_strategy_module", entry_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load strategy module: {entry_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    candidates = [
+        obj
+        for _, obj in inspect.getmembers(module, inspect.isclass)
+        if issubclass(obj, QCAlgorithm) and obj is not QCAlgorithm
+    ]
+    if not candidates:
+        raise RuntimeError(
+            f"No QCAlgorithm subclass found in {entry_file}. Define `class MyStrategy(QCAlgorithm): ...`"
+        )
+    return candidates[0]()
+
+
+def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
+    algo.ts_ns = int(msg.get("ts_ns", 0))
+    algo.is_warming_up = bool(msg.get("is_warming_up", False))
+    algo.portfolio = PortfolioView(msg.get("portfolio"))
+    algo._indicators = msg.get("indicators") or {}
+    algo._last_prices = msg.get("last_prices") or {}
+    algo._object_store = dict(msg.get("object_store") or {})
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        sys.stderr.write("Usage: python_worker.py <project_dir> <entry_file>\n")
+        sys.exit(2)
+
+    _install_sdk_modules()
+    try:
+        algo = _load_strategy_instance(sys.argv[1], sys.argv[2])
+    except Exception:
+        sys.stderr.write(traceback.format_exc())
+        sys.exit(1)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+            op = msg.get("op")
+            algo._actions = []
+            algo._pending_indicators = []
+
+            if op == "shutdown":
+                sys.stdout.write(json.dumps({"ok": True}) + "\n")
+                sys.stdout.flush()
+                break
+
+            if op == "initialize":
+                algo._parameters = msg.get("parameters") or {}
+                algo._object_store = dict(msg.get("object_store") or {})
+                algo.initialize()
+            elif op == "on_bar":
+                _sync(algo, msg)
+                bar = BarData(msg["bar"])
+                algo.on_bar(bar)
+                algo.on_data(SliceData(bar=bar))
+            elif op == "on_tick":
+                _sync(algo, msg)
+                tick = TickData(msg["tick"])
+                algo.on_tick(tick)
+                algo.on_data(SliceData(tick=tick))
+            elif op == "on_consolidated_bar":
+                _sync(algo, msg)
+                algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
+            elif op == "on_schedule":
+                _sync(algo, msg)
+                algo.on_schedule(str(msg.get("name", "")))
+            elif op == "on_order_event":
+                _sync(algo, msg)
+                algo.on_order_event(msg.get("order") or {})
+            elif op == "on_end":
+                _sync(algo, msg)
+                algo.on_end_of_algorithm()
+
+            resp = {
+                "ok": True,
+                "actions": algo._actions,
+                "indicators": algo._pending_indicators,
+            }
+        except Exception as exc:
+            resp = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                "actions": [],
+                "indicators": [],
+            }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

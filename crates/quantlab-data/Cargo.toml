@@ -1,0 +1,22 @@
+[package]
+name = "quantlab-data"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+chrono.workspace = true
+csv.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+parquet.workspace = true
+quantlab-core = { path = "../quantlab-core" }
+rand.workspace = true
+rand_chacha.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

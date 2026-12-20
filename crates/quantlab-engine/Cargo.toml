@@ -1,0 +1,24 @@
+[package]
+name = "quantlab-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+quantlab-core = { path = "../quantlab-core" }
+quantlab-data = { path = "../quantlab-data" }
+quantlab-runtime = { path = "../quantlab-runtime" }
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+uuid.workspace = true

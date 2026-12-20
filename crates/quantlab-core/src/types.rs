@@ -1,0 +1,728 @@
+use chrono::{DateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// UTC timestamp in nanoseconds since Unix epoch.
+pub type TimestampNs = i64;
+
+pub fn now_ns() -> TimestampNs {
+    Utc::now().timestamp_nanos_opt().unwrap_or(0)
+}
+
+pub fn millis_to_ns(ms: i64) -> TimestampNs {
+    ms.saturating_mul(1_000_000)
+}
+
+pub fn ns_to_millis(ns: TimestampNs) -> i64 {
+    ns / 1_000_000
+}
+
+pub fn ns_to_secs(ns: TimestampNs) -> i64 {
+    ns / 1_000_000_000
+}
+
+pub fn ns_to_iso(ns: TimestampNs) -> String {
+    Utc.timestamp_nanos(ns).to_rfc3339()
+}
+
+pub fn parse_timestamp_ns(raw: &str) -> Option<TimestampNs> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<i64>() {
+        return Some(match num.abs() {
+            0..=99_999_999_999 => num.saturating_mul(1_000_000_000),
+            100_000_000_000..=99_999_999_999_999 => num.saturating_mul(1_000_000),
+            100_000_000_000_000..=99_999_999_999_999_999 => num.saturating_mul(1_000),
+            _ => num,
+        });
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.timestamp_nanos_opt();
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Utc.from_utc_datetime(&naive).timestamp_nanos_opt();
+        }
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, fmt) {
+            if let Some(naive) = date.and_hms_opt(0, 0, 0) {
+                return Utc.from_utc_datetime(&naive).timestamp_nanos_opt();
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Tick,
+    Second,
+    Minute,
+    Hour,
+    Daily,
+}
+
+impl Default for Resolution {
+    fn default() -> Self {
+        Self::Minute
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetClass {
+    Equity,
+    Crypto,
+    Futures,
+    Forex,
+    Custom,
+}
+
+impl Default for AssetClass {
+    fn default() -> Self {
+        Self::Equity
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataProvenance {
+    RealHistorical,
+    LiveRecorded,
+    Synthetic,
+    Sample,
+}
+
+impl Default for DataProvenance {
+    fn default() -> Self {
+        Self::RealHistorical
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bar {
+    pub symbol: String,
+    pub ts_ns: TimestampNs,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tick {
+    pub symbol: String,
+    pub ts_ns: TimestampNs,
+    pub price: f64,
+    pub size: f64,
+    pub bid: f64,
+    pub ask: f64,
+    pub bid_size: f64,
+    pub ask_size: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderBookLevel {
+    pub price: f64,
+    pub size: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderBookSnapshot {
+    pub symbol: String,
+    pub ts_ns: TimestampNs,
+    pub bids: Vec<OrderBookLevel>,
+    pub asks: Vec<OrderBookLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarketEvent {
+    Bar(Bar),
+    Tick(Tick),
+    OrderBook(OrderBookSnapshot),
+}
+
+impl MarketEvent {
+    pub fn symbol(&self) -> &str {
+        match self {
+            MarketEvent::Bar(b) => &b.symbol,
+            MarketEvent::Tick(t) => &t.symbol,
+            MarketEvent::OrderBook(ob) => &ob.symbol,
+        }
+    }
+
+    pub fn ts_ns(&self) -> TimestampNs {
+        match self {
+            MarketEvent::Bar(b) => b.ts_ns,
+            MarketEvent::Tick(t) => t.ts_ns,
+            MarketEvent::OrderBook(ob) => ob.ts_ns,
+        }
+    }
+
+    pub fn last_price(&self) -> f64 {
+        match self {
+            MarketEvent::Bar(b) => b.close,
+            MarketEvent::Tick(t) => t.price,
+            MarketEvent::OrderBook(ob) => {
+                let bid = ob.bids.first().map(|l| l.price).unwrap_or(0.0);
+                let ask = ob.asks.first().map(|l| l.price).unwrap_or(bid);
+                if bid > 0.0 && ask > 0.0 {
+                    (bid + ask) * 0.5
+                } else {
+                    bid.max(ask)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    Market,
+    Limit,
+    Stop,
+    StopLimit,
+    TrailingStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInForce {
+    Gtc,
+    Ioc,
+    Fok,
+    Day,
+}
+
+impl Default for TimeInForce {
+    fn default() -> Self {
+        Self::Gtc
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    New,
+    RiskRejected,
+    PendingSubmit,
+    Accepted,
+    PartiallyFilled,
+    Filled,
+    Cancelled,
+    Expired,
+}
+
+impl OrderStatus {
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            OrderStatus::New
+                | OrderStatus::PendingSubmit
+                | OrderStatus::Accepted
+                | OrderStatus::PartiallyFilled
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderRequest {
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub order_type: OrderType,
+    pub quantity: f64,
+    #[serde(default)]
+    pub limit_price: Option<f64>,
+    #[serde(default)]
+    pub stop_price: Option<f64>,
+    #[serde(default)]
+    pub trailing_amount: Option<f64>,
+    #[serde(default)]
+    pub trailing_pct: Option<f64>,
+    #[serde(default)]
+    pub take_profit: Option<f64>,
+    #[serde(default)]
+    pub stop_loss: Option<f64>,
+    #[serde(default)]
+    pub oco_group: Option<String>,
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    #[serde(default)]
+    pub tag: String,
+}
+
+impl OrderRequest {
+    pub fn simple(
+        symbol: String,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: f64,
+    ) -> Self {
+        Self {
+            client_order_id: None,
+            symbol,
+            side,
+            order_type,
+            quantity,
+            limit_price: None,
+            stop_price: None,
+            trailing_amount: None,
+            trailing_pct: None,
+            take_profit: None,
+            stop_loss: None,
+            oco_group: None,
+            time_in_force: TimeInForce::Gtc,
+            tag: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Order {
+    pub id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub order_type: OrderType,
+    pub quantity: f64,
+    pub filled_qty: f64,
+    pub avg_fill_price: f64,
+    pub limit_price: Option<f64>,
+    pub stop_price: Option<f64>,
+    #[serde(default)]
+    pub trailing_amount: Option<f64>,
+    #[serde(default)]
+    pub trailing_pct: Option<f64>,
+    #[serde(default)]
+    pub oco_group: Option<String>,
+    pub time_in_force: TimeInForce,
+    pub status: OrderStatus,
+    pub fee: f64,
+    pub slippage: f64,
+    pub created_ts_ns: TimestampNs,
+    pub updated_ts_ns: TimestampNs,
+    pub reject_reason: Option<String>,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fill {
+    pub fill_id: String,
+    pub order_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub quantity: f64,
+    pub price: f64,
+    pub fee: f64,
+    pub slippage: f64,
+    pub ts_ns: TimestampNs,
+    pub realized_pnl: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Position {
+    pub symbol: String,
+    pub quantity: f64,
+    pub avg_cost: f64,
+    pub market_price: f64,
+    pub unrealized_pnl: f64,
+    pub realized_pnl: f64,
+    pub market_value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioSnapshot {
+    pub ts_ns: TimestampNs,
+    pub cash: f64,
+    pub equity: f64,
+    pub holdings_value: f64,
+    pub unrealized_pnl: f64,
+    pub realized_pnl: f64,
+    pub total_fees: f64,
+    pub positions: BTreeMap<String, Position>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokeragePreset {
+    Custom,
+    InteractiveBrokers,
+    BinanceSpot,
+    BinanceFutures,
+    ZeroCommission,
+}
+
+impl Default for BrokeragePreset {
+    fn default() -> Self {
+        Self::Custom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountType {
+    Margin,
+    Cash,
+}
+
+impl Default for AccountType {
+    fn default() -> Self {
+        Self::Margin
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionConfig {
+    pub initial_cash: f64,
+    pub fee_bps: f64,
+    pub min_fee: f64,
+    pub slippage_bps: f64,
+    pub spread_bps: f64,
+    pub allow_short: bool,
+    pub max_leverage: f64,
+    pub brokerage_preset: BrokeragePreset,
+    pub account_type: AccountType,
+    pub warmup_bars: usize,
+    pub start_ts_ns: Option<TimestampNs>,
+    pub end_ts_ns: Option<TimestampNs>,
+    pub max_events: Option<usize>,
+}
+
+fn default_initial_cash() -> f64 {
+    100_000.0
+}
+fn default_fee_bps() -> f64 {
+    2.0
+}
+fn default_min_fee() -> f64 {
+    0.0
+}
+fn default_slippage_bps() -> f64 {
+    1.5
+}
+fn default_spread_bps() -> f64 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_leverage() -> f64 {
+    2.0
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            initial_cash: default_initial_cash(),
+            fee_bps: default_fee_bps(),
+            min_fee: default_min_fee(),
+            slippage_bps: default_slippage_bps(),
+            spread_bps: default_spread_bps(),
+            allow_short: default_true(),
+            max_leverage: default_max_leverage(),
+            brokerage_preset: BrokeragePreset::Custom,
+            account_type: AccountType::Margin,
+            warmup_bars: 0,
+            start_ts_ns: None,
+            end_ts_ns: None,
+            max_events: None,
+        }
+    }
+}
+
+impl ExecutionConfig {
+    /// Applies QuantConnect-style brokerage fee/margin presets when a non-Custom preset is selected.
+    pub fn normalized(&self) -> Self {
+        let mut cfg = self.clone();
+        match cfg.brokerage_preset {
+            BrokeragePreset::Custom => {}
+            BrokeragePreset::InteractiveBrokers => {
+                cfg.fee_bps = 1.2;
+                cfg.min_fee = 1.0;
+                cfg.slippage_bps = 1.0;
+                cfg.spread_bps = 1.0;
+                cfg.max_leverage = if cfg.account_type == AccountType::Cash { 1.0 } else { 4.0 };
+            }
+            BrokeragePreset::BinanceSpot => {
+                cfg.fee_bps = 7.5;
+                cfg.min_fee = 0.0;
+                cfg.slippage_bps = 2.0;
+                cfg.spread_bps = 1.5;
+                cfg.allow_short = false;
+                cfg.account_type = AccountType::Cash;
+                cfg.max_leverage = 1.0;
+            }
+            BrokeragePreset::BinanceFutures => {
+                cfg.fee_bps = 4.0;
+                cfg.min_fee = 0.0;
+                cfg.slippage_bps = 1.5;
+                cfg.spread_bps = 1.0;
+                cfg.allow_short = true;
+                cfg.max_leverage = 10.0;
+            }
+            BrokeragePreset::ZeroCommission => {
+                cfg.fee_bps = 0.0;
+                cfg.min_fee = 0.0;
+                cfg.slippage_bps = 2.0;
+                cfg.spread_bps = 1.5;
+            }
+        }
+        if cfg.account_type == AccountType::Cash {
+            cfg.allow_short = false;
+            cfg.max_leverage = 1.0;
+        }
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RiskConfig {
+    pub max_order_qty: f64,
+    pub max_order_notional: f64,
+    pub max_position_weight: f64,
+    pub max_drawdown_pct: f64,
+    pub fat_finger_bps: f64,
+    pub kill_switch_active: bool,
+}
+
+fn default_max_order_qty() -> f64 {
+    1_000_000.0
+}
+fn default_max_order_notional() -> f64 {
+    5_000_000.0
+}
+fn default_max_position_weight() -> f64 {
+    2.0
+}
+fn default_max_drawdown_pct() -> f64 {
+    50.0
+}
+fn default_fat_finger_bps() -> f64 {
+    1_000.0
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            max_order_qty: default_max_order_qty(),
+            max_order_notional: default_max_order_notional(),
+            max_position_weight: default_max_position_weight(),
+            max_drawdown_pct: default_max_drawdown_pct(),
+            fat_finger_bps: default_fat_finger_bps(),
+            kill_switch_active: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyLanguage {
+    Rhai,
+    Python,
+}
+
+impl StrategyLanguage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StrategyLanguage::Rhai => "rhai",
+            StrategyLanguage::Python => "python",
+        }
+    }
+
+    pub fn entry_file(self) -> &'static str {
+        match self {
+            StrategyLanguage::Rhai => "main.rhai",
+            StrategyLanguage::Python => "main.py",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub ts_ns: TimestampNs,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlotPoint {
+    pub ts_ns: TimestampNs,
+    pub chart: String,
+    pub series: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquityPoint {
+    pub ts_ns: TimestampNs,
+    pub equity: f64,
+    pub cash: f64,
+    pub drawdown_pct: f64,
+    pub benchmark: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundTripTrade {
+    pub symbol: String,
+    pub direction: String,
+    pub entry_ts_ns: TimestampNs,
+    pub exit_ts_ns: TimestampNs,
+    pub duration_secs: f64,
+    pub quantity: f64,
+    pub entry_price: f64,
+    pub exit_price: f64,
+    pub gross_pnl: f64,
+    pub net_pnl: f64,
+    pub return_pct: f64,
+    pub fees: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonthlyReturnCell {
+    pub year: i32,
+    pub month: u32,
+    pub return_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollingMetricPoint {
+    pub ts_ns: TimestampNs,
+    pub rolling_sharpe: f64,
+    pub rolling_vol_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BacktestMetrics {
+    pub initial_cash: f64,
+    pub final_equity: f64,
+    pub net_profit: f64,
+    pub total_return_pct: f64,
+    pub cagr_pct: f64,
+    pub sharpe_ratio: f64,
+    pub sortino_ratio: f64,
+    pub calmar_ratio: f64,
+    pub max_drawdown_pct: f64,
+    pub annualized_volatility_pct: f64,
+    pub total_trades: usize,
+    pub closed_trades: usize,
+    pub winning_trades: usize,
+    pub losing_trades: usize,
+    pub win_rate_pct: f64,
+    pub profit_factor: f64,
+    pub avg_win: f64,
+    pub avg_loss: f64,
+    pub payoff_ratio: f64,
+    pub expectancy: f64,
+    pub max_consecutive_wins: usize,
+    pub max_consecutive_losses: usize,
+    pub avg_trade_duration_secs: f64,
+    pub total_fees: f64,
+    pub total_slippage: f64,
+    pub turnover: f64,
+    pub exposure_pct: f64,
+    pub events_processed: usize,
+    pub benchmark_return_pct: Option<f64>,
+    #[serde(default)]
+    pub alpha_pct: f64,
+    #[serde(default)]
+    pub beta: f64,
+    #[serde(default)]
+    pub information_ratio: f64,
+    #[serde(default)]
+    pub var_95_pct: f64,
+    #[serde(default)]
+    pub cvar_95_pct: f64,
+    #[serde(default)]
+    pub ulcer_index: f64,
+    #[serde(default)]
+    pub skewness: f64,
+    #[serde(default)]
+    pub kurtosis: f64,
+    #[serde(default)]
+    pub tail_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyAction {
+    #[serde(flatten)]
+    pub kind: StrategyActionKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StrategyActionKind {
+    SubmitOrder {
+        request: OrderRequest,
+    },
+    CancelOrder {
+        order_id: String,
+    },
+    UpdateOrder {
+        order_id: String,
+        quantity: Option<f64>,
+        limit_price: Option<f64>,
+        stop_price: Option<f64>,
+    },
+    SetHoldings {
+        symbol: String,
+        target_weight: f64,
+        tag: String,
+    },
+    RebalancePortfolio {
+        targets: BTreeMap<String, f64>,
+        tag: String,
+    },
+    Liquidate {
+        symbol: Option<String>,
+        tag: String,
+    },
+    CancelAll {
+        symbol: Option<String>,
+    },
+    RegisterConsolidator {
+        symbol: String,
+        period_secs: i64,
+    },
+    ScheduleInterval {
+        every_n_bars: usize,
+        name: String,
+    },
+    Log {
+        level: String,
+        message: String,
+    },
+    Plot {
+        chart: String,
+        series: String,
+        value: f64,
+    },
+    StoreSet {
+        key: String,
+        value: String,
+    },
+}

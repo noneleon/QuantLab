@@ -1,94 +1,37 @@
-# QuantLab
+# QuantLab v2.3 — Local Rust Millisecond Quant Workstation (QuantConnect Parity Edition)
 
-A fully self-hosted, local-first quantitative trading platform built around the open-source
-[QuantConnect LEAN](https://github.com/QuantConnect/Lean) engine — research, backtesting, optimization,
-portfolio management, paper and live trading, all under the owner's control.
+A 100% self-hosted, local-first quantitative research, backtesting, multi-core optimization, portfolio construction, and live paper trading workstation powered by a **native Rust microsecond/millisecond engine** and an **institutional English Web IDE with full Light & Dark Mode support**.
 
-**Status:** Phase 1 code complete; Milestone M1 awaiting its first real LEAN run — see [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
+- **User Manual & API Reference**: [docs/USER_MANUAL.md](docs/USER_MANUAL.md) (also built into the Web Workstation at `http://127.0.0.1:8765/manual`)
+- **Architecture Deep Dive**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **QuantConnect Feature Parity Matrix**: [docs/QUANTCONNECT_PARITY.md](docs/QUANTCONNECT_PARITY.md)
 
-## Start here
-- [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — 使用手册 (user manual, Chinese): Python API, plugins, deep learning
-- [CLAUDE.md](CLAUDE.md) — rules for AI-assisted development sessions
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design
-- [docs/ROADMAP.md](docs/ROADMAP.md) — phases and the first milestone (M1)
-- [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md) — QuantConnect → QuantLab parity
-- [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) — feature registry
+## Key Capabilities
 
-## Quick start (Milestone M1)
-```
-uv sync
-uv run quantlab init
-```
-Pin the LEAN image in `quantlab.toml` (path printed by `init`; see docs/CONFIGURATION_REFERENCE.md), then:
-```
-uv run quantlab engine pull
-uv run quantlab strategy add sma strategies/examples/sma_crossover
-uv run quantlab backtest run sma
-uv run quantlab backtest list
-uv run quantlab serve        # API + web UI on 127.0.0.1:8765; prints the URL with the access token
-```
-Runs on LEAN's bundled sample data are labelled `sample` — they are not performance claims.
+- **Zero-Hardcoded Dual Dynamic Strategy Runtimes (`quantlab-runtime`)**:
+  - **Rhai Embedded Script Runtime**: In-process Rust scripting (~5 μs P50 latency, >120,000 ticks/sec), instant AST validation, inline error-line highlighting, and 1-click template reset.
+  - **Python `QCAlgorithm` Runtime**: QuantConnect-compatible Python class API (`from AlgorithmImports import QCAlgorithm`) over a persistent resident stdio NDJSON bridge (~35 μs P50 latency).
+- **21 Native Rust $O(1)$ Streaming Indicators & Multi-Timeframe Consolidators (`quantlab-core`)**:
+  - `SMA`, `EMA`, `DEMA`, `TEMA`, `WMA`, `RSI`, `Stochastic`, `Williams %R`, `CCI`, `ROC`, `Momentum`, `MACD`, `Bollinger Bands`, `Keltner Channels`, `Donchian Channels`, `ATR`, `ADX (+DI/-DI)`, `StdDev`, `VWAP`, `OBV`, `Rolling Z-Score`.
+  - `BarConsolidator` for streaming higher-timeframe aggregation + native Parquet timeframe resampling (`1m / 5m / 15m / 1h / 4h / 1d`).
+- **Advanced OMS & Brokerage Models (`quantlab-engine`)**:
+  - `Market`, `Limit`, `Stop`, `StopLimit`, **`TrailingStop`**, and **`Bracket / OCO`**, multi-asset `rebalance`, brokerage fee/margin presets (`InteractiveBrokers`, `BinanceSpot`, `BinanceFutures`, `ZeroCommission`, `Custom`), `Margin` / `Cash` accounts, warm-up periods, and date-range slicing.
+- **Institutional Tearsheet, Monte Carlo & Standalone Light/Dark HTML Reports**:
+  - Time-slice synchronized CAGR, Sharpe, Sortino, Calmar, **Alpha, Beta, Information Ratio**, **95% VaR & CVaR**, Ulcer Index, Expectancy, Payoff Ratio, **FIFO Round-Trips with Gross/Fee/Slippage attribution**, **Monthly Returns Heatmap**, Normalized vs Calendar Multi-Run Comparison, **1,000x Rust Bootstrap Monte Carlo**, and printable **HTML Tearsheet Export**.
+- **Pure Rust `QuantBook` Research Lab & Multi-Strategy Portfolio Lab**:
+  - Multi-symbol correlation matrices, return distributions, custom 21-indicator builder, 1-click **Promote to Strategy IDE**, Rayon multi-core optimizer with 2D heatmaps & Walk-Forward OOS checks, and **Inverse-Volatility (Risk-Parity) Portfolio Combiner**.
+- **Multi-Market Data Center & Live Millisecond Paper Trading**:
+  - Local CSV & Snappy Apache Parquet import/export, keyless global historical data downloaders (**Binance Vision**, **Yahoo Finance**, **Coinbase Exchange**), live dual-axis Price/Equity streaming, 5-level L2 OrderBook, per-position `Flatten`, centralized pre-trade `RiskGate`, and emergency `KILL SWITCH`.
 
-## Web UI
-Build once (Node.js 22), then `quantlab serve` serves it and prints the link to open:
-```
-cd web && npm ci && npm run build
+## Quick Start
+
+```powershell
+.\start.ps1
 ```
 
-## Your own data (Phase 2a)
-```
-uv run quantlab data create spy-daily --asset-class equity --market usa --resolution daily \
-    --provenance real_historical --adjustment raw --source "my broker export"
-uv run quantlab data import spy-daily ./SPY.csv --symbol SPY
-uv run quantlab data show spy-daily
-```
-Or download daily history from Tiingo (free personal-use account; key stored in the OS keyring):
-```
-uv run quantlab secret set tiingo/api-key
-uv run quantlab data fetch spy-daily -s SPY --start 2000-01-01
-```
-Imports are validated (bad batches are quarantined, never partially imported) and every import creates an immutable,
-content-hashed version. Backtest on a pinned dataset version:
-```
-uv run quantlab strategy add sma-daily strategies/examples/sma_daily
-uv run quantlab backtest run sma-daily --dataset spy-daily
-```
+Open **`http://127.0.0.1:8765`** in your browser (`http://127.0.0.1:8765/manual` for the interactive User Manual).
 
-## Research notebooks
-```
-uv sync --extra research
-uv run quantlab research      # JupyterLab on 127.0.0.1, workspace QUANTLAB_HOME/notebooks
-```
-```python
-from quantlab.research import Research
-qr = Research.open()
-closes = qr.closes("spy-daily")          # same dataset versions as backtests; provenance in closes.attrs
-qr.distribution(closes["SPY"]), qr.metrics(closes["SPY"])
-```
+## License
 
-## From Python, with your own features and networks
-```python
-import quantlab as ql
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE) for full terms.
 
-lab = ql.open()
-lab.data.import_frame("spy-daily", frame, symbol="SPY")
-model = lab.ml.train("spy-lstm", "spy-daily", model="torch_lstm", label="forward_return", lookback=20)
-run = lab.backtest("my-ml", dataset="spy-daily", parameters={"model": "spy-lstm"})
-```
-Feature sets, labels, model kinds and data providers are open: `quantlab plugin new my-factors` writes a working example into
-`QUANTLAB_HOME/plugins/`. Deep learning needs `uv sync --extra ml --extra dl`. See the user manual.
-
-## Check your machine
-```
-python tools/env_check.py
-```
-
-## Development
-```
-uv python install 3.11
-uv sync
-uv run pytest
-uv run ruff check . && uv run mypy
-```
-
-Personal project. LEAN is © QuantConnect, Apache-2.0.

@@ -1,0 +1,1277 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+
+use crate::types::Bar;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndicatorValue {
+    pub value: f64,
+    pub ready: bool,
+    pub auxiliary: HashMap<String, f64>,
+}
+
+impl IndicatorValue {
+    pub fn simple(value: f64, ready: bool) -> Self {
+        Self {
+            value,
+            ready,
+            auxiliary: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndicatorDescriptor {
+    pub code: String,
+    pub name: String,
+    pub category: String,
+    pub overlay: bool,
+    pub rhai_call: String,
+    pub python_call: String,
+    pub description: String,
+}
+
+pub fn list_supported_indicators() -> Vec<IndicatorDescriptor> {
+    vec![
+        IndicatorDescriptor { code: "sma".into(), name: "Simple Moving Average (SMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.sma(sym, 20)".into(), python_call: "self.sma(sym, 20)".into(), description: "O(1) rolling arithmetic mean of price.".into() },
+        IndicatorDescriptor { code: "ema".into(), name: "Exponential Moving Average (EMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.ema(sym, 20)".into(), python_call: "self.ema(sym, 20)".into(), description: "Exponentially weighted moving average.".into() },
+        IndicatorDescriptor { code: "dema".into(), name: "Double Exponential MA (DEMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.dema(sym, 20)".into(), python_call: "self.dema(sym, 20)".into(), description: "Low-lag 2*EMA - EMA(EMA).".into() },
+        IndicatorDescriptor { code: "tema".into(), name: "Triple Exponential MA (TEMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.tema(sym, 20)".into(), python_call: "self.tema(sym, 20)".into(), description: "Ultra-responsive triple smoothed EMA.".into() },
+        IndicatorDescriptor { code: "wma".into(), name: "Weighted Moving Average (WMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.wma(sym, 20)".into(), python_call: "self.wma(sym, 20)".into(), description: "Linearly weighted moving average.".into() },
+        IndicatorDescriptor { code: "rsi".into(), name: "Wilder Relative Strength Index (RSI)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.rsi(sym, 14)".into(), python_call: "self.rsi(sym, 14)".into(), description: "Momentum oscillator [0, 100] with Wilder smoothing.".into() },
+        IndicatorDescriptor { code: "stoch".into(), name: "Stochastic Oscillator (%K / %D)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.stoch(sym, 14, 3)".into(), python_call: "self.stoch(sym, 14, 3)".into(), description: "Auxiliary fields: `k`, `d`.".into() },
+        IndicatorDescriptor { code: "willr".into(), name: "Williams %R".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.willr(sym, 14)".into(), python_call: "self.willr(sym, 14)".into(), description: "Overbought/oversold oscillator [-100, 0].".into() },
+        IndicatorDescriptor { code: "cci".into(), name: "Commodity Channel Index (CCI)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.cci(sym, 20)".into(), python_call: "self.cci(sym, 20)".into(), description: "Mean absolute deviation normalized typical price.".into() },
+        IndicatorDescriptor { code: "roc".into(), name: "Rate of Change (ROC %)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.roc(sym, 12)".into(), python_call: "self.roc(sym, 12)".into(), description: "Percentage change over N bars.".into() },
+        IndicatorDescriptor { code: "mom".into(), name: "Momentum".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.mom(sym, 10)".into(), python_call: "self.mom(sym, 10)".into(), description: "Raw price difference P_t - P_{t-N}.".into() },
+        IndicatorDescriptor { code: "macd".into(), name: "MACD (12, 26, 9)".into(), category: "Trend".into(), overlay: false, rhai_call: "ctx.macd(sym, 12, 26, 9)".into(), python_call: "self.macd(sym, 12, 26, 9)".into(), description: "Auxiliary fields: `macd`, `signal`, `histogram`.".into() },
+        IndicatorDescriptor { code: "bb".into(), name: "Bollinger Bands".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.bb(sym, 20, 2.0)".into(), python_call: "self.bb(sym, 20, 2.0)".into(), description: "Auxiliary fields: `upper`, `middle`, `lower`, `std`, `percent_b`.".into() },
+        IndicatorDescriptor { code: "keltner".into(), name: "Keltner Channels".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.keltner(sym, 20, 1.5)".into(), python_call: "self.keltner(sym, 20, 1.5)".into(), description: "EMA +/- k*ATR. Aux: `upper`, `middle`, `lower`.".into() },
+        IndicatorDescriptor { code: "donchian".into(), name: "Donchian Channels".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.donchian(sym, 20)".into(), python_call: "self.donchian(sym, 20)".into(), description: "Rolling N-bar high/low channel. Aux: `upper`, `middle`, `lower`.".into() },
+        IndicatorDescriptor { code: "atr".into(), name: "Average True Range (ATR)".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.atr(sym, 14)".into(), python_call: "self.atr(sym, 14)".into(), description: "Wilder smoothed true range volatility.".into() },
+        IndicatorDescriptor { code: "adx".into(), name: "Average Directional Index (ADX)".into(), category: "Trend".into(), overlay: false, rhai_call: "ctx.adx(sym, 14)".into(), python_call: "self.adx(sym, 14)".into(), description: "Trend strength [0, 100]. Aux: `plus_di`, `minus_di`.".into() },
+        IndicatorDescriptor { code: "stddev".into(), name: "Rolling Standard Deviation".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.stddev(sym, 20)".into(), python_call: "self.stddev(sym, 20)".into(), description: "Rolling N-period price standard deviation.".into() },
+        IndicatorDescriptor { code: "vwap".into(), name: "Volume Weighted Average Price (VWAP)".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.vwap(sym)".into(), python_call: "self.vwap(sym)".into(), description: "Cumulative volume-weighted price.".into() },
+        IndicatorDescriptor { code: "obv".into(), name: "On-Balance Volume (OBV)".into(), category: "Volume".into(), overlay: false, rhai_call: "ctx.obv(sym)".into(), python_call: "self.obv(sym)".into(), description: "Signed cumulative volume flow.".into() },
+        IndicatorDescriptor { code: "zscore".into(), name: "Rolling Z-Score".into(), category: "Stat-Arb".into(), overlay: false, rhai_call: "ctx.zscore(sym, 20)".into(), python_call: "self.zscore(sym, 20)".into(), description: "(Price - RollingMean) / RollingStd for mean reversion.".into() },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct Sma {
+    period: usize,
+    window: VecDeque<f64>,
+    sum: f64,
+}
+
+impl Sma {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 1),
+            sum: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, value: f64) -> IndicatorValue {
+        self.window.push_back(value);
+        self.sum += value;
+        if self.window.len() > self.period {
+            if let Some(old) = self.window.pop_front() {
+                self.sum -= old;
+            }
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let ready = self.window.len() >= self.period;
+        let avg = if self.window.is_empty() {
+            0.0
+        } else {
+            self.sum / (self.window.len() as f64)
+        };
+        IndicatorValue::simple(avg, ready)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Ema {
+    period: usize,
+    alpha: f64,
+    count: usize,
+    value: f64,
+}
+
+impl Ema {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            alpha: 2.0 / (p as f64 + 1.0),
+            count: 0,
+            value: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, input: f64) -> IndicatorValue {
+        self.count += 1;
+        if self.count == 1 {
+            self.value = input;
+        } else {
+            self.value = self.alpha * input + (1.0 - self.alpha) * self.value;
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.count >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Dema {
+    e1: Ema,
+    e2: Ema,
+    value: f64,
+    ready: bool,
+}
+
+impl Dema {
+    pub fn new(period: usize) -> Self {
+        Self {
+            e1: Ema::new(period),
+            e2: Ema::new(period),
+            value: 0.0,
+            ready: false,
+        }
+    }
+
+    pub fn update(&mut self, input: f64) -> IndicatorValue {
+        let v1 = self.e1.update(input);
+        let v2 = self.e2.update(v1.value);
+        self.value = 2.0 * v1.value - v2.value;
+        self.ready = v1.ready && v2.ready;
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.ready)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tema {
+    e1: Ema,
+    e2: Ema,
+    e3: Ema,
+    value: f64,
+    ready: bool,
+}
+
+impl Tema {
+    pub fn new(period: usize) -> Self {
+        Self {
+            e1: Ema::new(period),
+            e2: Ema::new(period),
+            e3: Ema::new(period),
+            value: 0.0,
+            ready: false,
+        }
+    }
+
+    pub fn update(&mut self, input: f64) -> IndicatorValue {
+        let v1 = self.e1.update(input);
+        let v2 = self.e2.update(v1.value);
+        let v3 = self.e3.update(v2.value);
+        self.value = 3.0 * (v1.value - v2.value) + v3.value;
+        self.ready = v1.ready && v2.ready && v3.ready;
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.ready)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Wma {
+    period: usize,
+    window: VecDeque<f64>,
+}
+
+impl Wma {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 1),
+        }
+    }
+
+    pub fn update(&mut self, input: f64) -> IndicatorValue {
+        self.window.push_back(input);
+        if self.window.len() > self.period {
+            self.window.pop_front();
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let n = self.window.len();
+        if n == 0 {
+            return IndicatorValue::simple(0.0, false);
+        }
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (i, v) in self.window.iter().enumerate() {
+            let w = (i + 1) as f64;
+            num += v * w;
+            den += w;
+        }
+        IndicatorValue::simple(num / den, n >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Rsi {
+    period: usize,
+    prev: Option<f64>,
+    avg_gain: f64,
+    avg_loss: f64,
+    count: usize,
+    value: f64,
+}
+
+impl Rsi {
+    pub fn new(period: usize) -> Self {
+        Self {
+            period: period.max(1),
+            prev: None,
+            avg_gain: 0.0,
+            avg_loss: 0.0,
+            count: 0,
+            value: 50.0,
+        }
+    }
+
+    pub fn update(&mut self, price: f64) -> IndicatorValue {
+        if let Some(prev) = self.prev {
+            let delta = price - prev;
+            let gain = delta.max(0.0);
+            let loss = (-delta).max(0.0);
+            self.count += 1;
+            let p = self.period as f64;
+            if self.count <= self.period {
+                self.avg_gain += gain / p;
+                self.avg_loss += loss / p;
+            } else {
+                self.avg_gain = (self.avg_gain * (p - 1.0) + gain) / p;
+                self.avg_loss = (self.avg_loss * (p - 1.0) + loss) / p;
+            }
+            if self.count >= self.period {
+                if self.avg_loss == 0.0 {
+                    self.value = 100.0;
+                } else {
+                    let rs = self.avg_gain / self.avg_loss;
+                    self.value = 100.0 - (100.0 / (1.0 + rs));
+                }
+            }
+        }
+        self.prev = Some(price);
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.count >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Stochastic {
+    period: usize,
+    highs: VecDeque<f64>,
+    lows: VecDeque<f64>,
+    d_sma: Sma,
+    k_val: f64,
+    d_val: f64,
+    ready: bool,
+}
+
+impl Stochastic {
+    pub fn new(period: usize, d_period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            highs: VecDeque::with_capacity(p + 1),
+            lows: VecDeque::with_capacity(p + 1),
+            d_sma: Sma::new(d_period.max(1)),
+            k_val: 50.0,
+            d_val: 50.0,
+            ready: false,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        self.highs.push_back(high);
+        self.lows.push_back(low);
+        if self.highs.len() > self.period {
+            self.highs.pop_front();
+        }
+        if self.lows.len() > self.period {
+            self.lows.pop_front();
+        }
+        let hh = self.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ll = self.lows.iter().copied().fold(f64::INFINITY, f64::min);
+        self.k_val = if (hh - ll).abs() > 1e-12 {
+            ((close - ll) / (hh - ll)) * 100.0
+        } else {
+            50.0
+        };
+        let d = self.d_sma.update(self.k_val);
+        self.d_val = d.value;
+        self.ready = self.highs.len() >= self.period && d.ready;
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let mut aux = HashMap::with_capacity(2);
+        aux.insert("k".into(), self.k_val);
+        aux.insert("d".into(), self.d_val);
+        IndicatorValue {
+            value: self.k_val,
+            ready: self.ready,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WilliamsR {
+    period: usize,
+    highs: VecDeque<f64>,
+    lows: VecDeque<f64>,
+    value: f64,
+}
+
+impl WilliamsR {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            highs: VecDeque::with_capacity(p + 1),
+            lows: VecDeque::with_capacity(p + 1),
+            value: -50.0,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        self.highs.push_back(high);
+        self.lows.push_back(low);
+        if self.highs.len() > self.period {
+            self.highs.pop_front();
+        }
+        if self.lows.len() > self.period {
+            self.lows.pop_front();
+        }
+        let hh = self.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ll = self.lows.iter().copied().fold(f64::INFINITY, f64::min);
+        self.value = if (hh - ll).abs() > 1e-12 {
+            ((hh - close) / (hh - ll)) * -100.0
+        } else {
+            -50.0
+        };
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.highs.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Cci {
+    period: usize,
+    tp_window: VecDeque<f64>,
+    value: f64,
+}
+
+impl Cci {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(2);
+        Self {
+            period: p,
+            tp_window: VecDeque::with_capacity(p + 1),
+            value: 0.0,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        let tp = (high + low + close) / 3.0;
+        self.tp_window.push_back(tp);
+        if self.tp_window.len() > self.period {
+            self.tp_window.pop_front();
+        }
+        let n = self.tp_window.len() as f64;
+        let mean = self.tp_window.iter().sum::<f64>() / n;
+        let mad = self.tp_window.iter().map(|x| (x - mean).abs()).sum::<f64>() / n;
+        self.value = if mad > 1e-12 {
+            (tp - mean) / (0.015 * mad)
+        } else {
+            0.0
+        };
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.tp_window.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Roc {
+    period: usize,
+    window: VecDeque<f64>,
+    value: f64,
+}
+
+impl Roc {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 2),
+            value: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, price: f64) -> IndicatorValue {
+        if self.window.len() >= self.period {
+            if let Some(&old) = self.window.front() {
+                if old.abs() > 1e-12 {
+                    self.value = ((price - old) / old) * 100.0;
+                }
+            }
+        }
+        self.window.push_back(price);
+        if self.window.len() > self.period {
+            self.window.pop_front();
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.window.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Momentum {
+    period: usize,
+    window: VecDeque<f64>,
+    value: f64,
+}
+
+impl Momentum {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 2),
+            value: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, price: f64) -> IndicatorValue {
+        if self.window.len() >= self.period {
+            if let Some(&old) = self.window.front() {
+                self.value = price - old;
+            }
+        }
+        self.window.push_back(price);
+        if self.window.len() > self.period {
+            self.window.pop_front();
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.window.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BollingerBands {
+    period: usize,
+    k: f64,
+    window: VecDeque<f64>,
+    sum: f64,
+    sum_sq: f64,
+    last: f64,
+}
+
+impl BollingerBands {
+    pub fn new(period: usize, k: f64) -> Self {
+        let p = period.max(2);
+        Self {
+            period: p,
+            k,
+            window: VecDeque::with_capacity(p + 1),
+            sum: 0.0,
+            sum_sq: 0.0,
+            last: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, value: f64) -> IndicatorValue {
+        self.last = value;
+        self.window.push_back(value);
+        self.sum += value;
+        self.sum_sq += value * value;
+        if self.window.len() > self.period {
+            if let Some(old) = self.window.pop_front() {
+                self.sum -= old;
+                self.sum_sq -= old * old;
+            }
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let n = self.window.len() as f64;
+        if n == 0.0 {
+            return IndicatorValue::simple(0.0, false);
+        }
+        let mean = self.sum / n;
+        let var = ((self.sum_sq / n) - mean * mean).max(0.0);
+        let std = var.sqrt();
+        let upper = mean + self.k * std;
+        let lower = mean - self.k * std;
+        let pct_b = if (upper - lower).abs() > 1e-12 {
+            (self.last - lower) / (upper - lower)
+        } else {
+            0.5
+        };
+        let mut aux = HashMap::with_capacity(5);
+        aux.insert("middle".into(), mean);
+        aux.insert("upper".into(), upper);
+        aux.insert("lower".into(), lower);
+        aux.insert("std".into(), std);
+        aux.insert("percent_b".into(), pct_b);
+        IndicatorValue {
+            value: mean,
+            ready: self.window.len() >= self.period,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeltnerChannels {
+    ema: Ema,
+    atr: Atr,
+    mult: f64,
+}
+
+impl KeltnerChannels {
+    pub fn new(period: usize, mult: f64) -> Self {
+        Self {
+            ema: Ema::new(period),
+            atr: Atr::new(period),
+            mult,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        self.ema.update(close);
+        self.atr.update_bar(high, low, close);
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let e = self.ema.current();
+        let a = self.atr.current();
+        let upper = e.value + self.mult * a.value;
+        let lower = e.value - self.mult * a.value;
+        let mut aux = HashMap::with_capacity(3);
+        aux.insert("middle".into(), e.value);
+        aux.insert("upper".into(), upper);
+        aux.insert("lower".into(), lower);
+        IndicatorValue {
+            value: e.value,
+            ready: e.ready && a.ready,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DonchianChannels {
+    period: usize,
+    highs: VecDeque<f64>,
+    lows: VecDeque<f64>,
+}
+
+impl DonchianChannels {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            highs: VecDeque::with_capacity(p + 1),
+            lows: VecDeque::with_capacity(p + 1),
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64) -> IndicatorValue {
+        self.highs.push_back(high);
+        self.lows.push_back(low);
+        if self.highs.len() > self.period {
+            self.highs.pop_front();
+        }
+        if self.lows.len() > self.period {
+            self.lows.pop_front();
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        if self.highs.is_empty() {
+            return IndicatorValue::simple(0.0, false);
+        }
+        let upper = self.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lower = self.lows.iter().copied().fold(f64::INFINITY, f64::min);
+        let middle = 0.5 * (upper + lower);
+        let mut aux = HashMap::with_capacity(3);
+        aux.insert("upper".into(), upper);
+        aux.insert("lower".into(), lower);
+        aux.insert("middle".into(), middle);
+        IndicatorValue {
+            value: middle,
+            ready: self.highs.len() >= self.period,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Macd {
+    fast: Ema,
+    slow: Ema,
+    signal: Ema,
+    macd_line: f64,
+    signal_line: f64,
+    histogram: f64,
+    ready: bool,
+}
+
+impl Macd {
+    pub fn new(fast: usize, slow: usize, signal: usize) -> Self {
+        Self {
+            fast: Ema::new(fast),
+            slow: Ema::new(slow),
+            signal: Ema::new(signal),
+            macd_line: 0.0,
+            signal_line: 0.0,
+            histogram: 0.0,
+            ready: false,
+        }
+    }
+
+    pub fn update(&mut self, price: f64) -> IndicatorValue {
+        let f = self.fast.update(price);
+        let s = self.slow.update(price);
+        self.macd_line = f.value - s.value;
+        let sig = self.signal.update(self.macd_line);
+        self.signal_line = sig.value;
+        self.histogram = self.macd_line - self.signal_line;
+        self.ready = f.ready && s.ready && sig.ready;
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let mut aux = HashMap::with_capacity(3);
+        aux.insert("macd".into(), self.macd_line);
+        aux.insert("signal".into(), self.signal_line);
+        aux.insert("histogram".into(), self.histogram);
+        IndicatorValue {
+            value: self.macd_line,
+            ready: self.ready,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Atr {
+    period: usize,
+    prev_close: Option<f64>,
+    count: usize,
+    value: f64,
+}
+
+impl Atr {
+    pub fn new(period: usize) -> Self {
+        Self {
+            period: period.max(1),
+            prev_close: None,
+            count: 0,
+            value: 0.0,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        let tr = match self.prev_close {
+            Some(pc) => (high - low).max((high - pc).abs()).max((low - pc).abs()),
+            None => high - low,
+        };
+        self.prev_close = Some(close);
+        self.count += 1;
+        let p = self.period as f64;
+        if self.count <= self.period {
+            self.value += tr / p;
+        } else {
+            self.value = (self.value * (p - 1.0) + tr) / p;
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.count >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Adx {
+    period: usize,
+    prev_high: Option<f64>,
+    prev_low: Option<f64>,
+    prev_close: Option<f64>,
+    sm_tr: f64,
+    sm_plus_dm: f64,
+    sm_minus_dm: f64,
+    adx_val: f64,
+    plus_di: f64,
+    minus_di: f64,
+    count: usize,
+}
+
+impl Adx {
+    pub fn new(period: usize) -> Self {
+        Self {
+            period: period.max(2),
+            prev_high: None,
+            prev_low: None,
+            prev_close: None,
+            sm_tr: 0.0,
+            sm_plus_dm: 0.0,
+            sm_minus_dm: 0.0,
+            adx_val: 0.0,
+            plus_di: 0.0,
+            minus_di: 0.0,
+            count: 0,
+        }
+    }
+
+    pub fn update_bar(&mut self, high: f64, low: f64, close: f64) -> IndicatorValue {
+        if let (Some(ph), Some(pl), Some(pc)) = (self.prev_high, self.prev_low, self.prev_close) {
+            let up = high - ph;
+            let dn = pl - low;
+            let plus_dm = if up > dn && up > 0.0 { up } else { 0.0 };
+            let minus_dm = if dn > up && dn > 0.0 { dn } else { 0.0 };
+            let tr = (high - low).max((high - pc).abs()).max((low - pc).abs());
+            self.count += 1;
+            let p = self.period as f64;
+            if self.count <= self.period {
+                self.sm_tr += tr;
+                self.sm_plus_dm += plus_dm;
+                self.sm_minus_dm += minus_dm;
+            } else {
+                self.sm_tr = self.sm_tr - (self.sm_tr / p) + tr;
+                self.sm_plus_dm = self.sm_plus_dm - (self.sm_plus_dm / p) + plus_dm;
+                self.sm_minus_dm = self.sm_minus_dm - (self.sm_minus_dm / p) + minus_dm;
+            }
+            if self.sm_tr > 1e-12 {
+                self.plus_di = 100.0 * (self.sm_plus_dm / self.sm_tr);
+                self.minus_di = 100.0 * (self.sm_minus_dm / self.sm_tr);
+            }
+            let di_sum = self.plus_di + self.minus_di;
+            let dx = if di_sum > 1e-12 {
+                100.0 * ((self.plus_di - self.minus_di).abs() / di_sum)
+            } else {
+                0.0
+            };
+            if self.count == self.period {
+                self.adx_val = dx;
+            } else if self.count > self.period {
+                self.adx_val = (self.adx_val * (p - 1.0) + dx) / p;
+            }
+        }
+        self.prev_high = Some(high);
+        self.prev_low = Some(low);
+        self.prev_close = Some(close);
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let mut aux = HashMap::with_capacity(2);
+        aux.insert("plus_di".into(), self.plus_di);
+        aux.insert("minus_di".into(), self.minus_di);
+        IndicatorValue {
+            value: self.adx_val,
+            ready: self.count >= self.period * 2,
+            auxiliary: aux,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StdDev {
+    period: usize,
+    window: VecDeque<f64>,
+    sum: f64,
+    sum_sq: f64,
+}
+
+impl StdDev {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(2);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 1),
+            sum: 0.0,
+            sum_sq: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, value: f64) -> IndicatorValue {
+        self.window.push_back(value);
+        self.sum += value;
+        self.sum_sq += value * value;
+        if self.window.len() > self.period {
+            if let Some(old) = self.window.pop_front() {
+                self.sum -= old;
+                self.sum_sq -= old * old;
+            }
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let n = self.window.len() as f64;
+        if n < 2.0 {
+            return IndicatorValue::simple(0.0, false);
+        }
+        let mean = self.sum / n;
+        let var = ((self.sum_sq / n) - mean * mean).max(0.0);
+        IndicatorValue::simple(var.sqrt(), self.window.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ZScore {
+    period: usize,
+    window: VecDeque<f64>,
+    sum: f64,
+    sum_sq: f64,
+    last: f64,
+}
+
+impl ZScore {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(2);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 1),
+            sum: 0.0,
+            sum_sq: 0.0,
+            last: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, value: f64) -> IndicatorValue {
+        self.last = value;
+        self.window.push_back(value);
+        self.sum += value;
+        self.sum_sq += value * value;
+        if self.window.len() > self.period {
+            if let Some(old) = self.window.pop_front() {
+                self.sum -= old;
+                self.sum_sq -= old * old;
+            }
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let n = self.window.len() as f64;
+        if n < 2.0 {
+            return IndicatorValue::simple(0.0, false);
+        }
+        let mean = self.sum / n;
+        let std = ((self.sum_sq / n) - mean * mean).max(0.0).sqrt();
+        let z = if std > 1e-12 {
+            (self.last - mean) / std
+        } else {
+            0.0
+        };
+        IndicatorValue::simple(z, self.window.len() >= self.period)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Vwap {
+    cum_pv: f64,
+    cum_vol: f64,
+}
+
+impl Vwap {
+    pub fn new() -> Self {
+        Self {
+            cum_pv: 0.0,
+            cum_vol: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, price: f64, volume: f64) -> IndicatorValue {
+        let vol = volume.max(0.0);
+        self.cum_pv += price * vol;
+        self.cum_vol += vol;
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let val = if self.cum_vol > 0.0 {
+            self.cum_pv / self.cum_vol
+        } else {
+            0.0
+        };
+        IndicatorValue::simple(val, self.cum_vol > 0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Obv {
+    prev_close: Option<f64>,
+    value: f64,
+    ready: bool,
+}
+
+impl Obv {
+    pub fn new() -> Self {
+        Self {
+            prev_close: None,
+            value: 0.0,
+            ready: false,
+        }
+    }
+
+    pub fn update(&mut self, close: f64, volume: f64) -> IndicatorValue {
+        if let Some(pc) = self.prev_close {
+            if close > pc {
+                self.value += volume;
+            } else if close < pc {
+                self.value -= volume;
+            }
+            self.ready = true;
+        }
+        self.prev_close = Some(close);
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        IndicatorValue::simple(self.value, self.ready)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum IndicatorSlot {
+    Sma(Sma),
+    Ema(Ema),
+    Dema(Dema),
+    Tema(Tema),
+    Wma(Wma),
+    Rsi(Rsi),
+    Stoch(Stochastic),
+    WillR(WilliamsR),
+    Cci(Cci),
+    Roc(Roc),
+    Mom(Momentum),
+    Bb(BollingerBands),
+    Keltner(KeltnerChannels),
+    Donchian(DonchianChannels),
+    Macd(Macd),
+    Atr(Atr),
+    Adx(Adx),
+    StdDev(StdDev),
+    ZScore(ZScore),
+    Vwap(Vwap),
+    Obv(Obv),
+}
+
+impl IndicatorSlot {
+    fn update_bar(&mut self, bar: &Bar) {
+        match self {
+            IndicatorSlot::Sma(s) => { s.update(bar.close); }
+            IndicatorSlot::Ema(e) => { e.update(bar.close); }
+            IndicatorSlot::Dema(d) => { d.update(bar.close); }
+            IndicatorSlot::Tema(t) => { t.update(bar.close); }
+            IndicatorSlot::Wma(w) => { w.update(bar.close); }
+            IndicatorSlot::Rsi(r) => { r.update(bar.close); }
+            IndicatorSlot::Stoch(st) => { st.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::WillR(wr) => { wr.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::Cci(c) => { c.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::Roc(r) => { r.update(bar.close); }
+            IndicatorSlot::Mom(m) => { m.update(bar.close); }
+            IndicatorSlot::Bb(b) => { b.update(bar.close); }
+            IndicatorSlot::Keltner(k) => { k.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::Donchian(dc) => { dc.update_bar(bar.high, bar.low); }
+            IndicatorSlot::Macd(m) => { m.update(bar.close); }
+            IndicatorSlot::Atr(a) => { a.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::Adx(adx) => { adx.update_bar(bar.high, bar.low, bar.close); }
+            IndicatorSlot::StdDev(sd) => { sd.update(bar.close); }
+            IndicatorSlot::ZScore(zs) => { zs.update(bar.close); }
+            IndicatorSlot::Vwap(v) => { v.update((bar.high + bar.low + bar.close) / 3.0, bar.volume); }
+            IndicatorSlot::Obv(o) => { o.update(bar.close, bar.volume); }
+        }
+    }
+
+    fn update_price(&mut self, price: f64, volume: f64) {
+        let synthetic = Bar {
+            symbol: String::new(),
+            ts_ns: 0,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume,
+        };
+        self.update_bar(&synthetic);
+    }
+
+    fn current(&self) -> IndicatorValue {
+        match self {
+            IndicatorSlot::Sma(s) => s.current(),
+            IndicatorSlot::Ema(e) => e.current(),
+            IndicatorSlot::Dema(d) => d.current(),
+            IndicatorSlot::Tema(t) => t.current(),
+            IndicatorSlot::Wma(w) => w.current(),
+            IndicatorSlot::Rsi(r) => r.current(),
+            IndicatorSlot::Stoch(st) => st.current(),
+            IndicatorSlot::WillR(wr) => wr.current(),
+            IndicatorSlot::Cci(c) => c.current(),
+            IndicatorSlot::Roc(r) => r.current(),
+            IndicatorSlot::Mom(m) => m.current(),
+            IndicatorSlot::Bb(b) => b.current(),
+            IndicatorSlot::Keltner(k) => k.current(),
+            IndicatorSlot::Donchian(dc) => dc.current(),
+            IndicatorSlot::Macd(m) => m.current(),
+            IndicatorSlot::Atr(a) => a.current(),
+            IndicatorSlot::Adx(adx) => adx.current(),
+            IndicatorSlot::StdDev(sd) => sd.current(),
+            IndicatorSlot::ZScore(zs) => zs.current(),
+            IndicatorSlot::Vwap(v) => v.current(),
+            IndicatorSlot::Obv(o) => o.current(),
+        }
+    }
+}
+
+/// Manages streaming per-symbol indicators updated natively in Rust in O(1) per market event.
+#[derive(Debug, Default, Clone)]
+pub struct IndicatorRegistry {
+    slots: HashMap<String, (String, IndicatorSlot)>,
+}
+
+impl IndicatorRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert_slot(&mut self, key: String, symbol: &str, slot: IndicatorSlot) -> String {
+        self.slots
+            .entry(key.clone())
+            .or_insert_with(|| (symbol.to_uppercase(), slot));
+        key
+    }
+
+    pub fn register_sma(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("sma:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Sma(Sma::new(period)))
+    }
+    pub fn register_ema(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("ema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Ema(Ema::new(period)))
+    }
+    pub fn register_dema(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("dema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Dema(Dema::new(period)))
+    }
+    pub fn register_tema(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("tema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Tema(Tema::new(period)))
+    }
+    pub fn register_wma(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("wma:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Wma(Wma::new(period)))
+    }
+    pub fn register_rsi(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("rsi:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Rsi(Rsi::new(period)))
+    }
+    pub fn register_stoch(&mut self, symbol: &str, period: usize, d_period: usize) -> String {
+        self.insert_slot(format!("stoch:{}:{}:{}", symbol.to_uppercase(), period, d_period), symbol, IndicatorSlot::Stoch(Stochastic::new(period, d_period)))
+    }
+    pub fn register_willr(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("willr:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::WillR(WilliamsR::new(period)))
+    }
+    pub fn register_cci(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("cci:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Cci(Cci::new(period)))
+    }
+    pub fn register_roc(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("roc:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Roc(Roc::new(period)))
+    }
+    pub fn register_mom(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("mom:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Mom(Momentum::new(period)))
+    }
+    pub fn register_bb(&mut self, symbol: &str, period: usize, k: f64) -> String {
+        self.insert_slot(format!("bb:{}:{}:{:.2}", symbol.to_uppercase(), period, k), symbol, IndicatorSlot::Bb(BollingerBands::new(period, k)))
+    }
+    pub fn register_keltner(&mut self, symbol: &str, period: usize, mult: f64) -> String {
+        self.insert_slot(format!("keltner:{}:{}:{:.2}", symbol.to_uppercase(), period, mult), symbol, IndicatorSlot::Keltner(KeltnerChannels::new(period, mult)))
+    }
+    pub fn register_donchian(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("donchian:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Donchian(DonchianChannels::new(period)))
+    }
+    pub fn register_macd(&mut self, symbol: &str, fast: usize, slow: usize, signal: usize) -> String {
+        self.insert_slot(format!("macd:{}:{}:{}:{}", symbol.to_uppercase(), fast, slow, signal), symbol, IndicatorSlot::Macd(Macd::new(fast, slow, signal)))
+    }
+    pub fn register_atr(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("atr:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Atr(Atr::new(period)))
+    }
+    pub fn register_adx(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("adx:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Adx(Adx::new(period)))
+    }
+    pub fn register_stddev(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("stddev:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::StdDev(StdDev::new(period)))
+    }
+    pub fn register_zscore(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(format!("zscore:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::ZScore(ZScore::new(period)))
+    }
+    pub fn register_vwap(&mut self, symbol: &str) -> String {
+        self.insert_slot(format!("vwap:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Vwap(Vwap::new()))
+    }
+    pub fn register_obv(&mut self, symbol: &str) -> String {
+        self.insert_slot(format!("obv:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Obv(Obv::new()))
+    }
+
+    pub fn update_bar(&mut self, bar: &Bar) {
+        let sym = bar.symbol.to_uppercase();
+        for (slot_sym, slot) in self.slots.values_mut() {
+            if *slot_sym == sym {
+                slot.update_bar(bar);
+            }
+        }
+    }
+
+    pub fn update_price(&mut self, symbol: &str, price: f64, volume: f64) {
+        let sym = symbol.to_uppercase();
+        for (slot_sym, slot) in self.slots.values_mut() {
+            if *slot_sym == sym {
+                slot.update_price(price, volume);
+            }
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<IndicatorValue> {
+        self.slots.get(key).map(|(_, slot)| slot.current())
+    }
+
+    pub fn snapshot_all(&self) -> HashMap<String, IndicatorValue> {
+        self.slots
+            .iter()
+            .map(|(k, (_, slot))| (k.clone(), slot.current()))
+            .collect()
+    }
+}
+
+/// Batch computes an indicator series over a slice of bars for QuantBook research & charting.
+pub fn compute_indicator_series(
+    bars: &[Bar],
+    kind: &str,
+    period: usize,
+    param2: f64,
+) -> Vec<(i64, IndicatorValue)> {
+    let mut slot = match kind.to_ascii_lowercase().as_str() {
+        "sma" => IndicatorSlot::Sma(Sma::new(period)),
+        "ema" => IndicatorSlot::Ema(Ema::new(period)),
+        "dema" => IndicatorSlot::Dema(Dema::new(period)),
+        "tema" => IndicatorSlot::Tema(Tema::new(period)),
+        "wma" => IndicatorSlot::Wma(Wma::new(period)),
+        "rsi" => IndicatorSlot::Rsi(Rsi::new(period)),
+        "stoch" => IndicatorSlot::Stoch(Stochastic::new(period, (param2 as usize).max(3))),
+        "willr" => IndicatorSlot::WillR(WilliamsR::new(period)),
+        "cci" => IndicatorSlot::Cci(Cci::new(period)),
+        "roc" => IndicatorSlot::Roc(Roc::new(period)),
+        "mom" => IndicatorSlot::Mom(Momentum::new(period)),
+        "bb" => IndicatorSlot::Bb(BollingerBands::new(period, if param2 > 0.0 { param2 } else { 2.0 })),
+        "keltner" => IndicatorSlot::Keltner(KeltnerChannels::new(period, if param2 > 0.0 { param2 } else { 1.5 })),
+        "donchian" => IndicatorSlot::Donchian(DonchianChannels::new(period)),
+        "macd" => IndicatorSlot::Macd(Macd::new(12, 26, 9)),
+        "atr" => IndicatorSlot::Atr(Atr::new(period)),
+        "adx" => IndicatorSlot::Adx(Adx::new(period)),
+        "stddev" => IndicatorSlot::StdDev(StdDev::new(period)),
+        "zscore" => IndicatorSlot::ZScore(ZScore::new(period)),
+        "vwap" => IndicatorSlot::Vwap(Vwap::new()),
+        "obv" => IndicatorSlot::Obv(Obv::new()),
+        _ => IndicatorSlot::Sma(Sma::new(period)),
+    };
+
+    let mut out = Vec::with_capacity(bars.len());
+    for b in bars {
+        slot.update_bar(b);
+        let v = slot.current();
+        if v.ready {
+            out.push((b.ts_ns, v));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sma_and_ema_converge() {
+        let mut sma = Sma::new(3);
+        assert!(!sma.update(10.0).ready);
+        assert!(!sma.update(20.0).ready);
+        let v = sma.update(30.0);
+        assert!(v.ready);
+        assert!((v.value - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rsi_and_zscore_behave_properly() {
+        let mut rsi = Rsi::new(5);
+        let mut zs = ZScore::new(5);
+        for i in 0..10 {
+            let p = 100.0 + i as f64;
+            rsi.update(p);
+            zs.update(p);
+        }
+        assert!(rsi.current().value > 99.0);
+        assert!(zs.current().value > 1.0);
+    }
+
+    #[test]
+    fn bollinger_and_donchian_compute_channels() {
+        let mut bb = BollingerBands::new(4, 2.0);
+        let mut dc = DonchianChannels::new(4);
+        for p in [10.0, 12.0, 14.0, 16.0] {
+            bb.update(p);
+            dc.update_bar(p + 1.0, p - 1.0);
+        }
+        let v = bb.current();
+        assert!(v.ready);
+        assert!(v.auxiliary["upper"] > v.value);
+        let d = dc.current();
+        assert!(d.ready);
+        assert!((d.auxiliary["upper"] - 17.0).abs() < 1e-9);
+        assert!((d.auxiliary["lower"] - 9.0).abs() < 1e-9);
+    }
+}

@@ -1,0 +1,15 @@
+name = "Pairs Z-Score StatArb (Rhai)"
+description = "Multi-asset SPY vs QQQ statistical arbitrage using rolling Z-Score, portfolio rebalancing & scheduled checks."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-spy-1m"
+tags = ["stat-arb", "pairs", "multi-asset", "rhai"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+leg_a = "SPY"
+leg_b = "QQQ"
+z_window = 40
+entry_z = 1.8
+exit_z = 0.35
+gross_weight = 0.90

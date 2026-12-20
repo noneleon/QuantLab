@@ -1,0 +1,794 @@
+use anyhow::Result;
+use quantlab_core::{
+    BacktestMetrics, Bar, ConsolidatorRegistry, DataProvenance, EquityPoint, ExecutionConfig,
+    Fill, IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
+    MonthlyReturnCell, Order, PlotPoint, RiskConfig, RollingMetricPoint, RoundTripTrade,
+    StrategyAction, StrategyActionKind, StrategyLanguage, TimestampNs,
+};
+use quantlab_data::DatasetInfo;
+use quantlab_runtime::{
+    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::analytics::{
+    compute_metrics, compute_monthly_returns, compute_rolling_metrics, downsample_slice,
+    extract_round_trips,
+};
+use crate::matching::MatchingEngine;
+use crate::portfolio::PortfolioAccountant;
+use crate::risk::RiskGate;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BacktestRequest {
+    pub project_id: String,
+    pub dataset: String,
+    #[serde(default)]
+    pub parameters: HashMap<String, Value>,
+    #[serde(default)]
+    pub execution: ExecutionConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
+    #[serde(default)]
+    pub benchmark_symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BacktestRunRecord {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub language: StrategyLanguage,
+    pub strategy_hash: String,
+    pub dataset_name: String,
+    pub dataset_hash: String,
+    pub provenance: DataProvenance,
+    pub status: BacktestStatus,
+    pub error: Option<String>,
+    pub parameters: HashMap<String, Value>,
+    pub execution: ExecutionConfig,
+    pub created_at: String,
+    pub metrics: BacktestMetrics,
+    pub latency: LatencyReport,
+    pub equity_curve: Vec<EquityPoint>,
+    pub chart_bars: Vec<Bar>,
+    pub orders: Vec<Order>,
+    pub fills: Vec<Fill>,
+    #[serde(default)]
+    pub round_trips: Vec<RoundTripTrade>,
+    #[serde(default)]
+    pub monthly_returns: Vec<MonthlyReturnCell>,
+    #[serde(default)]
+    pub rolling_metrics: Vec<RollingMetricPoint>,
+    pub logs: Vec<LogEntry>,
+    pub plots: Vec<PlotPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineStreamEvent {
+    Progress {
+        run_id: String,
+        processed: usize,
+        total: usize,
+        pct: f64,
+        p99_us: f64,
+        equity: f64,
+    },
+    Log {
+        run_id: String,
+        entry: LogEntry,
+    },
+    Completed {
+        run_id: String,
+        status: BacktestStatus,
+        error: Option<String>,
+    },
+}
+
+pub fn run_backtest(
+    run_id: Option<String>,
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    dataset_info: &DatasetInfo,
+    events: &[MarketEvent],
+    req: &BacktestRequest,
+    object_store: &mut HashMap<String, String>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+) -> Result<BacktestRunRecord> {
+    let id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let exec_cfg = req.execution.normalized();
+
+    let filtered_storage: Vec<MarketEvent>;
+    let active_events: &[MarketEvent] = if exec_cfg.start_ts_ns.is_some()
+        || exec_cfg.end_ts_ns.is_some()
+        || exec_cfg.max_events.is_some()
+    {
+        let start_bound = exec_cfg.start_ts_ns.unwrap_or(i64::MIN);
+        let end_bound = exec_cfg.end_ts_ns.unwrap_or(i64::MAX);
+        if start_bound > end_bound {
+            anyhow::bail!("Backtest start timestamp cannot be after end timestamp (start_ts_ns > end_ts_ns)");
+        }
+        let max_n = exec_cfg.max_events.filter(|&n| n > 0).unwrap_or(usize::MAX);
+        filtered_storage = events
+            .iter()
+            .filter(|e| {
+                let t = e.ts_ns();
+                t >= start_bound && t <= end_bound
+            })
+            .take(max_n)
+            .cloned()
+            .collect();
+        if filtered_storage.is_empty() {
+            anyhow::bail!("No market events found within the selected date/event range");
+        }
+        &filtered_storage
+    } else {
+        if events.is_empty() {
+            anyhow::bail!("Dataset is empty; cannot execute backtest");
+        }
+        events
+    };
+
+    let mut merged_params: HashMap<String, Value> = project
+        .manifest
+        .parameters
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, v) in &req.parameters {
+        merged_params.insert(k.clone(), v.clone());
+    }
+
+    let mut runtime = build_runtime(project, project_dir, runtime_dir, merged_params.clone())?;
+    let mut indicators = IndicatorRegistry::new();
+    let mut consolidators = ConsolidatorRegistry::new();
+    let mut schedules: Vec<(usize, String)> = Vec::new();
+    let mut portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
+    let mut risk = RiskGate::new(req.risk.clone(), exec_cfg.initial_cash);
+    let mut matcher = MatchingEngine::new(exec_cfg.clone());
+    let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut logs: Vec<LogEntry> = Vec::new();
+    let mut plots: Vec<PlotPoint> = Vec::new();
+    let mut raw_equity: Vec<EquityPoint> = Vec::with_capacity(active_events.len().min(60_000));
+    let mut primary_bars: Vec<Bar> = Vec::new();
+
+    let primary_symbol = merged_params
+        .get("symbol")
+        .or_else(|| merged_params.get("leg_a"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_uppercase())
+        .or_else(|| req.benchmark_symbol.as_ref().map(|s| s.to_uppercase()))
+        .or_else(|| dataset_info.symbols.first().cloned())
+        .unwrap_or_default();
+
+    let mut benchmark_initial_price: Option<f64> = None;
+
+    let init_actions = {
+        let mut init_ctx = StrategyInitContext {
+            parameters: &merged_params,
+            indicators: &mut indicators,
+            consolidators: &mut consolidators,
+            schedules: &mut schedules,
+            object_store,
+        };
+        runtime.initialize(&mut init_ctx)?
+    };
+    let start_ts = active_events.first().map(|e| e.ts_ns()).unwrap_or(0);
+    for act in init_actions {
+        handle_non_order_action(&act, start_ts, &mut logs, &mut plots, object_store, stream_tx, &id);
+    }
+
+    let total_events = active_events.len();
+    let warmup_bars = exec_cfg.warmup_bars;
+    let progress_stride = (total_events / 25).max(1);
+    let mut invested_events = 0usize;
+    let mut tracker = LatencyTracker::new(100_000);
+    tracker.reset_clock();
+
+    for (idx, event) in active_events.iter().enumerate() {
+        let t0 = Instant::now();
+        let ts_ns = event.ts_ns();
+        let sym = event.symbol().to_uppercase();
+        let px = event.last_price();
+        let is_warming_up = idx < warmup_bars;
+        last_prices.insert(sym.clone(), px);
+
+        let bid_ask = match event {
+            MarketEvent::Bar(bar) => {
+                indicators.update_bar(bar);
+                if bar.symbol == primary_symbol {
+                    primary_bars.push(bar.clone());
+                }
+                None
+            }
+            MarketEvent::Tick(tick) => {
+                indicators.update_price(&tick.symbol, tick.price, tick.size);
+                Some((tick.bid, tick.ask))
+            }
+            MarketEvent::OrderBook(ob) => {
+                let bid = ob.bids.first().map(|l| l.price).unwrap_or(px);
+                let ask = ob.asks.first().map(|l| l.price).unwrap_or(px);
+                indicators.update_price(&ob.symbol, px, 0.0);
+                Some((bid, ask))
+            }
+        };
+
+        let resting_fills = matcher.match_resting_orders(event, &mut portfolio);
+        portfolio.mark_to_market(&last_prices);
+
+        for (ord, _) in resting_fills {
+            let snap = portfolio.snapshot(ts_ns);
+            let view = RuntimeContextView {
+                ts_ns,
+                is_warming_up,
+                portfolio: &snap,
+                indicators: &indicators,
+                last_prices: &last_prices,
+                object_store,
+            };
+            if let Ok(evt_actions) = runtime.on_order_event(&ord, &view) {
+                for a in evt_actions {
+                    handle_non_order_action(&a, ts_ns, &mut logs, &mut plots, object_store, stream_tx, &id);
+                }
+            }
+        }
+
+        let snap = portfolio.snapshot(ts_ns);
+        risk.update_equity(snap.equity);
+
+        let mut actions = Vec::new();
+        {
+            let view = RuntimeContextView {
+                ts_ns,
+                is_warming_up,
+                portfolio: &snap,
+                indicators: &indicators,
+                last_prices: &last_prices,
+                object_store,
+            };
+            match event {
+                MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
+                MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
+                MarketEvent::OrderBook(_) => {}
+            }
+
+            // Dispatch multi-timeframe consolidated bars if any completed
+            if !consolidators.is_empty() {
+                for c_evt in consolidators.on_event(event) {
+                    actions.extend(runtime.on_consolidated_bar(
+                        c_evt.period_secs,
+                        &c_evt.bar,
+                        &view,
+                    )?);
+                }
+            }
+
+            // Dispatch scheduled interval callbacks
+            for (every_n, sched_name) in &schedules {
+                if *every_n > 0 && (idx + 1) % *every_n == 0 {
+                    actions.extend(runtime.on_schedule(sched_name, &view)?);
+                }
+            }
+        }
+
+        // During warm-up period, ignore order placement actions while allowing indicator/log/plot updates.
+        process_actions(
+            actions,
+            is_warming_up,
+            ts_ns,
+            &sym,
+            px,
+            bid_ask,
+            runtime.as_mut(),
+            &indicators,
+            &mut consolidators,
+            &mut schedules,
+            &risk,
+            &mut matcher,
+            &mut portfolio,
+            &last_prices,
+            object_store,
+            &mut logs,
+            &mut plots,
+            stream_tx,
+            &id,
+        );
+
+        portfolio.mark_to_market(&last_prices);
+        let end_snap = portfolio.snapshot(ts_ns);
+        risk.update_equity(end_snap.equity);
+        if !end_snap.positions.is_empty() {
+            invested_events += 1;
+        }
+
+        let bench_val = last_prices.get(&primary_symbol).copied().map(|p| {
+            let base = *benchmark_initial_price.get_or_insert(p);
+            if base > 0.0 {
+                exec_cfg.initial_cash * (p / base)
+            } else {
+                exec_cfg.initial_cash
+            }
+        });
+
+        let eq_pt = EquityPoint {
+            ts_ns,
+            equity: end_snap.equity,
+            cash: end_snap.cash,
+            drawdown_pct: risk.current_drawdown_pct(end_snap.equity),
+            benchmark: bench_val,
+        };
+        if let Some(last_pt) = raw_equity.last_mut() {
+            if last_pt.ts_ns == ts_ns {
+                *last_pt = eq_pt;
+            } else {
+                raw_equity.push(eq_pt);
+            }
+        } else {
+            raw_equity.push(eq_pt);
+        }
+
+        tracker.record_ns(t0.elapsed().as_nanos() as u64);
+
+        if let Some(tx) = stream_tx {
+            if idx % progress_stride == 0 || idx + 1 == total_events {
+                let rep = tracker.report();
+                let _ = tx.send(EngineStreamEvent::Progress {
+                    run_id: id.clone(),
+                    processed: idx + 1,
+                    total: total_events,
+                    pct: ((idx + 1) as f64 / total_events.max(1) as f64) * 100.0,
+                    p99_us: rep.p99_us,
+                    equity: end_snap.equity,
+                });
+            }
+        }
+    }
+
+    // End-of-algorithm hook
+    if let Some(last_evt) = active_events.last() {
+        let final_snap = portfolio.snapshot(last_evt.ts_ns());
+        let view = RuntimeContextView {
+            ts_ns: last_evt.ts_ns(),
+            is_warming_up: false,
+            portfolio: &final_snap,
+            indicators: &indicators,
+            last_prices: &last_prices,
+            object_store,
+        };
+        if let Ok(end_acts) = runtime.on_end_of_algorithm(&view) {
+            for a in end_acts {
+                handle_non_order_action(
+                    &a,
+                    last_evt.ts_ns(),
+                    &mut logs,
+                    &mut plots,
+                    object_store,
+                    stream_tx,
+                    &id,
+                );
+            }
+        }
+    }
+
+    let _ = runtime.shutdown();
+    let latency = tracker.report();
+    let round_trips = extract_round_trips(&matcher.fills);
+    let monthly_returns = compute_monthly_returns(&raw_equity);
+    let rolling_metrics = compute_rolling_metrics(&raw_equity, 40);
+
+    let metrics = compute_metrics(
+        exec_cfg.initial_cash,
+        &raw_equity,
+        &matcher.fills,
+        &round_trips,
+        portfolio.total_fees,
+        portfolio.total_slippage,
+        portfolio.total_traded_notional,
+        total_events,
+        invested_events,
+    );
+
+    let chart_bars = if !primary_bars.is_empty() {
+        downsample_slice(&primary_bars, 1_500)
+    } else {
+        aggregate_ticks_to_bars(active_events, &primary_symbol, 500)
+    };
+
+    let record = BacktestRunRecord {
+        id: id.clone(),
+        project_id: project.id.clone(),
+        project_name: project.manifest.name.clone(),
+        language: project.manifest.language,
+        strategy_hash: project.tree_hash.clone(),
+        dataset_name: dataset_info.name.clone(),
+        dataset_hash: dataset_info.content_hash.clone(),
+        provenance: dataset_info.provenance,
+        status: BacktestStatus::Completed,
+        error: None,
+        parameters: merged_params,
+        execution: exec_cfg,
+        created_at,
+        metrics,
+        latency,
+        equity_curve: downsample_slice(&raw_equity, 1_500),
+        chart_bars,
+        orders: matcher.all_orders,
+        fills: matcher.fills,
+        round_trips,
+        monthly_returns,
+        rolling_metrics,
+        logs: if logs.len() > 2_000 {
+            logs.into_iter().take(2_000).collect()
+        } else {
+            logs
+        },
+        plots: downsample_slice(&plots, 3_000),
+    };
+
+    if let Some(tx) = stream_tx {
+        let _ = tx.send(EngineStreamEvent::Completed {
+            run_id: id,
+            status: BacktestStatus::Completed,
+            error: None,
+        });
+    }
+
+    Ok(record)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_actions(
+    actions: Vec<StrategyAction>,
+    is_warming_up: bool,
+    ts_ns: TimestampNs,
+    cur_sym: &str,
+    cur_px: f64,
+    bid_ask: Option<(f64, f64)>,
+    runtime: &mut dyn StrategyRuntime,
+    indicators: &IndicatorRegistry,
+    consolidators: &mut ConsolidatorRegistry,
+    schedules: &mut Vec<(usize, String)>,
+    risk: &RiskGate,
+    matcher: &mut MatchingEngine,
+    portfolio: &mut PortfolioAccountant,
+    last_prices: &HashMap<String, f64>,
+    object_store: &mut HashMap<String, String>,
+    logs: &mut Vec<LogEntry>,
+    plots: &mut Vec<PlotPoint>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+    run_id: &str,
+) {
+    for action in actions {
+        match &action.kind {
+            StrategyActionKind::SubmitOrder { request } if !is_warming_up => {
+                submit_and_notify(
+                    request.clone(),
+                    ts_ns,
+                    cur_sym,
+                    cur_px,
+                    bid_ask,
+                    runtime,
+                    indicators,
+                    risk,
+                    matcher,
+                    portfolio,
+                    last_prices,
+                    object_store,
+                    logs,
+                    plots,
+                    stream_tx,
+                    run_id,
+                );
+            }
+            StrategyActionKind::SetHoldings {
+                symbol,
+                target_weight,
+                tag,
+            } if !is_warming_up => {
+                if let Some(order_req) = MatchingEngine::build_target_weight_order(
+                    symbol,
+                    *target_weight,
+                    tag.clone(),
+                    portfolio,
+                    last_prices,
+                ) {
+                    submit_and_notify(
+                        order_req,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        risk,
+                        matcher,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    );
+                }
+            }
+            StrategyActionKind::RebalancePortfolio { targets, tag } if !is_warming_up => {
+                let orders = MatchingEngine::build_portfolio_rebalance_orders(
+                    targets,
+                    tag,
+                    portfolio,
+                    last_prices,
+                );
+                for oreq in orders {
+                    submit_and_notify(
+                        oreq,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        risk,
+                        matcher,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    );
+                }
+            }
+            StrategyActionKind::Liquidate { symbol, tag } if !is_warming_up => {
+                let targets: Vec<(String, f64)> = match symbol {
+                    Some(s) => {
+                        let u = s.to_uppercase();
+                        portfolio
+                            .positions
+                            .get(&u)
+                            .map(|p| vec![(u, p.quantity)])
+                            .unwrap_or_default()
+                    }
+                    None => portfolio
+                        .positions
+                        .iter()
+                        .map(|(k, p)| (k.clone(), p.quantity))
+                        .collect(),
+                };
+                for (t_sym, qty) in targets {
+                    if qty.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let mut req_ord = quantlab_core::OrderRequest::simple(
+                        t_sym,
+                        if qty > 0.0 {
+                            quantlab_core::OrderSide::Sell
+                        } else {
+                            quantlab_core::OrderSide::Buy
+                        },
+                        quantlab_core::OrderType::Market,
+                        qty.abs(),
+                    );
+                    req_ord.tag = tag.clone();
+                    submit_and_notify(
+                        req_ord,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        risk,
+                        matcher,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    );
+                }
+            }
+            StrategyActionKind::CancelOrder { order_id } => {
+                matcher.cancel_order(order_id, ts_ns);
+            }
+            StrategyActionKind::UpdateOrder {
+                order_id,
+                quantity,
+                limit_price,
+                stop_price,
+            } => {
+                matcher.update_order(order_id, *quantity, *limit_price, *stop_price, ts_ns);
+            }
+            StrategyActionKind::CancelAll { symbol } => {
+                matcher.cancel_all(symbol.as_deref(), ts_ns);
+            }
+            StrategyActionKind::RegisterConsolidator {
+                symbol,
+                period_secs,
+            } => {
+                consolidators.register(symbol, *period_secs);
+            }
+            StrategyActionKind::ScheduleInterval { every_n_bars, name } => {
+                schedules.push((*every_n_bars, name.clone()));
+            }
+            _ => {
+                handle_non_order_action(&action, ts_ns, logs, plots, object_store, stream_tx, run_id);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_and_notify(
+    order_req: quantlab_core::OrderRequest,
+    ts_ns: TimestampNs,
+    cur_sym: &str,
+    cur_px: f64,
+    bid_ask: Option<(f64, f64)>,
+    runtime: &mut dyn StrategyRuntime,
+    indicators: &IndicatorRegistry,
+    risk: &RiskGate,
+    matcher: &mut MatchingEngine,
+    portfolio: &mut PortfolioAccountant,
+    last_prices: &HashMap<String, f64>,
+    object_store: &mut HashMap<String, String>,
+    logs: &mut Vec<LogEntry>,
+    plots: &mut Vec<PlotPoint>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+    run_id: &str,
+) {
+    let ref_px = last_prices
+        .get(&order_req.symbol.to_uppercase())
+        .copied()
+        .unwrap_or(cur_px);
+    let ba = if order_req.symbol.eq_ignore_ascii_case(cur_sym) {
+        bid_ask
+    } else {
+        None
+    };
+    let (ord, fill_opt) = matcher.submit_order(order_req, ts_ns, ref_px, ba, risk, portfolio);
+    if let Some(reason) = &ord.reject_reason {
+        push_log(
+            logs,
+            ts_ns,
+            "WARN",
+            format!("Risk rejected {} {}: {}", ord.symbol, ord.quantity, reason),
+            stream_tx,
+            run_id,
+        );
+    }
+    if fill_opt.is_some() {
+        portfolio.mark_to_market(last_prices);
+        let after = portfolio.snapshot(ts_ns);
+        let view = RuntimeContextView {
+            ts_ns,
+            is_warming_up: false,
+            portfolio: &after,
+            indicators,
+            last_prices,
+            object_store,
+        };
+        if let Ok(evt_actions) = runtime.on_order_event(&ord, &view) {
+            for a in evt_actions {
+                handle_non_order_action(&a, ts_ns, logs, plots, object_store, stream_tx, run_id);
+            }
+        }
+    }
+}
+
+fn handle_non_order_action(
+    action: &StrategyAction,
+    ts_ns: TimestampNs,
+    logs: &mut Vec<LogEntry>,
+    plots: &mut Vec<PlotPoint>,
+    object_store: &mut HashMap<String, String>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+    run_id: &str,
+) {
+    match &action.kind {
+        StrategyActionKind::Log { level, message } => {
+            push_log(logs, ts_ns, level, message.clone(), stream_tx, run_id);
+        }
+        StrategyActionKind::Plot {
+            chart,
+            series,
+            value,
+        } => {
+            plots.push(PlotPoint {
+                ts_ns,
+                chart: chart.clone(),
+                series: series.clone(),
+                value: *value,
+            });
+        }
+        StrategyActionKind::StoreSet { key, value } => {
+            object_store.insert(key.clone(), value.clone());
+        }
+        _ => {}
+    }
+}
+
+fn push_log(
+    logs: &mut Vec<LogEntry>,
+    ts_ns: TimestampNs,
+    level: &str,
+    message: String,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+    run_id: &str,
+) {
+    let entry = LogEntry {
+        ts_ns,
+        level: level.to_string(),
+        message,
+    };
+    if logs.len() < 2_500 {
+        logs.push(entry.clone());
+    }
+    if let Some(tx) = stream_tx {
+        let _ = tx.send(EngineStreamEvent::Log {
+            run_id: run_id.to_string(),
+            entry,
+        });
+    }
+}
+
+fn aggregate_ticks_to_bars(events: &[MarketEvent], symbol: &str, target_bars: usize) -> Vec<Bar> {
+    let ticks: Vec<&quantlab_core::Tick> = events
+        .iter()
+        .filter_map(|e| match e {
+            MarketEvent::Tick(t) if t.symbol == symbol => Some(t),
+            _ => None,
+        })
+        .collect();
+    if ticks.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = (ticks.len() / target_bars.max(1)).max(1);
+    let mut bars = Vec::new();
+    for chunk in ticks.chunks(chunk_size) {
+        let open = chunk[0].price;
+        let close = chunk[chunk.len() - 1].price;
+        let mut high = open;
+        let mut low = open;
+        let mut volume = 0.0;
+        for t in chunk {
+            if t.price > high {
+                high = t.price;
+            }
+            if t.price < low {
+                low = t.price;
+            }
+            volume += t.size;
+        }
+        bars.push(Bar {
+            symbol: symbol.to_string(),
+            ts_ns: chunk[0].ts_ns,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        });
+    }
+    bars
+}

@@ -1,45 +1,30 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-dist/
-build/
-*.egg-info/
+# Rust build outputs
+/target/
+**/*.rs.bk
 
-# Node / web
-node_modules/
-web/dist/
-
-# Secrets — never commit
-.env
-.env.*
-!.env.example
-*.key
-*.pem
-secrets*
-credentials*
-
-# QuantLab runtime data (lives in QUANTLAB_HOME, never in git)
+# Local runtime state & databases
 /data/
-/runs/
-/models/
+/strategies/workspace/
 *.sqlite
-*.sqlite-wal
 *.sqlite-shm
-*.duckdb
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
 
-# OS / IDE
+# Node / Web frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Python virtualenvs & caches (optional Python strategy runtime)
+/.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# OS / IDE files
 .DS_Store
 Thumbs.db
-.idea/
 .vscode/
-
-# .NET build output (LEAN plugin)
-lean/**/bin/
-lean/**/obj/
+.idea/

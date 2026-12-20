@@ -1,0 +1,24 @@
+[package]
+name = "quantlab-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+quantlab-core = { path = "../quantlab-core" }
+quantlab-data = { path = "../quantlab-data" }
+quantlab-engine = { path = "../quantlab-engine" }
+quantlab-runtime = { path = "../quantlab-runtime" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

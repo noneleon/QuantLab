@@ -1,9 +1,10 @@
 {
   "name": "quantlab-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.3.0",
+  "license": "LicenseRef-MITNC-1.0",
   "type": "module",
-  "description": "QuantLab workstation UI (talks only to the local QuantLab API).",
+  "description": "QuantLab v2 QuantConnect-style Web IDE & Workstation (backed by Rust millisecond engine).",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

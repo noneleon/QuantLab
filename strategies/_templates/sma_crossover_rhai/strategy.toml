@@ -1,0 +1,13 @@
+name = "SMA Crossover (Rhai)"
+description = "Ultra-low-latency dual simple moving average crossover written in embedded Rhai script."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-spy-1m"
+tags = ["trend", "rhai", "sub-ms"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+fast = 12
+slow = 36
+allocation = 0.95

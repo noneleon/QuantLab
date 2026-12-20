@@ -1,0 +1,13 @@
+name = "SMA Crossover (Python QCAlgorithm)"
+description = "QuantConnect-style QCAlgorithm written in Python backed by native Rust indicators & matching."
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-spy-1m"
+tags = ["python", "quantconnect", "trend"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+fast = 10
+slow = 30
+allocation = 0.95

@@ -1,0 +1,15 @@
+name = "RSI Mean Reversion (Rhai)"
+description = "Mean reversion using Wilder RSI and ATR volatility filtering in Rhai."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-us-daily"
+tags = ["mean-reversion", "rsi", "rhai"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+rsi_period = 14
+oversold = 32.0
+overbought = 68.0
+max_hold_bars = 20
+allocation = 0.90

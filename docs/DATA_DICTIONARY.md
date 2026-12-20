@@ -48,6 +48,26 @@ Append-only (triggers).
 `equity/<market>/{minute,second}/<sym>/<yyyyMMdd>_trade.zip` (→ `<yyyyMMdd>_<sym>_<res>_trade.csv`, ms since midnight),
 prices × 10 000 as integers, integer volume; `map_files/<sym>.csv` and neutral `factor_files/<sym>.csv`;
 `quantlab-lean-export.json` (dataset identity, version, per-file sha256, export hash).
+Versions with quote bars also get `equity/<market>/{minute,second}/<sym>/<yyyyMMdd>_quote.zip`
+(→ `<yyyyMMdd>_<sym>_<res>_quote.csv`, line `ms,bid o,h,l,c,bid size,ask o,h,l,c,ask size`, missing sizes as 0) and
+`quote_bars` in the manifest (CHANGE-0072).
+
+### quote bars (IMPLEMENTED, CHANGE-0072, DEC-0045)
+Optional, minute and second datasets only. Stored per dataset version as `_quotes.parquet` (all symbols; hashed in
+`files`, included in the version hash only when non-empty, so versions without quotes keep their hashes). Research reads
+(`DataCatalog.read`) return trade bars only. Fetched with `quantlab data fetch --quotes` (IBKR: BID and ASK 1-minute bars).
+| Column | Type | Description |
+|---|---|---|
+| symbol, ts | string, timestamp[UTC] | as for bars: bar **end** |
+| bid_open, bid_high, bid_low, bid_close | float64 | the bid side over the bar |
+| bid_size | float64 | last bid size; NaN when the source does not give it (IBKR history does not) |
+| ask_open, ask_high, ask_low, ask_close, ask_size | float64 | the same for the ask |
+Validation: a side with OHLC out of order or a conflicting duplicate rejects the batch; rows without a positive bid and
+ask are removed with a warning; crossed bars (bid close above ask close) are kept with a warning. Merging with the
+previous version works like bars (`on_conflict` decides on differing values); an import without quotes keeps the
+previous version's quotes. Dataset export (`DataCatalog.export`) writes `_quotes.{csv,parquet}` alongside bars and
+records `quote_bars` in `manifest.json`; `data show`, `GET /api/datasets/{name}`, and backtest manifests report
+`quote_bars` when present.
 
 ### corporate actions (IMPLEMENTED, DATA-008)
 Stored per dataset version as `_corporate_actions.parquet` (hashed in `files`, included in the version hash only when

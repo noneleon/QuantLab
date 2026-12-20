@@ -1,0 +1,31 @@
+pub mod adapters;
+pub mod analytics;
+pub mod backtest;
+pub mod matching;
+pub mod montecarlo;
+pub mod optimizer;
+pub mod paper;
+pub mod portfolio;
+pub mod portfolio_lab;
+pub mod report;
+pub mod research;
+pub mod risk;
+
+pub use adapters::{AdapterDescriptor, MarketFeedSource};
+pub use backtest::{
+    run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
+};
+pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
+pub use optimizer::{
+    run_optimization, OptimizationMethod, OptimizationRequest, OptimizationResult,
+    OptimizationTrial, ParamRange,
+};
+pub use paper::{
+    ManualOrderRequest, PaperDeployRequest, PaperEngineManager, PaperSessionSnapshot,
+    PaperWsEvent,
+};
+pub use portfolio_lab::{
+    combine_backtest_portfolios, AllocationMode, PortfolioCombineRequest, PortfolioCombineResult,
+};
+pub use report::render_backtest_html_report;
+pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};

@@ -1,0 +1,14 @@
+name = "Bollinger Breakout (Python QCAlgorithm)"
+description = "Bollinger Bands + RSI momentum breakout strategy in Python (QuantConnect style)."
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-us-daily"
+tags = ["python", "bollinger", "breakout"]
+updated_at = "2026-12-20T00:00:00Z"
+
+[parameters]
+symbol = "AAPL"
+bb_period = 20
+bb_std = 2.0
+rsi_period = 14
+allocation = 0.95

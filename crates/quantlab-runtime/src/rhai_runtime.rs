@@ -1,0 +1,961 @@
+use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
+use quantlab_core::{
+    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, Order, OrderRequest, OrderSide,
+    OrderType, PortfolioSnapshot, StrategyAction, StrategyActionKind, StrategyLanguage, Tick,
+};
+use rhai::{Dynamic, Engine, ImmutableString, Map, Scope, AST};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::traits::{RuntimeContextView, StrategyInitContext, StrategyRuntime};
+
+#[derive(Default)]
+struct SharedState {
+    parameters: HashMap<String, Value>,
+    user_state: HashMap<String, Dynamic>,
+    pending_actions: Vec<StrategyAction>,
+    pending_indicators: Vec<PendingIndicator>,
+    pending_consolidators: Vec<(String, i64)>,
+    pending_schedules: Vec<(usize, String)>,
+    indicators: HashMap<String, IndicatorValue>,
+    portfolio: Option<PortfolioSnapshot>,
+    last_prices: HashMap<String, f64>,
+    object_store: HashMap<String, String>,
+    ts_ns: i64,
+    is_warming_up: bool,
+}
+
+#[derive(Clone)]
+enum PendingIndicator {
+    Sma(String, usize),
+    Ema(String, usize),
+    Dema(String, usize),
+    Tema(String, usize),
+    Wma(String, usize),
+    Rsi(String, usize),
+    Stoch(String, usize, usize),
+    WillR(String, usize),
+    Cci(String, usize),
+    Roc(String, usize),
+    Mom(String, usize),
+    Bb(String, usize, f64),
+    Keltner(String, usize, f64),
+    Donchian(String, usize),
+    Macd(String, usize, usize, usize),
+    Atr(String, usize),
+    Adx(String, usize),
+    StdDev(String, usize),
+    ZScore(String, usize),
+    Vwap(String),
+    Obv(String),
+}
+
+#[derive(Clone)]
+struct ScriptContext {
+    inner: Arc<Mutex<SharedState>>,
+}
+
+impl ScriptContext {
+    fn param_str(&mut self, key: ImmutableString, default: ImmutableString) -> ImmutableString {
+        let g = self.inner.lock();
+        match g.parameters.get(key.as_str()) {
+            Some(Value::String(s)) => s.clone().into(),
+            Some(v) if !v.is_null() => v.to_string().into(),
+            _ => default,
+        }
+    }
+
+    fn param_int(&mut self, key: ImmutableString, default: i64) -> i64 {
+        let g = self.inner.lock();
+        match g.parameters.get(key.as_str()) {
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f as i64))
+                .unwrap_or(default),
+            Some(Value::String(s)) => s.parse::<i64>().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn param_float(&mut self, key: ImmutableString, default: f64) -> f64 {
+        let g = self.inner.lock();
+        match g.parameters.get(key.as_str()) {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+            Some(Value::String(s)) => s.parse::<f64>().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn state_set(&mut self, key: ImmutableString, val: Dynamic) {
+        self.inner.lock().user_state.insert(key.to_string(), val);
+    }
+
+    fn state_get(&mut self, key: ImmutableString) -> Dynamic {
+        self.inner
+            .lock()
+            .user_state
+            .get(key.as_str())
+            .cloned()
+            .unwrap_or(Dynamic::UNIT)
+    }
+
+    fn state_str(&mut self, key: ImmutableString) -> ImmutableString {
+        self.inner
+            .lock()
+            .user_state
+            .get(key.as_str())
+            .and_then(|v| v.clone().into_immutable_string().ok())
+            .unwrap_or_default()
+    }
+
+    fn state_float(&mut self, key: ImmutableString, default: f64) -> f64 {
+        self.inner
+            .lock()
+            .user_state
+            .get(key.as_str())
+            .and_then(|v| v.as_float().ok().or_else(|| v.as_int().ok().map(|i| i as f64)))
+            .unwrap_or(default)
+    }
+
+    fn state_int(&mut self, key: ImmutableString, default: i64) -> i64 {
+        self.inner
+            .lock()
+            .user_state
+            .get(key.as_str())
+            .and_then(|v| v.as_int().ok().or_else(|| v.as_float().ok().map(|f| f as i64)))
+            .unwrap_or(default)
+    }
+
+    fn is_warming_up(&mut self) -> bool {
+        self.inner.lock().is_warming_up
+    }
+
+    // --- 21 Native Rust Streaming Indicators ---
+    fn sma(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Sma(sym.clone(), p));
+        format!("sma:{sym}:{p}").into()
+    }
+    fn ema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Ema(sym.clone(), p));
+        format!("ema:{sym}:{p}").into()
+    }
+    fn dema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Dema(sym.clone(), p));
+        format!("dema:{sym}:{p}").into()
+    }
+    fn tema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Tema(sym.clone(), p));
+        format!("tema:{sym}:{p}").into()
+    }
+    fn wma(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Wma(sym.clone(), p));
+        format!("wma:{sym}:{p}").into()
+    }
+    fn rsi(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Rsi(sym.clone(), p));
+        format!("rsi:{sym}:{p}").into()
+    }
+    fn stoch(&mut self, s: ImmutableString, p: i64, d: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize; let d = d.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Stoch(sym.clone(), p, d));
+        format!("stoch:{sym}:{p}:{d}").into()
+    }
+    fn willr(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::WillR(sym.clone(), p));
+        format!("willr:{sym}:{p}").into()
+    }
+    fn cci(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Cci(sym.clone(), p));
+        format!("cci:{sym}:{p}").into()
+    }
+    fn roc(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Roc(sym.clone(), p));
+        format!("roc:{sym}:{p}").into()
+    }
+    fn mom(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Mom(sym.clone(), p));
+        format!("mom:{sym}:{p}").into()
+    }
+    fn bb(&mut self, s: ImmutableString, p: i64, k: f64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Bb(sym.clone(), p, k));
+        format!("bb:{sym}:{p}:{k:.2}").into()
+    }
+    fn keltner(&mut self, s: ImmutableString, p: i64, mult: f64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Keltner(sym.clone(), p, mult));
+        format!("keltner:{sym}:{p}:{mult:.2}").into()
+    }
+    fn donchian(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Donchian(sym.clone(), p));
+        format!("donchian:{sym}:{p}").into()
+    }
+    fn macd(&mut self, s: ImmutableString, f: i64, sl: i64, sig: i64) -> ImmutableString {
+        let sym = s.to_uppercase();
+        let (f, sl, sig) = (f.max(1) as usize, sl.max(1) as usize, sig.max(1) as usize);
+        self.inner.lock().pending_indicators.push(PendingIndicator::Macd(sym.clone(), f, sl, sig));
+        format!("macd:{sym}:{f}:{sl}:{sig}").into()
+    }
+    fn atr(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Atr(sym.clone(), p));
+        format!("atr:{sym}:{p}").into()
+    }
+    fn adx(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::Adx(sym.clone(), p));
+        format!("adx:{sym}:{p}").into()
+    }
+    fn stddev(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::StdDev(sym.clone(), p));
+        format!("stddev:{sym}:{p}").into()
+    }
+    fn zscore(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase(); let p = p.max(2) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::ZScore(sym.clone(), p));
+        format!("zscore:{sym}:{p}").into()
+    }
+    fn vwap(&mut self, s: ImmutableString) -> ImmutableString {
+        let sym = s.to_uppercase();
+        self.inner.lock().pending_indicators.push(PendingIndicator::Vwap(sym.clone()));
+        format!("vwap:{sym}").into()
+    }
+    fn obv(&mut self, s: ImmutableString) -> ImmutableString {
+        let sym = s.to_uppercase();
+        self.inner.lock().pending_indicators.push(PendingIndicator::Obv(sym.clone()));
+        format!("obv:{sym}").into()
+    }
+
+    fn ind_ready(&mut self, key: ImmutableString) -> bool {
+        self.inner.lock().indicators.get(key.as_str()).map(|v| v.ready).unwrap_or(false)
+    }
+    fn ind_value(&mut self, key: ImmutableString) -> f64 {
+        self.inner.lock().indicators.get(key.as_str()).map(|v| v.value).unwrap_or(0.0)
+    }
+    fn ind_aux(&mut self, key: ImmutableString, field: ImmutableString) -> f64 {
+        self.inner
+            .lock()
+            .indicators
+            .get(key.as_str())
+            .and_then(|v| v.auxiliary.get(field.as_str()).copied())
+            .unwrap_or(0.0)
+    }
+
+    // --- Consolidators & Scheduled Events ---
+    fn consolidate(&mut self, symbol: ImmutableString, period_secs: i64) {
+        let sym = symbol.to_uppercase();
+        let secs = period_secs.max(1);
+        let mut g = self.inner.lock();
+        g.pending_consolidators.push((sym.clone(), secs));
+        g.pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::RegisterConsolidator {
+                symbol: sym,
+                period_secs: secs,
+            },
+        });
+    }
+
+    fn schedule_every(&mut self, every_n_bars: i64, name: ImmutableString) {
+        let n = every_n_bars.max(1) as usize;
+        let mut g = self.inner.lock();
+        g.pending_schedules.push((n, name.to_string()));
+        g.pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::ScheduleInterval {
+                every_n_bars: n,
+                name: name.to_string(),
+            },
+        });
+    }
+
+    // --- Portfolio Inspection ---
+    fn cash(&mut self) -> f64 {
+        self.inner.lock().portfolio.as_ref().map(|p| p.cash).unwrap_or(0.0)
+    }
+    fn equity(&mut self) -> f64 {
+        self.inner.lock().portfolio.as_ref().map(|p| p.equity).unwrap_or(0.0)
+    }
+    fn position_qty(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .and_then(|p| p.positions.get(&sym))
+            .map(|pos| pos.quantity)
+            .unwrap_or(0.0)
+    }
+    fn position_avg_cost(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .and_then(|p| p.positions.get(&sym))
+            .map(|pos| pos.avg_cost)
+            .unwrap_or(0.0)
+    }
+    fn is_invested(&mut self, symbol: ImmutableString) -> bool {
+        self.position_qty(symbol).abs() > 1e-9
+    }
+    fn last_price(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner.lock().last_prices.get(&sym).copied().unwrap_or(0.0)
+    }
+
+    // --- Order & Portfolio Management (Market, Limit, Stop, StopLimit, TrailingStop, Bracket/OCO, Rebalance) ---
+    fn set_holdings(&mut self, symbol: ImmutableString, weight: f64) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SetHoldings {
+                symbol: symbol.to_uppercase(),
+                target_weight: weight,
+                tag: String::new(),
+            },
+        });
+    }
+
+    fn set_holdings_tag(&mut self, symbol: ImmutableString, weight: f64, tag: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SetHoldings {
+                symbol: symbol.to_uppercase(),
+                target_weight: weight,
+                tag: tag.to_string(),
+            },
+        });
+    }
+
+    fn rebalance(&mut self, weights: Map) {
+        let mut targets = BTreeMap::new();
+        for (k, v) in weights {
+            if let Ok(w) = v.as_float().or_else(|_| v.as_int().map(|i| i as f64)) {
+                targets.insert(k.to_uppercase(), w);
+            }
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::RebalancePortfolio {
+                targets,
+                tag: "rebalance".into(),
+            },
+        });
+    }
+
+    fn market_order(&mut self, symbol: ImmutableString, qty: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn limit_order(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn stop_order(&mut self, symbol: ImmutableString, qty: f64, stop_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Stop, qty.abs());
+        req.stop_price = Some(stop_price);
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn stop_limit_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        stop_price: f64,
+        limit_price: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::StopLimit, qty.abs());
+        req.stop_price = Some(stop_price);
+        req.limit_price = Some(limit_price);
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn trailing_stop(&mut self, symbol: ImmutableString, qty: f64, trailing_pct: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::TrailingStop, qty.abs());
+        req.trailing_pct = Some(trailing_pct.abs());
+        req.tag = format!("trail-{trailing_pct:.2}%");
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn bracket_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        take_profit_price: f64,
+        stop_loss_price: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        req.take_profit = Some(take_profit_price);
+        req.stop_loss = Some(stop_loss_price);
+        req.tag = "bracket-entry".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn cancel_order(&mut self, order_id: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::CancelOrder {
+                order_id: order_id.to_string(),
+            },
+        });
+    }
+
+    fn liquidate(&mut self, symbol: ImmutableString) {
+        let sym = symbol.trim().to_uppercase();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::Liquidate {
+                symbol: if sym.is_empty() { None } else { Some(sym) },
+                tag: String::new(),
+            },
+        });
+    }
+
+    fn liquidate_all(&mut self) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::Liquidate {
+                symbol: None,
+                tag: String::new(),
+            },
+        });
+    }
+
+    fn cancel_all(&mut self, symbol: ImmutableString) {
+        let sym = symbol.trim().to_uppercase();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::CancelAll {
+                symbol: if sym.is_empty() { None } else { Some(sym) },
+            },
+        });
+    }
+
+    fn log(&mut self, msg: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::Log {
+                level: "INFO".into(),
+                message: msg.to_string(),
+            },
+        });
+    }
+
+    fn warn(&mut self, msg: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::Log {
+                level: "WARN".into(),
+                message: msg.to_string(),
+            },
+        });
+    }
+
+    fn plot(&mut self, chart: ImmutableString, series: ImmutableString, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::Plot {
+                chart: chart.to_string(),
+                series: series.to_string(),
+                value,
+            },
+        });
+    }
+
+    fn store_get(&mut self, key: ImmutableString) -> ImmutableString {
+        self.inner
+            .lock()
+            .object_store
+            .get(key.as_str())
+            .cloned()
+            .unwrap_or_default()
+            .into()
+    }
+
+    fn store_set(&mut self, key: ImmutableString, value: ImmutableString) {
+        let mut g = self.inner.lock();
+        g.object_store.insert(key.to_string(), value.to_string());
+        g.pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::StoreSet {
+                key: key.to_string(),
+                value: value.to_string(),
+            },
+        });
+    }
+
+    fn now_ns(&mut self) -> i64 {
+        self.inner.lock().ts_ns
+    }
+}
+
+pub fn create_rhai_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.set_max_operations(5_000_000);
+    engine.set_max_call_levels(64);
+    engine.set_max_expr_depths(64, 64);
+
+    engine
+        .register_type_with_name::<ScriptContext>("AlgoContext")
+        .register_fn("param_str", ScriptContext::param_str)
+        .register_fn("param_int", ScriptContext::param_int)
+        .register_fn("param_float", ScriptContext::param_float)
+        .register_fn("state_set", ScriptContext::state_set)
+        .register_fn("state_get", ScriptContext::state_get)
+        .register_fn("state_str", ScriptContext::state_str)
+        .register_fn("state_float", ScriptContext::state_float)
+        .register_fn("state_int", ScriptContext::state_int)
+        .register_fn("is_warming_up", ScriptContext::is_warming_up)
+        // Indicators
+        .register_fn("sma", ScriptContext::sma)
+        .register_fn("ema", ScriptContext::ema)
+        .register_fn("dema", ScriptContext::dema)
+        .register_fn("tema", ScriptContext::tema)
+        .register_fn("wma", ScriptContext::wma)
+        .register_fn("rsi", ScriptContext::rsi)
+        .register_fn("stoch", ScriptContext::stoch)
+        .register_fn("willr", ScriptContext::willr)
+        .register_fn("cci", ScriptContext::cci)
+        .register_fn("roc", ScriptContext::roc)
+        .register_fn("mom", ScriptContext::mom)
+        .register_fn("bb", ScriptContext::bb)
+        .register_fn("keltner", ScriptContext::keltner)
+        .register_fn("donchian", ScriptContext::donchian)
+        .register_fn("macd", ScriptContext::macd)
+        .register_fn("atr", ScriptContext::atr)
+        .register_fn("adx", ScriptContext::adx)
+        .register_fn("stddev", ScriptContext::stddev)
+        .register_fn("zscore", ScriptContext::zscore)
+        .register_fn("vwap", ScriptContext::vwap)
+        .register_fn("obv", ScriptContext::obv)
+        .register_fn("ind_ready", ScriptContext::ind_ready)
+        .register_fn("ind_value", ScriptContext::ind_value)
+        .register_fn("ind_aux", ScriptContext::ind_aux)
+        // Consolidators & Schedules
+        .register_fn("consolidate", ScriptContext::consolidate)
+        .register_fn("schedule_every", ScriptContext::schedule_every)
+        // Portfolio
+        .register_fn("cash", ScriptContext::cash)
+        .register_fn("equity", ScriptContext::equity)
+        .register_fn("position_qty", ScriptContext::position_qty)
+        .register_fn("position_avg_cost", ScriptContext::position_avg_cost)
+        .register_fn("is_invested", ScriptContext::is_invested)
+        .register_fn("last_price", ScriptContext::last_price)
+        // Orders
+        .register_fn("set_holdings", ScriptContext::set_holdings)
+        .register_fn("set_holdings", ScriptContext::set_holdings_tag)
+        .register_fn("rebalance", ScriptContext::rebalance)
+        .register_fn("market_order", ScriptContext::market_order)
+        .register_fn("limit_order", ScriptContext::limit_order)
+        .register_fn("stop_order", ScriptContext::stop_order)
+        .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
+        .register_fn("trailing_stop", ScriptContext::trailing_stop)
+        .register_fn("bracket_order", ScriptContext::bracket_order)
+        .register_fn("cancel_order", ScriptContext::cancel_order)
+        .register_fn("liquidate", ScriptContext::liquidate)
+        .register_fn("liquidate", ScriptContext::liquidate_all)
+        .register_fn("cancel_all", ScriptContext::cancel_all)
+        // Telemetry & Object Store
+        .register_fn("log", ScriptContext::log)
+        .register_fn("warn", ScriptContext::warn)
+        .register_fn("plot", ScriptContext::plot)
+        .register_fn("store_get", ScriptContext::store_get)
+        .register_fn("store_set", ScriptContext::store_set)
+        .register_fn("now_ns", ScriptContext::now_ns);
+
+    engine
+}
+
+pub fn compile_rhai_project(project_dir: &Path, entry_file: &str) -> Result<AST> {
+    let engine = create_rhai_engine();
+    let combined = assemble_rhai_source(project_dir, entry_file)?;
+    engine
+        .compile(&combined)
+        .map_err(|e| anyhow!("Rhai compile error: {e}"))
+}
+
+fn assemble_rhai_source(project_dir: &Path, entry_file: &str) -> Result<String> {
+    let entry_path = project_dir.join(entry_file);
+    let main_src = fs::read_to_string(&entry_path)
+        .with_context(|| format!("read rhai entry file {}", entry_path.display()))?;
+
+    let mut helpers = Vec::new();
+    if let Ok(entries) = fs::read_dir(project_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("rhai")
+                && p.file_name().and_then(|n| n.to_str()) != Some(entry_file)
+            {
+                helpers.push(p);
+            }
+        }
+    }
+    helpers.sort();
+
+    let mut combined = String::new();
+    for h in helpers {
+        let txt = fs::read_to_string(&h)?;
+        combined.push_str(&txt);
+        combined.push('\n');
+    }
+    combined.push_str(&main_src);
+    Ok(combined)
+}
+
+pub struct RhaiStrategyRuntime {
+    engine: Engine,
+    ast: AST,
+    scope: Scope<'static>,
+    ctx: ScriptContext,
+    has_initialize: bool,
+    has_on_bar: bool,
+    has_on_tick: bool,
+    has_on_consolidated_bar: bool,
+    has_on_schedule: bool,
+    has_on_order_event: bool,
+    has_on_end: bool,
+}
+
+impl RhaiStrategyRuntime {
+    pub fn load(
+        project_dir: &Path,
+        entry_file: &str,
+        parameters: HashMap<String, Value>,
+    ) -> Result<Self> {
+        let engine = create_rhai_engine();
+        let source = assemble_rhai_source(project_dir, entry_file)?;
+        let ast = engine
+            .compile(&source)
+            .map_err(|e| anyhow!("Rhai syntax/compile error: {e}"))?;
+
+        let mut has_initialize = false;
+        let mut has_on_bar = false;
+        let mut has_on_tick = false;
+        let mut has_on_consolidated_bar = false;
+        let mut has_on_schedule = false;
+        let mut has_on_order_event = false;
+        let mut has_on_end = false;
+        for f in ast.iter_functions() {
+            match (f.name, f.params.len()) {
+                ("initialize", 1) => has_initialize = true,
+                ("on_bar", 2) => has_on_bar = true,
+                ("on_tick", 2) => has_on_tick = true,
+                ("on_consolidated_bar", 3) => has_on_consolidated_bar = true,
+                ("on_schedule", 2) => has_on_schedule = true,
+                ("on_order_event", 2) => has_on_order_event = true,
+                ("on_end_of_algorithm", 1) => has_on_end = true,
+                _ => {}
+            }
+        }
+
+        let mut scope = Scope::new();
+        let _ = engine.run_ast_with_scope(&mut scope, &ast)?;
+
+        let shared = Arc::new(Mutex::new(SharedState {
+            parameters,
+            ..Default::default()
+        }));
+
+        Ok(Self {
+            engine,
+            ast,
+            scope,
+            ctx: ScriptContext { inner: shared },
+            has_initialize,
+            has_on_bar,
+            has_on_tick,
+            has_on_consolidated_bar,
+            has_on_schedule,
+            has_on_order_event,
+            has_on_end,
+        })
+    }
+
+    fn sync_view(&self, view: &RuntimeContextView<'_>) {
+        let mut g = self.ctx.inner.lock();
+        g.ts_ns = view.ts_ns;
+        g.is_warming_up = view.is_warming_up;
+        g.portfolio = Some(view.portfolio.clone());
+        g.indicators = view.indicators.snapshot_all();
+        g.last_prices = view.last_prices.clone();
+        g.object_store = view.object_store.clone();
+    }
+
+    fn drain_actions(&self) -> Vec<StrategyAction> {
+        let mut g = self.ctx.inner.lock();
+        std::mem::take(&mut g.pending_actions)
+    }
+
+    fn flush_pending_registrations(
+        &self,
+        registry: &mut IndicatorRegistry,
+        consolidators: &mut ConsolidatorRegistry,
+        schedules: &mut Vec<(usize, String)>,
+    ) {
+        let (inds, cons, scheds) = {
+            let mut g = self.ctx.inner.lock();
+            (
+                std::mem::take(&mut g.pending_indicators),
+                std::mem::take(&mut g.pending_consolidators),
+                std::mem::take(&mut g.pending_schedules),
+            )
+        };
+        for ind in inds {
+            match ind {
+                PendingIndicator::Sma(s, p) => { registry.register_sma(&s, p); }
+                PendingIndicator::Ema(s, p) => { registry.register_ema(&s, p); }
+                PendingIndicator::Dema(s, p) => { registry.register_dema(&s, p); }
+                PendingIndicator::Tema(s, p) => { registry.register_tema(&s, p); }
+                PendingIndicator::Wma(s, p) => { registry.register_wma(&s, p); }
+                PendingIndicator::Rsi(s, p) => { registry.register_rsi(&s, p); }
+                PendingIndicator::Stoch(s, p, d) => { registry.register_stoch(&s, p, d); }
+                PendingIndicator::WillR(s, p) => { registry.register_willr(&s, p); }
+                PendingIndicator::Cci(s, p) => { registry.register_cci(&s, p); }
+                PendingIndicator::Roc(s, p) => { registry.register_roc(&s, p); }
+                PendingIndicator::Mom(s, p) => { registry.register_mom(&s, p); }
+                PendingIndicator::Bb(s, p, k) => { registry.register_bb(&s, p, k); }
+                PendingIndicator::Keltner(s, p, m) => { registry.register_keltner(&s, p, m); }
+                PendingIndicator::Donchian(s, p) => { registry.register_donchian(&s, p); }
+                PendingIndicator::Macd(s, f, sl, sig) => { registry.register_macd(&s, f, sl, sig); }
+                PendingIndicator::Atr(s, p) => { registry.register_atr(&s, p); }
+                PendingIndicator::Adx(s, p) => { registry.register_adx(&s, p); }
+                PendingIndicator::StdDev(s, p) => { registry.register_stddev(&s, p); }
+                PendingIndicator::ZScore(s, p) => { registry.register_zscore(&s, p); }
+                PendingIndicator::Vwap(s) => { registry.register_vwap(&s); }
+                PendingIndicator::Obv(s) => { registry.register_obv(&s); }
+            }
+        }
+        for (sym, secs) in cons {
+            consolidators.register(&sym, secs);
+        }
+        schedules.extend(scheds);
+    }
+}
+
+fn bar_to_map(bar: &Bar) -> Map {
+    let mut m = Map::new();
+    m.insert("symbol".into(), Dynamic::from(bar.symbol.clone()));
+    m.insert("ts_ns".into(), Dynamic::from(bar.ts_ns));
+    m.insert("open".into(), Dynamic::from(bar.open));
+    m.insert("high".into(), Dynamic::from(bar.high));
+    m.insert("low".into(), Dynamic::from(bar.low));
+    m.insert("close".into(), Dynamic::from(bar.close));
+    m.insert("volume".into(), Dynamic::from(bar.volume));
+    m
+}
+
+impl StrategyRuntime for RhaiStrategyRuntime {
+    fn language(&self) -> StrategyLanguage {
+        StrategyLanguage::Rhai
+    }
+
+    fn initialize(&mut self, init_ctx: &mut StrategyInitContext<'_>) -> Result<Vec<StrategyAction>> {
+        {
+            let mut g = self.ctx.inner.lock();
+            g.parameters = init_ctx.parameters.clone();
+            g.object_store = init_ctx.object_store.clone();
+        }
+        if self.has_initialize {
+            let _ = self
+                .engine
+                .call_fn::<Dynamic>(&mut self.scope, &self.ast, "initialize", (self.ctx.clone(),))
+                .map_err(|e| anyhow!("Rhai initialize() error: {e}"))?;
+        }
+        self.flush_pending_registrations(
+            init_ctx.indicators,
+            init_ctx.consolidators,
+            init_ctx.schedules,
+        );
+        Ok(self.drain_actions())
+    }
+
+    fn on_bar(&mut self, bar: &Bar, view: &RuntimeContextView<'_>) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_bar {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_bar",
+                (self.ctx.clone(), bar_to_map(bar)),
+            )
+            .map_err(|e| anyhow!("Rhai on_bar() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_tick(
+        &mut self,
+        tick: &Tick,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_tick {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let mut m = Map::new();
+        m.insert("symbol".into(), Dynamic::from(tick.symbol.clone()));
+        m.insert("ts_ns".into(), Dynamic::from(tick.ts_ns));
+        m.insert("price".into(), Dynamic::from(tick.price));
+        m.insert("size".into(), Dynamic::from(tick.size));
+        m.insert("bid".into(), Dynamic::from(tick.bid));
+        m.insert("ask".into(), Dynamic::from(tick.ask));
+        m.insert("bid_size".into(), Dynamic::from(tick.bid_size));
+        m.insert("ask_size".into(), Dynamic::from(tick.ask_size));
+        m.insert("spread".into(), Dynamic::from(tick.ask - tick.bid));
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(&mut self.scope, &self.ast, "on_tick", (self.ctx.clone(), m))
+            .map_err(|e| anyhow!("Rhai on_tick() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_consolidated_bar(
+        &mut self,
+        period_secs: i64,
+        bar: &Bar,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_consolidated_bar {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_consolidated_bar",
+                (self.ctx.clone(), period_secs, bar_to_map(bar)),
+            )
+            .map_err(|e| anyhow!("Rhai on_consolidated_bar() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_schedule(
+        &mut self,
+        name: &str,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_schedule {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_schedule",
+                (self.ctx.clone(), ImmutableString::from(name)),
+            )
+            .map_err(|e| anyhow!("Rhai on_schedule() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_order_event(
+        &mut self,
+        order: &Order,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_order_event {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let mut m = Map::new();
+        m.insert("id".into(), Dynamic::from(order.id.clone()));
+        m.insert("symbol".into(), Dynamic::from(order.symbol.clone()));
+        m.insert(
+            "side".into(),
+            Dynamic::from(format!("{:?}", order.side).to_lowercase()),
+        );
+        m.insert(
+            "status".into(),
+            Dynamic::from(format!("{:?}", order.status).to_lowercase()),
+        );
+        m.insert("quantity".into(), Dynamic::from(order.quantity));
+        m.insert("filled_qty".into(), Dynamic::from(order.filled_qty));
+        m.insert("avg_fill_price".into(), Dynamic::from(order.avg_fill_price));
+        m.insert("fee".into(), Dynamic::from(order.fee));
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_order_event",
+                (self.ctx.clone(), m),
+            )
+            .map_err(|e| anyhow!("Rhai on_order_event() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_end_of_algorithm(
+        &mut self,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_end {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_end_of_algorithm",
+                (self.ctx.clone(),),
+            )
+            .map_err(|e| anyhow!("Rhai on_end_of_algorithm() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+}

@@ -1,36 +1,49 @@
 # Session Handoff
 
-**Last session:** 2026-11-14 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0071
+**Last session:** 2026-12-05 · local branch `claude/local-development` (git initialised locally, no remote) · CHANGE-0077
 
 ## Latest session (owner's Windows PC)
+- **CHANGE-0077 (Modern QuantConnect-style Web UI redesign, `UI-001`, strict CSP preserved):**
+  - Replaced bare wireframe CSS with a self-hosted dark-first institutional obsidian/slate design system (`web/src/styles.css`, `web/src/theme.ts`) with Dark/Light switcher (`localStorage`), grouped 5-section sidebar with inline geometric SVG icons (`web/src/components/Icons.tsx`), sticky frosted top command bar (`Ctrl+K` search, mode pill, `+ New Run`, theme toggle), redesigned Dashboard hero & 2-column grid, and theme-synced TradingView Lightweight Charts + CodeMirror 6 dark syntax highlighting inside the Shadow DOM.
+  - Verified: `tsc --noEmit` clean, `vitest run` 47 passed (7 files), `vite build` OK (`web/dist` rebuilt), `test_repo_hygiene.py` 1 passed.
+- **CHANGE-0076 (Read-only Live Trading Console & live CLI inspection, `LIVE-003`, `LIVE-004`, `UI-006`, `DEC-0042` unchanged):**
+  - **Read-only Live Service & Bootstrap facades:** `LiveService.preflight()` (offline gates + unacknowledged anomalies, zero broker contact), `LiveService.events()`, `recent_events()`, `unacknowledged_anomalies()`, plus brokerless `AppContext` read-only methods (`live_preflight`, `live_limits_status`, `live_portfolio`, `live_orders`, `live_order`, `live_events`, `live_anomalies`, `live_working_orders_count`, `read_live_heartbeat`).
+  - **Read-only Live API (`GET /api/live/*`):** Added `/api/live/{overview,preflight,portfolio,orders,orders/{order_id},events,supervisor}` with recursive `_scrub_live_account` masking and cross-account isolation; zero live write endpoints added (`DEC-0042` preserved).
+  - **Read-only Live CLI:** Added `quantlab live preflight [--json]`, `quantlab live orders [--limit N] [--json]`, `quantlab live events [--limit N] [--json]`, and `quantlab live check --json`.
+  - **Live Trading Console UI (`web/src/pages/Live.tsx`):** Upgraded `/live` + added `/live/orders/:id` with active/inactive real-money banner, engage-only kill switch, live supervisor heartbeat, anomaly alerts, offline pre-flight checklist, confirmed live portfolio & positions, live orders/detail, live risk limits, append-only events timeline, and CLI reference.
+  - **Trading-safety review (2 passes):** Fixed 2 MAJOR (recursive account masking across all `/api/live/*` responses) + 1 MINOR (`working_orders_count` counting all `WORKING | {PENDING_SUBMIT}` orders regardless of `order_limit`) with regression tests; Pass 2 cleared with 0 findings across all 7 criteria.
+- **CHANGE-0075 (QuantConnect local parity, DEC-0046):**
+  - **Persistent Object Store (`OBJ-001`):** `src/quantlab/core/object_store.py`, `QUANTLAB_HOME/object_store/` mounted/wired as LEAN's `object-store-root` (Docker + native), `quantlab object-store list|put|get|delete`, `lab.object_store`, `qr.object_store`, read-only `GET /api/object-store[/{key}]`.
+  - **IDE & Strategy Management (`UI-003`, `STR-001/002`, `KI-0054`):** file `delete` & `rename` (sha256 conflict-checked, `entry_file` protected, audited), strategy `clone` (`quantlab strategy clone`, `POST /api/strategies/{name}/clone`, `lab.strategies.clone`, Strategy Library Clone button), snapshot `diff` (`quantlab strategy diff`), Editor Rename/Delete buttons.
+  - **Backtest Logs (`KI-0016`, `ENG-005`, `UI-002`):** `src/quantlab/engine/logs.py` (`parse_engine_log`), `BacktestService.logs`, `quantlab backtest logs`, `GET /api/backtests/{id}/logs`, `run.logs()`, tabbed Logs viewer on `BacktestDetailPage`.
+  - **Research Indicators (`RES-002`):** `src/quantlab/analytics/indicators.py` (11 causal built-in indicators) exposed on `Research.indicator()` / `Research.indicators()`.
+- **CHANGE-0072..0074 (earlier this session):**
+  - `CHANGE-0072` (Quote bars, `DEC-0045`, `KI-0109`): `_quotes.parquet`, IBKR BID/ASK 1-minute `--quotes`, LEAN `_quote.zip` export, `DataCatalog.export` `_quotes`, backtest manifest `quote_bars`, CLI/API/SDK/UI wiring.
+  - `CHANGE-0073` (`SDK-001`): `lab.optimize` (`sweep`, `walk_forward`, `list`, `get`), `run.robustness()`, `lab.backtests.compare()` / `portfolio()`.
+  - `CHANGE-0074`: split-aware `price_jump` validation (`KI-0039`) and `BacktestService.recover_interrupted` / `quantlab backtest recover` (`KI-0018`).
+- **Tests actually executed (CHANGE-0076):**
+  - `ruff check .`, `ruff format --check .` (277 files), `mypy --strict` (156 files), `lint-imports` (7/7 contracts kept, 145 files, 478 dependencies).
+  - Python pytest: `tests/unit/trading/test_live.py`, `tests/unit/test_bootstrap.py`, `tests/unit/test_repo_hygiene.py`, `tests/unit/cli/test_cli.py` → 140 passed; `tests/unit/api/test_app.py` → 61 passed (201 Python tests passed; plus 356 passed in CHANGE-0075 and 598 passed in CHANGE-0072..0074).
+  - Web: `tsc --noEmit`, `vitest run` → 46 passed (7 files), `vite build` succeeded (`web/dist` rebuilt).
+  - Note: Backtest/data/ML/AI/C#/real-LEAN integration suites were untouched in CHANGE-0076 and not re-run; live port has never been contacted (`KI-0095` remains OPEN).
+- **Working tree state:** All changes for CHANGE-0072..0076 are uncommitted in `claude/local-development` (review & commit when ready). `quantlab serve` needs to be restarted to serve the newly rebuilt `web/dist` and new `/api/live/*` routes.
+
+## Earlier Windows PC sessions (CHANGE-0053..0071)
 - Added: Windows fixes, backup/restore, portfolio analytics, ML pipeline, AI assistants, console pages (CHANGE-0053..0065).
 - CHANGE-0066: plugins (EXT-001), open ML with PyTorch and regression (ML-007), Python SDK (SDK-001), plugin data providers
   (DATA-023), `ml_signal` template, `docs/USER_MANUAL.md` (Chinese). PyTorch 2.15 CPU was installed into `.venv` with `uv pip install`
   (extra `dl`; `uv sync` without `--extra dl` may remove it).
-- CHANGE-0067: the console runs strategies and sets up research (UI-009, DEC-0044); "Run & Jobs" is in the sidebar. The owner's home
-  still needs `launcher = "native"` before any run works there (KI-0104); rebuild the UI (`cd web && npm run build`) and restart
-  `quantlab serve` to see the new pages.
-- CHANGE-0068: `serve` checks its port, switches off the console pause and opens the browser. The owner's home now uses the native
-  engine (KI-0104 resolved). A hung `serve` from before may still hold port 8765 (KI-0107); the owner's server ran on 8766.
-- CHANGE-0070: first run on the owner's TWS paper login; cash and commission reading fixed; a second client id cannot cancel
-  (QuantLab already cancels with the placing id); unacknowledged orders are invisible (KI-0108). Next on the paper login: run
-  `paper order` / `paper reconcile` with `[paper] broker = "ibkr"`, then limit/stop/bracket orders and modifications.
-  The owner's `quantlab.toml` was rewritten outside QuantLab with `trading.mode = "live"` and `live.enabled = true` without an account:
-  it does not load until those are reverted (owner's decision).
-- CHANGE-0069: `quantlab paper ibkr-check` is ready; the owner chose to test on an IBKR paper login first. Next: the owner starts TWS
-  (paper login, API enabled, port 7497), then run the check read-only, then `--orders`, then `--fill` in market hours, and record what
-  the gateway did against KI-0075 / KI-0095.
-- Tests actually run (CHANGE-0067; CHANGE-0068 ran the CLI and web tests only): Python 1149 tests: the full run had 1148 passed, 5 skipped and 1 failed (coverage 89 %, native LEAN tests included, PyTorch 2.15 CPU). The failure was `test_a_deep_model_from_a_plugin_predicts_inside_real_lean`: after the algorithm had finished, LEAN's Python shutdown ran past its 10 s limit on a busy machine (the run took 26 minutes instead of 7; KI-0106). It passed 3 of 3 times alone afterwards. Web 45, C# 20; ruff, ruff format, mypy, 7 import contracts clean.
-- The owner's home (`%LOCALAPPDATA%\QuantLab`) got only `engine/lean-native`. It holds their strategy `best`; its config still
-  says `launcher = "docker"`, and its database migrates to 0011 the next time new code opens it.
-- The owner's `quantlab serve` on 8765 was left running on the old code; restart it to use the new pages and endpoints.
-- For Windows runs put `%USERPROFILE%\.dotnet` first on PATH only for tests that check `shutil.which("dotnet")`.
+- CHANGE-0067..0068: web console runs strategies & sets up research (UI-009, DEC-0044); `serve` port check, QuickEdit fix, browser auto-open.
+- CHANGE-0069..0071: `quantlab paper ibkr-check` verified on TWS 10.39 paper login (cash & commission fixes; KI-0108); IBKR minute history fetched in 20-session windows.
+- Owner's home (`%LOCALAPPDATA%\QuantLab\quantlab.toml`): backed up to `quantlab.toml.bak-before-paper-fix` and reverted to `trading.mode = "paper"` / `live.enabled = false` at the owner's request (2026-11-26).
 
 ## Next recommended task
-**Before any real-money activation:** run the IBKR adapters against an IB Gateway paper login (KI-0075, KI-0095). Still needs the owner: a real AI
-provider (key or Ollama). Not built: per-run performance history, TensorFlow models, optimisation from the SDK, live strategy deployment. Unverified from CHANGE-0066: GPU
-training, deep models in the Docker image (KI-0087, KI-0099). Blocked: RES-003. Needs licensed
-data or accounts: DATA-014, DATA-015, BRK-006.
+1. **Verify quote bars & Object Store on real native LEAN (KI-0109, OBJ-001):** Fetch IBKR minute bars with `--quotes` against TWS paper login, run a real LEAN backtest reading `_quote.zip` and persisting/reading a key in `self.object_store`.
+2. **Before any real-money activation (KI-0075, KI-0095, KI-0108):** Run `paper order`, `paper modify`, `paper reconcile` with `[paper] broker = "ibkr"` on TWS paper login.
+3. **Next QuantConnect parity & hardening items:**
+   - Web Object Store browser panel (wiring `GET /api/object-store` into the console UI), Backtest Compare / Snapshot Diff UI tab, per-run performance history (`OPS-005`), security audit (Phase 9).
+   - Needs owner setup/keys/hardware: real AI provider (`KI-0086`), GPU PyTorch training (`KI-0099`), deep models in Docker LEAN (`KI-0087`).
+   - Blocked / needs licensed data or accounts: `RES-003` (QuantBook research image), `DATA-014`, `DATA-015`, `BRK-006`.
 
 ---
 

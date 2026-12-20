@@ -1,0 +1,609 @@
+use chrono::{Datelike, TimeZone, Utc};
+use quantlab_core::{
+    BacktestMetrics, EquityPoint, Fill, MonthlyReturnCell, OrderSide, RollingMetricPoint,
+    RoundTripTrade,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// Deduplicates multi-symbol same-timestamp marks and buckets sub-minute/tick curves
+/// into uniform time bars so Sharpe, Sortino, Volatility, Alpha/Beta, and VaR are not
+/// distorted by duplicate timestamps or millisecond tick clustering.
+fn resample_equity_for_returns(equity_curve: &[EquityPoint]) -> (Vec<EquityPoint>, f64) {
+    if equity_curve.is_empty() {
+        return (Vec::new(), 86_400.0);
+    }
+    let mut dedup: Vec<EquityPoint> = Vec::with_capacity(equity_curve.len());
+    for pt in equity_curve {
+        if let Some(last) = dedup.last_mut() {
+            if last.ts_ns == pt.ts_ns {
+                *last = pt.clone();
+                continue;
+            }
+        }
+        dedup.push(pt.clone());
+    }
+    if dedup.len() < 2 {
+        return (dedup, 86_400.0);
+    }
+
+    let mut deltas: Vec<i64> = dedup
+        .windows(2)
+        .filter_map(|w| {
+            let dt = w[1].ts_ns - w[0].ts_ns;
+            if dt > 0 { Some(dt) } else { None }
+        })
+        .collect();
+    if deltas.is_empty() {
+        return (dedup, 86_400.0);
+    }
+    deltas.sort_unstable();
+    let median_dt_ns = deltas[deltas.len() / 2];
+
+    // Sub-minute / tick stream: bucket into 1-minute bars (if span >= 30m) or ~200 uniform clock slices
+    if median_dt_ns < 60_000_000_000 {
+        let first_ts = dedup.first().unwrap().ts_ns;
+        let last_ts = dedup.last().unwrap().ts_ns;
+        let span_ns = (last_ts - first_ts).max(1);
+        let bucket_ns = if span_ns >= 30 * 60 * 1_000_000_000 {
+            60_000_000_000_i64
+        } else {
+            (span_ns / 200).max(500_000_000)
+        };
+        let mut bucketed: Vec<EquityPoint> = Vec::with_capacity(256);
+        let mut cur_bucket = i64::MIN;
+        for pt in dedup {
+            let b = (pt.ts_ns - first_ts) / bucket_ns;
+            if b != cur_bucket {
+                cur_bucket = b;
+                bucketed.push(pt);
+            } else if let Some(last) = bucketed.last_mut() {
+                *last = pt;
+            }
+        }
+        let dt_sec = (bucket_ns as f64 / 1e9).max(0.5);
+        return (bucketed, dt_sec);
+    }
+
+    (dedup, (median_dt_ns as f64 / 1e9).max(1.0))
+}
+
+fn infer_periods_per_year(sampled_len: usize, span_days: f64, dt_sec: f64) -> f64 {
+    if sampled_len < 2 {
+        return 252.0;
+    }
+    if dt_sec >= 43_200.0 {
+        // Daily or multi-day bars
+        if span_days >= 20.0 {
+            let real_years = (span_days / 365.25).max(1e-6);
+            ((sampled_len - 1) as f64 / real_years).clamp(252.0, 365.25)
+        } else {
+            252.0
+        }
+    } else if dt_sec >= 60.0 {
+        // Intraday bars (1m .. 12h): use trading-year density (252 * 6.5h = 5,896,800s) or actual multi-week density
+        let equity_intraday = (5_896_800.0 / dt_sec).clamp(252.0, 252.0 * 390.0);
+        if span_days >= 14.0 {
+            let real_years = span_days / 365.25;
+            let observed = (sampled_len - 1) as f64 / real_years;
+            observed.clamp(252.0, 252.0 * 390.0)
+        } else {
+            equity_intraday
+        }
+    } else {
+        // Sub-minute high-frequency tick buckets: cap annualization scale at 1-minute intraday equivalence
+        252.0 * 390.0
+    }
+}
+
+pub fn compute_metrics(
+    initial_cash: f64,
+    equity_curve: &[EquityPoint],
+    fills: &[Fill],
+    round_trips: &[RoundTripTrade],
+    total_fees: f64,
+    total_slippage: f64,
+    total_traded_notional: f64,
+    events_processed: usize,
+    invested_events: usize,
+) -> BacktestMetrics {
+    let final_equity = equity_curve
+        .last()
+        .map(|e| e.equity)
+        .unwrap_or(initial_cash);
+    let net_profit = final_equity - initial_cash;
+    let total_return_pct = if initial_cash > 0.0 {
+        (net_profit / initial_cash) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut max_dd = 0.0_f64;
+    let mut dd_sq_sum = 0.0_f64;
+    for pt in equity_curve {
+        let dd = pt.drawdown_pct;
+        if dd > max_dd {
+            max_dd = dd;
+        }
+        dd_sq_sum += dd * dd;
+    }
+
+    let (sampled_curve, dt_sec) = resample_equity_for_returns(equity_curve);
+    let mut returns = Vec::with_capacity(sampled_curve.len());
+    let mut paired_rb: Vec<(f64, f64)> = Vec::with_capacity(sampled_curve.len());
+
+    for i in 1..sampled_curve.len() {
+        if sampled_curve[i - 1].equity > 0.0 {
+            let r = (sampled_curve[i].equity - sampled_curve[i - 1].equity)
+                / sampled_curve[i - 1].equity;
+            if r.is_finite() {
+                returns.push(r);
+                if let (Some(b0), Some(b1)) =
+                    (sampled_curve[i - 1].benchmark, sampled_curve[i].benchmark)
+                {
+                    if b0 > 0.0 {
+                        let br = (b1 - b0) / b0;
+                        if br.is_finite() {
+                            paired_rb.push((r, br));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ulcer_index = if !equity_curve.is_empty() {
+        (dd_sq_sum / equity_curve.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    let span_days = if sampled_curve.len() >= 2 {
+        let span_ns =
+            (sampled_curve.last().unwrap().ts_ns - sampled_curve.first().unwrap().ts_ns).max(0)
+                as f64;
+        span_ns / (86_400.0 * 1e9)
+    } else {
+        0.0
+    };
+
+    // Avoid compounding short sub-30-day intraday/tick horizons to absurd -99.99% or +10000% CAGR
+    let cagr_pct = if span_days >= 30.0 && initial_cash > 0.0 && final_equity > 0.0 {
+        let years = span_days / 365.25;
+        ((final_equity / initial_cash).powf(1.0 / years) - 1.0) * 100.0
+    } else {
+        total_return_pct
+    };
+
+    let periods_per_year = infer_periods_per_year(sampled_curve.len(), span_days, dt_sec);
+
+    let (sharpe_ratio, sortino_ratio, ann_vol_pct, skewness, kurtosis, var_95_pct, cvar_95_pct, tail_ratio) =
+        if returns.len() >= 4 {
+            let n = returns.len() as f64;
+            let mean = returns.iter().sum::<f64>() / n;
+            let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            let std = var.sqrt();
+            let down_var = returns.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / n;
+            let down_std = down_var.sqrt();
+            let scale = periods_per_year.sqrt();
+            let sharpe = if std > 1e-12 { (mean / std) * scale } else { 0.0 };
+            let sortino = if down_std > 1e-12 {
+                (mean / down_std) * scale
+            } else {
+                0.0
+            };
+            let ann_vol = std * scale * 100.0;
+
+            let (skew, kurt) = if std > 1e-12 {
+                let m3 = returns.iter().map(|r| ((r - mean) / std).powi(3)).sum::<f64>() / n;
+                let m4 = returns.iter().map(|r| ((r - mean) / std).powi(4)).sum::<f64>() / n - 3.0;
+                (clamp_finite(m3), clamp_finite(m4))
+            } else {
+                (0.0, 0.0)
+            };
+
+            let mut sorted_r = returns.clone();
+            sorted_r.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx5 = ((sorted_r.len() as f64 - 1.0) * 0.05).round() as usize;
+            let idx95 = ((sorted_r.len() as f64 - 1.0) * 0.95).round() as usize;
+            let p5 = sorted_r[idx5.min(sorted_r.len() - 1)];
+            let p95 = sorted_r[idx95.min(sorted_r.len() - 1)];
+            let tail_slice = &sorted_r[..=idx5.min(sorted_r.len() - 1)];
+            let cvar = if !tail_slice.is_empty() {
+                tail_slice.iter().sum::<f64>() / tail_slice.len() as f64
+            } else {
+                p5
+            };
+            let tr = if p5.abs() > 1e-12 {
+                clamp_finite(p95.abs() / p5.abs())
+            } else {
+                1.0
+            };
+            (
+                clamp_finite(sharpe),
+                clamp_finite(sortino),
+                clamp_finite(ann_vol),
+                skew,
+                kurt,
+                clamp_finite(p5 * 100.0),
+                clamp_finite(cvar * 100.0),
+                tr,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+    // Alpha, Beta, Information Ratio vs Benchmark (lockstep paired observations)
+    let (alpha_pct, beta, information_ratio) = if paired_rb.len() >= 4 {
+        let n = paired_rb.len() as f64;
+        let mr = paired_rb.iter().map(|(r, _)| *r).sum::<f64>() / n;
+        let mb = paired_rb.iter().map(|(_, b)| *b).sum::<f64>() / n;
+        let mut cov = 0.0;
+        let mut var_b = 0.0;
+        let mut active_diff = Vec::with_capacity(paired_rb.len());
+        for &(r, b) in &paired_rb {
+            cov += (r - mr) * (b - mb);
+            var_b += (b - mb).powi(2);
+            active_diff.push(r - b);
+        }
+        let beta_val = if var_b > 1e-15 { cov / var_b } else { 0.0 };
+        let alpha_per_period = mr - beta_val * mb;
+        let alpha_ann = alpha_per_period * periods_per_year * 100.0;
+
+        let mean_act = active_diff.iter().sum::<f64>() / n;
+        let var_act = active_diff
+            .iter()
+            .map(|d| (d - mean_act).powi(2))
+            .sum::<f64>()
+            / (n - 1.0);
+        let te = var_act.sqrt();
+        let ir = if te > 1e-12 {
+            (mean_act / te) * periods_per_year.sqrt()
+        } else {
+            0.0
+        };
+        (
+            clamp_finite(alpha_ann),
+            clamp_finite(beta_val),
+            clamp_finite(ir),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let calmar_ratio = if max_dd > 1e-6 {
+        clamp_finite(cagr_pct / max_dd)
+    } else {
+        0.0
+    };
+
+    // Closed Round-Trip statistics
+    let total_trades = fills.len();
+    let closed_trades = round_trips.len();
+    let mut wins = Vec::new();
+    let mut losses = Vec::new();
+    let mut cur_w = 0usize;
+    let mut cur_l = 0usize;
+    let mut max_w = 0usize;
+    let mut max_l = 0usize;
+    let mut total_dur = 0.0;
+
+    for rt in round_trips {
+        total_dur += rt.duration_secs;
+        if rt.net_pnl > 0.0 {
+            wins.push(rt.net_pnl);
+            cur_w += 1;
+            cur_l = 0;
+            if cur_w > max_w {
+                max_w = cur_w;
+            }
+        } else if rt.net_pnl < 0.0 {
+            losses.push(rt.net_pnl);
+            cur_l += 1;
+            cur_w = 0;
+            if cur_l > max_l {
+                max_l = cur_l;
+            }
+        }
+    }
+
+    let winning_trades = wins.len();
+    let losing_trades = losses.len();
+    let wl_count = winning_trades + losing_trades;
+    let win_rate_pct = if wl_count > 0 {
+        (winning_trades as f64 / wl_count as f64) * 100.0
+    } else {
+        0.0
+    };
+    let gross_profit: f64 = wins.iter().sum();
+    let gross_loss: f64 = losses.iter().map(|v| v.abs()).sum();
+    let profit_factor = if gross_loss > 1e-9 {
+        clamp_finite(gross_profit / gross_loss)
+    } else if gross_profit > 0.0 {
+        99.99
+    } else {
+        0.0
+    };
+    let avg_win = if !wins.is_empty() {
+        gross_profit / wins.len() as f64
+    } else {
+        0.0
+    };
+    let avg_loss = if !losses.is_empty() {
+        -gross_loss / losses.len() as f64
+    } else {
+        0.0
+    };
+    let payoff_ratio = if avg_loss.abs() > 1e-9 {
+        clamp_finite(avg_win / avg_loss.abs())
+    } else {
+        0.0
+    };
+    let expectancy = if wl_count > 0 {
+        (gross_profit - gross_loss) / wl_count as f64
+    } else {
+        0.0
+    };
+    let avg_trade_duration_secs = if closed_trades > 0 {
+        total_dur / closed_trades as f64
+    } else {
+        0.0
+    };
+
+    let avg_equity = if !equity_curve.is_empty() {
+        equity_curve.iter().map(|e| e.equity).sum::<f64>() / equity_curve.len() as f64
+    } else {
+        initial_cash
+    };
+    let turnover = if avg_equity > 0.0 {
+        total_traded_notional / avg_equity
+    } else {
+        0.0
+    };
+    let exposure_pct = if events_processed > 0 {
+        (invested_events as f64 / events_processed as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let benchmark_return_pct = match (
+        equity_curve.first().and_then(|e| e.benchmark),
+        equity_curve.last().and_then(|e| e.benchmark),
+    ) {
+        (Some(start), Some(end)) if start > 0.0 => Some(((end - start) / start) * 100.0),
+        _ => None,
+    };
+
+    BacktestMetrics {
+        initial_cash,
+        final_equity,
+        net_profit,
+        total_return_pct: clamp_finite(total_return_pct),
+        cagr_pct: clamp_finite(cagr_pct),
+        sharpe_ratio,
+        sortino_ratio,
+        calmar_ratio,
+        max_drawdown_pct: clamp_finite(max_dd),
+        annualized_volatility_pct: ann_vol_pct,
+        total_trades,
+        closed_trades,
+        winning_trades,
+        losing_trades,
+        win_rate_pct: clamp_finite(win_rate_pct),
+        profit_factor,
+        avg_win,
+        avg_loss,
+        payoff_ratio,
+        expectancy: clamp_finite(expectancy),
+        max_consecutive_wins: max_w,
+        max_consecutive_losses: max_l,
+        avg_trade_duration_secs,
+        total_fees,
+        total_slippage,
+        turnover: clamp_finite(turnover),
+        exposure_pct: clamp_finite(exposure_pct),
+        events_processed,
+        benchmark_return_pct,
+        alpha_pct,
+        beta,
+        information_ratio,
+        var_95_pct,
+        cvar_95_pct,
+        ulcer_index: clamp_finite(ulcer_index),
+        skewness,
+        kurtosis,
+        tail_ratio,
+    }
+}
+
+#[derive(Clone)]
+struct OpenLot {
+    side: OrderSide,
+    qty: f64,
+    price: f64,
+    fee_per_unit: f64,
+    ts_ns: i64,
+}
+
+/// FIFO round-trip trade pairing across all fills.
+pub fn extract_round_trips(fills: &[Fill]) -> Vec<RoundTripTrade> {
+    let mut books: HashMap<String, VecDeque<OpenLot>> = HashMap::new();
+    let mut out = Vec::new();
+
+    for f in fills {
+        let sym = f.symbol.to_uppercase();
+        let queue = books.entry(sym.clone()).or_default();
+        let mut rem = f.quantity;
+        let exit_fee_per_unit = if f.quantity > 0.0 {
+            f.fee / f.quantity
+        } else {
+            0.0
+        };
+
+        while rem > 1e-12 {
+            let Some(front_same_side) = queue.front().map(|l| l.side == f.side) else {
+                queue.push_back(OpenLot {
+                    side: f.side,
+                    qty: rem,
+                    price: f.price,
+                    fee_per_unit: exit_fee_per_unit,
+                    ts_ns: f.ts_ns,
+                });
+                break;
+            };
+
+            if front_same_side {
+                queue.push_back(OpenLot {
+                    side: f.side,
+                    qty: rem,
+                    price: f.price,
+                    fee_per_unit: exit_fee_per_unit,
+                    ts_ns: f.ts_ns,
+                });
+                break;
+            }
+
+            let mut lot = queue.pop_front().unwrap();
+            let matched = rem.min(lot.qty);
+            let gross = match lot.side {
+                OrderSide::Buy => (f.price - lot.price) * matched,
+                OrderSide::Sell => (lot.price - f.price) * matched,
+            };
+            let fees = matched * (lot.fee_per_unit + exit_fee_per_unit);
+            let net = gross - fees;
+            let entry_notional = (lot.price * matched).max(1e-9);
+
+            out.push(RoundTripTrade {
+                symbol: sym.clone(),
+                direction: if lot.side == OrderSide::Buy {
+                    "Long".into()
+                } else {
+                    "Short".into()
+                },
+                entry_ts_ns: lot.ts_ns,
+                exit_ts_ns: f.ts_ns,
+                duration_secs: ((f.ts_ns - lot.ts_ns).max(0) as f64) / 1e9,
+                quantity: matched,
+                entry_price: lot.price,
+                exit_price: f.price,
+                gross_pnl: gross,
+                net_pnl: net,
+                return_pct: (net / entry_notional) * 100.0,
+                fees,
+            });
+
+            rem -= matched;
+            lot.qty -= matched;
+            if lot.qty > 1e-12 {
+                queue.push_front(lot);
+            }
+        }
+    }
+    out
+}
+
+pub fn compute_monthly_returns(equity_curve: &[EquityPoint]) -> Vec<MonthlyReturnCell> {
+    if equity_curve.len() < 2 {
+        return Vec::new();
+    }
+    let mut month_bounds: BTreeMap<(i32, u32), (f64, f64)> = BTreeMap::new();
+    let mut prev_month_end = equity_curve[0].equity;
+    let mut last_ym: Option<(i32, u32)> = None;
+
+    for pt in equity_curve {
+        let dt = Utc.timestamp_nanos(pt.ts_ns);
+        let ym = (dt.year(), dt.month());
+        if last_ym != Some(ym) {
+            if let Some(prev_key) = last_ym {
+                if let Some((_, end_eq)) = month_bounds.get(&prev_key) {
+                    prev_month_end = *end_eq;
+                }
+            }
+            month_bounds.insert(ym, (prev_month_end, pt.equity));
+            last_ym = Some(ym);
+        } else if let Some(entry) = month_bounds.get_mut(&ym) {
+            entry.1 = pt.equity;
+        }
+    }
+
+    month_bounds
+        .into_iter()
+        .map(|((year, month), (start_eq, end_eq))| MonthlyReturnCell {
+            year,
+            month,
+            return_pct: if start_eq > 0.0 {
+                ((end_eq - start_eq) / start_eq) * 100.0
+            } else {
+                0.0
+            },
+        })
+        .collect()
+}
+
+pub fn compute_rolling_metrics(
+    equity_curve: &[EquityPoint],
+    window: usize,
+) -> Vec<RollingMetricPoint> {
+    let (sampled, dt_sec) = resample_equity_for_returns(equity_curve);
+    let win = window.max(10);
+    if sampled.len() <= win {
+        return Vec::new();
+    }
+    let span_days = {
+        let span_ns = (sampled.last().unwrap().ts_ns - sampled.first().unwrap().ts_ns).max(0) as f64;
+        span_ns / (86_400.0 * 1e9)
+    };
+    let scale = infer_periods_per_year(sampled.len(), span_days, dt_sec).sqrt();
+
+    let mut rets = Vec::with_capacity(sampled.len());
+    for i in 1..sampled.len() {
+        let prev = sampled[i - 1].equity;
+        let r = if prev > 0.0 {
+            (sampled[i].equity - prev) / prev
+        } else {
+            0.0
+        };
+        rets.push((sampled[i].ts_ns, r));
+    }
+
+    let mut out = Vec::with_capacity(rets.len().saturating_sub(win));
+    for idx in win..rets.len() {
+        let slice = &rets[(idx - win)..idx];
+        let n = slice.len() as f64;
+        let mean = slice.iter().map(|x| x.1).sum::<f64>() / n;
+        let var = slice.iter().map(|x| (x.1 - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        let std = var.sqrt();
+        let sh = if std > 1e-12 {
+            clamp_finite((mean / std) * scale)
+        } else {
+            0.0
+        };
+        let vol = clamp_finite(std * scale * 100.0);
+        out.push(RollingMetricPoint {
+            ts_ns: rets[idx].0,
+            rolling_sharpe: sh,
+            rolling_vol_pct: vol,
+        });
+    }
+    downsample_slice(&out, 600)
+}
+
+fn clamp_finite(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(-10_000.0, 10_000.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn downsample_slice<T: Clone>(items: &[T], max_points: usize) -> Vec<T> {
+    if items.len() <= max_points || max_points < 2 {
+        return items.to_vec();
+    }
+    let step = (items.len() - 1) as f64 / (max_points - 1) as f64;
+    let mut out = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let idx = ((i as f64) * step).round() as usize;
+        out.push(items[idx.min(items.len() - 1)].clone());
+    }
+    out
+}
