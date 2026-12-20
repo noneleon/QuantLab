@@ -25,6 +25,7 @@ import { ToastProvider } from "./components/Toast";
 import { BacktestsPage } from "./pages/BacktestsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DataCatalogPage } from "./pages/DataCatalogPage";
+import { HftLabPage } from "./pages/HftLabPage";
 import { IdeWorkspace } from "./pages/IdeWorkspace";
 import { ManualPage } from "./pages/ManualPage";
 import { ObjectStorePage } from "./pages/ObjectStorePage";
@@ -41,6 +42,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/dashboard", title: "Overview", icon: IconGrid },
       { to: "/", title: "Strategy IDE", icon: IconCode },
+      { to: "/hft", title: "HFT Lab", icon: IconZap },
       { to: "/research", title: "QuantBook Lab", icon: IconCompass },
       { to: "/data", title: "Data Center", icon: IconDatabase },
     ],
@@ -106,13 +108,13 @@ function AppInner() {
       <div className={`app-shell ${expanded ? "nav-expanded" : ""}`}>
         <nav className="nav-rail" aria-label="Primary Navigation">
           <div className="brand-row">
-            <div className="brand-mark" title="QuantLab v2.4 · Rust Millisecond Engine + IBKR Live">
+            <div className="brand-mark" title="QuantLab v2.5 · Sub-Millisecond HFT + IBKR Live">
               Q
             </div>
             {expanded && (
               <div className="brand-text">
                 <span className="brand-title">QuantLab</span>
-                <span className="brand-caption">Rust Local v2.4</span>
+                <span className="brand-caption">Rust HFT v2.5</span>
               </div>
             )}
           </div>
@@ -222,7 +224,7 @@ function AppInner() {
                   {health.runtimes.python.available && (
                     <span className="badge badge-python">PYTHON QCAlgorithm</span>
                   )}
-                  <span className="badge badge-ok">IBKR + PAPER</span>
+                  <span className="badge badge-ok">HFT + IBKR</span>
                 </>
               ) : (
                 <span className="badge badge-warn">CONNECTING...</span>
@@ -234,6 +236,7 @@ function AppInner() {
             <Routes>
               <Route path="/" element={<IdeWorkspace />} />
               <Route path="/dashboard" element={<DashboardPage />} />
+              <Route path="/hft" element={<HftLabPage />} />
               <Route path="/research" element={<ResearchPage />} />
               <Route path="/backtests" element={<BacktestsPage />} />
               <Route path="/optimizer" element={<OptimizerPage />} />

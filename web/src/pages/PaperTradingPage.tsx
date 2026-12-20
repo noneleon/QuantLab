@@ -36,7 +36,9 @@ export function PaperTradingPage() {
   const [projectId, setProjectId] = useState("");
   const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
   const [symbol, setSymbol] = useState("BTCUSDT");
-  const [feedSource, setFeedSource] = useState<"simulated_tick" | "binance_ws">("simulated_tick");
+  const [feedSource, setFeedSource] = useState<
+    "simulated_tick" | "binance_ws" | "binance_hft_l2"
+  >("simulated_tick");
   const [tickMs, setTickMs] = useState(50);
   const [startPx, setStartPx] = useState(68500);
 
@@ -386,23 +388,28 @@ export function PaperTradingPage() {
 
           {!isIbkrVenue && (
             <>
-              <div className="form-row" style={{ minWidth: 195 }}>
+              <div className="form-row" style={{ minWidth: 225 }}>
                 <label>Market Data Feed</label>
                 <select
                   value={feedSource}
                   onChange={(e) =>
-                    setFeedSource(e.target.value as "simulated_tick" | "binance_ws")
+                    setFeedSource(
+                      e.target.value as "simulated_tick" | "binance_ws" | "binance_hft_l2"
+                    )
                   }
                 >
-                  <option value="simulated_tick">Local Millisecond Sim Tick/L2</option>
-                  <option value="binance_ws">Binance Vision Live WebSocket</option>
+                  <option value="simulated_tick">Local Sub-ms/ms HFT Sim Tick + L2</option>
+                  <option value="binance_hft_l2">
+                    Binance Vision HFT L2 (depth5@100ms + aggTrade)
+                  </option>
+                  <option value="binance_ws">Binance Vision L1 bookTicker WS</option>
                 </select>
               </div>
               <div className="form-row" style={{ width: 92 }}>
                 <label>Cadence (ms)</label>
                 <input
                   type="number"
-                  min={10}
+                  min={1}
                   max={2000}
                   value={tickMs}
                   onChange={(e) => setTickMs(Number(e.target.value))}
@@ -663,6 +670,19 @@ export function PaperTradingPage() {
                 />
                 Include IBKR Global Cancel on Emergency Kill Switch (also cancels manual TWS orders)
               </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(ibkrCfg.tick_by_tick_hft)}
+                  onChange={(e) =>
+                    setIbkrCfg({
+                      ...ibkrCfg,
+                      tick_by_tick_hft: e.target.checked,
+                    })
+                  }
+                />
+                Enable IBKR Unfiltered Tick-by-Tick BidAsk HFT Stream (msg 97 / 99)
+              </label>
             </div>
 
             {venue === "ibkr_live" && (
@@ -806,6 +826,65 @@ export function PaperTradingPage() {
               </div>
             </div>
           </div>
+
+          {live.microstructure && (
+            <div
+              className="card"
+              style={{
+                marginBottom: 14,
+                padding: "9px 12px",
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 16,
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontSize: 12,
+              }}
+            >
+              <span style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <IconZap size={13} /> Live HFT Microstructure Telemetry
+              </span>
+              <span className="mono">
+                Microprice <strong>{live.microstructure.microprice.toFixed(2)}</strong> (
+                <span
+                  className={
+                    live.microstructure.microprice_div_bps >= 0 ? "num-pos" : "num-neg"
+                  }
+                >
+                  {live.microstructure.microprice_div_bps >= 0 ? "+" : ""}
+                  {live.microstructure.microprice_div_bps.toFixed(3)} bps
+                </span>
+                )
+              </span>
+              <span className="mono">
+                OBI L1/L5{" "}
+                <strong className={live.microstructure.obi_l1 >= 0 ? "num-pos" : "num-neg"}>
+                  {live.microstructure.obi_l1 >= 0 ? "+" : ""}
+                  {live.microstructure.obi_l1.toFixed(2)}
+                </strong>{" "}
+                / {live.microstructure.obi_l5.toFixed(2)}
+              </span>
+              <span className="mono">
+                OFI Z{" "}
+                <strong className={live.microstructure.ofi_zscore >= 0 ? "num-pos" : "num-neg"}>
+                  {live.microstructure.ofi_zscore >= 0 ? "+" : ""}
+                  {live.microstructure.ofi_zscore.toFixed(2)}
+                </strong>
+              </span>
+              <span className="mono">
+                VPIN{" "}
+                <strong
+                  className={live.microstructure.vpin >= 0.65 ? "num-neg" : "num-pos"}
+                >
+                  {live.microstructure.vpin.toFixed(3)}
+                </strong>
+              </span>
+              <span className="mono muted">
+                Rate {live.microstructure.tick_rate_hz.toFixed(1)} Hz · Vol{" "}
+                {live.microstructure.realized_vol_bps.toFixed(2)} bps
+              </span>
+            </div>
+          )}
 
           <div className="card" style={{ marginBottom: 14 }}>
             <div className="card-title">

@@ -129,36 +129,98 @@ pub fn generate_synthetic_ticks(spec: &SyntheticTickSpec) -> Vec<Tick> {
         .unwrap()
         .timestamp_nanos_opt()
         .unwrap();
-    let interval_ns = spec.interval_ms.max(1) * 1_000_000;
-    let half_spread = (spec.spread_bps / 10_000.0) * 0.5;
-    let mut mid = spec.start_price;
-    let mut momentum = 0.0_f64;
+    let base_interval_ns = spec.interval_ms.max(1) * 1_000_000;
+    let half_spread_frac = (spec.spread_bps.max(0.2) / 10_000.0) * 0.5;
+    let mut mid = spec.start_price.max(0.01);
+    let mut cur_ts_ns = base_ts;
+
+    // Latent order-flow state: queue pressure precedes short-horizon mid-price drift,
+    // plus periodic Hawkes-style informed flow bursts that elevate VPIN toxicity.
+    let mut latent_pressure = 0.0_f64;
+    let mut prev_imbalance = 0.0_f64;
+    let mut toxic_burst_remaining = 0usize;
+    let mut toxic_dir = 1.0_f64;
+    let mut base_bid_q = 8.0_f64;
+    let mut base_ask_q = 8.0_f64;
 
     let mut out = Vec::with_capacity(spec.count);
     for i in 0..spec.count {
-        let z = box_muller(&mut rng);
-        // Microstructure mean-reverting + short burst momentum
-        momentum = momentum * 0.92 + z * 0.00018;
-        let ret = momentum + z * 0.00025;
-        mid = (mid * (1.0 + ret)).max(0.01);
-        let spread_jit = half_spread * rng.gen_range(0.7..1.4);
-        let bid = mid * (1.0 - spread_jit);
-        let ask = mid * (1.0 + spread_jit);
-        let side_buy = rng.gen_bool(0.5 + (momentum * 150.0).clamp(-0.3, 0.3));
+        // Trigger occasional informed-flow bursts (~every 850 ticks for 45-90 ticks)
+        if toxic_burst_remaining == 0 && i > 80 && rng.gen_bool(0.0012) {
+            toxic_burst_remaining = rng.gen_range(45..95);
+            toxic_dir = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+        }
+        let in_toxic = toxic_burst_remaining > 0;
+        if in_toxic {
+            toxic_burst_remaining -= 1;
+        }
+
+        let z_flow = box_muller(&mut rng);
+        let z_noise = box_muller(&mut rng);
+
+        // 1) Realize mid-price impact from PREVIOUS tick's L1/OFI imbalance + noise
+        //    (gives Microprice, OBI, OFI, and TFI genuine short-horizon predictive IC and realistic latency decay)
+        let alpha_impact = prev_imbalance * half_spread_frac * 0.34;
+        let toxic_drift = if in_toxic {
+            toxic_dir * half_spread_frac * 0.22
+        } else {
+            0.0
+        };
+        let micro_noise = z_noise * half_spread_frac * 0.42;
+        mid = (mid * (1.0 + alpha_impact + toxic_drift + micro_noise)).max(0.01);
+
+        // 2) Evolve current tick's order-flow pressure
+        let burst_push = if in_toxic { toxic_dir * 0.38 } else { 0.0 };
+        latent_pressure = (latent_pressure * 0.84 + z_flow * 0.28 + burst_push).clamp(-1.0, 1.0);
+
+        // Spread widens slightly under toxic informed flow (market makers pulling quotes)
+        let spread_mult = if in_toxic {
+            rng.gen_range(1.15..1.85)
+        } else {
+            rng.gen_range(0.75..1.28)
+        };
+        let half_s = half_spread_frac * spread_mult;
+        let bid = mid * (1.0 - half_s);
+        let ask = mid * (1.0 + half_s);
+
+        // Evolve L1 queue depth with autocorrelation + asymmetric pressure
+        let bid_target = (9.0 * (1.0 + 0.72 * latent_pressure)).max(0.6);
+        let ask_target = (9.0 * (1.0 - 0.72 * latent_pressure)).max(0.6);
+        base_bid_q = (base_bid_q * 0.55 + bid_target * 0.45 * rng.gen_range(0.75..1.3)).max(0.25);
+        base_ask_q = (base_ask_q * 0.55 + ask_target * 0.45 * rng.gen_range(0.75..1.3)).max(0.25);
+
+        let buy_prob = (0.5 + 0.38 * latent_pressure).clamp(0.06, 0.94);
+        let side_buy = rng.gen_bool(buy_prob);
         let price = if side_buy { ask } else { bid };
-        let size = rng.gen_range(0.05..2.5);
-        let bid_size = rng.gen_range(1.0..18.0) * if side_buy { 1.3 } else { 0.8 };
-        let ask_size = rng.gen_range(1.0..18.0) * if side_buy { 0.8 } else { 1.3 };
+        let size_scale = if in_toxic {
+            rng.gen_range(0.8..3.8)
+        } else {
+            rng.gen_range(0.08..2.2)
+        };
+        let size = size_scale * (1.0 + 0.5 * latent_pressure.abs());
+
+        prev_imbalance = (base_bid_q - base_ask_q) / (base_bid_q + base_ask_q);
+
+        // Hawkes-like arrival clustering: ticks arrive faster during toxic bursts
+        let dt_jitter = if in_toxic {
+            rng.gen_range(0.25..0.65)
+        } else {
+            rng.gen_range(0.65..1.35)
+        };
+        let step_ns = ((base_interval_ns as f64) * dt_jitter).round().max(1_000.0) as i64;
+        if i > 0 {
+            cur_ts_ns += step_ns;
+        }
 
         out.push(Tick {
             symbol: symbol.clone(),
-            ts_ns: base_ts + (i as i64) * interval_ns,
+            ts_ns: cur_ts_ns,
             price,
             size,
             bid,
             ask,
-            bid_size,
-            ask_size,
+            bid_size: base_bid_q,
+            ask_size: base_ask_q,
         });
     }
     out

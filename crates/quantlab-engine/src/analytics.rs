@@ -373,6 +373,14 @@ pub fn compute_metrics(
         _ => None,
     };
 
+    let maker_fills = fills.iter().filter(|f| f.is_maker).count();
+    let taker_fills = fills.len().saturating_sub(maker_fills);
+    let maker_ratio_pct = if !fills.is_empty() {
+        (maker_fills as f64 / fills.len() as f64) * 100.0
+    } else {
+        0.0
+    };
+
     BacktestMetrics {
         initial_cash,
         final_equity,
@@ -412,6 +420,10 @@ pub fn compute_metrics(
         skewness,
         kurtosis,
         tail_ratio,
+        maker_fills,
+        taker_fills,
+        maker_ratio_pct: clamp_finite(maker_ratio_pct),
+        order_to_trade_ratio: 0.0,
     }
 }
 

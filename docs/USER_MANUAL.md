@@ -286,6 +286,30 @@ Navigate to `/research` to run interactive multi-asset quantitative analysis wit
 
 ---
 
+## 13.5 High-Frequency Trading (HFT) & Market Microstructure Lab (`/hft`)
+
+QuantLab v2.5 adds a complete native Rust HFT research, queue-position matching, and live L2 order-flow suite:
+
+1. **Native Rust $O(1)$ Microstructure Signals (`quantlab-core/src/microstructure.rs`)**:
+   - **Stoikov Microprice & Divergence (bps)**: `(bid * ask_sz + ask * bid_sz) / (bid_sz + ask_sz)` and `(microprice - mid) / mid * 10_000`.
+   - **Order Book Imbalance (`OBI L1` & `OBI L5`)**: Top-of-book and exponentially depth-weighted 5-level L2 book imbalance in `[-1, +1]`.
+   - **Cont-Kukanov-Stoikov Order Flow Imbalance (`OFI` & `OFI Z-Score`)**: Queue delta pressure across bid/ask price and size transitions.
+   - **Lee-Ready Trade Flow Imbalance (`TFI`)**: Rolling aggressor-signed volume imbalance in `[-1, +1]`.
+   - **Order-Flow Toxicity (`VPIN`)**: Volume-Synchronized Probability of Informed Trading in `[0, 1]` for adverse-selection protection.
+   - **EWMA Realized Tick Volatility (bps)**, **Kyle's $\lambda$** price impact, and **Tick Arrival Frequency (Hz)**.
+2. **HFT Microstructure Matching Engine (`quantlab-engine/src/matching.rs`)**:
+   - **`HftMakerRebate` Brokerage Preset**: Credits `-0.20 bps` Maker Rebates directly to cash on passive resting fills and charges `+0.30 bps` Taker Fees on liquidity-removing fills.
+   - **FIFO Queue-Position Fill Modeling (`queue_position_model`)**: Passive resting limit orders record `queue_ahead_qty` at top-of-book arrival; trades at touch drain the ahead queue before partial/full Maker fills occur, while trade-throughs clear the level immediately.
+   - **Microsecond Gateway Latency (`simulated_latency_us`)**: Simulates co-located vs remote order arrival (`0 μs` -> `10,000 μs`).
+   - **HFT Order Semantics**: `post_only_limit` (`GTX` spread-crossing rejection), `ioc_limit`, `fok_limit`, `modify_order`, and `quote_two_sided(sym, bid_px, bid_sz, ask_px, ask_sz, tol_bps)` (preserves FIFO queue priority whenever target quotes move less than `tol_bps`).
+3. **HFT Microstructure Profiler & Rayon Latency-Decay Simulator (`/hft`)**:
+   - Click **`Generate 50,000-Tick 1ms HFT Benchmark`**, run the **Multi-Horizon Predictive Alpha IC Matrix** (`+1`, `+5`, `+20`, `+100` ticks), and execute a multi-core **Rayon Gateway-Latency Sweep** (`0 μs`, `25 μs`, `100 μs`, `500 μs`, `2 ms`, `10 ms`) on editable HFT starter strategies (`Avellaneda-Stoikov HFT Market Maker` in Rhai and `OFI + Microprice HFT Alpha Sniper` in Python).
+4. **Live HFT Market Streams (`/paper`)**:
+   - **`Binance Vision HFT L2`**: Multiplexed `@depth5@100ms` + `@aggTrade` WebSocket stream feeding real 5-level L2 order books and aggressive trade flow.
+   - **`IBKR Tick-by-Tick HFT`**: Optional unfiltered `reqTickByTickData("BidAsk")` (`msg 97 / 99`) stream on TWS / IB Gateway sessions.
+
+---
+
 ## 14. Persistent Object Store
 
 Use `/object-store` (or `ctx.store_get(key)` / `ctx.store_set(key, val)` in Rhai and `self.object_store.read(key)` / `self.object_store.save(key, val)` in Python) to persist regime flags, calibrated model parameters, or state JSON across backtests and paper trading sessions in `data/quantlab.sqlite`.

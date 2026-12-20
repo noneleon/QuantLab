@@ -246,6 +246,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "bar": bar,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
             "last_prices": view.last_prices,
             "object_store": view.object_store,
         });
@@ -264,6 +265,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "tick": tick,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
             "last_prices": view.last_prices,
             "object_store": view.object_store,
         });
@@ -284,6 +286,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "bar": bar,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
             "last_prices": view.last_prices,
             "object_store": view.object_store,
         });
@@ -302,6 +305,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "name": name,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
             "last_prices": view.last_prices,
             "object_store": view.object_store,
         });
@@ -319,6 +323,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "order": order,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
             "last_prices": view.last_prices,
             "object_store": view.object_store,
         });

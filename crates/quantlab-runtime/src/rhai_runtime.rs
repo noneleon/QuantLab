@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, Order, OrderRequest, OrderSide,
-    OrderType, PortfolioSnapshot, StrategyAction, StrategyActionKind, StrategyLanguage, Tick,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
+    OrderRequest, OrderSide, OrderType, PortfolioSnapshot, StrategyAction, StrategyActionKind,
+    StrategyLanguage, Tick, TimeInForce,
 };
 use rhai::{Dynamic, Engine, ImmutableString, Map, Scope, AST};
 use serde_json::Value;
@@ -22,6 +23,7 @@ struct SharedState {
     pending_consolidators: Vec<(String, i64)>,
     pending_schedules: Vec<(usize, String)>,
     indicators: HashMap<String, IndicatorValue>,
+    microstructure: HashMap<String, MicrostructureSnapshot>,
     portfolio: Option<PortfolioSnapshot>,
     last_prices: HashMap<String, f64>,
     object_store: HashMap<String, String>,
@@ -318,6 +320,116 @@ impl ScriptContext {
         self.inner.lock().last_prices.get(&sym).copied().unwrap_or(0.0)
     }
 
+    // --- High-Frequency Microstructure Signals (O(1) Rust) ---
+    fn microprice(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.microprice)
+            .unwrap_or(0.0)
+    }
+    fn micro_div_bps(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.microprice_div_bps)
+            .unwrap_or(0.0)
+    }
+    fn spread_bps(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.spread_bps)
+            .unwrap_or(0.0)
+    }
+    fn obi(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.obi_l1)
+            .unwrap_or(0.0)
+    }
+    fn obi_l5(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.obi_l5)
+            .unwrap_or(0.0)
+    }
+    fn ofi(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.ofi)
+            .unwrap_or(0.0)
+    }
+    fn ofi_zscore(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.ofi_zscore)
+            .unwrap_or(0.0)
+    }
+    fn tfi(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.tfi)
+            .unwrap_or(0.0)
+    }
+    fn vpin(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.vpin)
+            .unwrap_or(0.0)
+    }
+    fn micro_vol_bps(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.realized_vol_bps)
+            .unwrap_or(1.0)
+    }
+    fn kyle_lambda(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.kyle_lambda)
+            .unwrap_or(0.0)
+    }
+    fn tick_rate_hz(&mut self, symbol: ImmutableString) -> f64 {
+        let sym = symbol.to_uppercase();
+        self.inner
+            .lock()
+            .microstructure
+            .get(&sym)
+            .map(|m| m.tick_rate_hz)
+            .unwrap_or(0.0)
+    }
+
     // --- Order & Portfolio Management (Market, Limit, Stop, StopLimit, TrailingStop, Bracket/OCO, Rebalance) ---
     fn set_holdings(&mut self, symbol: ImmutableString, weight: f64) {
         self.inner.lock().pending_actions.push(StrategyAction {
@@ -374,6 +486,89 @@ impl ScriptContext {
         req.limit_price = Some(limit_price);
         self.inner.lock().pending_actions.push(StrategyAction {
             kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn post_only_limit(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.post_only = true;
+        req.tag = "post-only".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn ioc_limit(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.time_in_force = TimeInForce::Ioc;
+        req.tag = "ioc-sniper".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn fok_limit(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.time_in_force = TimeInForce::Fok;
+        req.tag = "fok-sniper".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn modify_order(&mut self, order_id: ImmutableString, qty: f64, limit_price: f64) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::UpdateOrder {
+                order_id: order_id.to_string(),
+                quantity: if qty > 0.0 { Some(qty) } else { None },
+                limit_price: if limit_price > 0.0 { Some(limit_price) } else { None },
+                stop_price: None,
+            },
+        });
+    }
+
+    fn quote_two_sided(
+        &mut self,
+        symbol: ImmutableString,
+        bid_px: f64,
+        bid_sz: f64,
+        ask_px: f64,
+        ask_sz: f64,
+        tol_bps: f64,
+    ) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::QuoteTwoSided {
+                symbol: symbol.to_uppercase(),
+                bid_price: if bid_px > 0.0 && bid_sz > 0.0 {
+                    Some(bid_px)
+                } else {
+                    None
+                },
+                bid_size: bid_sz.max(0.0),
+                ask_price: if ask_px > 0.0 && ask_sz > 0.0 {
+                    Some(ask_px)
+                } else {
+                    None
+                },
+                ask_size: ask_sz.max(0.0),
+                price_tolerance_bps: tol_bps.max(0.0),
+                tag: "hft-mm".into(),
+            },
         });
     }
 
@@ -588,12 +783,30 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("position_avg_cost", ScriptContext::position_avg_cost)
         .register_fn("is_invested", ScriptContext::is_invested)
         .register_fn("last_price", ScriptContext::last_price)
+        // HFT Microstructure Signals
+        .register_fn("microprice", ScriptContext::microprice)
+        .register_fn("micro_div_bps", ScriptContext::micro_div_bps)
+        .register_fn("spread_bps", ScriptContext::spread_bps)
+        .register_fn("obi", ScriptContext::obi)
+        .register_fn("obi_l5", ScriptContext::obi_l5)
+        .register_fn("ofi", ScriptContext::ofi)
+        .register_fn("ofi_zscore", ScriptContext::ofi_zscore)
+        .register_fn("tfi", ScriptContext::tfi)
+        .register_fn("vpin", ScriptContext::vpin)
+        .register_fn("micro_vol_bps", ScriptContext::micro_vol_bps)
+        .register_fn("kyle_lambda", ScriptContext::kyle_lambda)
+        .register_fn("tick_rate_hz", ScriptContext::tick_rate_hz)
         // Orders
         .register_fn("set_holdings", ScriptContext::set_holdings)
         .register_fn("set_holdings", ScriptContext::set_holdings_tag)
         .register_fn("rebalance", ScriptContext::rebalance)
         .register_fn("market_order", ScriptContext::market_order)
         .register_fn("limit_order", ScriptContext::limit_order)
+        .register_fn("post_only_limit", ScriptContext::post_only_limit)
+        .register_fn("ioc_limit", ScriptContext::ioc_limit)
+        .register_fn("fok_limit", ScriptContext::fok_limit)
+        .register_fn("modify_order", ScriptContext::modify_order)
+        .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
         .register_fn("stop_order", ScriptContext::stop_order)
         .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
         .register_fn("trailing_stop", ScriptContext::trailing_stop)
@@ -725,6 +938,7 @@ impl RhaiStrategyRuntime {
         g.is_warming_up = view.is_warming_up;
         g.portfolio = Some(view.portfolio.clone());
         g.indicators = view.indicators.snapshot_all();
+        g.microstructure = view.microstructure.snapshot_all();
         g.last_prices = view.last_prices.clone();
         g.object_store = view.object_store.clone();
     }

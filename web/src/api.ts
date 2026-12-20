@@ -7,6 +7,7 @@ export type BrokeragePreset =
   | "interactive_brokers"
   | "binance_spot"
   | "binance_futures"
+  | "hft_maker_rebate"
   | "zero_commission";
 export type AccountType = "margin" | "cash";
 export type ExecutionVenue = "local_paper" | "ibkr_paper" | "ibkr_live";
@@ -27,6 +28,7 @@ export interface IbkrConfig {
   market_data_type: number;
   outside_rth: boolean;
   global_cancel_on_kill_switch: boolean;
+  tick_by_tick_hft?: boolean;
 }
 
 export interface IbkrOpenOrderSummary {
@@ -92,6 +94,7 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
   market_data_type: 3,
   outside_rth: false,
   global_cancel_on_kill_switch: false,
+  tick_by_tick_hft: false,
 };
 
 export interface HealthInfo {
@@ -217,6 +220,8 @@ export interface DatasetSummary {
 export interface ExecutionConfig {
   initial_cash: number;
   fee_bps: number;
+  maker_fee_bps?: number | null;
+  taker_fee_bps?: number | null;
   min_fee: number;
   slippage_bps: number;
   spread_bps: number;
@@ -225,6 +230,8 @@ export interface ExecutionConfig {
   brokerage_preset: BrokeragePreset;
   account_type: AccountType;
   warmup_bars: number;
+  simulated_latency_us?: number;
+  queue_position_model?: boolean;
   start_ts_ns?: number | null;
   end_ts_ns?: number | null;
   max_events?: number | null;
@@ -299,6 +306,10 @@ export interface BacktestMetrics {
   skewness: number;
   kurtosis: number;
   tail_ratio: number;
+  maker_fills?: number;
+  taker_fills?: number;
+  maker_ratio_pct?: number;
+  order_to_trade_ratio?: number;
 }
 
 export interface EquityPoint {
@@ -369,6 +380,7 @@ export interface Fill {
   slippage: number;
   ts_ns: number;
   realized_pnl: number;
+  is_maker?: boolean;
 }
 
 export interface LogEntry {
@@ -561,6 +573,97 @@ export interface PortfolioSnapshot {
   positions: Record<string, Position>;
 }
 
+export interface MicrostructureSnapshot {
+  symbol: string;
+  ts_ns: number;
+  bid: number;
+  ask: number;
+  bid_size: number;
+  ask_size: number;
+  mid_price: number;
+  microprice: number;
+  microprice_div_bps: number;
+  spread_bps: number;
+  obi_l1: number;
+  obi_l5: number;
+  ofi: number;
+  ofi_zscore: number;
+  tfi: number;
+  vpin: number;
+  realized_vol_bps: number;
+  kyle_lambda: number;
+  tick_rate_hz: number;
+  ticks_seen: number;
+}
+
+export interface HftSignalAlphaRow {
+  signal_name: string;
+  ic_1_tick: number;
+  ic_5_tick: number;
+  ic_20_tick: number;
+  ic_100_tick: number;
+  hit_rate_5_tick_pct: number;
+  top_quantile_edge_5_tick_bps: number;
+}
+
+export interface HftSeriesPoint {
+  ts_ns: number;
+  mid_price: number;
+  microprice: number;
+  microprice_div_bps: number;
+  spread_bps: number;
+  obi_l1: number;
+  ofi_zscore: number;
+  tfi: number;
+  vpin: number;
+  tick_rate_hz: number;
+}
+
+export interface HftMicrostructureReport {
+  dataset: string;
+  symbol: string;
+  tick_count: number;
+  duration_secs: number;
+  avg_spread_bps: number;
+  p95_spread_bps: number;
+  avg_microprice_div_abs_bps: number;
+  avg_vpin: number;
+  max_vpin: number;
+  toxic_flow_pct: number;
+  avg_tick_rate_hz: number;
+  peak_tick_rate_hz: number;
+  avg_realized_vol_bps: number;
+  avg_kyle_lambda: number;
+  elapsed_ms: number;
+  signal_alpha: HftSignalAlphaRow[];
+  series: HftSeriesPoint[];
+}
+
+export interface HftLatencyTrial {
+  latency_us: number;
+  net_profit: number;
+  total_return_pct: number;
+  sharpe_ratio: number;
+  max_drawdown_pct: number;
+  total_trades: number;
+  maker_fills: number;
+  taker_fills: number;
+  maker_ratio_pct: number;
+  total_fees: number;
+  order_to_trade_ratio: number;
+  engine_p50_us: number;
+  engine_p99_us: number;
+}
+
+export interface HftLatencySweepResult {
+  project_id: string;
+  project_name: string;
+  dataset: string;
+  elapsed_ms: number;
+  alpha_half_life_us: number | null;
+  trials: HftLatencyTrial[];
+}
+
 export interface OrderBookSnapshot {
   symbol: string;
   ts_ns: number;
@@ -575,7 +678,7 @@ export interface PaperSessionSnapshot {
   language: StrategyLanguage;
   symbol: string;
   execution_venue?: ExecutionVenue;
-  feed_source: "simulated_tick" | "binance_ws" | "ibkr_tws";
+  feed_source: "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
   tick_interval_ms: number;
   running: boolean;
   kill_switch_active: boolean;
@@ -587,6 +690,7 @@ export interface PaperSessionSnapshot {
   portfolio: PortfolioSnapshot;
   last_tick: Tick | null;
   orderbook: OrderBookSnapshot | null;
+  microstructure?: MicrostructureSnapshot | null;
   open_orders: Order[];
   recent_orders: Order[];
   recent_fills: Fill[];
@@ -613,6 +717,8 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
   brokerage_preset: "custom",
   account_type: "margin",
   warmup_bars: 0,
+  simulated_latency_us: 0,
+  queue_position_model: false,
   start_ts_ns: null,
   end_ts_ns: null,
   max_events: null,
@@ -835,6 +941,26 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  analyzeHft: (body: { dataset: string; symbol?: string }) =>
+    req<HftMicrostructureReport>("/api/hft/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  runHftLatencySweep: (body: {
+    project_id: string;
+    dataset: string;
+    latencies_us?: number[];
+    parameters?: Record<string, unknown>;
+    execution?: ExecutionConfig;
+  }) =>
+    req<HftLatencySweepResult>("/api/hft/latency-sweep", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
   combinePortfolios: (body: {
     run_ids: string[];
     mode: "equal_weight" | "inverse_volatility" | "custom";
@@ -870,7 +996,7 @@ export const api = {
     project_id: string;
     symbol: string;
     execution_venue?: ExecutionVenue;
-    feed_source: "simulated_tick" | "binance_ws" | "ibkr_tws";
+    feed_source: "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
     tick_interval_ms: number;
     start_price: number;
     parameters: Record<string, unknown>;

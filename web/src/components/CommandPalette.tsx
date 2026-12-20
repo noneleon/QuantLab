@@ -42,6 +42,7 @@ export function CommandPalette({
     const navs: CmdEntry[] = [
       { id: "n-dash", label: "Overview Dashboard", sub: "/dashboard", badge: "PAGE", action: () => navigate("/dashboard") },
       { id: "n-ide", label: "Strategy Web IDE (Rhai & Python)", sub: "/", badge: "IDE", action: () => navigate("/") },
+      { id: "n-hft", label: "HFT Microstructure & Latency Decay Lab", sub: "/hft", badge: "HFT μs", action: () => navigate("/hft") },
       { id: "n-res", label: "QuantBook Research Lab (Pure Rust)", sub: "/research", badge: "RESEARCH", action: () => navigate("/research") },
       { id: "n-bt", label: "Backtest History, Tearsheets & HTML Reports", sub: "/backtests", badge: "BACKTEST", action: () => navigate("/backtests") },
       { id: "n-opt", label: "Rayon Parallel Parameter Optimizer", sub: "/optimizer", badge: "OPTIMIZE", action: () => navigate("/optimizer") },

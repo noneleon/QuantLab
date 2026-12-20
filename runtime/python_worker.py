@@ -72,6 +72,32 @@ class IndicatorHandle:
         return IndicatorPoint(self.aux("minus_di"))
 
 
+class MicrostructureView:
+    """Real-time O(1) Rust HFT market microstructure metrics hydrated per symbol."""
+
+    def __init__(self, data: dict[str, Any] | None = None):
+        d = data or {}
+        self.symbol: str = str(d.get("symbol", ""))
+        self.bid: float = float(d.get("bid", 0.0))
+        self.ask: float = float(d.get("ask", 0.0))
+        self.bid_size: float = float(d.get("bid_size", 0.0))
+        self.ask_size: float = float(d.get("ask_size", 0.0))
+        self.mid_price: float = float(d.get("mid_price", 0.0))
+        self.microprice: float = float(d.get("microprice", 0.0))
+        self.microprice_div_bps: float = float(d.get("microprice_div_bps", 0.0))
+        self.spread_bps: float = float(d.get("spread_bps", 0.0))
+        self.obi_l1: float = float(d.get("obi_l1", 0.0))
+        self.obi_l5: float = float(d.get("obi_l5", 0.0))
+        self.ofi: float = float(d.get("ofi", 0.0))
+        self.ofi_zscore: float = float(d.get("ofi_zscore", 0.0))
+        self.tfi: float = float(d.get("tfi", 0.0))
+        self.vpin: float = float(d.get("vpin", 0.0))
+        self.realized_vol_bps: float = float(d.get("realized_vol_bps", 1.0))
+        self.kyle_lambda: float = float(d.get("kyle_lambda", 0.0))
+        self.tick_rate_hz: float = float(d.get("tick_rate_hz", 0.0))
+        self.ticks_seen: int = int(d.get("ticks_seen", 0))
+
+
 class PositionView:
     def __init__(self, data: dict[str, Any] | None = None):
         d = data or {}
@@ -203,6 +229,7 @@ class QCAlgorithm:
     def __init__(self) -> None:
         self._parameters: dict[str, Any] = {}
         self._indicators: dict[str, dict[str, Any]] = {}
+        self._microstructure: dict[str, dict[str, Any]] = {}
         self._pending_indicators: list[dict[str, Any]] = []
         self._actions: list[dict[str, Any]] = []
         self._last_prices: dict[str, float] = {}
@@ -387,6 +414,8 @@ class QCAlgorithm:
         trailing_pct: float | None = None,
         take_profit: float | None = None,
         stop_loss: float | None = None,
+        time_in_force: str = "gtc",
+        post_only: bool = False,
         tag: str = "",
     ) -> None:
         qty = float(quantity)
@@ -405,7 +434,8 @@ class QCAlgorithm:
                     "trailing_pct": trailing_pct,
                     "take_profit": take_profit,
                     "stop_loss": stop_loss,
-                    "time_in_force": "gtc",
+                    "time_in_force": time_in_force,
+                    "post_only": bool(post_only),
                     "tag": str(tag),
                 },
             }
@@ -416,6 +446,77 @@ class QCAlgorithm:
 
     def limit_order(self, symbol: str, quantity: float, limit_price: float, tag: str = "") -> None:
         self._submit(symbol, quantity, "limit", limit_price=float(limit_price), tag=tag)
+
+    def post_only_limit(
+        self, symbol: str, quantity: float, limit_price: float, tag: str = "post-only"
+    ) -> None:
+        self._submit(
+            symbol, quantity, "limit", limit_price=float(limit_price), post_only=True, tag=tag
+        )
+
+    def ioc_limit(
+        self, symbol: str, quantity: float, limit_price: float, tag: str = "ioc"
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            time_in_force="ioc",
+            tag=tag,
+        )
+
+    def fok_limit(
+        self, symbol: str, quantity: float, limit_price: float, tag: str = "fok"
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            time_in_force="fok",
+            tag=tag,
+        )
+
+    def quote_two_sided(
+        self,
+        symbol: str,
+        bid_price: float | None,
+        bid_size: float,
+        ask_price: float | None,
+        ask_size: float,
+        price_tolerance_bps: float = 0.25,
+        tag: str = "hft-mm",
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "quote_two_sided",
+                "symbol": str(symbol).upper(),
+                "bid_price": float(bid_price) if (bid_price and bid_price > 0 and bid_size > 0) else None,
+                "bid_size": max(0.0, float(bid_size)),
+                "ask_price": float(ask_price) if (ask_price and ask_price > 0 and ask_size > 0) else None,
+                "ask_size": max(0.0, float(ask_size)),
+                "price_tolerance_bps": max(0.0, float(price_tolerance_bps)),
+                "tag": str(tag),
+            }
+        )
+
+    def modify_order(
+        self,
+        order_id: str,
+        quantity: float | None = None,
+        limit_price: float | None = None,
+        stop_price: float | None = None,
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "update_order",
+                "order_id": str(order_id),
+                "quantity": float(quantity) if quantity is not None else None,
+                "limit_price": float(limit_price) if limit_price is not None else None,
+                "stop_price": float(stop_price) if stop_price is not None else None,
+            }
+        )
 
     def stop_order(self, symbol: str, quantity: float, stop_price: float, tag: str = "") -> None:
         self._submit(symbol, quantity, "stop", stop_price=float(stop_price), tag=tag)
@@ -497,6 +598,10 @@ class QCAlgorithm:
     def last_price(self, symbol: str) -> float:
         return float(self._last_prices.get(str(symbol).upper(), 0.0))
 
+    def microstructure(self, symbol: str) -> MicrostructureView:
+        key = str(symbol).upper()
+        return MicrostructureView(self._microstructure.get(key) or {"symbol": key})
+
 
 def _install_sdk_modules() -> None:
     sdk = types.ModuleType("quantlab")
@@ -505,6 +610,7 @@ def _install_sdk_modules() -> None:
     sdk.BarData = BarData
     sdk.TickData = TickData
     sdk.SliceData = SliceData
+    sdk.MicrostructureView = MicrostructureView
     sys.modules["quantlab"] = sdk
     sys.modules["AlgorithmImports"] = sdk
 
@@ -535,6 +641,7 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
     algo.is_warming_up = bool(msg.get("is_warming_up", False))
     algo.portfolio = PortfolioView(msg.get("portfolio"))
     algo._indicators = msg.get("indicators") or {}
+    algo._microstructure = msg.get("microstructure") or {}
     algo._last_prices = msg.get("last_prices") or {}
     algo._object_store = dict(msg.get("object_store") or {})
 

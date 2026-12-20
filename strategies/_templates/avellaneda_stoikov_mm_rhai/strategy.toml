@@ -1,0 +1,18 @@
+name = "Avellaneda-Stoikov HFT Market Maker (Rhai μs)"
+description = "Sub-millisecond inventory-skewed market maker anchored on Stoikov Microprice with OBI/VPIN adverse-selection shield and FIFO queue-preserving Post-Only quotes"
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-25ms"
+tags = ["hft", "market-making", "avellaneda-stoikov", "vpin", "rhai"]
+
+[parameters]
+symbol = "BTCUSDT"
+quote_size = 0.05
+max_inventory = 0.40
+gamma_risk = 0.90
+base_half_spread_bps = 0.68
+vol_spread_mult = 0.85
+vpin_widen_threshold = 0.52
+vpin_halt_threshold = 0.72
+obi_adverse_guard = 0.34
+quote_tolerance_bps = 0.42

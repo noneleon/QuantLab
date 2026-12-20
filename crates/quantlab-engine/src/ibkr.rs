@@ -73,6 +73,9 @@ pub struct IbkrConfig {
     pub outside_rth: bool,
     /// If true, Emergency Kill Switch also sends IBKR Global Cancel (cancelling manual TWS orders).
     pub global_cancel_on_kill_switch: bool,
+    /// Subscribe to unfiltered IBKR `reqTickByTickData("BidAsk")` HFT L1 stream (msg 97 -> 99) in addition to standard L1 ticks.
+    #[serde(default)]
+    pub tick_by_tick_hft: bool,
 }
 
 impl Default for IbkrConfig {
@@ -92,6 +95,7 @@ impl Default for IbkrConfig {
             market_data_type: 3,
             outside_rth: false,
             global_cancel_on_kill_switch: false,
+            tick_by_tick_hft: false,
         }
     }
 }
@@ -427,6 +431,14 @@ pub enum IbkrInboundEvent {
         tick_type: i32,
         size: f64,
     },
+    TickByTickBidAsk {
+        req_id: i32,
+        time_epoch: i64,
+        bid_price: f64,
+        ask_price: f64,
+        bid_size: f64,
+        ask_size: f64,
+    },
     OrderStatus {
         order_id: i64,
         status: String,
@@ -696,6 +708,28 @@ impl IbkrSocket {
     pub async fn cancel_mkt_data(&mut self, req_id: i32) -> Result<()> {
         self.send_fields(&["2".into(), "2".into(), req_id.to_string()])
             .await
+    }
+
+    pub async fn req_tick_by_tick_data(
+        &mut self,
+        req_id: i32,
+        contract: &IbkrContractSpec,
+        tick_type: &str,
+    ) -> Result<()> {
+        let mut f = Vec::with_capacity(18);
+        f.push("97".into()); // REQ_TICK_BY_TICK_DATA
+        f.push(req_id.to_string());
+        contract.push_wire_fields(&mut f);
+        f.push(tick_type.to_string()); // "BidAsk" | "AllLast" | "Last" | "MidPoint"
+        if self.server_version >= 140 {
+            f.push("0".into()); // numberOfTicks = 0 (streaming)
+            f.push("0".into()); // ignoreSize = False
+        }
+        self.send_fields(&f).await
+    }
+
+    pub async fn cancel_tick_by_tick_data(&mut self, req_id: i32) -> Result<()> {
+        self.send_fields(&["98".into(), req_id.to_string()]).await
     }
 
     pub async fn req_open_orders(&mut self) -> Result<()> {
@@ -1541,6 +1575,24 @@ pub fn decode_ibkr_frame(fields: &[String], _server_version: i32) -> Option<Ibkr
             avg_cost: get_f64(15),
         }),
         62 => IbkrInboundEvent::PositionEnd,
+        // TICK_BY_TICK (v137+): [99, reqId, tickType, time, ...]
+        // tickType == 3 (BidAsk): [99, reqId, 3, time, bidPrice, askPrice, bidSize, askSize, mask]
+        99 => {
+            let req_id = get_i32(1);
+            let tick_type = get_i32(2);
+            if tick_type == 3 {
+                IbkrInboundEvent::TickByTickBidAsk {
+                    req_id,
+                    time_epoch: get_i64(3),
+                    bid_price: get_f64(4),
+                    ask_price: get_f64(5),
+                    bid_size: get_f64(6),
+                    ask_size: get_f64(7),
+                }
+            } else {
+                IbkrInboundEvent::Unknown { msg_id }
+            }
+        }
         _ => IbkrInboundEvent::Unknown { msg_id },
     })
 }

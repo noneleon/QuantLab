@@ -2,8 +2,8 @@ use anyhow::Result;
 use quantlab_core::{
     BacktestMetrics, Bar, ConsolidatorRegistry, DataProvenance, EquityPoint, ExecutionConfig,
     Fill, IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
-    MonthlyReturnCell, Order, PlotPoint, RiskConfig, RollingMetricPoint, RoundTripTrade,
-    StrategyAction, StrategyActionKind, StrategyLanguage, TimestampNs,
+    MicrostructureRegistry, MonthlyReturnCell, Order, PlotPoint, RiskConfig, RollingMetricPoint,
+    RoundTripTrade, StrategyAction, StrategyActionKind, StrategyLanguage, TimestampNs,
 };
 use quantlab_data::DatasetInfo;
 use quantlab_runtime::{
@@ -158,6 +158,7 @@ pub fn run_backtest(
 
     let mut runtime = build_runtime(project, project_dir, runtime_dir, merged_params.clone())?;
     let mut indicators = IndicatorRegistry::new();
+    let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
     let mut portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
@@ -213,6 +214,7 @@ pub fn run_backtest(
         let bid_ask = match event {
             MarketEvent::Bar(bar) => {
                 indicators.update_bar(bar);
+                microstructure.update_event(event);
                 if bar.symbol == primary_symbol {
                     primary_bars.push(bar.clone());
                 }
@@ -220,12 +222,14 @@ pub fn run_backtest(
             }
             MarketEvent::Tick(tick) => {
                 indicators.update_price(&tick.symbol, tick.price, tick.size);
+                microstructure.update_tick(tick);
                 Some((tick.bid, tick.ask))
             }
             MarketEvent::OrderBook(ob) => {
                 let bid = ob.bids.first().map(|l| l.price).unwrap_or(px);
                 let ask = ob.asks.first().map(|l| l.price).unwrap_or(px);
                 indicators.update_price(&ob.symbol, px, 0.0);
+                microstructure.update_orderbook(ob);
                 Some((bid, ask))
             }
         };
@@ -240,6 +244,7 @@ pub fn run_backtest(
                 is_warming_up,
                 portfolio: &snap,
                 indicators: &indicators,
+                microstructure: &microstructure,
                 last_prices: &last_prices,
                 object_store,
             };
@@ -260,6 +265,7 @@ pub fn run_backtest(
                 is_warming_up,
                 portfolio: &snap,
                 indicators: &indicators,
+                microstructure: &microstructure,
                 last_prices: &last_prices,
                 object_store,
             };
@@ -298,6 +304,7 @@ pub fn run_backtest(
             bid_ask,
             runtime.as_mut(),
             &indicators,
+            &microstructure,
             &mut consolidators,
             &mut schedules,
             &risk,
@@ -369,6 +376,7 @@ pub fn run_backtest(
             is_warming_up: false,
             portfolio: &final_snap,
             indicators: &indicators,
+            microstructure: &microstructure,
             last_prices: &last_prices,
             object_store,
         };
@@ -393,7 +401,7 @@ pub fn run_backtest(
     let monthly_returns = compute_monthly_returns(&raw_equity);
     let rolling_metrics = compute_rolling_metrics(&raw_equity, 40);
 
-    let metrics = compute_metrics(
+    let mut metrics = compute_metrics(
         exec_cfg.initial_cash,
         &raw_equity,
         &matcher.fills,
@@ -404,6 +412,9 @@ pub fn run_backtest(
         total_events,
         invested_events,
     );
+    if !matcher.fills.is_empty() {
+        metrics.order_to_trade_ratio = matcher.all_orders.len() as f64 / matcher.fills.len() as f64;
+    }
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)
@@ -463,6 +474,7 @@ fn process_actions(
     bid_ask: Option<(f64, f64)>,
     runtime: &mut dyn StrategyRuntime,
     indicators: &IndicatorRegistry,
+    microstructure: &MicrostructureRegistry,
     consolidators: &mut ConsolidatorRegistry,
     schedules: &mut Vec<(usize, String)>,
     risk: &RiskGate,
@@ -486,6 +498,7 @@ fn process_actions(
                     bid_ask,
                     runtime,
                     indicators,
+                    microstructure,
                     risk,
                     matcher,
                     portfolio,
@@ -495,6 +508,39 @@ fn process_actions(
                     plots,
                     stream_tx,
                     run_id,
+                );
+            }
+            StrategyActionKind::QuoteTwoSided {
+                symbol,
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+                price_tolerance_bps,
+                tag,
+            } if !is_warming_up => {
+                let rpx = last_prices
+                    .get(&symbol.to_uppercase())
+                    .copied()
+                    .unwrap_or(cur_px);
+                let ba = if symbol.eq_ignore_ascii_case(cur_sym) {
+                    bid_ask
+                } else {
+                    None
+                };
+                matcher.sync_two_sided_quotes(
+                    symbol,
+                    *bid_price,
+                    *bid_size,
+                    *ask_price,
+                    *ask_size,
+                    *price_tolerance_bps,
+                    tag,
+                    ts_ns,
+                    rpx,
+                    ba,
+                    risk,
+                    portfolio,
                 );
             }
             StrategyActionKind::SetHoldings {
@@ -517,6 +563,7 @@ fn process_actions(
                         bid_ask,
                         runtime,
                         indicators,
+                        microstructure,
                         risk,
                         matcher,
                         portfolio,
@@ -545,6 +592,7 @@ fn process_actions(
                         bid_ask,
                         runtime,
                         indicators,
+                        microstructure,
                         risk,
                         matcher,
                         portfolio,
@@ -596,6 +644,7 @@ fn process_actions(
                         bid_ask,
                         runtime,
                         indicators,
+                        microstructure,
                         risk,
                         matcher,
                         portfolio,
@@ -647,6 +696,7 @@ fn submit_and_notify(
     bid_ask: Option<(f64, f64)>,
     runtime: &mut dyn StrategyRuntime,
     indicators: &IndicatorRegistry,
+    microstructure: &MicrostructureRegistry,
     risk: &RiskGate,
     matcher: &mut MatchingEngine,
     portfolio: &mut PortfolioAccountant,
@@ -685,6 +735,7 @@ fn submit_and_notify(
             is_warming_up: false,
             portfolio: &after,
             indicators,
+            microstructure,
             last_prices,
             object_store,
         };

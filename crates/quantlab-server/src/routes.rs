@@ -15,11 +15,13 @@ use quantlab_core::{
 };
 use quantlab_data::{DataCatalog, SyntheticBarSpec, SyntheticTickSpec};
 use quantlab_engine::{
-    adapters::list_available_adapters, check_ibkr_connection, combine_backtest_portfolios,
-    fetch_ibkr_historical_bars, render_backtest_html_report, run_backtest, run_monte_carlo,
-    run_optimization, run_quantbook_research, BacktestRequest, EngineStreamEvent, IbkrConfig,
-    IbkrConnectionStatus, IbkrHistoricalRequest, ManualOrderRequest, OptimizationRequest,
-    PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest, ResearchRequest,
+    adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
+    combine_backtest_portfolios, fetch_ibkr_historical_bars, render_backtest_html_report,
+    run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization,
+    run_quantbook_research, BacktestRequest, EngineStreamEvent, HftAnalyzeRequest,
+    HftLatencySweepRequest, IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest,
+    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
+    PortfolioCombineRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -103,8 +105,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/backtests/{id}", get(get_backtest).delete(delete_backtest))
         .route("/api/backtests/{id}/montecarlo", post(execute_monte_carlo))
         .route("/api/backtests/{id}/report.html", get(export_backtest_report_html))
-        // QuantBook Local Rust Research & Multi-Strategy Portfolio Combiner
+        // QuantBook Local Rust Research, HFT Microstructure Lab & Multi-Strategy Portfolio Combiner
         .route("/api/research/analyze", post(execute_research))
+        .route("/api/hft/analyze", post(execute_hft_analyze))
+        .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
         // Parameter Optimization (Rayon Parallel + Walk-Forward)
         .route("/api/optimizations", get(list_optimizations).post(execute_optimization))
@@ -135,11 +139,12 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Millisecond Engine v2.4 (QuantConnect Parity + Native IBKR Live)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v2.5 (QuantConnect Parity + IBKR Live + HFT Lab)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
-            "ibkr_tws_socket": { "available": true, "protocol": "v157..176 native Rust TCP" }
+            "hft_microstructure": { "available": true, "features": ["microprice", "obi_l1_l5", "ofi_zscore", "vpin", "kyle_lambda", "fifo_queue_position", "maker_rebate"] },
+            "ibkr_tws_socket": { "available": true, "protocol": "v157..176 native Rust TCP (L1 + TickByTick HFT)" }
         },
         "counts": {
             "projects": projects_count,
@@ -1118,6 +1123,30 @@ async fn execute_optimization(
     .map_err(|e| anyhow::anyhow!("optimization worker join error: {e}"))??;
 
     st.db.save_optimization(&res)?;
+    Ok(Json(json!(res)))
+}
+
+// --- HFT Microstructure Profiler & Rayon Gateway-Latency Sweep ---
+
+async fn execute_hft_analyze(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<HftAnalyzeRequest>,
+) -> ApiResult<Value> {
+    let rep = tokio::task::spawn_blocking(move || analyze_hft_microstructure(&req, &st.catalog))
+        .await
+        .map_err(|e| anyhow::anyhow!("hft microstructure task error: {e}"))??;
+    Ok(Json(json!(rep)))
+}
+
+async fn execute_hft_latency_sweep(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<HftLatencySweepRequest>,
+) -> ApiResult<Value> {
+    let res = tokio::task::spawn_blocking(move || {
+        run_hft_latency_sweep(&req, &st.projects, &st.catalog, &st.runtime_dir)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("hft latency sweep task error: {e}"))??;
     Ok(Json(json!(res)))
 }
 

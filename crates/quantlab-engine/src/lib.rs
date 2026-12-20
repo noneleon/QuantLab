@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod analytics;
 pub mod backtest;
+pub mod hft_lab;
 pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;
@@ -15,6 +16,11 @@ pub mod risk;
 pub use adapters::{AdapterDescriptor, MarketFeedSource};
 pub use backtest::{
     run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
+};
+pub use hft_lab::{
+    analyze_hft_microstructure, run_hft_latency_sweep, HftAnalyzeRequest, HftLatencySweepRequest,
+    HftLatencySweepResult, HftLatencyTrial, HftMicrostructureReport, HftSeriesPoint,
+    HftSignalAlphaRow,
 };
 pub use ibkr::{
     check_ibkr_connection, fetch_ibkr_historical_bars, ExecutionVenue, IbkrConfig,

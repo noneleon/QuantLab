@@ -66,6 +66,18 @@ type ResultTab =
 
 const ORDER_SNIPPETS: { title: string; rhai: string; py: string; desc: string }[] = [
   {
+    title: "HFT Queue-Preserving Two-Sided Quote",
+    rhai: `ctx.quote_two_sided(sym, bid_px, 0.25, ask_px, 0.25, 0.35); // 0.35 bps tolerance`,
+    py: `self.quote_two_sided(sym, bid_px, 0.25, ask_px, 0.25, 0.35)`,
+    desc: "Atomically syncs passive Post-Only Bid/Ask quotes while preserving FIFO queue priority inside tolerance",
+  },
+  {
+    title: "HFT Microstructure (Microprice / OFI / VPIN)",
+    rhai: `let mp_div = ctx.micro_div_bps(sym);\nlet ofi_z = ctx.ofi_zscore(sym);\nlet vpin = ctx.vpin(sym);\nif vpin < 0.65 && ofi_z > 2.0 { ctx.ioc_limit(sym, 0.5, tick.ask); }`,
+    py: `ms = self.microstructure(sym)\nif ms.vpin < 0.65 and ms.ofi_zscore > 2.0:\n    self.ioc_limit(sym, 0.5, tick.ask)`,
+    desc: "Streaming O(1) Stoikov Microprice, Cont-Kukanov-Stoikov OFI Z-Score, and VPIN toxicity guard",
+  },
+  {
     title: "Ratcheting Trailing Stop",
     rhai: `ctx.trailing_stop(sym, -qty, 1.5); // 1.5% dynamic trailing stop`,
     py: `self.trailing_stop_order(self.symbol, -qty, 1.5)`,
@@ -961,11 +973,48 @@ export function IdeWorkspace() {
                 style={{ marginLeft: 5 }}
               >
                 <option value="custom">Custom Fee Model</option>
+                <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
                 <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
                 <option value="binance_spot">Binance Spot</option>
                 <option value="binance_futures">Binance Futures</option>
                 <option value="zero_commission">Zero Commission</option>
               </select>
+            </label>
+            <label style={{ fontSize: 11 }}>
+              Latency(μs)
+              <input
+                type="number"
+                min={0}
+                step={25}
+                value={execCfg.simulated_latency_us ?? 0}
+                onChange={(e) =>
+                  setExecCfg({
+                    ...execCfg,
+                    simulated_latency_us: Math.max(0, Math.round(Number(e.target.value))),
+                  })
+                }
+                style={{ width: 66, marginLeft: 4 }}
+                title="Simulated gateway order-arrival latency in microseconds"
+              />
+            </label>
+            <label
+              style={{
+                fontSize: 11,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                cursor: "pointer",
+              }}
+              title="Enable FIFO top-of-book queue-ahead depletion modeling for passive limit orders"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(execCfg.queue_position_model)}
+                onChange={(e) =>
+                  setExecCfg({ ...execCfg, queue_position_model: e.target.checked })
+                }
+              />
+              FIFO Queue
             </label>
             <label style={{ fontSize: 11 }}>
               Account
@@ -1395,6 +1444,21 @@ export function IdeWorkspace() {
                       </div>
                       <div className="kpi-sub">P99 {fmtLatencyUs(result.latency.p99_us)}</div>
                     </div>
+                    {((result.metrics.maker_fills ?? 0) > 0 ||
+                      (result.metrics.taker_fills ?? 0) > 0 ||
+                      result.execution.brokerage_preset === "hft_maker_rebate") && (
+                      <div className="kpi-box">
+                        <div className="kpi-label">HFT Maker / Rebate</div>
+                        <div className="kpi-val num-pos" style={{ fontSize: 14 }}>
+                          {(result.metrics.maker_ratio_pct ?? 0).toFixed(1)}% Maker
+                        </div>
+                        <div className="kpi-sub">
+                          {result.metrics.total_fees < 0
+                            ? `+${fmtUsd(Math.abs(result.metrics.total_fees))} Rebate`
+                            : `OTR ${(result.metrics.order_to_trade_ratio ?? 0).toFixed(1)}x`}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="card" style={{ padding: 10 }}>

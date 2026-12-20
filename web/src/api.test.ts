@@ -12,6 +12,7 @@ import {
 
 describe("formatters & diagnostics", () => {
   it("formats microsecond and millisecond latencies", () => {
+    expect(fmtLatencyUs(5.42)).toBe("5.4 μs");
     expect(fmtLatencyUs(37.34)).toBe("37.3 μs");
     expect(fmtLatencyUs(1450)).toBe("1.45 ms");
   });

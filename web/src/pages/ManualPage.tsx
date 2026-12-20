@@ -259,6 +259,31 @@ class BollingerBreakout(QCAlgorithm):
     },
     route: { label: "Configure & Probe IBKR Socket", to: "/settings" },
   },
+  {
+    id: "hft-microstructure",
+    badge: "10 · HFT MICROSTRUCTURE LAB",
+    title: "High-Frequency Trading (HFT) Microstructure, FIFO Queue Position & Maker Rebates",
+    summary:
+      "QuantLab v2.5 includes a dedicated O(1) Rust market microstructure engine, FIFO queue-ahead fill modeling, Maker Rebate / Taker Fee tiers, microsecond gateway latency simulation, and Rayon parallel latency-decay sweeps.",
+    keywords: "hft high frequency trading microprice stoikov obi ofi cont kukanov vpin toxicity kyle lambda fifo queue position maker rebate post only ioc fok quote_two_sided latency sweep avellaneda",
+    bullets: [
+      "O(1) Streaming Microstructure Indicators (quantlab-core): Computes Stoikov volume-weighted Microprice & divergence (bps), L1 & exponentially weighted L5 Order Book Imbalance (OBI), Cont-Kukanov-Stoikov Order Flow Imbalance (OFI) & Z-Score, Lee-Ready signed Trade Flow Imbalance (TFI), Easley-Lopez de Prado-O'Hara Order-Flow Toxicity (VPIN), EWMA Tick Realized Volatility (bps), Kyle's Lambda price impact, and Tick Arrival Rate (Hz).",
+      "Realistic HFT Matching Engine: Supports HFT Maker Rebate (-0.20 bps credited directly to cash / +0.30 bps Taker fee), microsecond gateway latency delay (simulated_latency_us), Post-Only (spread-crossing rejection), IOC / FOK semantics, FIFO queue-ahead depletion on trade-at-touch vs instant clear on trade-through, and atomic queue-preserving two-sided quoting (quote_two_sided).",
+      "HFT Microstructure Lab (/hft): Generate a 50,000-tick 1ms Hawkes-style HFT benchmark in one click, run the Multi-Horizon Predictive Alpha IC Matrix (+1 / +5 / +20 / +100 ticks), and run Rayon parallel gateway-latency sweeps (0 μs -> 10 ms) to measure alpha half-life and Maker fill ratios.",
+      "Live HFT Streams (/paper): Connect directly to Binance Vision multiplexed HFT L2 (`@depth5@100ms` + `@aggTrade`) or enable IBKR unfiltered Tick-by-Tick BidAsk HFT (`reqTickByTickData` msg 97 / 99) with live microstructure telemetry.",
+    ],
+    codeBlocks: [
+      {
+        label: "Rhai HFT Market Maker (Avellaneda-Stoikov + VPIN Guard + Queue-Preserving Quotes)",
+        code: `fn on_tick(ctx, tick) {\n    let sym = tick.symbol;\n    if ctx.vpin(sym) > 0.68 {\n        ctx.cancel_all(sym); // Pull passive liquidity under toxic informed flow\n        return;\n    }\n    let mp = ctx.microprice(sym);\n    let half_s = mp * (1.8 / 10000.0);\n    // Preserves FIFO queue priority whenever quote moves < 0.35 bps:\n    ctx.quote_two_sided(sym, mp - half_s, 0.25, mp + half_s, 0.25, 0.35);\n}`,
+      },
+      {
+        label: "Python QCAlgorithm HFT OFI + Microprice IOC Alpha Sniper",
+        code: `def on_tick(self, tick):\n    ms = self.microstructure(tick.symbol)\n    if ms.vpin < 0.72 and ms.ofi_zscore > 2.2 and ms.microprice_div_bps > 0.3:\n        self.ioc_limit(tick.symbol, 0.25, tick.ask)`,
+      },
+    ],
+    route: { label: "Open HFT Microstructure Lab", to: "/hft" },
+  },
 ];
 
 export function ManualPage() {
@@ -295,9 +320,9 @@ export function ManualPage() {
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>QuantLab v2.4 User Manual &amp; Developer Guide</h1>
+          <h1>QuantLab v2.5 User Manual &amp; Developer Guide</h1>
           <div className="muted">
-            Complete operational reference for Strategy IDE, Rhai &amp; Python QCAlgorithm APIs, 21 Rust Indicators, Data Center, Portfolio Lab, and Live Paper Risk Controls (also saved at <code className="mono">docs/USER_MANUAL.md</code>)
+            Complete operational reference for Strategy IDE, HFT Microstructure Lab, Rhai &amp; Python QCAlgorithm APIs, 21 Rust Indicators, Data Center, Portfolio Lab, and IBKR Live / Paper Risk Controls (also saved at <code className="mono">docs/USER_MANUAL.md</code>)
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>

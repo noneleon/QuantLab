@@ -1,7 +1,7 @@
 use anyhow::Result;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, Order, PortfolioSnapshot, StrategyAction,
-    StrategyLanguage, Tick, TimestampNs,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, MicrostructureRegistry, Order, PortfolioSnapshot,
+    StrategyAction, StrategyLanguage, Tick, TimestampNs,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -24,6 +24,7 @@ pub struct RuntimeContextView<'a> {
     pub is_warming_up: bool,
     pub portfolio: &'a PortfolioSnapshot,
     pub indicators: &'a IndicatorRegistry,
+    pub microstructure: &'a MicrostructureRegistry,
     pub last_prices: &'a HashMap<String, f64>,
     pub object_store: &'a HashMap<String, String>,
 }

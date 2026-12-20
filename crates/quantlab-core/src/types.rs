@@ -270,6 +270,8 @@ pub struct OrderRequest {
     #[serde(default)]
     pub time_in_force: TimeInForce,
     #[serde(default)]
+    pub post_only: bool,
+    #[serde(default)]
     pub tag: String,
 }
 
@@ -294,6 +296,7 @@ impl OrderRequest {
             stop_loss: None,
             oco_group: None,
             time_in_force: TimeInForce::Gtc,
+            post_only: false,
             tag: String::new(),
         }
     }
@@ -318,6 +321,12 @@ pub struct Order {
     #[serde(default)]
     pub oco_group: Option<String>,
     pub time_in_force: TimeInForce,
+    #[serde(default)]
+    pub post_only: bool,
+    #[serde(default)]
+    pub queue_ahead_qty: f64,
+    #[serde(default)]
+    pub effective_ts_ns: TimestampNs,
     pub status: OrderStatus,
     pub fee: f64,
     pub slippage: f64,
@@ -339,6 +348,8 @@ pub struct Fill {
     pub slippage: f64,
     pub ts_ns: TimestampNs,
     pub realized_pnl: f64,
+    #[serde(default)]
+    pub is_maker: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +383,7 @@ pub enum BrokeragePreset {
     BinanceSpot,
     BinanceFutures,
     ZeroCommission,
+    HftMakerRebate,
 }
 
 impl Default for BrokeragePreset {
@@ -398,6 +410,8 @@ impl Default for AccountType {
 pub struct ExecutionConfig {
     pub initial_cash: f64,
     pub fee_bps: f64,
+    pub maker_fee_bps: Option<f64>,
+    pub taker_fee_bps: Option<f64>,
     pub min_fee: f64,
     pub slippage_bps: f64,
     pub spread_bps: f64,
@@ -406,6 +420,10 @@ pub struct ExecutionConfig {
     pub brokerage_preset: BrokeragePreset,
     pub account_type: AccountType,
     pub warmup_bars: usize,
+    /// Simulated gateway/exchange round-trip order-entry & cancel latency in microseconds.
+    pub simulated_latency_us: u64,
+    /// When true, passive limit orders track FIFO queue volume ahead at best bid/ask on touch.
+    pub queue_position_model: bool,
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
@@ -438,6 +456,8 @@ impl Default for ExecutionConfig {
         Self {
             initial_cash: default_initial_cash(),
             fee_bps: default_fee_bps(),
+            maker_fee_bps: None,
+            taker_fee_bps: None,
             min_fee: default_min_fee(),
             slippage_bps: default_slippage_bps(),
             spread_bps: default_spread_bps(),
@@ -446,6 +466,8 @@ impl Default for ExecutionConfig {
             brokerage_preset: BrokeragePreset::Custom,
             account_type: AccountType::Margin,
             warmup_bars: 0,
+            simulated_latency_us: 0,
+            queue_position_model: false,
             start_ts_ns: None,
             end_ts_ns: None,
             max_events: None,
@@ -488,6 +510,20 @@ impl ExecutionConfig {
                 cfg.min_fee = 0.0;
                 cfg.slippage_bps = 2.0;
                 cfg.spread_bps = 1.5;
+            }
+            BrokeragePreset::HftMakerRebate => {
+                cfg.fee_bps = 0.30;
+                cfg.maker_fee_bps = Some(-0.20); // -0.20 bps exchange maker rebate!
+                cfg.taker_fee_bps = Some(0.30);  // +0.30 bps aggressive taker fee
+                cfg.min_fee = 0.0;
+                cfg.slippage_bps = 0.0;
+                cfg.spread_bps = 0.5;
+                cfg.allow_short = true;
+                cfg.max_leverage = 5.0;
+                cfg.queue_position_model = true;
+                if cfg.simulated_latency_us == 0 {
+                    cfg.simulated_latency_us = 100;
+                }
             }
         }
         if cfg.account_type == AccountType::Cash {
@@ -665,6 +701,14 @@ pub struct BacktestMetrics {
     pub kurtosis: f64,
     #[serde(default)]
     pub tail_ratio: f64,
+    #[serde(default)]
+    pub maker_fills: usize,
+    #[serde(default)]
+    pub taker_fills: usize,
+    #[serde(default)]
+    pub maker_ratio_pct: f64,
+    #[serde(default)]
+    pub order_to_trade_ratio: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,6 +748,19 @@ pub enum StrategyActionKind {
     CancelAll {
         symbol: Option<String>,
     },
+    /// Atomic HFT Market-Maker Two-Sided Quote Replace: preserves FIFO queue priority
+    /// whenever existing resting bid/ask lies within `price_tolerance_bps`.
+    QuoteTwoSided {
+        symbol: String,
+        bid_price: Option<f64>,
+        bid_size: f64,
+        ask_price: Option<f64>,
+        ask_size: f64,
+        #[serde(default = "default_quote_tol_bps")]
+        price_tolerance_bps: f64,
+        #[serde(default)]
+        tag: String,
+    },
     RegisterConsolidator {
         symbol: String,
         period_secs: i64,
@@ -725,4 +782,8 @@ pub enum StrategyActionKind {
         key: String,
         value: String,
     },
+}
+
+fn default_quote_tol_bps() -> f64 {
+    0.25
 }

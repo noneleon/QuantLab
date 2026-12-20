@@ -390,6 +390,20 @@ export function BacktestsPage() {
                       {selected.metrics.profit_factor.toFixed(2)}
                     </div>
                   </div>
+                  {((selected.metrics.maker_fills ?? 0) > 0 ||
+                    selected.metrics.total_fees < 0) && (
+                    <div className="kpi-box">
+                      <div className="kpi-label">HFT Maker / Rebate</div>
+                      <div className="kpi-val num-pos">
+                        {(selected.metrics.maker_ratio_pct ?? 0).toFixed(1)}%
+                      </div>
+                      <div className="kpi-sub">
+                        {selected.metrics.total_fees < 0
+                          ? `+${fmtUsd(Math.abs(selected.metrics.total_fees))} Rebate`
+                          : `OTR ${(selected.metrics.order_to_trade_ratio ?? 0).toFixed(1)}x`}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

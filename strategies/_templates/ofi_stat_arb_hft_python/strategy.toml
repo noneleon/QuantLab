@@ -1,0 +1,15 @@
+name = "OFI + Microprice HFT Alpha Sniper (Python)"
+description = "Cont-Kukanov-Stoikov Order Flow Imbalance (OFI) + Stoikov Microprice divergence high-frequency directional sniper using IOC execution"
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-btcusdt-25ms"
+tags = ["hft", "order-flow-imbalance", "microprice", "ioc", "python"]
+
+[parameters]
+symbol = "BTCUSDT"
+order_qty = 0.08
+max_position = 0.24
+entry_ofi_z = 1.65
+entry_obi_min = 0.30
+max_spread_bps = 4.0
+exit_ofi_z = 0.20
