@@ -23,8 +23,11 @@ __pycache__/
 *.pyc
 *.pyo
 
-# OS / IDE files
+# OS / IDE / external assistant files
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+/.claude/
+/CLAUDE.md
+/.github/modernize/
