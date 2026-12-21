@@ -724,8 +724,54 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
   max_events: null,
 };
 
+let cachedSessionToken = "";
+let bootstrapPromise: Promise<string> | null = null;
+
+function getLocalSessionToken(): string {
+  if (cachedSessionToken) return cachedSessionToken;
+  if (typeof document === "undefined") return "";
+  const el = document.querySelector('meta[name="quantlab-csrf-token"]');
+  const tok = el?.getAttribute("content")?.trim() ?? "";
+  if (tok) cachedSessionToken = tok;
+  return tok;
+}
+
+async function ensureLocalSessionToken(): Promise<string> {
+  const existing = getLocalSessionToken();
+  if (existing || typeof window === "undefined") return existing;
+  if (!bootstrapPromise) {
+    bootstrapPromise = fetch("/api/auth/session", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "QuantLabWorkstation" },
+    })
+      .then(async (r) => {
+        if (!r.ok) return "";
+        const data = (await r.json()) as { token?: string };
+        cachedSessionToken = data.token?.trim() ?? "";
+        return cachedSessionToken;
+      })
+      .catch(() => "")
+      .finally(() => {
+        bootstrapPromise = null;
+      });
+  }
+  return bootstrapPromise;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const headers = new Headers(init?.headers);
+  const token = getLocalSessionToken() || (await ensureLocalSessionToken());
+  if (token && !headers.has("X-QuantLab-Token")) {
+    headers.set("X-QuantLab-Token", token);
+  }
+  headers.set("X-Requested-With", "QuantLabWorkstation");
+
+  const res = await fetch(url, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -1067,7 +1113,10 @@ export const api = {
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}${path}`;
+  const token = getLocalSessionToken();
+  const sep = path.includes("?") ? "&" : "?";
+  const authedPath = token ? `${path}${sep}token=${encodeURIComponent(token)}` : path;
+  return `${proto}//${window.location.host}${authedPath}`;
 }
 
 export function fmtUsd(v: number): string {
