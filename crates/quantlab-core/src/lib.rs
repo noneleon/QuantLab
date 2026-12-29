@@ -16,4 +16,3 @@ pub use microstructure::{
     MicrostructureRegistry, MicrostructureSnapshot, SymbolMicrostructureTracker,
 };
 pub use types::*;
-

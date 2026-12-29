@@ -108,6 +108,35 @@ pub fn list_available_adapters() -> Vec<AdapterDescriptor> {
     ]
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_loopback_ws_override_blocks_userinfo_bypass_and_non_loopback_hosts() {
+        assert!(validate_loopback_ws_override("ws://127.0.0.1:9001/stream").is_ok());
+        assert!(validate_loopback_ws_override("ws://localhost:8080/ws?x=1").is_ok());
+
+        for bad in [
+            "ws://localhost:pass@evil.example.com/stream",
+            "ws://127.0.0.1@evil.example.com:8080/stream",
+            "ws://evil.example.com:9000/ws",
+            "wss://127.0.0.1:9001/stream",
+            "ws://127.0.0.1/stream",
+            "ws://127.0.0.1:0/stream",
+            "ws://[::1]:9001/stream",
+            "ws://localhost.:9001/stream",
+            "ws://127.0.0.1:abc/stream",
+            "http://127.0.0.1:9001/stream",
+        ] {
+            assert!(
+                validate_loopback_ws_override(bad).is_err(),
+                "Expected override '{bad}' to be rejected"
+            );
+        }
+    }
+}
+
 /// Validates a market data symbol against `^[A-Z0-9._/-]{1,24}$` (after trimming and uppercasing),
 /// blocking URL/path/query injection and control characters.
 pub fn validate_market_symbol(raw: &str) -> anyhow::Result<String> {
@@ -122,9 +151,7 @@ pub fn validate_market_symbol(raw: &str) -> anyhow::Result<String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
     {
-        anyhow::bail!(
-            "Invalid market symbol '{trimmed}': must match ^[A-Z0-9._/-]{{1,24}}$"
-        );
+        anyhow::bail!("Invalid market symbol '{trimmed}': must match ^[A-Z0-9._/-]{{1,24}}$");
     }
     Ok(trimmed)
 }
@@ -142,17 +169,43 @@ pub fn normalize_binance_stream_symbol(raw: &str) -> anyhow::Result<(String, Str
     Ok((upper, lower))
 }
 
-/// Validates an optional loopback WebSocket override URL (`ws://127.0.0.1:<port>...` or `ws://localhost:<port>...`)
-/// used by deterministic local recorder tests so arbitrary remote SSRF targets cannot be injected.
+/// Validates an optional loopback WebSocket override URL (`ws://127.0.0.1:<port>/...` or `ws://localhost:<port>/...`)
+/// used by deterministic local recorder tests so arbitrary remote SSRF or `@`-userinfo bypass targets cannot be injected.
 pub fn validate_loopback_ws_override(url: &str) -> anyhow::Result<String> {
     let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("ws://")
-        .ok_or_else(|| anyhow::anyhow!("WebSocket override must use loopback ws:// scheme"))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("WebSocket override must be a valid ws:// loopback URI without whitespace");
+    }
+    let uri: tokio_tungstenite::tungstenite::http::Uri = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid WebSocket override URI syntax"))?;
+    if uri.scheme_str() != Some("ws") {
+        anyhow::bail!("WebSocket override must use loopback ws:// scheme");
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("WebSocket override is missing host:port authority"))?;
+    let auth_str = authority.as_str();
+    if auth_str.contains('@') {
+        anyhow::bail!("WebSocket override must not contain userinfo ('@') credentials");
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("WebSocket override is missing host"))?;
     if !matches!(host, "127.0.0.1" | "localhost") {
         anyhow::bail!("WebSocket override host '{host}' must be loopback (127.0.0.1 or localhost)");
+    }
+    let port = uri.port_u16().ok_or_else(|| {
+        anyhow::anyhow!("WebSocket override must specify an explicit numeric loopback port")
+    })?;
+    if port == 0 {
+        anyhow::bail!("WebSocket override port must be between 1 and 65535");
+    }
+    let expected_auth = format!("{host}:{port}");
+    if auth_str != expected_auth {
+        anyhow::bail!(
+            "WebSocket override authority '{auth_str}' must strictly match '{expected_auth}'"
+        );
     }
     Ok(trimmed.to_string())
 }

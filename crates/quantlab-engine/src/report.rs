@@ -91,7 +91,10 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
         );
     }
 
-    let prov_banner = if format!("{:?}", rec.provenance).to_lowercase().contains("synthetic") {
+    let prov_banner = if format!("{:?}", rec.provenance)
+        .to_lowercase()
+        .contains("synthetic")
+    {
         "<div class=\"warn\">PROVENANCE: SYNTHETIC SIMULATION DATA — Do not treat as historical live performance.</div>"
     } else {
         ""
@@ -201,7 +204,11 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
         ds = html_escape(&rec.dataset_name),
         sha = html_escape(&short_sha),
         created = html_escape(&rec.created_at),
-        ret_cls = if m.total_return_pct >= 0.0 { "pos" } else { "neg" },
+        ret_cls = if m.total_return_pct >= 0.0 {
+            "pos"
+        } else {
+            "neg"
+        },
         ret = m.total_return_pct,
         cagr = m.cagr_pct,
         sharpe = m.sharpe_ratio,

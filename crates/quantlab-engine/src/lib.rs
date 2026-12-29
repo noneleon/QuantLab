@@ -43,4 +43,3 @@ pub use portfolio_lab::{
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
 pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};
-

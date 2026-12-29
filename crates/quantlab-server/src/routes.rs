@@ -20,11 +20,11 @@ use quantlab_data::{
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
-    run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization,
-    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent, HftAnalyzeRequest,
-    HftLatencySweepRequest, IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest,
-    LiveFeedRecorderManager, ManualOrderRequest, OptimizationRequest, PaperDeployRequest,
-    PaperEngineManager, PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
+    run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization, run_quantbook_research,
+    BacktestRequest, BacktestStatus, EngineStreamEvent, HftAnalyzeRequest, HftLatencySweepRequest,
+    IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager,
+    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
+    PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -53,6 +53,7 @@ pub struct AppState {
     pub paper: PaperEngineManager,
     pub recorder: LiveFeedRecorderManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
+    pub allow_loopback_test_overrides: bool,
 }
 
 async fn run_blocking<F, T>(f: F) -> anyhow::Result<T>
@@ -105,13 +106,22 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/adapters", get(get_adapters))
         .route("/api/indicators", get(get_indicators))
         .route("/api/symbols/presets", get(get_symbol_presets))
-        .route("/api/settings/risk", get(get_risk_defaults).put(put_risk_defaults))
-        .route("/api/settings/ibkr", get(get_ibkr_defaults).put(put_ibkr_defaults))
+        .route(
+            "/api/settings/risk",
+            get(get_risk_defaults).put(put_risk_defaults),
+        )
+        .route(
+            "/api/settings/ibkr",
+            get(get_ibkr_defaults).put(put_ibkr_defaults),
+        )
         .route("/api/ibkr/check", post(probe_ibkr_connection))
         // Strategy Projects (Dynamic, Zero Hardcoding)
         .route("/api/templates", get(list_templates))
         .route("/api/projects", get(list_projects).post(create_project))
-        .route("/api/projects/{id}", get(get_project).delete(delete_project))
+        .route(
+            "/api/projects/{id}",
+            get(get_project).delete(delete_project),
+        )
         .route("/api/projects/{id}/clone", post(clone_project))
         .route("/api/projects/{id}/reset", post(reset_project))
         .route("/api/projects/{id}/manifest", put(update_manifest))
@@ -133,31 +143,52 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/datasets/ibkr", post(fetch_ibkr_dataset))
         .route("/api/datasets/synthetic/bars", post(generate_synth_bars))
         .route("/api/datasets/synthetic/ticks", post(generate_synth_ticks))
-        .route("/api/datasets/{name}", get(get_dataset_summary).delete(delete_dataset))
+        .route(
+            "/api/datasets/{name}",
+            get(get_dataset_summary).delete(delete_dataset),
+        )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
         .route("/api/datasets/{name}/export", get(export_dataset_csv))
-        .route("/api/datasets/{name}/export.jsonl", get(export_dataset_jsonl))
+        .route(
+            "/api/datasets/{name}/export.jsonl",
+            get(export_dataset_jsonl),
+        )
         .route("/api/datasets/{name}/resample", post(resample_dataset))
         // Background Live Market Data Recorder (LiveRecorded Snappy Parquet L1/L2)
         .route("/api/recorder", get(list_recorders))
         .route("/api/recorder/start", post(start_recorder))
-        .route("/api/recorder/{id}", get(get_recorder).delete(delete_recorder))
+        .route(
+            "/api/recorder/{id}",
+            get(get_recorder).delete(delete_recorder),
+        )
         .route("/api/recorder/{id}/stop", post(stop_recorder))
         // Backtesting, Monte Carlo & Standalone HTML Tearsheet
         .route("/api/backtests", get(list_backtests).post(execute_backtest))
-        .route("/api/backtests/{id}", get(get_backtest).delete(delete_backtest))
+        .route(
+            "/api/backtests/{id}",
+            get(get_backtest).delete(delete_backtest),
+        )
         .route("/api/backtests/{id}/montecarlo", post(execute_monte_carlo))
-        .route("/api/backtests/{id}/report.html", get(export_backtest_report_html))
+        .route(
+            "/api/backtests/{id}/report.html",
+            get(export_backtest_report_html),
+        )
         // QuantBook Local Rust Research, HFT Microstructure Lab & Multi-Strategy Portfolio Combiner
         .route("/api/research/analyze", post(execute_research))
         .route("/api/hft/analyze", post(execute_hft_analyze))
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
         // Parameter Optimization (Rayon Parallel + Walk-Forward)
-        .route("/api/optimizations", get(list_optimizations).post(execute_optimization))
+        .route(
+            "/api/optimizations",
+            get(list_optimizations).post(execute_optimization),
+        )
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
-        .route("/api/paper/{id}", get(get_paper_session).delete(delete_paper_session))
+        .route(
+            "/api/paper/{id}",
+            get(get_paper_session).delete(delete_paper_session),
+        )
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
         .route("/api/paper/{id}/cancel/{order_id}", post(paper_cancel_one))
@@ -165,7 +196,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/paper/{id}/kill-switch", post(paper_kill_switch))
         .route("/api/paper/{id}/risk", put(paper_update_risk))
         // Object Store (QuantConnect Parity)
-        .route("/api/object-store", get(list_object_store).put(put_object_store))
+        .route(
+            "/api/object-store",
+            get(list_object_store).put(put_object_store),
+        )
         .route("/api/object-store/{key}", delete(delete_object_store))
         // WebSockets
         .route("/ws/engine", get(ws_engine_stream))
@@ -175,16 +209,17 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let st_bg = st.clone();
-    let (py, projects_count, datasets_count, backtests_count) = tokio::task::spawn_blocking(move || {
-        let py = find_python_executable(Some(&st_bg.repo_root))
-            .map(|p| p.to_string_lossy().to_string());
-        let projects_count = st_bg.projects.list_projects().map(|v| v.len()).unwrap_or(0);
-        let datasets_count = st_bg.catalog.list().map(|v| v.len()).unwrap_or(0);
-        let backtests_count = st_bg.db.list_backtests(500).map(|v| v.len()).unwrap_or(0);
-        (py, projects_count, datasets_count, backtests_count)
-    })
-    .await
-    .unwrap_or((None, 0, 0, 0));
+    let (py, projects_count, datasets_count, backtests_count) =
+        tokio::task::spawn_blocking(move || {
+            let py = find_python_executable(Some(&st_bg.repo_root))
+                .map(|p| p.to_string_lossy().to_string());
+            let projects_count = st_bg.projects.list_projects().map(|v| v.len()).unwrap_or(0);
+            let datasets_count = st_bg.catalog.list().map(|v| v.len()).unwrap_or(0);
+            let backtests_count = st_bg.db.list_backtests(500).map(|v| v.len()).unwrap_or(0);
+            (py, projects_count, datasets_count, backtests_count)
+        })
+        .await
+        .unwrap_or((None, 0, 0, 0));
     let active_paper = st.paper.list().into_iter().filter(|s| s.running).count();
     let active_recorders = st.recorder.list().into_iter().filter(|r| r.running).count();
 
@@ -331,7 +366,9 @@ async fn clone_project(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CloneProjectReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.projects.clone_project(&id, &req.new_name)?)))
+    Ok(Json(json!(st
+        .projects
+        .clone_project(&id, &req.new_name)?)))
 }
 
 #[derive(Deserialize, Default)]
@@ -346,9 +383,9 @@ async fn reset_project(
     body: Option<Json<ResetProjectReq>>,
 ) -> ApiResult<Value> {
     let tid = body.and_then(|Json(b)| b.template_id);
-    Ok(Json(json!(
-        st.projects.reset_to_template(&id, tid.as_deref())?
-    )))
+    Ok(Json(json!(st
+        .projects
+        .reset_to_template(&id, tid.as_deref())?)))
 }
 
 async fn update_manifest(
@@ -390,9 +427,11 @@ async fn write_project_file(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<WriteFileReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(
-        st.projects.write_file(&id, &req.path, &req.content)?
-    )))
+    Ok(Json(json!(st.projects.write_file(
+        &id,
+        &req.path,
+        &req.content
+    )?)))
 }
 
 async fn delete_project_file(
@@ -415,9 +454,11 @@ async fn rename_project_file(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<RenameFileReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(
-        st.projects.rename_file(&id, &req.old_path, &req.new_path)?
-    )))
+    Ok(Json(json!(st.projects.rename_file(
+        &id,
+        &req.old_path,
+        &req.new_path
+    )?)))
 }
 
 // --- Datasets ---
@@ -493,11 +534,8 @@ async fn put_dataset_metadata(
     Json(req): Json<PutDatasetMetadataReq>,
 ) -> ApiResult<Value> {
     let info = run_blocking(move || {
-        st.catalog.update_contract_metadata(
-            &name,
-            req.symbol_properties,
-            req.corporate_actions,
-        )
+        st.catalog
+            .update_contract_metadata(&name, req.symbol_properties, req.corporate_actions)
     })
     .await?;
     Ok(Json(json!(info)))
@@ -701,19 +739,38 @@ fn default_limit() -> usize {
 
 fn validate_loopback_http_override(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://127.0.0.1:")
-        .ok_or_else(|| anyhow::anyhow!("loopback_base_url must start with http://127.0.0.1:<port>"))?;
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-        anyhow::bail!("loopback_base_url must contain only http://127.0.0.1:<port> without path or credentials");
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("loopback_base_url must not contain whitespace or control characters");
     }
-    let port: u16 = rest
+    let uri: axum::http::Uri = trimmed
         .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid loopback port in loopback_base_url"))?;
+        .map_err(|_| anyhow::anyhow!("Invalid URI syntax in loopback_base_url"))?;
+    if uri.scheme_str() != Some("http") {
+        anyhow::bail!("loopback_base_url must use http:// scheme");
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("loopback_base_url must include explicit host and port"))?;
+    if authority.as_str().contains('@') {
+        anyhow::bail!("loopback_base_url must not contain userinfo credentials");
+    }
+    let host = uri.host().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        anyhow::bail!("loopback_base_url host must strictly be 127.0.0.1 or localhost");
+    }
+    let port = uri
+        .port_u16()
+        .ok_or_else(|| anyhow::anyhow!("loopback_base_url must include an explicit port"))?;
     if port == 0 {
         anyhow::bail!("Invalid port 0 in loopback_base_url");
     }
-    Ok(format!("http://127.0.0.1:{port}"))
+    if authority.as_str() != format!("{host}:{port}") {
+        anyhow::bail!("loopback_base_url authority must strictly match http://{host}:{port}");
+    }
+    if !uri.path().is_empty() && uri.path() != "/" || uri.query().is_some() {
+        anyhow::bail!("loopback_base_url must not include a path or query string");
+    }
+    Ok(format!("http://{host}:{port}"))
 }
 
 fn parse_backfill_bound_ns(raw: &str, inclusive_day_end: bool) -> anyhow::Result<i64> {
@@ -813,7 +870,9 @@ fn parse_yahoo_chart_bars(yh_sym: &str, body: &[u8]) -> anyhow::Result<Vec<Bar>>
 
     let mut bars = Vec::with_capacity(timestamps.len());
     for (i, ts_v) in timestamps.iter().enumerate() {
-        let Some(ts_sec) = ts_v.as_i64() else { continue };
+        let Some(ts_sec) = ts_v.as_i64() else {
+            continue;
+        };
         let o = opens.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
         let h = highs.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
         let l = lows.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
@@ -869,7 +928,15 @@ async fn fetch_public_dataset(
     let (mut start_ns, end_ns) =
         parse_optional_bounds_ns(req.start_ts.as_deref(), req.end_ts.as_deref())?;
     let loopback_base = match req.loopback_base_url.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(validate_loopback_http_override(raw)?),
+        Some(raw) if !raw.trim().is_empty() => {
+            if !st.allow_loopback_test_overrides {
+                return Err(anyhow::anyhow!(
+                    "loopback_base_url overrides are disabled unless QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES=1"
+                )
+                .into());
+            }
+            Some(validate_loopback_http_override(raw)?)
+        }
         _ => None,
     };
     let progress_run_id = req
@@ -907,8 +974,8 @@ async fn fetch_public_dataset(
             )
             .await;
 
-            let base_url = loopback_base
-                .unwrap_or_else(|| "https://data-api.binance.vision".to_string());
+            let base_url =
+                loopback_base.unwrap_or_else(|| "https://data-api.binance.vision".to_string());
             let sym_enc = percent_encode_component(&sym);
             let paginated = start_ns.is_some() || end_ns.is_some();
 
@@ -935,13 +1002,9 @@ async fn fetch_public_dataset(
                 let end_ms = (end_ns.unwrap_or_else(quantlab_core::now_ns) / 1_000_000).max(0);
                 let mut cursor_start_ms = start_ns
                     .map(|ns| (ns / 1_000_000).max(0))
-                    .unwrap_or_else(|| {
-                        (end_ms - (page_limit as i64) * interval_ms * 3).max(0)
-                    });
+                    .unwrap_or_else(|| (end_ms - (page_limit as i64) * interval_ms * 3).max(0));
                 if cursor_start_ms > end_ms {
-                    return Err(
-                        anyhow::anyhow!("Backfill start_ts is after end_ts").into()
-                    );
+                    return Err(anyhow::anyhow!("Backfill start_ts is after end_ts").into());
                 }
                 let est_total = (((end_ms - cursor_start_ms) / interval_ms) as usize + 1).max(1);
                 let mut acc: Vec<Bar> = Vec::new();
@@ -1044,15 +1107,14 @@ async fn fetch_public_dataset(
             )
             .await;
 
-            let base_url = loopback_base
-                .unwrap_or_else(|| "https://api.exchange.coinbase.com".to_string());
+            let base_url =
+                loopback_base.unwrap_or_else(|| "https://api.exchange.coinbase.com".to_string());
             let cb_enc = percent_encode_component(&cb_sym);
             let paginated = start_ns.is_some() || end_ns.is_some();
 
             let parse_cb_rows = |body: &[u8]| -> anyhow::Result<Vec<Bar>> {
                 let val: Value = serde_json::from_slice(body).map_err(|_| {
-                    let preview: String =
-                        String::from_utf8_lossy(body).chars().take(160).collect();
+                    let preview: String = String::from_utf8_lossy(body).chars().take(160).collect();
                     anyhow::anyhow!("Non-JSON response from Coinbase Exchange: {preview}")
                 })?;
                 if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
@@ -1266,10 +1328,7 @@ async fn fetch_public_dataset(
             Ok(Json(json!(info)))
         }
         "yahoo" => {
-            let yh_sym = raw_sym
-                .strip_suffix(".US")
-                .unwrap_or(&raw_sym)
-                .to_string();
+            let yh_sym = raw_sym.strip_suffix(".US").unwrap_or(&raw_sym).to_string();
             let (yh_interval, yh_range, resolution, chunk_secs) = match req.interval.as_str() {
                 "1m" => ("1m", "7d", Resolution::Minute, 6 * 86_400_i64),
                 "5m" => ("5m", "60d", Resolution::Minute, 55 * 86_400_i64),
@@ -1368,8 +1427,8 @@ async fn fetch_public_dataset(
                     let page_bars = parse_yahoo_chart_bars(&yh_sym, &body)?;
                     acc.extend(page_bars);
 
-                    let pct = (((page_idx + 1) as f64 / total_windows as f64) * 100.0)
-                        .clamp(1.0, 99.0);
+                    let pct =
+                        (((page_idx + 1) as f64 / total_windows as f64) * 100.0).clamp(1.0, 99.0);
                     let _ = st.stream_tx.send(EngineStreamEvent::Progress {
                         run_id: progress_run_id.clone(),
                         processed: acc.len(),
@@ -1630,8 +1689,7 @@ async fn upload_dataset(
             }
             "schema_kind" => {
                 let s = field.text().await.unwrap_or_default();
-                if let Ok(parsed) = serde_json::from_str::<DatasetSchemaKind>(&format!("\"{s}\""))
-                {
+                if let Ok(parsed) = serde_json::from_str::<DatasetSchemaKind>(&format!("\"{s}\"")) {
                     explicit_schema = Some(parsed);
                 }
             }

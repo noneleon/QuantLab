@@ -268,9 +268,8 @@ impl PlatformDb {
 
     pub fn list_object_store(&self) -> Result<Vec<ObjectStoreItem>> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(
-            "SELECT key, value, updated_at FROM object_store ORDER BY updated_at DESC",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT key, value, updated_at FROM object_store ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |r| {
             Ok(ObjectStoreItem {
                 key: r.get(0)?,

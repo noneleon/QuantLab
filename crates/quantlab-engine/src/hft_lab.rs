@@ -155,7 +155,11 @@ pub fn analyze_hft_microstructure(
                     target_events.push(MarketEvent::Tick(Tick {
                         symbol: b.symbol,
                         ts_ns: b.ts_ns,
-                        price: if dir > 0.0 { mid + half_s } else { mid - half_s },
+                        price: if dir > 0.0 {
+                            mid + half_s
+                        } else {
+                            mid - half_s
+                        },
                         size: (b.volume * 0.05).max(1.0),
                         bid: (mid - half_s).max(0.0001),
                         ask: mid + half_s,

@@ -1475,8 +1475,14 @@ mod tests {
         let summary = catalog.summary("live-btcusdt-l2", 10).unwrap();
         assert_eq!(summary.preview_orderbooks.len(), 1);
         assert_eq!(summary.preview_orderbooks[0].bids.len(), 2);
-        assert!(catalog.export_csv("live-btcusdt-l2").unwrap().contains("bid_px_2"));
-        assert!(catalog.export_jsonl("live-btcusdt-l2").unwrap().contains("68500.0"));
+        assert!(catalog
+            .export_csv("live-btcusdt-l2")
+            .unwrap()
+            .contains("bid_px_2"));
+        assert!(catalog
+            .export_jsonl("live-btcusdt-l2")
+            .unwrap()
+            .contains("68500.0"));
 
         // 2. Deduplicated incremental append + strict provenance isolation
         let b1 = Bar {

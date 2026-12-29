@@ -250,7 +250,8 @@ impl StrategyProjectStore {
         self.write_manifest(&dst, &manifest)?;
 
         let starter_code = match language {
-            StrategyLanguage::Rhai => r#"// Custom Dynamic Rhai Strategy (microsecond-latency Rust embedded script)
+            StrategyLanguage::Rhai => {
+                r#"// Custom Dynamic Rhai Strategy (microsecond-latency Rust embedded script)
 fn initialize(ctx) {
     let sym = ctx.param_str("symbol", "SPY");
     ctx.state_set("symbol", sym);
@@ -262,8 +263,10 @@ fn on_bar(ctx, bar) {
     if bar.symbol != sym { return; }
     // Add your own trading logic here — indicators, signals, limit/stop/market orders.
 }
-"#,
-            StrategyLanguage::Python => r#"# Custom Dynamic Python Strategy (QuantConnect QCAlgorithm-style)
+"#
+            }
+            StrategyLanguage::Python => {
+                r#"# Custom Dynamic Python Strategy (QuantConnect QCAlgorithm-style)
 from AlgorithmImports import QCAlgorithm
 
 
@@ -276,7 +279,8 @@ class CustomStrategy(QCAlgorithm):
         if not data.contains_key(self.symbol):
             return
         # Add your own trading logic here — indicators, signals, orders.
-"#,
+"#
+            }
         };
         fs::write(dst.join(&entry_file), starter_code)?;
         self.get_project(&id)
@@ -300,14 +304,16 @@ class CustomStrategy(QCAlgorithm):
         self.get_project(&dst_id)
     }
 
-    pub fn reset_to_template(&self, id: &str, template_id: Option<&str>) -> Result<StrategyProject> {
+    pub fn reset_to_template(
+        &self,
+        id: &str,
+        template_id: Option<&str>,
+    ) -> Result<StrategyProject> {
         let dst_dir = self.project_dir(id)?;
         if !dst_dir.exists() {
             return Err(anyhow!("Project not found: {id}"));
         }
-        let tid = template_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(id);
+        let tid = template_id.filter(|s| !s.trim().is_empty()).unwrap_or(id);
         let src_dir = self.templates_dir.join(sanitize_project_id(tid)?);
         if !src_dir.exists() {
             return Err(anyhow!("Matching starter template not found: {tid}"));
@@ -326,7 +332,11 @@ class CustomStrategy(QCAlgorithm):
         Ok(())
     }
 
-    pub fn update_manifest(&self, id: &str, mut manifest: ProjectManifest) -> Result<StrategyProject> {
+    pub fn update_manifest(
+        &self,
+        id: &str,
+        mut manifest: ProjectManifest,
+    ) -> Result<StrategyProject> {
         let dir = self.project_dir(id)?;
         if !dir.exists() {
             return Err(anyhow!("Project not found: {id}"));
@@ -345,8 +355,8 @@ class CustomStrategy(QCAlgorithm):
     pub fn read_file(&self, id: &str, rel_path: &str) -> Result<ProjectFileContent> {
         let dir = self.project_dir(id)?;
         let path = safe_join(&dir, rel_path)?;
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("read file {}", path.display()))?;
+        let content =
+            fs::read_to_string(&path).with_context(|| format!("read file {}", path.display()))?;
         let sha256 = sha256_bytes(content.as_bytes());
         Ok(ProjectFileContent {
             path: normalize_rel_path(rel_path),
@@ -355,7 +365,12 @@ class CustomStrategy(QCAlgorithm):
         })
     }
 
-    pub fn write_file(&self, id: &str, rel_path: &str, content: &str) -> Result<ProjectFileContent> {
+    pub fn write_file(
+        &self,
+        id: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<ProjectFileContent> {
         let dir = self.project_dir(id)?;
         if !dir.exists() {
             return Err(anyhow!("Project not found: {id}"));
@@ -490,7 +505,11 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
         match comp {
             Component::Normal(c) => clean.push(c),
             Component::CurDir => {}
-            _ => return Err(anyhow!("Invalid file path (path traversal rejected): {rel}")),
+            _ => {
+                return Err(anyhow!(
+                    "Invalid file path (path traversal rejected): {rel}"
+                ))
+            }
         }
     }
     if clean.as_os_str().is_empty() {
@@ -589,7 +608,9 @@ mod tests {
         let proj = store
             .create_project("unit-safe-proj", "test", StrategyLanguage::Rhai, None)
             .unwrap();
-        assert!(store.write_file(&proj.id, "../escape.rhai", "// bad").is_err());
+        assert!(store
+            .write_file(&proj.id, "../escape.rhai", "// bad")
+            .is_err());
         assert!(store.read_file(&proj.id, "../../Cargo.toml").is_err());
         assert!(store.delete_file(&proj.id, "strategy.toml").is_err());
 

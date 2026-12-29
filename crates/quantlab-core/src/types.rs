@@ -300,12 +300,7 @@ pub struct OrderRequest {
 }
 
 impl OrderRequest {
-    pub fn simple(
-        symbol: String,
-        side: OrderSide,
-        order_type: OrderType,
-        quantity: f64,
-    ) -> Self {
+    pub fn simple(symbol: String, side: OrderSide, order_type: OrderType, quantity: f64) -> Self {
         Self {
             client_order_id: None,
             symbol,
@@ -571,7 +566,11 @@ impl ExecutionConfig {
                 cfg.min_fee = 1.0;
                 cfg.slippage_bps = 1.0;
                 cfg.spread_bps = 1.0;
-                cfg.max_leverage = if cfg.account_type == AccountType::Cash { 1.0 } else { 4.0 };
+                cfg.max_leverage = if cfg.account_type == AccountType::Cash {
+                    1.0
+                } else {
+                    4.0
+                };
             }
             BrokeragePreset::BinanceSpot => {
                 cfg.fee_bps = 7.5;
@@ -599,7 +598,7 @@ impl ExecutionConfig {
             BrokeragePreset::HftMakerRebate => {
                 cfg.fee_bps = 0.30;
                 cfg.maker_fee_bps = Some(-0.20); // -0.20 bps exchange maker rebate!
-                cfg.taker_fee_bps = Some(0.30);  // +0.30 bps aggressive taker fee
+                cfg.taker_fee_bps = Some(0.30); // +0.30 bps aggressive taker fee
                 cfg.min_fee = 0.0;
                 cfg.slippage_bps = 0.0;
                 cfg.spread_bps = 0.5;

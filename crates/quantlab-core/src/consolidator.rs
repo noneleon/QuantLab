@@ -159,9 +159,9 @@ impl ConsolidatorRegistry {
         let sym = symbol.to_uppercase();
         let secs = period_secs.max(1);
         let key = format!("{sym}:{secs}");
-        self.slots
-            .entry(key)
-            .or_insert_with(|| BarConsolidator::with_session_offset(&sym, secs, session_offset_secs));
+        self.slots.entry(key).or_insert_with(|| {
+            BarConsolidator::with_session_offset(&sym, secs, session_offset_secs)
+        });
     }
 
     pub fn is_empty(&self) -> bool {

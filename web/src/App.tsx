@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
-import { api, type HealthInfo } from "./api";
+import { api, onAuthRequired, type HealthInfo } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
 import {
   IconActivity,
@@ -105,6 +105,10 @@ function AppInner() {
   );
   const [cmdOpen, setCmdOpen] = useState(false);
   const [pendingNavTo, setPendingNavTo] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authTokenInput, setAuthTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const requestNavigate = useCallback(
     (to: string) => {
@@ -122,6 +126,15 @@ function AppInner() {
     },
     [location.pathname, location.search, navigate]
   );
+
+  useEffect(() => {
+    return onAuthRequired((needed) => {
+      setAuthRequired(needed);
+      if (!needed) {
+        setAuthError(null);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const loadHealth = () => {
@@ -376,6 +389,74 @@ function AppInner() {
         }}
         onCancel={() => setPendingNavTo(null)}
       />
+
+      {authRequired && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="auth-modal-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.62)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1200,
+          }}
+        >
+          <form
+            className="card"
+            style={{ width: "min(440px, 92vw)", padding: 20, display: "grid", gap: 12 }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setAuthSubmitting(true);
+              setAuthError(null);
+              try {
+                await api.exchangeSessionToken(authTokenInput);
+                setAuthTokenInput("");
+                api.health().then(setHealth).catch(() => setHealth(null));
+              } catch (err) {
+                setAuthError(err instanceof Error ? err.message : "Invalid session token");
+              } finally {
+                setAuthSubmitting(false);
+              }
+            }}
+          >
+            <h3 id="auth-modal-title" style={{ margin: 0, fontSize: 16 }}>
+              Authenticate Local Workstation
+            </h3>
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              Open the one-time launch URL printed at server startup, or paste the local session token
+              from <code>data/.api_token</code>.
+            </p>
+            <input
+              type="password"
+              className="input mono"
+              placeholder="Paste token from data/.api_token"
+              value={authTokenInput}
+              onChange={(e) => setAuthTokenInput(e.target.value)}
+              autoFocus
+            />
+            {authError && (
+              <div style={{ color: "var(--danger)", fontSize: 12 }}>{authError}</div>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setAuthRequired(false)}
+              >
+                Dismiss
+              </button>
+              <button type="submit" className="btn-primary" disabled={authSubmitting}>
+                {authSubmitting ? "Verifying..." : "Unlock Session"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </ToastProvider>
   );
 }

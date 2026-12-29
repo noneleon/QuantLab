@@ -330,11 +330,15 @@ mod tests {
         // Run 1 covers days 0..=10, Run 2 covers days 4..=14 -> overlap is [4, 10]
         let r1 = mock_run(
             "r1",
-            (0..=10).map(|d| (d * day, 100.0 + d as f64 * 10.0)).collect(),
+            (0..=10)
+                .map(|d| (d * day, 100.0 + d as f64 * 10.0))
+                .collect(),
         );
         let r2 = mock_run(
             "r2",
-            (4..=14).map(|d| (d * day, 200.0 + (d - 4) as f64 * 20.0)).collect(),
+            (4..=14)
+                .map(|d| (d * day, 200.0 + (d - 4) as f64 * 20.0))
+                .collect(),
         );
         let res = combine_backtest_portfolios(
             &[r1, r2],

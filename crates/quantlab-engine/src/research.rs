@@ -286,7 +286,11 @@ fn analyze_symbol_bars(symbol: &str, bars: &[Bar]) -> (SymbolResearchStats, Vec<
         let std = var.sqrt();
         let scale = ppy.sqrt();
         let vol_ann = std * scale * 100.0;
-        let sh = if std > 1e-12 { (mean / std) * scale } else { 0.0 };
+        let sh = if std > 1e-12 {
+            (mean / std) * scale
+        } else {
+            0.0
+        };
         let (sk, ku) = if std > 1e-12 {
             (
                 rets.iter().map(|r| ((r - mean) / std).powi(3)).sum::<f64>() / n,

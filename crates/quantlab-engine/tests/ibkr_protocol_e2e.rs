@@ -755,7 +755,8 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
 }
 
 #[tokio::test]
-async fn ibkr_auto_reconnects_reconciles_missed_executions_idempotently_and_persists_object_store() {
+async fn ibkr_auto_reconnects_reconciles_missed_executions_idempotently_and_persists_object_store()
+{
     use quantlab_core::Resolution;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -794,10 +795,33 @@ async fn ibkr_auto_reconnects_reconciles_missed_executions_idempotently_and_pers
                         mock_write_frame(
                             &mut sock,
                             &[
-                                "11", "9001", &order_id, "265598", &sym, "STK", "", "0", "", "",
-                                "SMART", "USD", &sym, "NMS", "exec-900-a", "20261220 10:00:01",
-                                "DU8881111", "NASDAQ", "BOT", "4", "200.00", "5551", "22", "0",
-                                "4", "200.00", &order_ref,
+                                "11",
+                                "9001",
+                                &order_id,
+                                "265598",
+                                &sym,
+                                "STK",
+                                "",
+                                "0",
+                                "",
+                                "",
+                                "SMART",
+                                "USD",
+                                &sym,
+                                "NMS",
+                                "exec-900-a",
+                                "20261220 10:00:01",
+                                "DU8881111",
+                                "NASDAQ",
+                                "BOT",
+                                "4",
+                                "200.00",
+                                "5551",
+                                "22",
+                                "0",
+                                "4",
+                                "200.00",
+                                &order_ref,
                             ],
                         )
                         .await;
@@ -831,20 +855,66 @@ async fn ibkr_auto_reconnects_reconciles_missed_executions_idempotently_and_pers
                         mock_write_frame(
                             &mut sock,
                             &[
-                                "11", &req_id, "900", "265598", "AAPL", "STK", "", "0", "", "",
-                                "SMART", "USD", "AAPL", "NMS", "exec-900-a", "20261220 10:00:01",
-                                "DU8881111", "NASDAQ", "BOT", "4", "200.00", "5551", "22", "0",
-                                "4", "200.00", "ql:reconn:1",
+                                "11",
+                                &req_id,
+                                "900",
+                                "265598",
+                                "AAPL",
+                                "STK",
+                                "",
+                                "0",
+                                "",
+                                "",
+                                "SMART",
+                                "USD",
+                                "AAPL",
+                                "NMS",
+                                "exec-900-a",
+                                "20261220 10:00:01",
+                                "DU8881111",
+                                "NASDAQ",
+                                "BOT",
+                                "4",
+                                "200.00",
+                                "5551",
+                                "22",
+                                "0",
+                                "4",
+                                "200.00",
+                                "ql:reconn:1",
                             ],
                         )
                         .await;
                         mock_write_frame(
                             &mut sock,
                             &[
-                                "11", &req_id, "900", "265598", "AAPL", "STK", "", "0", "", "",
-                                "SMART", "USD", "AAPL", "NMS", "exec-900-b", "20261220 10:00:05",
-                                "DU8881111", "NASDAQ", "BOT", "6", "201.00", "5551", "22", "0",
-                                "10", "200.60", "ql:reconn:1",
+                                "11",
+                                &req_id,
+                                "900",
+                                "265598",
+                                "AAPL",
+                                "STK",
+                                "",
+                                "0",
+                                "",
+                                "",
+                                "SMART",
+                                "USD",
+                                "AAPL",
+                                "NMS",
+                                "exec-900-b",
+                                "20261220 10:00:05",
+                                "DU8881111",
+                                "NASDAQ",
+                                "BOT",
+                                "6",
+                                "201.00",
+                                "5551",
+                                "22",
+                                "0",
+                                "10",
+                                "200.60",
+                                "ql:reconn:1",
                             ],
                         )
                         .await;
@@ -960,10 +1030,9 @@ fn on_tick(ctx, tick) {
         "Expected exact reconciled AAPL position of 10.0 (4 + 6), got {aapl_qty}"
     );
     assert!(
-        final_snap
-            .recent_orders
-            .iter()
-            .any(|o| o.id == "ib-900" && o.status == OrderStatus::Filled && (o.filled_qty - 10.0).abs() < 1e-6),
+        final_snap.recent_orders.iter().any(|o| o.id == "ib-900"
+            && o.status == OrderStatus::Filled
+            && (o.filled_qty - 10.0).abs() < 1e-6),
         "Order ib-900 must be reconciled to Filled (10/10) via recovered ExecutionData"
     );
 
@@ -979,4 +1048,3 @@ fn on_tick(ctx, tick) {
     manager.stop(&snap.id).await.unwrap();
     let _ = store.delete_project(&proj.id);
 }
-

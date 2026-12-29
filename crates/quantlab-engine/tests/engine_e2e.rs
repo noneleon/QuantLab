@@ -1,4 +1,6 @@
-use quantlab_core::{AssetClass, ExecutionConfig, OrderStatus, Resolution, RiskConfig, StrategyLanguage};
+use quantlab_core::{
+    AssetClass, ExecutionConfig, OrderStatus, Resolution, RiskConfig, StrategyLanguage,
+};
 use quantlab_data::{DataCatalog, SyntheticBarSpec, SyntheticTickSpec};
 use quantlab_engine::{
     combine_backtest_portfolios, render_backtest_html_report, run_backtest, run_monte_carlo,
@@ -222,7 +224,9 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
     );
     // Verify multi-symbol time-slice deduplication (strictly ascending timestamps in equity_curve)
     assert!(
-        rec1.equity_curve.windows(2).all(|w| w[1].ts_ns > w[0].ts_ns),
+        rec1.equity_curve
+            .windows(2)
+            .all(|w| w[1].ts_ns > w[0].ts_ns),
         "Equity curve timestamps must be strictly increasing across multi-symbol bars"
     );
     // Verify legacy JSON schema deserialization backward compatibility (missing closed_trades etc.)
@@ -441,7 +445,12 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
     let store = StrategyProjectStore::open(&repo_root()).unwrap();
     let proj_id = format!("test-ob-oe-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let proj = store
-        .create_project(&proj_id, "orderbook + order_event test", StrategyLanguage::Rhai, None)
+        .create_project(
+            &proj_id,
+            "orderbook + order_event test",
+            StrategyLanguage::Rhai,
+            None,
+        )
         .unwrap();
     let script = r#"
         fn initialize(ctx) {
@@ -470,14 +479,26 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "BTCUSDT".into(),
             ts_ns: 1_000_000,
-            bids: vec![OrderBookLevel { price: 100.0, size: 10.0 }],
-            asks: vec![OrderBookLevel { price: 100.5, size: 10.0 }],
+            bids: vec![OrderBookLevel {
+                price: 100.0,
+                size: 10.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.5,
+                size: 10.0,
+            }],
         }),
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "BTCUSDT".into(),
             ts_ns: 2_000_000,
-            bids: vec![OrderBookLevel { price: 101.0, size: 10.0 }],
-            asks: vec![OrderBookLevel { price: 101.5, size: 10.0 }],
+            bids: vec![OrderBookLevel {
+                price: 101.0,
+                size: 10.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 101.5,
+                size: 10.0,
+            }],
         }),
     ];
     let info = quantlab_data::DatasetInfo {
@@ -856,7 +877,9 @@ fn on_bar(ctx, bar) {
         rec.metrics.total_carry_cost
     );
     // Price profit: 1500 * ($120 - $100) = $30,000 + $750 div - $30 carry = $30,720
-    assert!((rec.metrics.net_profit - (30_000.0 + 750.0 - rec.metrics.total_carry_cost)).abs() < 1e-4);
+    assert!(
+        (rec.metrics.net_profit - (30_000.0 + 750.0 - rec.metrics.total_carry_cost)).abs() < 1e-4
+    );
 }
 
 #[test]
@@ -899,40 +922,76 @@ fn on_orderbook(ctx, ob) {
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "TESTL2".into(),
             ts_ns: 1_000_000,
-            bids: vec![OrderBookLevel { price: 100.0, size: 8.0 }],
-            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+            bids: vec![OrderBookLevel {
+                price: 100.0,
+                size: 8.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.5,
+                size: 8.0,
+            }],
         }),
         // Order arrives at exchange and joins behind 8.0 resting contracts
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "TESTL2".into(),
             ts_ns: 1_500_000,
-            bids: vec![OrderBookLevel { price: 100.0, size: 8.0 }],
-            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+            bids: vec![OrderBookLevel {
+                price: 100.0,
+                size: 8.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.5,
+                size: 8.0,
+            }],
         }),
         // Queue ahead shrinks 8.0 -> 3.0 (5.0 depleted, 3.0 remaining ahead -> not filled yet)
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "TESTL2".into(),
             ts_ns: 2_000_000,
-            bids: vec![OrderBookLevel { price: 100.0, size: 3.0 }],
-            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+            bids: vec![OrderBookLevel {
+                price: 100.0,
+                size: 3.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.5,
+                size: 8.0,
+            }],
         }),
         // Best bid level 100.0 clears completely (best bid drops to 99.5) -> remaining 3.0 queue depleted & passive maker order fills at 100.0!
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "TESTL2".into(),
             ts_ns: 3_000_000,
-            bids: vec![OrderBookLevel { price: 99.5, size: 12.0 }],
-            asks: vec![OrderBookLevel { price: 100.0, size: 5.0 }],
+            bids: vec![OrderBookLevel {
+                price: 99.5,
+                size: 12.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.0,
+                size: 5.0,
+            }],
         }),
         // 3-level bid ladder for walk-the-book market sell of 10.0 units
         MarketEvent::OrderBook(OrderBookSnapshot {
             symbol: "TESTL2".into(),
             ts_ns: 4_000_000,
             bids: vec![
-                OrderBookLevel { price: 101.0, size: 3.0 },
-                OrderBookLevel { price: 100.5, size: 3.0 },
-                OrderBookLevel { price: 100.0, size: 10.0 },
+                OrderBookLevel {
+                    price: 101.0,
+                    size: 3.0,
+                },
+                OrderBookLevel {
+                    price: 100.5,
+                    size: 3.0,
+                },
+                OrderBookLevel {
+                    price: 100.0,
+                    size: 10.0,
+                },
             ],
-            asks: vec![OrderBookLevel { price: 101.5, size: 10.0 }],
+            asks: vec![OrderBookLevel {
+                price: 101.5,
+                size: 10.0,
+            }],
         }),
     ];
 
@@ -1016,5 +1075,3 @@ fn on_orderbook(ctx, ob) {
     // Dollar depth impact relative to top bid 101.0: (101.0 - 100.45) * 10 = $5.50
     assert!((rec.fills[1].slippage - 5.50).abs() < 1e-6);
 }
-
-

@@ -125,7 +125,11 @@ impl ScriptContext {
             .lock()
             .user_state
             .get(key.as_str())
-            .and_then(|v| v.as_float().ok().or_else(|| v.as_int().ok().map(|i| i as f64)))
+            .and_then(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+            })
             .unwrap_or(default)
     }
 
@@ -134,7 +138,11 @@ impl ScriptContext {
             .lock()
             .user_state
             .get(key.as_str())
-            .and_then(|v| v.as_int().ok().or_else(|| v.as_float().ok().map(|f| f as i64)))
+            .and_then(|v| {
+                v.as_int()
+                    .ok()
+                    .or_else(|| v.as_float().ok().map(|f| f as i64))
+            })
             .unwrap_or(default)
     }
 
@@ -144,123 +152,218 @@ impl ScriptContext {
 
     // --- 21 Native Rust Streaming Indicators ---
     fn sma(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Sma(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Sma(sym.clone(), p));
         format!("sma:{sym}:{p}").into()
     }
     fn ema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Ema(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Ema(sym.clone(), p));
         format!("ema:{sym}:{p}").into()
     }
     fn dema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Dema(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Dema(sym.clone(), p));
         format!("dema:{sym}:{p}").into()
     }
     fn tema(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Tema(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Tema(sym.clone(), p));
         format!("tema:{sym}:{p}").into()
     }
     fn wma(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Wma(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Wma(sym.clone(), p));
         format!("wma:{sym}:{p}").into()
     }
     fn rsi(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Rsi(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Rsi(sym.clone(), p));
         format!("rsi:{sym}:{p}").into()
     }
     fn stoch(&mut self, s: ImmutableString, p: i64, d: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize; let d = d.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Stoch(sym.clone(), p, d));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        let d = d.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Stoch(sym.clone(), p, d));
         format!("stoch:{sym}:{p}:{d}").into()
     }
     fn willr(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::WillR(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::WillR(sym.clone(), p));
         format!("willr:{sym}:{p}").into()
     }
     fn cci(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Cci(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Cci(sym.clone(), p));
         format!("cci:{sym}:{p}").into()
     }
     fn roc(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Roc(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Roc(sym.clone(), p));
         format!("roc:{sym}:{p}").into()
     }
     fn mom(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Mom(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Mom(sym.clone(), p));
         format!("mom:{sym}:{p}").into()
     }
     fn bb(&mut self, s: ImmutableString, p: i64, k: f64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Bb(sym.clone(), p, k));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Bb(sym.clone(), p, k));
         format!("bb:{sym}:{p}:{k:.2}").into()
     }
     fn keltner(&mut self, s: ImmutableString, p: i64, mult: f64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Keltner(sym.clone(), p, mult));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Keltner(sym.clone(), p, mult));
         format!("keltner:{sym}:{p}:{mult:.2}").into()
     }
     fn donchian(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Donchian(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Donchian(sym.clone(), p));
         format!("donchian:{sym}:{p}").into()
     }
     fn macd(&mut self, s: ImmutableString, f: i64, sl: i64, sig: i64) -> ImmutableString {
         let sym = s.to_uppercase();
         let (f, sl, sig) = (f.max(1) as usize, sl.max(1) as usize, sig.max(1) as usize);
-        self.inner.lock().pending_indicators.push(PendingIndicator::Macd(sym.clone(), f, sl, sig));
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Macd(sym.clone(), f, sl, sig));
         format!("macd:{sym}:{f}:{sl}:{sig}").into()
     }
     fn atr(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Atr(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Atr(sym.clone(), p));
         format!("atr:{sym}:{p}").into()
     }
     fn adx(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::Adx(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Adx(sym.clone(), p));
         format!("adx:{sym}:{p}").into()
     }
     fn stddev(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::StdDev(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::StdDev(sym.clone(), p));
         format!("stddev:{sym}:{p}").into()
     }
     fn zscore(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
-        let sym = s.to_uppercase(); let p = p.max(2) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::ZScore(sym.clone(), p));
+        let sym = s.to_uppercase();
+        let p = p.max(2) as usize;
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::ZScore(sym.clone(), p));
         format!("zscore:{sym}:{p}").into()
     }
     fn vwap(&mut self, s: ImmutableString) -> ImmutableString {
         let sym = s.to_uppercase();
-        self.inner.lock().pending_indicators.push(PendingIndicator::Vwap(sym.clone()));
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Vwap(sym.clone()));
         format!("vwap:{sym}").into()
     }
     fn rolling_vwap(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
         let sym = s.to_uppercase();
         let p = p.max(1) as usize;
-        self.inner.lock().pending_indicators.push(PendingIndicator::RollingVwap(sym.clone(), p));
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::RollingVwap(sym.clone(), p));
         format!("rolling_vwap:{sym}:{p}").into()
     }
     fn obv(&mut self, s: ImmutableString) -> ImmutableString {
         let sym = s.to_uppercase();
-        self.inner.lock().pending_indicators.push(PendingIndicator::Obv(sym.clone()));
+        self.inner
+            .lock()
+            .pending_indicators
+            .push(PendingIndicator::Obv(sym.clone()));
         format!("obv:{sym}").into()
     }
 
     fn ind_ready(&mut self, key: ImmutableString) -> bool {
-        self.inner.lock().indicators.get(key.as_str()).map(|v| v.ready).unwrap_or(false)
+        self.inner
+            .lock()
+            .indicators
+            .get(key.as_str())
+            .map(|v| v.ready)
+            .unwrap_or(false)
     }
     fn ind_value(&mut self, key: ImmutableString) -> f64 {
-        self.inner.lock().indicators.get(key.as_str()).map(|v| v.value).unwrap_or(0.0)
+        self.inner
+            .lock()
+            .indicators
+            .get(key.as_str())
+            .map(|v| v.value)
+            .unwrap_or(0.0)
     }
     fn ind_aux(&mut self, key: ImmutableString, field: ImmutableString) -> f64 {
         self.inner
@@ -299,10 +402,20 @@ impl ScriptContext {
 
     // --- Portfolio Inspection ---
     fn cash(&mut self) -> f64 {
-        self.inner.lock().portfolio.as_ref().map(|p| p.cash).unwrap_or(0.0)
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.cash)
+            .unwrap_or(0.0)
     }
     fn equity(&mut self) -> f64 {
-        self.inner.lock().portfolio.as_ref().map(|p| p.equity).unwrap_or(0.0)
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.equity)
+            .unwrap_or(0.0)
     }
     fn position_qty(&mut self, symbol: ImmutableString) -> f64 {
         let sym = symbol.to_uppercase();
@@ -329,7 +442,12 @@ impl ScriptContext {
     }
     fn last_price(&mut self, symbol: ImmutableString) -> f64 {
         let sym = symbol.to_uppercase();
-        self.inner.lock().last_prices.get(&sym).copied().unwrap_or(0.0)
+        self.inner
+            .lock()
+            .last_prices
+            .get(&sym)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     // --- High-Frequency Microstructure Signals (O(1) Rust) ---
@@ -482,7 +600,11 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
         let req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
         self.inner.lock().pending_actions.push(StrategyAction {
             kind: StrategyActionKind::SubmitOrder { request: req },
@@ -493,8 +615,13 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
         req.limit_price = Some(limit_price);
         self.inner.lock().pending_actions.push(StrategyAction {
             kind: StrategyActionKind::SubmitOrder { request: req },
@@ -505,8 +632,13 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
         req.limit_price = Some(limit_price);
         req.post_only = true;
         req.tag = "post-only".into();
@@ -519,8 +651,13 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
         req.limit_price = Some(limit_price);
         req.time_in_force = TimeInForce::Ioc;
         req.tag = "ioc-sniper".into();
@@ -533,8 +670,13 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
         req.limit_price = Some(limit_price);
         req.time_in_force = TimeInForce::Fok;
         req.tag = "fok-sniper".into();
@@ -548,7 +690,11 @@ impl ScriptContext {
             kind: StrategyActionKind::UpdateOrder {
                 order_id: order_id.to_string(),
                 quantity: if qty > 0.0 { Some(qty) } else { None },
-                limit_price: if limit_price > 0.0 { Some(limit_price) } else { None },
+                limit_price: if limit_price > 0.0 {
+                    Some(limit_price)
+                } else {
+                    None
+                },
                 stop_price: None,
             },
         });
@@ -588,7 +734,11 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
         let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Stop, qty.abs());
         req.stop_price = Some(stop_price);
         self.inner.lock().pending_actions.push(StrategyAction {
@@ -606,7 +756,11 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
         let mut req =
             OrderRequest::simple(symbol.to_uppercase(), side, OrderType::StopLimit, qty.abs());
         req.stop_price = Some(stop_price);
@@ -620,9 +774,17 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req =
-            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::TrailingStop, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req = OrderRequest::simple(
+            symbol.to_uppercase(),
+            side,
+            OrderType::TrailingStop,
+            qty.abs(),
+        );
         req.trailing_pct = Some(trailing_pct.abs());
         req.tag = format!("trail-{trailing_pct:.2}%");
         self.inner.lock().pending_actions.push(StrategyAction {
@@ -640,8 +802,13 @@ impl ScriptContext {
         if qty.abs() <= 1e-12 {
             return;
         }
-        let side = if qty > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
-        let mut req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
         req.take_profit = Some(take_profit_price);
         req.stop_loss = Some(stop_loss_price);
         req.tag = "bracket-entry".into();
@@ -982,28 +1149,72 @@ impl RhaiStrategyRuntime {
         };
         for ind in inds {
             match ind {
-                PendingIndicator::Sma(s, p) => { registry.register_sma(&s, p); }
-                PendingIndicator::Ema(s, p) => { registry.register_ema(&s, p); }
-                PendingIndicator::Dema(s, p) => { registry.register_dema(&s, p); }
-                PendingIndicator::Tema(s, p) => { registry.register_tema(&s, p); }
-                PendingIndicator::Wma(s, p) => { registry.register_wma(&s, p); }
-                PendingIndicator::Rsi(s, p) => { registry.register_rsi(&s, p); }
-                PendingIndicator::Stoch(s, p, d) => { registry.register_stoch(&s, p, d); }
-                PendingIndicator::WillR(s, p) => { registry.register_willr(&s, p); }
-                PendingIndicator::Cci(s, p) => { registry.register_cci(&s, p); }
-                PendingIndicator::Roc(s, p) => { registry.register_roc(&s, p); }
-                PendingIndicator::Mom(s, p) => { registry.register_mom(&s, p); }
-                PendingIndicator::Bb(s, p, k) => { registry.register_bb(&s, p, k); }
-                PendingIndicator::Keltner(s, p, m) => { registry.register_keltner(&s, p, m); }
-                PendingIndicator::Donchian(s, p) => { registry.register_donchian(&s, p); }
-                PendingIndicator::Macd(s, f, sl, sig) => { registry.register_macd(&s, f, sl, sig); }
-                PendingIndicator::Atr(s, p) => { registry.register_atr(&s, p); }
-                PendingIndicator::Adx(s, p) => { registry.register_adx(&s, p); }
-                PendingIndicator::StdDev(s, p) => { registry.register_stddev(&s, p); }
-                PendingIndicator::ZScore(s, p) => { registry.register_zscore(&s, p); }
-                PendingIndicator::Vwap(s) => { registry.register_vwap(&s); }
-                PendingIndicator::RollingVwap(s, p) => { registry.register_rolling_vwap(&s, p); }
-                PendingIndicator::Obv(s) => { registry.register_obv(&s); }
+                PendingIndicator::Sma(s, p) => {
+                    registry.register_sma(&s, p);
+                }
+                PendingIndicator::Ema(s, p) => {
+                    registry.register_ema(&s, p);
+                }
+                PendingIndicator::Dema(s, p) => {
+                    registry.register_dema(&s, p);
+                }
+                PendingIndicator::Tema(s, p) => {
+                    registry.register_tema(&s, p);
+                }
+                PendingIndicator::Wma(s, p) => {
+                    registry.register_wma(&s, p);
+                }
+                PendingIndicator::Rsi(s, p) => {
+                    registry.register_rsi(&s, p);
+                }
+                PendingIndicator::Stoch(s, p, d) => {
+                    registry.register_stoch(&s, p, d);
+                }
+                PendingIndicator::WillR(s, p) => {
+                    registry.register_willr(&s, p);
+                }
+                PendingIndicator::Cci(s, p) => {
+                    registry.register_cci(&s, p);
+                }
+                PendingIndicator::Roc(s, p) => {
+                    registry.register_roc(&s, p);
+                }
+                PendingIndicator::Mom(s, p) => {
+                    registry.register_mom(&s, p);
+                }
+                PendingIndicator::Bb(s, p, k) => {
+                    registry.register_bb(&s, p, k);
+                }
+                PendingIndicator::Keltner(s, p, m) => {
+                    registry.register_keltner(&s, p, m);
+                }
+                PendingIndicator::Donchian(s, p) => {
+                    registry.register_donchian(&s, p);
+                }
+                PendingIndicator::Macd(s, f, sl, sig) => {
+                    registry.register_macd(&s, f, sl, sig);
+                }
+                PendingIndicator::Atr(s, p) => {
+                    registry.register_atr(&s, p);
+                }
+                PendingIndicator::Adx(s, p) => {
+                    registry.register_adx(&s, p);
+                }
+                PendingIndicator::StdDev(s, p) => {
+                    registry.register_stddev(&s, p);
+                }
+                PendingIndicator::ZScore(s, p) => {
+                    registry.register_zscore(&s, p);
+                }
+                PendingIndicator::Vwap(s) => {
+                    registry.register_vwap(&s);
+                }
+                PendingIndicator::RollingVwap(s, p) => {
+                    registry.register_rolling_vwap(&s, p);
+                }
+                PendingIndicator::Obv(s) => {
+                    registry.register_obv(&s);
+                }
             }
         }
         for (sym, secs) in cons {
@@ -1030,7 +1241,10 @@ impl StrategyRuntime for RhaiStrategyRuntime {
         StrategyLanguage::Rhai
     }
 
-    fn initialize(&mut self, init_ctx: &mut StrategyInitContext<'_>) -> Result<Vec<StrategyAction>> {
+    fn initialize(
+        &mut self,
+        init_ctx: &mut StrategyInitContext<'_>,
+    ) -> Result<Vec<StrategyAction>> {
         {
             let mut g = self.ctx.inner.lock();
             g.parameters = init_ctx.parameters.clone();
@@ -1039,7 +1253,12 @@ impl StrategyRuntime for RhaiStrategyRuntime {
         if self.has_initialize {
             let _ = self
                 .engine
-                .call_fn::<Dynamic>(&mut self.scope, &self.ast, "initialize", (self.ctx.clone(),))
+                .call_fn::<Dynamic>(
+                    &mut self.scope,
+                    &self.ast,
+                    "initialize",
+                    (self.ctx.clone(),),
+                )
                 .map_err(|e| anyhow!("Rhai initialize() error: {e}"))?;
         }
         self.flush_pending_registrations(

@@ -1,8 +1,7 @@
 use anyhow::Result;
 use axum::{
-    http::{header::SET_COOKIE, HeaderValue, StatusCode, Uri},
+    http::{HeaderMap, Uri},
     middleware,
-    response::{Html, IntoResponse, Response},
 };
 use quantlab_data::DataCatalog;
 use quantlab_engine::{
@@ -13,8 +12,7 @@ use quantlab_server::{
     db::PlatformDb,
     routes::{build_api_router, AppState},
     security::{
-        attach_hardening_headers, build_loopback_cors_layer, localhost_security_gate,
-        SecurityConfig,
+        build_loopback_cors_layer, localhost_security_gate, serve_spa_or_static, SecurityConfig,
     },
 };
 use std::net::SocketAddr;
@@ -45,7 +43,12 @@ async fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8765);
 
-    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v2.6 starting...");
+    let allow_loopback_test_overrides = std::env::var("QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v2.7 starting...");
     tracing::info!("  Repo root  : {}", repo_root.display());
     tracing::info!("  Data root  : {}", data_root.display());
     tracing::info!("  Web dist   : {}", web_dist.display());
@@ -55,6 +58,16 @@ async fn main() -> Result<()> {
         "  Security   : Loopback Host/Origin guard + 256-bit session token active (CLI token written to {})",
         data_root.join(".api_token").display()
     );
+    if let Some(ticket) = sec_cfg.current_bootstrap_ticket() {
+        tracing::info!(
+            "  Launch URL : http://127.0.0.1:{port}/api/auth/bootstrap?ticket={ticket} (one-time, 15m TTL)"
+        );
+    }
+    if allow_loopback_test_overrides {
+        tracing::warn!(
+            "  Test mode  : QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES is enabled; loopback endpoint overrides are accepted"
+        );
+    }
 
     let projects = StrategyProjectStore::open(&repo_root)?;
     let catalog = Arc::new(DataCatalog::open(&data_root)?);
@@ -75,7 +88,8 @@ async fn main() -> Result<()> {
         }
     });
     let paper = PaperEngineManager::new().with_object_store_sink(store_sink);
-    let recorder = LiveFeedRecorderManager::new();
+    let recorder =
+        LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
     let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
     let state = Arc::new(AppState {
@@ -87,6 +101,7 @@ async fn main() -> Result<()> {
         paper,
         recorder,
         stream_tx,
+        allow_loopback_test_overrides,
     });
 
     let cors = build_loopback_cors_layer(port);
@@ -100,12 +115,15 @@ async fn main() -> Result<()> {
         }
         let dist_clone = web_dist.clone();
         let sec_for_spa = sec_cfg.clone();
-        app = app.fallback(move |uri: Uri| {
+        app = app.fallback(move |headers: HeaderMap, uri: Uri| {
             let dist = dist_clone.clone();
             let sec = sec_for_spa.clone();
-            async move { serve_spa_or_static(dist, sec, uri).await }
+            async move { serve_spa_or_static(dist, sec, headers, uri).await }
         });
-        tracing::info!("  Serving Web UI SPA (HTTP 200 routing) from {}", web_dist.display());
+        tracing::info!(
+            "  Serving Web UI SPA (HTTP 200 routing) from {}",
+            web_dist.display()
+        );
     } else {
         tracing::warn!("  web/dist not built yet; run `cd web && npm run build` or `npm run dev`");
     }
@@ -124,49 +142,6 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-async fn serve_spa_or_static(
-    web_dist: PathBuf,
-    sec: Arc<SecurityConfig>,
-    uri: Uri,
-) -> Response {
-    let rel = uri.path().trim_start_matches('/');
-    if rel.starts_with("api/") || rel.starts_with("ws/") {
-        return (StatusCode::NOT_FOUND, "API route not found").into_response();
-    }
-    if !rel.is_empty() && !rel.contains("..") {
-        let candidate = web_dist.join(rel);
-        if candidate.is_file() && candidate.file_name().and_then(|n| n.to_str()) != Some("index.html") {
-            if let Ok(bytes) = tokio::fs::read(&candidate).await {
-                let mime = match candidate.extension().and_then(|e| e.to_str()) {
-                    Some("js") => "application/javascript; charset=utf-8",
-                    Some("css") => "text/css; charset=utf-8",
-                    Some("svg") => "image/svg+xml",
-                    Some("png") => "image/png",
-                    Some("ico") => "image/x-icon",
-                    Some("json") => "application/json",
-                    _ => "application/octet-stream",
-                };
-                let mut resp = ([("content-type", mime)], bytes).into_response();
-                attach_hardening_headers(resp.headers_mut());
-                return resp;
-            }
-        }
-    }
-    let index_path = web_dist.join("index.html");
-    match tokio::fs::read_to_string(&index_path).await {
-        Ok(raw_html) => {
-            let injected_html = sec.inject_token_meta(&raw_html);
-            let mut resp = (StatusCode::OK, Html(injected_html)).into_response();
-            if let Ok(cookie_val) = HeaderValue::from_str(&sec.session_cookie_header()) {
-                resp.headers_mut().insert(SET_COOKIE, cookie_val);
-            }
-            attach_hardening_headers(resp.headers_mut());
-            resp
-        }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Missing web/dist/index.html").into_response(),
-    }
 }
 
 fn resolve_repo_root() -> PathBuf {

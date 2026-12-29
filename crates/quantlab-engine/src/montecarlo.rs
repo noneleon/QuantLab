@@ -213,7 +213,10 @@ mod tests {
         }
 
         let res = run_monte_carlo(100_000.0, &eq_curve, 300, 42);
-        assert_eq!(res.horizon_steps, 79, "Duplicate timestamps must be deduplicated");
+        assert_eq!(
+            res.horizon_steps, 79,
+            "Duplicate timestamps must be deduplicated"
+        );
         assert_eq!(res.fan_chart.len(), 80);
         assert!(res.p95_final_equity >= res.p50_final_equity);
         assert!(res.p50_final_equity >= res.p5_final_equity);

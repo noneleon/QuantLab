@@ -398,8 +398,14 @@ impl RiskGate {
 
             maint_margin_cur += pos_q.abs() * px * s_scale * s_props.maintenance_margin_rate;
 
-            let ob_b = open_buy_before.get(s).map(OpenSideAgg::total).unwrap_or(0.0);
-            let os_b = open_sell_before.get(s).map(OpenSideAgg::total).unwrap_or(0.0);
+            let ob_b = open_buy_before
+                .get(s)
+                .map(OpenSideAgg::total)
+                .unwrap_or(0.0);
+            let os_b = open_sell_before
+                .get(s)
+                .map(OpenSideAgg::total)
+                .unwrap_or(0.0);
             let worst_b = (pos_q + ob_b).abs().max((pos_q - os_b).abs());
             let exp_b = worst_b * px * s_scale;
             gross_before += exp_b;
@@ -542,16 +548,27 @@ mod tests {
         exec_cfg.max_leverage = 2.0;
 
         // Already 1.0x AAPL and 1.0x MSFT => gross = 200k on 100k equity (2.0x)
-        let snap = snap_with(-100_000.0, vec![("AAPL", 1000.0, 100.0), ("MSFT", 1000.0, 100.0)]);
-        let buy_nvda = OrderRequest::simple("NVDA".into(), OrderSide::Buy, OrderType::Market, 100.0);
+        let snap = snap_with(
+            -100_000.0,
+            vec![("AAPL", 1000.0, 100.0), ("MSFT", 1000.0, 100.0)],
+        );
+        let buy_nvda =
+            OrderRequest::simple("NVDA".into(), OrderSide::Buy, OrderType::Market, 100.0);
         let dec = risk.check_order(&buy_nvda, 100.0, &snap, &exec_cfg, &[]);
-        assert!(!dec.approved, "2.1x gross exposure must exceed 2.0x max_leverage");
+        assert!(
+            !dec.approved,
+            "2.1x gross exposure must exceed 2.0x max_leverage"
+        );
         assert!(dec.reason.unwrap_or_default().contains("max_leverage"));
 
         // Reducing AAPL position must be allowed even at max leverage
-        let sell_aapl = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Market, 500.0);
+        let sell_aapl =
+            OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Market, 500.0);
         let dec_red = risk.check_order(&sell_aapl, 100.0, &snap, &exec_cfg, &[]);
-        assert!(dec_red.approved, "Reducing exposure must be exempt from leverage cap");
+        assert!(
+            dec_red.approved,
+            "Reducing exposure must be exempt from leverage cap"
+        );
     }
 
     #[test]
@@ -567,17 +584,25 @@ mod tests {
         let open = vec![resting_order("AAPL", OrderSide::Buy, 600.0, 100.0, None)];
 
         // New buy for 40,000 + 40 = 40,040 => total 100,100 > 100,000 => rejected
-        let mut req_too_big = OrderRequest::simple("MSFT".into(), OrderSide::Buy, OrderType::Limit, 400.0);
+        let mut req_too_big =
+            OrderRequest::simple("MSFT".into(), OrderSide::Buy, OrderType::Limit, 400.0);
         req_too_big.limit_price = Some(100.0);
         let dec = risk.check_order(&req_too_big, 100.0, &snap, &exec_cfg, &open);
-        assert!(!dec.approved, "Cash account must reject when open buys + new buy + fees exceed cash");
+        assert!(
+            !dec.approved,
+            "Cash account must reject when open buys + new buy + fees exceed cash"
+        );
         assert!(dec.reason.unwrap_or_default().contains("buying power"));
 
         // New buy for 390 shares => 39,039 + 60,060 = 99,099 <= 100,000 => allowed
-        let mut req_ok = OrderRequest::simple("MSFT".into(), OrderSide::Buy, OrderType::Limit, 390.0);
+        let mut req_ok =
+            OrderRequest::simple("MSFT".into(), OrderSide::Buy, OrderType::Limit, 390.0);
         req_ok.limit_price = Some(100.0);
         let dec_ok = risk.check_order(&req_ok, 100.0, &snap, &exec_cfg, &open);
-        assert!(dec_ok.approved, "Cash account should allow within remaining cash");
+        assert!(
+            dec_ok.approved,
+            "Cash account should allow within remaining cash"
+        );
     }
 
     #[test]
@@ -592,18 +617,31 @@ mod tests {
         let mut req = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Limit, 300.0);
         req.limit_price = Some(100.0);
         let dec = risk.check_order(&req, 100.0, &snap, &exec_cfg, &open);
-        assert!(!dec.approved, "800 open + 300 new = 1.1x should breach 1.0x max_position_weight");
+        assert!(
+            !dec.approved,
+            "800 open + 300 new = 1.1x should breach 1.0x max_position_weight"
+        );
 
         // OCO bracket TP + SL on Cash account with +100 AAPL must not double-count as shorting!
         let mut cash_cfg = ExecutionConfig::default();
         cash_cfg.account_type = AccountType::Cash;
         let snap_long = snap_with(90_000.0, vec![("AAPL", 100.0, 100.0)]);
-        let tp_open = vec![resting_order("AAPL", OrderSide::Sell, 100.0, 110.0, Some("oco-1"))];
-        let mut sl_req = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Stop, 100.0);
+        let tp_open = vec![resting_order(
+            "AAPL",
+            OrderSide::Sell,
+            100.0,
+            110.0,
+            Some("oco-1"),
+        )];
+        let mut sl_req =
+            OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Stop, 100.0);
         sl_req.stop_price = Some(95.0);
         sl_req.oco_group = Some("oco-1".into());
         let dec_sl = risk.check_order(&sl_req, 100.0, &snap_long, &cash_cfg, &tp_open);
-        assert!(dec_sl.approved, "OCO sibling exit leg should not double-count against long position");
+        assert!(
+            dec_sl.approved,
+            "OCO sibling exit leg should not double-count against long position"
+        );
     }
 
     #[test]
@@ -639,9 +677,6 @@ mod tests {
         let dec_dust =
             risk.check_order_with_specs(&dust_btc, 10_000.0, &snap, &exec_cfg, &[], &specs);
         assert!(!dec_dust.approved);
-        assert!(dec_dust
-            .reason
-            .unwrap_or_default()
-            .contains("min_notional"));
+        assert!(dec_dust.reason.unwrap_or_default().contains("min_notional"));
     }
 }

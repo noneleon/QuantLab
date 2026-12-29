@@ -33,28 +33,205 @@ pub struct IndicatorDescriptor {
 
 pub fn list_supported_indicators() -> Vec<IndicatorDescriptor> {
     vec![
-        IndicatorDescriptor { code: "sma".into(), name: "Simple Moving Average (SMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.sma(sym, 20)".into(), python_call: "self.sma(sym, 20)".into(), description: "O(1) rolling arithmetic mean of price.".into() },
-        IndicatorDescriptor { code: "ema".into(), name: "Exponential Moving Average (EMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.ema(sym, 20)".into(), python_call: "self.ema(sym, 20)".into(), description: "Exponentially weighted moving average.".into() },
-        IndicatorDescriptor { code: "dema".into(), name: "Double Exponential MA (DEMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.dema(sym, 20)".into(), python_call: "self.dema(sym, 20)".into(), description: "Low-lag 2*EMA - EMA(EMA).".into() },
-        IndicatorDescriptor { code: "tema".into(), name: "Triple Exponential MA (TEMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.tema(sym, 20)".into(), python_call: "self.tema(sym, 20)".into(), description: "Ultra-responsive triple smoothed EMA.".into() },
-        IndicatorDescriptor { code: "wma".into(), name: "Weighted Moving Average (WMA)".into(), category: "Trend".into(), overlay: true, rhai_call: "ctx.wma(sym, 20)".into(), python_call: "self.wma(sym, 20)".into(), description: "Linearly weighted moving average.".into() },
-        IndicatorDescriptor { code: "rsi".into(), name: "Wilder Relative Strength Index (RSI)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.rsi(sym, 14)".into(), python_call: "self.rsi(sym, 14)".into(), description: "Momentum oscillator [0, 100] with Wilder smoothing.".into() },
-        IndicatorDescriptor { code: "stoch".into(), name: "Stochastic Oscillator (%K / %D)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.stoch(sym, 14, 3)".into(), python_call: "self.stoch(sym, 14, 3)".into(), description: "Auxiliary fields: `k`, `d`.".into() },
-        IndicatorDescriptor { code: "willr".into(), name: "Williams %R".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.willr(sym, 14)".into(), python_call: "self.willr(sym, 14)".into(), description: "Overbought/oversold oscillator [-100, 0].".into() },
-        IndicatorDescriptor { code: "cci".into(), name: "Commodity Channel Index (CCI)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.cci(sym, 20)".into(), python_call: "self.cci(sym, 20)".into(), description: "Mean absolute deviation normalized typical price.".into() },
-        IndicatorDescriptor { code: "roc".into(), name: "Rate of Change (ROC %)".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.roc(sym, 12)".into(), python_call: "self.roc(sym, 12)".into(), description: "Percentage change over N bars.".into() },
-        IndicatorDescriptor { code: "mom".into(), name: "Momentum".into(), category: "Momentum".into(), overlay: false, rhai_call: "ctx.mom(sym, 10)".into(), python_call: "self.mom(sym, 10)".into(), description: "Raw price difference P_t - P_{t-N}.".into() },
-        IndicatorDescriptor { code: "macd".into(), name: "MACD (12, 26, 9)".into(), category: "Trend".into(), overlay: false, rhai_call: "ctx.macd(sym, 12, 26, 9)".into(), python_call: "self.macd(sym, 12, 26, 9)".into(), description: "Auxiliary fields: `macd`, `signal`, `histogram`.".into() },
-        IndicatorDescriptor { code: "bb".into(), name: "Bollinger Bands".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.bb(sym, 20, 2.0)".into(), python_call: "self.bb(sym, 20, 2.0)".into(), description: "Auxiliary fields: `upper`, `middle`, `lower`, `std`, `percent_b`.".into() },
-        IndicatorDescriptor { code: "keltner".into(), name: "Keltner Channels".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.keltner(sym, 20, 1.5)".into(), python_call: "self.keltner(sym, 20, 1.5)".into(), description: "EMA +/- k*ATR. Aux: `upper`, `middle`, `lower`.".into() },
-        IndicatorDescriptor { code: "donchian".into(), name: "Donchian Channels".into(), category: "Volatility".into(), overlay: true, rhai_call: "ctx.donchian(sym, 20)".into(), python_call: "self.donchian(sym, 20)".into(), description: "Rolling N-bar high/low channel. Aux: `upper`, `middle`, `lower`.".into() },
-        IndicatorDescriptor { code: "atr".into(), name: "Average True Range (ATR)".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.atr(sym, 14)".into(), python_call: "self.atr(sym, 14)".into(), description: "Wilder smoothed true range volatility.".into() },
-        IndicatorDescriptor { code: "adx".into(), name: "Average Directional Index (ADX)".into(), category: "Trend".into(), overlay: false, rhai_call: "ctx.adx(sym, 14)".into(), python_call: "self.adx(sym, 14)".into(), description: "Trend strength [0, 100]. Aux: `plus_di`, `minus_di`.".into() },
-        IndicatorDescriptor { code: "stddev".into(), name: "Rolling Standard Deviation".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.stddev(sym, 20)".into(), python_call: "self.stddev(sym, 20)".into(), description: "Rolling N-period price standard deviation.".into() },
-        IndicatorDescriptor { code: "vwap".into(), name: "Volume Weighted Average Price (VWAP)".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.vwap(sym)".into(), python_call: "self.vwap(sym)".into(), description: "Session-aware volume-weighted price (auto-resets on trading day boundary).".into() },
-        IndicatorDescriptor { code: "rolling_vwap".into(), name: "Rolling VWAP".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.rolling_vwap(sym, 20)".into(), python_call: "self.rolling_vwap(sym, 20)".into(), description: "Rolling N-bar volume-weighted average price.".into() },
-        IndicatorDescriptor { code: "obv".into(), name: "On-Balance Volume (OBV)".into(), category: "Volume".into(), overlay: false, rhai_call: "ctx.obv(sym)".into(), python_call: "self.obv(sym)".into(), description: "Signed cumulative volume flow.".into() },
-        IndicatorDescriptor { code: "zscore".into(), name: "Rolling Z-Score".into(), category: "Stat-Arb".into(), overlay: false, rhai_call: "ctx.zscore(sym, 20)".into(), python_call: "self.zscore(sym, 20)".into(), description: "(Price - RollingMean) / RollingStd for mean reversion.".into() },
+        IndicatorDescriptor {
+            code: "sma".into(),
+            name: "Simple Moving Average (SMA)".into(),
+            category: "Trend".into(),
+            overlay: true,
+            rhai_call: "ctx.sma(sym, 20)".into(),
+            python_call: "self.sma(sym, 20)".into(),
+            description: "O(1) rolling arithmetic mean of price.".into(),
+        },
+        IndicatorDescriptor {
+            code: "ema".into(),
+            name: "Exponential Moving Average (EMA)".into(),
+            category: "Trend".into(),
+            overlay: true,
+            rhai_call: "ctx.ema(sym, 20)".into(),
+            python_call: "self.ema(sym, 20)".into(),
+            description: "Exponentially weighted moving average.".into(),
+        },
+        IndicatorDescriptor {
+            code: "dema".into(),
+            name: "Double Exponential MA (DEMA)".into(),
+            category: "Trend".into(),
+            overlay: true,
+            rhai_call: "ctx.dema(sym, 20)".into(),
+            python_call: "self.dema(sym, 20)".into(),
+            description: "Low-lag 2*EMA - EMA(EMA).".into(),
+        },
+        IndicatorDescriptor {
+            code: "tema".into(),
+            name: "Triple Exponential MA (TEMA)".into(),
+            category: "Trend".into(),
+            overlay: true,
+            rhai_call: "ctx.tema(sym, 20)".into(),
+            python_call: "self.tema(sym, 20)".into(),
+            description: "Ultra-responsive triple smoothed EMA.".into(),
+        },
+        IndicatorDescriptor {
+            code: "wma".into(),
+            name: "Weighted Moving Average (WMA)".into(),
+            category: "Trend".into(),
+            overlay: true,
+            rhai_call: "ctx.wma(sym, 20)".into(),
+            python_call: "self.wma(sym, 20)".into(),
+            description: "Linearly weighted moving average.".into(),
+        },
+        IndicatorDescriptor {
+            code: "rsi".into(),
+            name: "Wilder Relative Strength Index (RSI)".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.rsi(sym, 14)".into(),
+            python_call: "self.rsi(sym, 14)".into(),
+            description: "Momentum oscillator [0, 100] with Wilder smoothing.".into(),
+        },
+        IndicatorDescriptor {
+            code: "stoch".into(),
+            name: "Stochastic Oscillator (%K / %D)".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.stoch(sym, 14, 3)".into(),
+            python_call: "self.stoch(sym, 14, 3)".into(),
+            description: "Auxiliary fields: `k`, `d`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "willr".into(),
+            name: "Williams %R".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.willr(sym, 14)".into(),
+            python_call: "self.willr(sym, 14)".into(),
+            description: "Overbought/oversold oscillator [-100, 0].".into(),
+        },
+        IndicatorDescriptor {
+            code: "cci".into(),
+            name: "Commodity Channel Index (CCI)".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.cci(sym, 20)".into(),
+            python_call: "self.cci(sym, 20)".into(),
+            description: "Mean absolute deviation normalized typical price.".into(),
+        },
+        IndicatorDescriptor {
+            code: "roc".into(),
+            name: "Rate of Change (ROC %)".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.roc(sym, 12)".into(),
+            python_call: "self.roc(sym, 12)".into(),
+            description: "Percentage change over N bars.".into(),
+        },
+        IndicatorDescriptor {
+            code: "mom".into(),
+            name: "Momentum".into(),
+            category: "Momentum".into(),
+            overlay: false,
+            rhai_call: "ctx.mom(sym, 10)".into(),
+            python_call: "self.mom(sym, 10)".into(),
+            description: "Raw price difference P_t - P_{t-N}.".into(),
+        },
+        IndicatorDescriptor {
+            code: "macd".into(),
+            name: "MACD (12, 26, 9)".into(),
+            category: "Trend".into(),
+            overlay: false,
+            rhai_call: "ctx.macd(sym, 12, 26, 9)".into(),
+            python_call: "self.macd(sym, 12, 26, 9)".into(),
+            description: "Auxiliary fields: `macd`, `signal`, `histogram`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "bb".into(),
+            name: "Bollinger Bands".into(),
+            category: "Volatility".into(),
+            overlay: true,
+            rhai_call: "ctx.bb(sym, 20, 2.0)".into(),
+            python_call: "self.bb(sym, 20, 2.0)".into(),
+            description: "Auxiliary fields: `upper`, `middle`, `lower`, `std`, `percent_b`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "keltner".into(),
+            name: "Keltner Channels".into(),
+            category: "Volatility".into(),
+            overlay: true,
+            rhai_call: "ctx.keltner(sym, 20, 1.5)".into(),
+            python_call: "self.keltner(sym, 20, 1.5)".into(),
+            description: "EMA +/- k*ATR. Aux: `upper`, `middle`, `lower`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "donchian".into(),
+            name: "Donchian Channels".into(),
+            category: "Volatility".into(),
+            overlay: true,
+            rhai_call: "ctx.donchian(sym, 20)".into(),
+            python_call: "self.donchian(sym, 20)".into(),
+            description: "Rolling N-bar high/low channel. Aux: `upper`, `middle`, `lower`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "atr".into(),
+            name: "Average True Range (ATR)".into(),
+            category: "Volatility".into(),
+            overlay: false,
+            rhai_call: "ctx.atr(sym, 14)".into(),
+            python_call: "self.atr(sym, 14)".into(),
+            description: "Wilder smoothed true range volatility.".into(),
+        },
+        IndicatorDescriptor {
+            code: "adx".into(),
+            name: "Average Directional Index (ADX)".into(),
+            category: "Trend".into(),
+            overlay: false,
+            rhai_call: "ctx.adx(sym, 14)".into(),
+            python_call: "self.adx(sym, 14)".into(),
+            description: "Trend strength [0, 100]. Aux: `plus_di`, `minus_di`.".into(),
+        },
+        IndicatorDescriptor {
+            code: "stddev".into(),
+            name: "Rolling Standard Deviation".into(),
+            category: "Volatility".into(),
+            overlay: false,
+            rhai_call: "ctx.stddev(sym, 20)".into(),
+            python_call: "self.stddev(sym, 20)".into(),
+            description: "Rolling N-period price standard deviation.".into(),
+        },
+        IndicatorDescriptor {
+            code: "vwap".into(),
+            name: "Volume Weighted Average Price (VWAP)".into(),
+            category: "Volume".into(),
+            overlay: true,
+            rhai_call: "ctx.vwap(sym)".into(),
+            python_call: "self.vwap(sym)".into(),
+            description:
+                "Session-aware volume-weighted price (auto-resets on trading day boundary).".into(),
+        },
+        IndicatorDescriptor {
+            code: "rolling_vwap".into(),
+            name: "Rolling VWAP".into(),
+            category: "Volume".into(),
+            overlay: true,
+            rhai_call: "ctx.rolling_vwap(sym, 20)".into(),
+            python_call: "self.rolling_vwap(sym, 20)".into(),
+            description: "Rolling N-bar volume-weighted average price.".into(),
+        },
+        IndicatorDescriptor {
+            code: "obv".into(),
+            name: "On-Balance Volume (OBV)".into(),
+            category: "Volume".into(),
+            overlay: false,
+            rhai_call: "ctx.obv(sym)".into(),
+            python_call: "self.obv(sym)".into(),
+            description: "Signed cumulative volume flow.".into(),
+        },
+        IndicatorDescriptor {
+            code: "zscore".into(),
+            name: "Rolling Z-Score".into(),
+            category: "Stat-Arb".into(),
+            overlay: false,
+            rhai_call: "ctx.zscore(sym, 20)".into(),
+            python_call: "self.zscore(sym, 20)".into(),
+            description: "(Price - RollingMean) / RollingStd for mean reversion.".into(),
+        },
     ]
 }
 
@@ -1089,32 +1266,76 @@ enum IndicatorSlot {
 impl IndicatorSlot {
     fn update_bar(&mut self, bar: &Bar) {
         match self {
-            IndicatorSlot::Sma(s) => { s.update(bar.close); }
-            IndicatorSlot::Ema(e) => { e.update(bar.close); }
-            IndicatorSlot::Dema(d) => { d.update(bar.close); }
-            IndicatorSlot::Tema(t) => { t.update(bar.close); }
-            IndicatorSlot::Wma(w) => { w.update(bar.close); }
-            IndicatorSlot::Rsi(r) => { r.update(bar.close); }
-            IndicatorSlot::Stoch(st) => { st.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::WillR(wr) => { wr.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::Cci(c) => { c.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::Roc(r) => { r.update(bar.close); }
-            IndicatorSlot::Mom(m) => { m.update(bar.close); }
-            IndicatorSlot::Bb(b) => { b.update(bar.close); }
-            IndicatorSlot::Keltner(k) => { k.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::Donchian(dc) => { dc.update_bar(bar.high, bar.low); }
-            IndicatorSlot::Macd(m) => { m.update(bar.close); }
-            IndicatorSlot::Atr(a) => { a.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::Adx(adx) => { adx.update_bar(bar.high, bar.low, bar.close); }
-            IndicatorSlot::StdDev(sd) => { sd.update(bar.close); }
-            IndicatorSlot::ZScore(zs) => { zs.update(bar.close); }
+            IndicatorSlot::Sma(s) => {
+                s.update(bar.close);
+            }
+            IndicatorSlot::Ema(e) => {
+                e.update(bar.close);
+            }
+            IndicatorSlot::Dema(d) => {
+                d.update(bar.close);
+            }
+            IndicatorSlot::Tema(t) => {
+                t.update(bar.close);
+            }
+            IndicatorSlot::Wma(w) => {
+                w.update(bar.close);
+            }
+            IndicatorSlot::Rsi(r) => {
+                r.update(bar.close);
+            }
+            IndicatorSlot::Stoch(st) => {
+                st.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::WillR(wr) => {
+                wr.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::Cci(c) => {
+                c.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::Roc(r) => {
+                r.update(bar.close);
+            }
+            IndicatorSlot::Mom(m) => {
+                m.update(bar.close);
+            }
+            IndicatorSlot::Bb(b) => {
+                b.update(bar.close);
+            }
+            IndicatorSlot::Keltner(k) => {
+                k.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::Donchian(dc) => {
+                dc.update_bar(bar.high, bar.low);
+            }
+            IndicatorSlot::Macd(m) => {
+                m.update(bar.close);
+            }
+            IndicatorSlot::Atr(a) => {
+                a.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::Adx(adx) => {
+                adx.update_bar(bar.high, bar.low, bar.close);
+            }
+            IndicatorSlot::StdDev(sd) => {
+                sd.update(bar.close);
+            }
+            IndicatorSlot::ZScore(zs) => {
+                zs.update(bar.close);
+            }
             IndicatorSlot::Vwap(v) => {
-                v.update_with_ts(bar.ts_ns, (bar.high + bar.low + bar.close) / 3.0, bar.volume);
+                v.update_with_ts(
+                    bar.ts_ns,
+                    (bar.high + bar.low + bar.close) / 3.0,
+                    bar.volume,
+                );
             }
             IndicatorSlot::RollingVwap(rv) => {
                 rv.update((bar.high + bar.low + bar.close) / 3.0, bar.volume);
             }
-            IndicatorSlot::Obv(o) => { o.update(bar.close, bar.volume); }
+            IndicatorSlot::Obv(o) => {
+                o.update(bar.close, bar.volume);
+            }
         }
     }
 
@@ -1182,64 +1403,156 @@ impl IndicatorRegistry {
     }
 
     pub fn register_sma(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("sma:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Sma(Sma::new(period)))
+        self.insert_slot(
+            format!("sma:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Sma(Sma::new(period)),
+        )
     }
     pub fn register_ema(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("ema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Ema(Ema::new(period)))
+        self.insert_slot(
+            format!("ema:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Ema(Ema::new(period)),
+        )
     }
     pub fn register_dema(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("dema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Dema(Dema::new(period)))
+        self.insert_slot(
+            format!("dema:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Dema(Dema::new(period)),
+        )
     }
     pub fn register_tema(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("tema:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Tema(Tema::new(period)))
+        self.insert_slot(
+            format!("tema:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Tema(Tema::new(period)),
+        )
     }
     pub fn register_wma(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("wma:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Wma(Wma::new(period)))
+        self.insert_slot(
+            format!("wma:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Wma(Wma::new(period)),
+        )
     }
     pub fn register_rsi(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("rsi:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Rsi(Rsi::new(period)))
+        self.insert_slot(
+            format!("rsi:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Rsi(Rsi::new(period)),
+        )
     }
     pub fn register_stoch(&mut self, symbol: &str, period: usize, d_period: usize) -> String {
-        self.insert_slot(format!("stoch:{}:{}:{}", symbol.to_uppercase(), period, d_period), symbol, IndicatorSlot::Stoch(Stochastic::new(period, d_period)))
+        self.insert_slot(
+            format!("stoch:{}:{}:{}", symbol.to_uppercase(), period, d_period),
+            symbol,
+            IndicatorSlot::Stoch(Stochastic::new(period, d_period)),
+        )
     }
     pub fn register_willr(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("willr:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::WillR(WilliamsR::new(period)))
+        self.insert_slot(
+            format!("willr:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::WillR(WilliamsR::new(period)),
+        )
     }
     pub fn register_cci(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("cci:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Cci(Cci::new(period)))
+        self.insert_slot(
+            format!("cci:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Cci(Cci::new(period)),
+        )
     }
     pub fn register_roc(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("roc:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Roc(Roc::new(period)))
+        self.insert_slot(
+            format!("roc:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Roc(Roc::new(period)),
+        )
     }
     pub fn register_mom(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("mom:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Mom(Momentum::new(period)))
+        self.insert_slot(
+            format!("mom:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Mom(Momentum::new(period)),
+        )
     }
     pub fn register_bb(&mut self, symbol: &str, period: usize, k: f64) -> String {
-        self.insert_slot(format!("bb:{}:{}:{:.2}", symbol.to_uppercase(), period, k), symbol, IndicatorSlot::Bb(BollingerBands::new(period, k)))
+        self.insert_slot(
+            format!("bb:{}:{}:{:.2}", symbol.to_uppercase(), period, k),
+            symbol,
+            IndicatorSlot::Bb(BollingerBands::new(period, k)),
+        )
     }
     pub fn register_keltner(&mut self, symbol: &str, period: usize, mult: f64) -> String {
-        self.insert_slot(format!("keltner:{}:{}:{:.2}", symbol.to_uppercase(), period, mult), symbol, IndicatorSlot::Keltner(KeltnerChannels::new(period, mult)))
+        self.insert_slot(
+            format!("keltner:{}:{}:{:.2}", symbol.to_uppercase(), period, mult),
+            symbol,
+            IndicatorSlot::Keltner(KeltnerChannels::new(period, mult)),
+        )
     }
     pub fn register_donchian(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("donchian:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Donchian(DonchianChannels::new(period)))
+        self.insert_slot(
+            format!("donchian:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Donchian(DonchianChannels::new(period)),
+        )
     }
-    pub fn register_macd(&mut self, symbol: &str, fast: usize, slow: usize, signal: usize) -> String {
-        self.insert_slot(format!("macd:{}:{}:{}:{}", symbol.to_uppercase(), fast, slow, signal), symbol, IndicatorSlot::Macd(Macd::new(fast, slow, signal)))
+    pub fn register_macd(
+        &mut self,
+        symbol: &str,
+        fast: usize,
+        slow: usize,
+        signal: usize,
+    ) -> String {
+        self.insert_slot(
+            format!(
+                "macd:{}:{}:{}:{}",
+                symbol.to_uppercase(),
+                fast,
+                slow,
+                signal
+            ),
+            symbol,
+            IndicatorSlot::Macd(Macd::new(fast, slow, signal)),
+        )
     }
     pub fn register_atr(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("atr:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Atr(Atr::new(period)))
+        self.insert_slot(
+            format!("atr:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Atr(Atr::new(period)),
+        )
     }
     pub fn register_adx(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("adx:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::Adx(Adx::new(period)))
+        self.insert_slot(
+            format!("adx:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::Adx(Adx::new(period)),
+        )
     }
     pub fn register_stddev(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("stddev:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::StdDev(StdDev::new(period)))
+        self.insert_slot(
+            format!("stddev:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::StdDev(StdDev::new(period)),
+        )
     }
     pub fn register_zscore(&mut self, symbol: &str, period: usize) -> String {
-        self.insert_slot(format!("zscore:{}:{}", symbol.to_uppercase(), period), symbol, IndicatorSlot::ZScore(ZScore::new(period)))
+        self.insert_slot(
+            format!("zscore:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::ZScore(ZScore::new(period)),
+        )
     }
     pub fn register_vwap(&mut self, symbol: &str) -> String {
-        self.insert_slot(format!("vwap:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Vwap(Vwap::new()))
+        self.insert_slot(
+            format!("vwap:{}", symbol.to_uppercase()),
+            symbol,
+            IndicatorSlot::Vwap(Vwap::new()),
+        )
     }
     pub fn register_vwap_with_session_offset(&mut self, symbol: &str, offset_secs: i64) -> String {
         self.insert_slot(
@@ -1256,7 +1569,11 @@ impl IndicatorRegistry {
         )
     }
     pub fn register_obv(&mut self, symbol: &str) -> String {
-        self.insert_slot(format!("obv:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Obv(Obv::new()))
+        self.insert_slot(
+            format!("obv:{}", symbol.to_uppercase()),
+            symbol,
+            IndicatorSlot::Obv(Obv::new()),
+        )
     }
 
     pub fn update_bar(&mut self, bar: &Bar) {
@@ -1317,8 +1634,14 @@ pub fn compute_indicator_series(
         "cci" => IndicatorSlot::Cci(Cci::new(period)),
         "roc" => IndicatorSlot::Roc(Roc::new(period)),
         "mom" => IndicatorSlot::Mom(Momentum::new(period)),
-        "bb" => IndicatorSlot::Bb(BollingerBands::new(period, if param2 > 0.0 { param2 } else { 2.0 })),
-        "keltner" => IndicatorSlot::Keltner(KeltnerChannels::new(period, if param2 > 0.0 { param2 } else { 1.5 })),
+        "bb" => IndicatorSlot::Bb(BollingerBands::new(
+            period,
+            if param2 > 0.0 { param2 } else { 2.0 },
+        )),
+        "keltner" => IndicatorSlot::Keltner(KeltnerChannels::new(
+            period,
+            if param2 > 0.0 { param2 } else { 1.5 },
+        )),
         "donchian" => IndicatorSlot::Donchian(DonchianChannels::new(period)),
         "macd" => IndicatorSlot::Macd(Macd::new(12, 26, 9)),
         "atr" => IndicatorSlot::Atr(Atr::new(period)),
@@ -1615,9 +1938,14 @@ mod tests {
             reg.update_bar(b);
         }
         for k in &keys {
-            let v = reg.get(k).unwrap_or_else(|| panic!("Missing registered indicator {k}"));
+            let v = reg
+                .get(k)
+                .unwrap_or_else(|| panic!("Missing registered indicator {k}"));
             assert!(v.ready, "Indicator {k} should be ready after 45 bars");
-            assert!(v.value.is_finite(), "Indicator {k} produced non-finite value");
+            assert!(
+                v.value.is_finite(),
+                "Indicator {k} produced non-finite value"
+            );
         }
 
         for desc in &catalog {

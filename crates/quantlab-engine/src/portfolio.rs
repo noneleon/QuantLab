@@ -76,15 +76,18 @@ impl PortfolioAccountant {
         // Cash impact in base currency: buying spends cash, selling adds cash; fee always deducted.
         self.cash -= signed_fill_base + fill.fee;
 
-        let pos = self.positions.entry(sym.clone()).or_insert_with(|| Position {
-            symbol: sym.clone(),
-            quantity: 0.0,
-            avg_cost: 0.0,
-            market_price: fill.price,
-            unrealized_pnl: 0.0,
-            realized_pnl: 0.0,
-            market_value: 0.0,
-        });
+        let pos = self
+            .positions
+            .entry(sym.clone())
+            .or_insert_with(|| Position {
+                symbol: sym.clone(),
+                quantity: 0.0,
+                avg_cost: 0.0,
+                market_price: fill.price,
+                unrealized_pnl: 0.0,
+                realized_pnl: 0.0,
+                market_value: 0.0,
+            });
 
         let old_qty = pos.quantity;
         let new_qty = old_qty + signed_qty;
@@ -568,7 +571,8 @@ mod tests {
         // 3. Crypto Perpetual Funding Rate (+1.00 bps paid by longs)
         let mut reg_perp = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Crypto));
         reg_perp.upsert(SymbolProperties::preset_for("BTCUSDT"));
-        let mut acct_perp = PortfolioAccountant::with_config(50_000.0, AccountType::Margin, reg_perp);
+        let mut acct_perp =
+            PortfolioAccountant::with_config(50_000.0, AccountType::Margin, reg_perp);
         let mut buy_btc = Fill {
             fill_id: "b1".into(),
             order_id: "ob1".into(),

@@ -154,7 +154,9 @@ fn infer_oos_warmup_events(req: &OptimizationRequest, dataset_info: &DatasetInfo
             }
         }
     }
-    req.execution.warmup_bars.max(max_period.saturating_mul(sym_count))
+    req.execution
+        .warmup_bars
+        .max(max_period.saturating_mul(sym_count))
 }
 
 pub fn run_optimization(
@@ -229,7 +231,10 @@ pub fn run_optimization(
                     &mut oos_store,
                     None,
                 ) {
-                    Ok(r) => (Some(r.metrics.total_return_pct), Some(r.metrics.sharpe_ratio)),
+                    Ok(r) => (
+                        Some(r.metrics.total_return_pct),
+                        Some(r.metrics.sharpe_ratio),
+                    ),
                     Err(_) => (None, None),
                 }
             } else {
@@ -311,9 +316,9 @@ fn build_parameter_grid(req: &OptimizationRequest) -> (Vec<HashMap<String, Value
                 axes.push((r.name.clone(), vals));
             }
 
-            let total: usize = axes
-                .iter()
-                .fold(1usize, |acc, (_, vals)| acc.saturating_mul(vals.len().max(1)));
+            let total: usize = axes.iter().fold(1usize, |acc, (_, vals)| {
+                acc.saturating_mul(vals.len().max(1))
+            });
             if total == 0 {
                 return (Vec::new(), 0);
             }
@@ -385,8 +390,20 @@ mod tests {
             dataset: "d".into(),
             method: OptimizationMethod::Grid,
             param_ranges: vec![
-                ParamRange { name: "a".into(), min: 1.0, max: 10.0, step: 1.0, is_int: true },
-                ParamRange { name: "b".into(), min: 1.0, max: 10.0, step: 1.0, is_int: true },
+                ParamRange {
+                    name: "a".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    is_int: true,
+                },
+                ParamRange {
+                    name: "b".into(),
+                    min: 1.0,
+                    max: 10.0,
+                    step: 1.0,
+                    is_int: true,
+                },
             ],
             max_trials: 10,
             objective: "sharpe_ratio".into(),

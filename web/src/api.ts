@@ -854,10 +854,31 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
 
 let cachedSessionToken = "";
 let bootstrapPromise: Promise<string> | null = null;
+const authRequiredListeners = new Set<(required: boolean) => void>();
+
+export function onAuthRequired(listener: (required: boolean) => void): () => void {
+  authRequiredListeners.add(listener);
+  return () => {
+    authRequiredListeners.delete(listener);
+  };
+}
+
+function notifyAuthRequired(required: boolean): void {
+  for (const fn of authRequiredListeners) {
+    fn(required);
+  }
+}
 
 export function resetSessionTokenCache(): void {
   cachedSessionToken = "";
   bootstrapPromise = null;
+}
+
+export function setSessionToken(token: string): void {
+  cachedSessionToken = token.trim();
+  if (cachedSessionToken) {
+    notifyAuthRequired(false);
+  }
 }
 
 function getLocalSessionToken(): string {
@@ -882,6 +903,7 @@ async function ensureLocalSessionToken(): Promise<string> {
         if (!r.ok) return "";
         const data = (await r.json()) as { token?: string };
         cachedSessionToken = data.token?.trim() ?? "";
+        if (cachedSessionToken) notifyAuthRequired(false);
         return cachedSessionToken;
       })
       .catch(() => "")
@@ -890,6 +912,36 @@ async function ensureLocalSessionToken(): Promise<string> {
       });
   }
   return bootstrapPromise;
+}
+
+async function exchangeSessionToken(rawToken: string): Promise<string> {
+  const trimmed = rawToken.trim();
+  if (!trimmed) {
+    throw new Error("Please enter the session token from data/.api_token.");
+  }
+  const res = await fetch("/api/auth/session", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "X-QuantLab-Token": trimmed,
+      "X-Requested-With": "QuantLabWorkstation",
+    },
+  });
+  if (!res.ok) {
+    let msg = `Authentication failed (HTTP ${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // keep default message
+    }
+    throw new Error(msg);
+  }
+  const data = (await res.json()) as { token?: string };
+  const verified = data.token?.trim() || trimmed;
+  cachedSessionToken = verified;
+  notifyAuthRequired(false);
+  return verified;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -906,6 +958,9 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     headers,
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      notifyAuthRequired(true);
+    }
     let msg = `HTTP ${res.status}`;
     try {
       const data = (await res.json()) as { error?: string };
@@ -920,6 +975,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  exchangeSessionToken,
   health: () => req<HealthInfo>("/api/health"),
   adapters: () => req<{ adapters: AdapterDescriptor[] }>("/api/adapters"),
   indicators: () => req<IndicatorDescriptor[]>("/api/indicators"),

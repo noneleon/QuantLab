@@ -232,11 +232,7 @@ pub fn read_ticks_parquet(path: &Path) -> Result<Vec<Tick>> {
 
 /// Writes multi-level L2 `OrderBookSnapshot` rows to Snappy-compressed columnar Parquet.
 pub fn write_orderbooks_parquet(path: &Path, books: &[OrderBookSnapshot]) -> Result<()> {
-    let events: Vec<MarketEvent> = books
-        .iter()
-        .cloned()
-        .map(MarketEvent::OrderBook)
-        .collect();
+    let events: Vec<MarketEvent> = books.iter().cloned().map(MarketEvent::OrderBook).collect();
     write_l2_events_parquet(path, &events, None)
 }
 
@@ -310,7 +306,9 @@ pub fn write_l2_events_parquet(
                 ask_sz_list.append(true);
             }
             MarketEvent::Bar(_) => {
-                return Err(anyhow!("Bar events cannot be written to L2 OrderBook Parquet"));
+                return Err(anyhow!(
+                    "Bar events cannot be written to L2 OrderBook Parquet"
+                ));
             }
         }
     }
@@ -333,7 +331,8 @@ pub fn write_l2_events_parquet(
         ],
     )?;
 
-    let file = File::create(path).with_context(|| format!("create L2 parquet {}", path.display()))?;
+    let file =
+        File::create(path).with_context(|| format!("create L2 parquet {}", path.display()))?;
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .build();
@@ -464,7 +463,10 @@ pub fn read_l2_events_parquet(path: &Path) -> Result<Vec<MarketEvent>> {
                     .filter_map(|(j, px)| {
                         let sz = bss.get(j).copied().unwrap_or(0.0);
                         if px > 0.0 && sz > 0.0 {
-                            Some(OrderBookLevel { price: px, size: sz })
+                            Some(OrderBookLevel {
+                                price: px,
+                                size: sz,
+                            })
                         } else {
                             None
                         }
@@ -476,7 +478,10 @@ pub fn read_l2_events_parquet(path: &Path) -> Result<Vec<MarketEvent>> {
                     .filter_map(|(j, px)| {
                         let sz = ass.get(j).copied().unwrap_or(0.0);
                         if px > 0.0 && sz > 0.0 {
-                            Some(OrderBookLevel { price: px, size: sz })
+                            Some(OrderBookLevel {
+                                price: px,
+                                size: sz,
+                            })
                         } else {
                             None
                         }
@@ -492,7 +497,10 @@ pub fn read_l2_events_parquet(path: &Path) -> Result<Vec<MarketEvent>> {
                             let px = p_col.value(row);
                             let sz = s_col.value(row);
                             if px > 0.0 && sz > 0.0 {
-                                bids.push(OrderBookLevel { price: px, size: sz });
+                                bids.push(OrderBookLevel {
+                                    price: px,
+                                    size: sz,
+                                });
                             }
                         }
                     }
@@ -501,7 +509,10 @@ pub fn read_l2_events_parquet(path: &Path) -> Result<Vec<MarketEvent>> {
                             let px = p_col.value(row);
                             let sz = s_col.value(row);
                             if px > 0.0 && sz > 0.0 {
-                                asks.push(OrderBookLevel { price: px, size: sz });
+                                asks.push(OrderBookLevel {
+                                    price: px,
+                                    size: sz,
+                                });
                             }
                         }
                     }
@@ -576,28 +587,46 @@ fn parse_level_array_json(val: &Value) -> Vec<OrderBookLevel> {
         if let Some(pair) = item.as_array() {
             let px = pair
                 .first()
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             let sz = pair
                 .get(1)
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             if px > 0.0 && sz > 0.0 {
-                out.push(OrderBookLevel { price: px, size: sz });
+                out.push(OrderBookLevel {
+                    price: px,
+                    size: sz,
+                });
             }
         } else if let Some(obj) = item.as_object() {
             let px = obj
                 .get("price")
                 .or_else(|| obj.get("px"))
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             let sz = obj
                 .get("size")
                 .or_else(|| obj.get("qty"))
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             if px > 0.0 && sz > 0.0 {
-                out.push(OrderBookLevel { price: px, size: sz });
+                out.push(OrderBookLevel {
+                    price: px,
+                    size: sz,
+                });
             }
         }
     }
@@ -624,8 +653,8 @@ pub fn parse_orderbooks_jsonl_reader<R: BufRead>(
         if trimmed.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(trimmed)
-            .with_context(|| "Invalid JSON line in L2 JSONL file")?;
+        let v: Value =
+            serde_json::from_str(trimmed).with_context(|| "Invalid JSON line in L2 JSONL file")?;
         let ts_ns = v
             .get("ts_ns")
             .or_else(|| v.get("timestamp"))
@@ -656,16 +685,28 @@ pub fn parse_orderbooks_jsonl_reader<R: BufRead>(
             let price = v
                 .get("price")
                 .or_else(|| v.get("trade_price"))
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             let size = v
                 .get("size")
                 .or_else(|| v.get("trade_size"))
-                .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0.0);
             if price > 0.0 {
-                let bid = v.get("bid").and_then(|x| x.as_f64()).unwrap_or(price * 0.9999);
-                let ask = v.get("ask").and_then(|x| x.as_f64()).unwrap_or(price * 1.0001);
+                let bid = v
+                    .get("bid")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(price * 0.9999);
+                let ask = v
+                    .get("ask")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(price * 1.0001);
                 events.push(MarketEvent::Tick(Tick {
                     symbol,
                     ts_ns,
@@ -733,9 +774,7 @@ pub fn parse_orderbooks_csv_reader<R: std::io::Read>(
     reader: R,
     default_symbol: &str,
 ) -> Result<Vec<OrderBookSnapshot>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(reader);
+    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -826,14 +865,20 @@ pub fn parse_orderbooks_csv_reader<R: std::io::Read>(
             if let (Some(p_i), Some(s_i)) = (bp, bs) {
                 if let (Some(px), Some(sz)) = (parse_f(p_i), parse_f(s_i)) {
                     if px > 0.0 && sz > 0.0 {
-                        bids.push(OrderBookLevel { price: px, size: sz });
+                        bids.push(OrderBookLevel {
+                            price: px,
+                            size: sz,
+                        });
                     }
                 }
             }
             if let (Some(p_i), Some(s_i)) = (ap, asz) {
                 if let (Some(px), Some(sz)) = (parse_f(p_i), parse_f(s_i)) {
                     if px > 0.0 && sz > 0.0 {
-                        asks.push(OrderBookLevel { price: px, size: sz });
+                        asks.push(OrderBookLevel {
+                            price: px,
+                            size: sz,
+                        });
                     }
                 }
             }
@@ -911,9 +956,7 @@ pub fn parse_bars_csv_reader<R: std::io::Read>(
     reader: R,
     default_symbol: &str,
 ) -> Result<Vec<Bar>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(reader);
+    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -987,9 +1030,7 @@ pub fn parse_ticks_csv_reader<R: std::io::Read>(
     reader: R,
     default_symbol: &str,
 ) -> Result<Vec<Tick>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(reader);
+    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -1005,8 +1046,8 @@ pub fn parse_ticks_csv_reader<R: std::io::Read>(
     let ts_idx = find_col(&["ts_ns", "timestamp", "time", "datetime"])
         .ok_or_else(|| anyhow!("Tick CSV missing timestamp column"))?;
     let sym_idx = find_col(&["symbol", "ticker"]);
-    let price_idx =
-        find_col(&["price", "last", "close"]).ok_or_else(|| anyhow!("Tick CSV missing price column"))?;
+    let price_idx = find_col(&["price", "last", "close"])
+        .ok_or_else(|| anyhow!("Tick CSV missing price column"))?;
     let size_idx = find_col(&["size", "qty", "quantity", "volume"]);
     let bid_idx = find_col(&["bid", "bid_price"]);
     let ask_idx = find_col(&["ask", "ask_price"]);
@@ -1058,7 +1099,15 @@ pub fn sanitize_csv_cell(val: &str) -> String {
 
 pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
-    wtr.write_record(["timestamp", "symbol", "open", "high", "low", "close", "volume"])?;
+    wtr.write_record([
+        "timestamp",
+        "symbol",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ])?;
     for b in bars {
         wtr.write_record([
             b.ts_ns.to_string(),
@@ -1103,10 +1152,8 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_parquet_files_gracefully() {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "ql_corrupt_pq_{}.parquet",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("ql_corrupt_pq_{}.parquet", uuid::Uuid::new_v4()));
         std::fs::write(&tmp_path, b"NOT_A_VALID_PARQUET_MAGIC_PAYLOAD").unwrap();
         assert!(read_bars_parquet(&tmp_path).is_err());
         assert!(read_ticks_parquet(&tmp_path).is_err());

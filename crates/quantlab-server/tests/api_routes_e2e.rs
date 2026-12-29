@@ -35,17 +35,28 @@ fn repo_root() -> PathBuf {
 struct TestServer {
     port: u16,
     token: String,
+    sec_cfg: Arc<SecurityConfig>,
     tmp_dir: PathBuf,
 }
 
 impl TestServer {
     async fn spawn() -> Self {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("ql_server_e2e_{}", uuid::Uuid::new_v4()));
+        Self::spawn_with_options(true).await
+    }
+
+    async fn spawn_with_options(allow_loopback_test_overrides: bool) -> Self {
+        let tmp_dir = std::env::temp_dir().join(format!("ql_server_e2e_{}", uuid::Uuid::new_v4()));
         let data_root = tmp_dir.join("data");
         let ws_root = tmp_dir.join("workspace");
+        let dist_root = tmp_dir.join("web_dist");
         std::fs::create_dir_all(&data_root).unwrap();
         std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&dist_root).unwrap();
+        std::fs::write(
+            dist_root.join("index.html"),
+            "<!doctype html><html><head><title>QuantLab Test</title></head><body><div id=\"root\"></div></body></html>",
+        )
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -58,7 +69,8 @@ impl TestServer {
         let catalog = Arc::new(DataCatalog::open(&data_root).unwrap());
         let db = Arc::new(PlatformDb::open(&data_root).unwrap());
         let paper = PaperEngineManager::new();
-        let recorder = LiveFeedRecorderManager::new();
+        let recorder =
+            LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
         let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
         let state = Arc::new(AppState {
@@ -70,12 +82,24 @@ impl TestServer {
             paper,
             recorder,
             stream_tx,
+            allow_loopback_test_overrides,
         });
 
+        let sec_for_spa = sec_cfg.clone();
+        let dist_clone = dist_root.clone();
         let app = build_api_router(state)
+            .fallback(
+                move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                    let d = dist_clone.clone();
+                    let s = sec_for_spa.clone();
+                    async move {
+                        quantlab_server::security::serve_spa_or_static(d, s, headers, uri).await
+                    }
+                },
+            )
             .layer(build_loopback_cors_layer(port))
             .layer(middleware::from_fn_with_state(
-                sec_cfg,
+                sec_cfg.clone(),
                 localhost_security_gate,
             ));
 
@@ -86,6 +110,7 @@ impl TestServer {
         Self {
             port,
             token,
+            sec_cfg,
             tmp_dir,
         }
     }
@@ -122,19 +147,29 @@ impl TestServer {
         let resp = sender.send_request(req).await.unwrap();
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
         (status, headers, bytes)
     }
 
-    async fn json_request(&self, method: Method, path: &str, payload: Option<Value>) -> (StatusCode, Value) {
+    async fn json_request(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Option<Value>,
+    ) -> (StatusCode, Value) {
         let (ct, body) = match payload {
             Some(v) => (Some("application/json"), serde_json::to_vec(&v).unwrap()),
             None => (None, Vec::new()),
         };
         let (status, _, bytes) = self.raw_request(method, path, ct, body, true).await;
-        let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
-        });
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
         (status, val)
     }
 }
@@ -145,7 +180,12 @@ impl Drop for TestServer {
     }
 }
 
-fn build_multipart_body(boundary: &str, fields: &[(&str, &str)], file_name: &str, file_bytes: &[u8]) -> Vec<u8> {
+fn build_multipart_body(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_name: &str,
+    file_bytes: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(file_bytes.len() + 1024);
     for (k, v) in fields {
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -186,18 +226,23 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
     let evil_query_ws = format!("ws://127.0.0.1:{}/ws/engine?token={}", srv.port, srv.token)
         .into_client_request()
         .unwrap();
-    assert!(tokio_tungstenite::connect_async(evil_query_ws).await.is_err());
+    assert!(tokio_tungstenite::connect_async(evil_query_ws)
+        .await
+        .is_err());
 
     let mut evil_origin_ws = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
         .into_client_request()
         .unwrap();
-    evil_origin_ws
-        .headers_mut()
-        .insert("Cookie", format!("ql_session={}", srv.token).parse().unwrap());
+    evil_origin_ws.headers_mut().insert(
+        "Cookie",
+        format!("ql_session={}", srv.token).parse().unwrap(),
+    );
     evil_origin_ws
         .headers_mut()
         .insert("Origin", "https://attacker.example".parse().unwrap());
-    assert!(tokio_tungstenite::connect_async(evil_origin_ws).await.is_err());
+    assert!(tokio_tungstenite::connect_async(evil_origin_ws)
+        .await
+        .is_err());
 
     // 2. System & Indicator Catalog routes
     let (st_health, health) = srv.json_request(Method::GET, "/api/health", None).await;
@@ -308,7 +353,10 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
         )
         .await;
     assert_eq!(st_rf, StatusCode::OK);
-    assert!(read_helper["content"].as_str().unwrap().contains("allowed_qty"));
+    assert!(read_helper["content"]
+        .as_str()
+        .unwrap()
+        .contains("allowed_qty"));
 
     let (st_val, val_out) = srv
         .json_request(
@@ -456,15 +504,17 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
         .to_str()
         .unwrap();
     assert_eq!(disp, "attachment; filename=\"e2e-pq-spy-5m.csv\"");
-    assert!(String::from_utf8_lossy(&exp_bytes).starts_with("timestamp,symbol,open,high,low,close,volume"));
+    assert!(String::from_utf8_lossy(&exp_bytes)
+        .starts_with("timestamp,symbol,open,high,low,close,volume"));
 
     // 5. Connect authenticated /ws/engine stream, persist global RiskConfig, and run Backtest omitting risk
     let mut engine_ws_req = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
         .into_client_request()
         .unwrap();
-    engine_ws_req
-        .headers_mut()
-        .insert("Origin", format!("http://127.0.0.1:{}", srv.port).parse().unwrap());
+    engine_ws_req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", srv.port).parse().unwrap(),
+    );
     engine_ws_req
         .headers_mut()
         .insert("X-QuantLab-Token", srv.token.parse().unwrap());
@@ -621,7 +671,9 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
     assert_eq!(res_rep["primary_symbol"], "SPY");
 
     // Object Store CRUD (plus verifying key written from Rhai backtest persisted!)
-    let (st_objs, objs) = srv.json_request(Method::GET, "/api/object-store", None).await;
+    let (st_objs, objs) = srv
+        .json_request(Method::GET, "/api/object-store", None)
+        .await;
     assert_eq!(st_objs, StatusCode::OK);
     assert!(objs
         .as_array()
@@ -668,9 +720,10 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
     let mut paper_ws_req = format!("ws://127.0.0.1:{}/ws/paper/{paper_id}", srv.port)
         .into_client_request()
         .unwrap();
-    paper_ws_req
-        .headers_mut()
-        .insert("Origin", format!("http://127.0.0.1:{}", srv.port).parse().unwrap());
+    paper_ws_req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", srv.port).parse().unwrap(),
+    );
     paper_ws_req
         .headers_mut()
         .insert("X-QuantLab-Token", srv.token.parse().unwrap());
@@ -1141,9 +1194,10 @@ async fn v26_paginated_historical_backfill_ws_progress_and_incremental_append_e2
     let mut ws_req = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
         .into_client_request()
         .unwrap();
-    ws_req
-        .headers_mut()
-        .insert("Origin", format!("http://127.0.0.1:{}", srv.port).parse().unwrap());
+    ws_req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", srv.port).parse().unwrap(),
+    );
     ws_req
         .headers_mut()
         .insert("X-QuantLab-Token", srv.token.parse().unwrap());
@@ -1196,7 +1250,10 @@ async fn v26_paginated_historical_backfill_ws_progress_and_incremental_append_e2
         progress_count >= 3,
         "Expected >= 3 paginated /ws/engine progress events, got {progress_count}"
     );
-    assert!(saw_completed, "Expected /ws/engine completed event for backfill");
+    assert!(
+        saw_completed,
+        "Expected /ws/engine completed event for backfill"
+    );
 
     // 2. Update boundary bar #14's close price (414.0 -> 499.5) and run incremental append
     //    WITHOUT specifying `start_ts` (verifying auto-resume from existing `end_ts_ns` + deduplication!)
@@ -1236,3 +1293,164 @@ async fn v26_paginated_historical_backfill_ws_progress_and_incremental_append_e2
     );
 }
 
+#[tokio::test]
+async fn issue_22_static_root_gating_bootstrap_ticket_and_override_locks() {
+    // 1. Default production-mode server (`allow_loopback_test_overrides = false`)
+    let srv = TestServer::spawn_with_options(false).await;
+
+    // Unauthenticated GET / must NOT leak CSRF meta token or Set-Cookie
+    let (st_root_unauth, hdr_root_unauth, body_root_unauth) = srv
+        .raw_request(Method::GET, "/", None, Vec::new(), false)
+        .await;
+    assert_eq!(st_root_unauth, StatusCode::OK);
+    let html_unauth = String::from_utf8_lossy(&body_root_unauth);
+    assert!(
+        !html_unauth.contains("quantlab-csrf-token") && !html_unauth.contains(&srv.token),
+        "Unauthenticated GET / must never leak session token in HTML"
+    );
+    assert!(
+        hdr_root_unauth.get("set-cookie").is_none(),
+        "Unauthenticated GET / must never emit Set-Cookie"
+    );
+
+    // Invalid bootstrap ticket -> 403 Forbidden
+    let (st_bad_tkt, hdr_bad_tkt, _) = srv
+        .raw_request(
+            Method::GET,
+            "/api/auth/bootstrap?ticket=wrong_ticket",
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+    assert_eq!(st_bad_tkt, StatusCode::FORBIDDEN);
+    assert!(hdr_bad_tkt.get("set-cookie").is_none());
+
+    // Valid one-time bootstrap ticket -> 303 See Other to `/` with HttpOnly; SameSite=Strict cookie
+    let ticket = srv
+        .sec_cfg
+        .current_bootstrap_ticket()
+        .expect("startup ticket");
+    let (st_boot, hdr_boot, _) = srv
+        .raw_request(
+            Method::GET,
+            &format!("/api/auth/bootstrap?ticket={ticket}"),
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+    assert_eq!(st_boot, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hdr_boot.get("location").and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    let cookie = hdr_boot
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(cookie.contains(&format!("ql_session={}", srv.token)));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+
+    // Replay of consumed ticket -> 403 Forbidden
+    let (st_replay, _, _) = srv
+        .raw_request(
+            Method::GET,
+            &format!("/api/auth/bootstrap?ticket={ticket}"),
+            None,
+            Vec::new(),
+            false,
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::FORBIDDEN);
+
+    // Authenticated GET / (with token header) DOES inject CSRF meta tag and Set-Cookie
+    let (st_root_auth, hdr_root_auth, body_root_auth) = srv
+        .raw_request(Method::GET, "/", None, Vec::new(), true)
+        .await;
+    assert_eq!(st_root_auth, StatusCode::OK);
+    let html_auth = String::from_utf8_lossy(&body_root_auth);
+    assert!(html_auth.contains(&format!(
+        "<meta name=\"quantlab-csrf-token\" content=\"{}\" />",
+        srv.token
+    )));
+    assert!(hdr_root_auth.get("set-cookie").is_some());
+
+    // POST /api/auth/session exchange succeeds with valid X-QuantLab-Token + X-Requested-With
+    let (st_ex_ok, body_ex_ok) = srv
+        .json_request(Method::POST, "/api/auth/session", None)
+        .await;
+    assert_eq!(st_ex_ok, StatusCode::OK);
+    assert_eq!(body_ex_ok["authenticated"], true);
+
+    // POST /api/auth/session without valid token -> 403 Forbidden
+    let (st_ex_bad, _, _) = srv
+        .raw_request(Method::POST, "/api/auth/session", None, Vec::new(), false)
+        .await;
+    assert_eq!(st_ex_bad, StatusCode::FORBIDDEN);
+
+    // Loopback endpoint overrides are rejected in production mode (`allow_loopback_test_overrides = false`)
+    let (st_fetch_ovr, body_fetch_ovr) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance",
+                "symbol": "BTCUSDT",
+                "interval": "1h",
+                "limit": 5,
+                "dataset_name": "blocked-ovr",
+                "loopback_base_url": "http://127.0.0.1:9999"
+            })),
+        )
+        .await;
+    assert_eq!(st_fetch_ovr, StatusCode::BAD_REQUEST);
+    assert!(
+        body_fetch_ovr["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES"),
+        "Expected override gate error, got: {body_fetch_ovr}"
+    );
+
+    let (st_rec_ovr, body_rec_ovr) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "BTCUSDT",
+                "feed_source": "binance_ws",
+                "ws_endpoint_override": "ws://127.0.0.1:9999/ws"
+            })),
+        )
+        .await;
+    assert_eq!(st_rec_ovr, StatusCode::BAD_REQUEST);
+    assert!(
+        body_rec_ovr["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES"),
+        "Expected recorder override gate error, got: {body_rec_ovr}"
+    );
+
+    // Even when test overrides are enabled, `@` userinfo bypass is strictly rejected
+    let srv_ovr = TestServer::spawn_with_options(true).await;
+    let (st_userinfo, body_userinfo) = srv_ovr
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance",
+                "symbol": "BTCUSDT",
+                "interval": "1h",
+                "limit": 5,
+                "dataset_name": "blocked-userinfo",
+                "loopback_base_url": "http://127.0.0.1:pass@evil.example.com:8080"
+            })),
+        )
+        .await;
+    assert_eq!(st_userinfo, StatusCode::BAD_REQUEST);
+    assert!(!body_userinfo["error"].as_str().unwrap_or("").is_empty());
+}
