@@ -793,8 +793,8 @@ pub fn parse_orderbooks_csv_reader<R: std::io::Read>(
     let json_bids_idx = find_col(&["bids", "bids_json"]);
     let json_asks_idx = find_col(&["asks", "asks_json"]);
 
-    let mut level_cols: Vec<(Option<usize>, Option<usize>, Option<usize>, Option<usize>)> =
-        Vec::new();
+    type LevelColGroup = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
+    let mut level_cols: Vec<LevelColGroup> = Vec::new();
     for lvl in 0..=25 {
         let bp = find_col(&[
             &format!("bid_px_{lvl}"),

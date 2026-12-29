@@ -5,6 +5,8 @@ import {
   api,
   fmtPct,
   type DatasetInfo,
+  type FactorPreset,
+  type FactorTearsheetReport,
   type IndicatorDescriptor,
   type ResearchReport,
 } from "../api";
@@ -15,6 +17,27 @@ import {
 } from "../components/Charts";
 import { IconCode, IconPlay, IconPlus } from "../components/Icons";
 import { useToast } from "../components/Toast";
+
+const FACTOR_PRESET_OPTIONS: { value: FactorPreset; label: string }[] = [
+  { value: "momentum_roc", label: "Momentum ROC" },
+  { value: "mean_reversion_zscore", label: "Mean Reversion (-Z-Score)" },
+  { value: "rsi", label: "Wilder RSI" },
+  { value: "realized_volatility", label: "Realized Volatility" },
+  { value: "volume_shock", label: "Volume Shock" },
+  { value: "vwap_deviation", label: "VWAP Deviation" },
+];
+
+function downloadBlob(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 interface ResearchIndSpec {
   id: string;
@@ -61,6 +84,7 @@ export function ResearchPage() {
   const [searchParams] = useSearchParams();
   const { notify } = useToast();
 
+  const [activeTab, setActiveTab] = useState<"explore" | "factors">("explore");
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [catalogInds, setCatalogInds] = useState<IndicatorDescriptor[]>([]);
   const [dataset, setDataset] = useState(searchParams.get("dataset") ?? "synth-spy-1m");
@@ -72,6 +96,19 @@ export function ResearchPage() {
   ]);
   const [report, setReport] = useState<ResearchReport | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const [factorPreset, setFactorPreset] = useState<FactorPreset>("momentum_roc");
+  const [factorLookback, setFactorLookback] = useState(14);
+  const [factorDirection, setFactorDirection] = useState<1 | -1>(1);
+  const [factorZscore, setFactorZscore] = useState(true);
+  const [factorPeriodsText, setFactorPeriodsText] = useState("1, 5, 10, 20");
+  const [factorQuantiles, setFactorQuantiles] = useState(5);
+  const [factorMode, setFactorMode] = useState<"single" | "basket">("single");
+  const [factorDataset, setFactorDataset] = useState("synth-us-daily");
+  const [factorBasket, setFactorBasket] = useState<string[]>([]);
+  const [factorReport, setFactorReport] = useState<FactorTearsheetReport | null>(null);
+  const [factorLoading, setFactorLoading] = useState(false);
+  const [selectedHorizon, setSelectedHorizon] = useState<number>(1);
 
   const [customKind, setCustomKind] = useState("sma");
   const [customPeriod, setCustomPeriod] = useState(50);
@@ -112,6 +149,89 @@ export function ResearchPage() {
     [notify]
   );
 
+  const runFactorAnalysis = useCallback(async () => {
+    const parsedPeriods = factorPeriodsText
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 1)
+      .map((n) => Math.round(n));
+    const periods = parsedPeriods.length > 0 ? parsedPeriods : [1, 5, 10, 20];
+    if (factorMode === "basket" && factorBasket.length === 0) {
+      notify("Select at least one dataset for the basket", "err");
+      return;
+    }
+    setFactorLoading(true);
+    try {
+      const rep = await api.runFactorTearsheet({
+        dataset: factorMode === "single" ? factorDataset : undefined,
+        datasets: factorMode === "basket" ? factorBasket : undefined,
+        factor: factorPreset,
+        lookback: Math.max(2, Math.round(factorLookback)),
+        direction: factorDirection,
+        zscore_normalize: factorZscore,
+        periods,
+        quantiles: Math.max(3, Math.min(10, Math.round(factorQuantiles))),
+      });
+      setFactorReport(rep);
+      const firstKey = Object.keys(rep.by_period)[0];
+      if (firstKey) {
+        setSelectedHorizon(Number(firstKey));
+      }
+      notify(
+        `Factor tearsheet computed across ${rep.symbols.length} symbols (${rep.observations} timestamps)`,
+        "ok"
+      );
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setFactorLoading(false);
+    }
+  }, [
+    factorBasket,
+    factorDataset,
+    factorDirection,
+    factorLookback,
+    factorMode,
+    factorPeriodsText,
+    factorPreset,
+    factorQuantiles,
+    factorZscore,
+    notify,
+  ]);
+
+  const exportFactorJson = () => {
+    if (!factorReport) return;
+    downloadBlob(
+      `factor-tearsheet-${factorReport.factor}.json`,
+      JSON.stringify(factorReport, null, 2),
+      "application/json"
+    );
+  };
+
+  const exportFactorCsv = () => {
+    if (!factorReport) return;
+    const header =
+      "period,mean_pearson_ic,mean_rank_ic,ic_std,ic_ir,t_stat,hit_rate_pct,long_short_mean_return,mean_turnover_pct";
+    const rows = Object.values(factorReport.by_period).map((p) =>
+      [
+        p.period,
+        p.mean_pearson_ic.toFixed(6),
+        p.mean_rank_ic.toFixed(6),
+        p.ic_std.toFixed(6),
+        p.ic_ir.toFixed(4),
+        p.t_stat.toFixed(4),
+        p.hit_rate_pct.toFixed(2),
+        p.long_short_mean_return.toFixed(6),
+        p.mean_turnover_pct.toFixed(2),
+      ].join(",")
+    );
+    downloadBlob(
+      `factor-tearsheet-${factorReport.factor}.csv`,
+      `${header}\n${rows.join("\n")}\n`,
+      "text/csv"
+    );
+  };
+
   useEffect(() => {
     Promise.all([api.listDatasets(), api.indicators()])
       .then(([list, inds]) => {
@@ -119,6 +239,8 @@ export function ResearchPage() {
         setCatalogInds(inds);
         const initial = searchParams.get("dataset") ?? list[0]?.name ?? "synth-spy-1m";
         setDataset(initial);
+        const multiDs = list.find((d) => d.symbols.length >= 3)?.name ?? initial;
+        setFactorDataset(multiDs);
         void runAnalysis(initial, undefined, activeSpecs);
       })
       .catch((e: Error) => notify(e.message, "err"));
@@ -248,20 +370,348 @@ ${plotLines}
   const customActiveSpecs = activeSpecs.filter((s) => !presetIds.has(s.id));
   const maxHistCount = Math.max(1, ...(report?.return_histogram.map((b) => b.count) ?? [1]));
 
+  const activePeriodStats =
+    factorReport?.by_period[String(selectedHorizon)] ??
+    (factorReport ? Object.values(factorReport.by_period)[0] : undefined);
+  const maxQuantileAbs = Math.max(
+    1e-6,
+    ...(activePeriodStats?.quantile_mean_returns.map((v) => Math.abs(v)) ?? [1e-6])
+  );
+
   return (
     <div className="page-pad">
       <div className="page-header">
         <div>
           <h1>QuantBook Exploratory Research Lab (Pure Rust Engine)</h1>
           <div className="muted">
-            Zero Jupyter dependency — compute multi-asset correlation matrices, return moments (skewness, kurtosis, autocorrelation), and all 21 streaming indicators in milliseconds
+            Zero Jupyter dependency — compute multi-asset correlation matrices, return moments, 22 streaming indicators, and Alphalens-style Cross-Sectional Factor Tearsheets in milliseconds
           </div>
         </div>
-        <button className="btn-primary" onClick={handlePromoteToIde}>
-          <IconCode size={14} /> Promote Setup to Strategy IDE
-        </button>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <div className="segmented" role="tablist" aria-label="Research view">
+            <button
+              role="tab"
+              aria-selected={activeTab === "explore"}
+              className={activeTab === "explore" ? "active" : ""}
+              onClick={() => setActiveTab("explore")}
+            >
+              Exploratory Analytics
+            </button>
+            <button
+              role="tab"
+              aria-selected={activeTab === "factors"}
+              className={activeTab === "factors" ? "active" : ""}
+              onClick={() => setActiveTab("factors")}
+            >
+              Cross-Sectional Factor Tearsheet
+            </button>
+          </div>
+          {activeTab === "explore" && (
+            <button className="btn-primary" onClick={handlePromoteToIde}>
+              <IconCode size={14} /> Promote Setup to Strategy IDE
+            </button>
+          )}
+        </div>
       </div>
 
+      {activeTab === "factors" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+              <div className="form-row" style={{ minWidth: 180 }}>
+                <label>Factor Preset</label>
+                <select
+                  value={factorPreset}
+                  onChange={(e) => setFactorPreset(e.target.value as FactorPreset)}
+                >
+                  {FACTOR_PRESET_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="form-row" style={{ width: 84 }}>
+                <label>Lookback</label>
+                <input
+                  type="number"
+                  min={2}
+                  max={250}
+                  value={factorLookback}
+                  onChange={(e) => setFactorLookback(Number(e.target.value))}
+                />
+              </div>
+              <div className="form-row" style={{ minWidth: 135 }}>
+                <label>Direction</label>
+                <select
+                  value={factorDirection}
+                  onChange={(e) => setFactorDirection(Number(e.target.value) < 0 ? -1 : 1)}
+                >
+                  <option value={1}>+1 (Long High)</option>
+                  <option value={-1}>-1 (Inverse)</option>
+                </select>
+              </div>
+              <div className="form-row" style={{ width: 120 }}>
+                <label>Horizons (bars)</label>
+                <input
+                  className="mono"
+                  value={factorPeriodsText}
+                  onChange={(e) => setFactorPeriodsText(e.target.value)}
+                  placeholder="1, 5, 10, 20"
+                />
+              </div>
+              <div className="form-row" style={{ width: 80 }}>
+                <label>Quantiles</label>
+                <select
+                  value={factorQuantiles}
+                  onChange={(e) => setFactorQuantiles(Number(e.target.value))}
+                >
+                  {[3, 4, 5, 6, 7, 8, 9, 10].map((q) => (
+                    <option key={q} value={q}>
+                      {q}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12, paddingBottom: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={factorZscore}
+                  onChange={(e) => setFactorZscore(e.target.checked)}
+                />
+                Cross-sectional Z-score
+              </label>
+              <button
+                className="btn-primary"
+                onClick={() => void runFactorAnalysis()}
+                disabled={factorLoading}
+              >
+                <IconPlay size={12} />{" "}
+                {factorLoading ? "Computing..." : "Run Factor Tearsheet"}
+              </button>
+              {factorReport && (
+                <>
+                  <button className="btn-sm" onClick={exportFactorCsv}>
+                    Export CSV
+                  </button>
+                  <button className="btn-sm" onClick={exportFactorJson}>
+                    Export JSON
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+              <div className="segmented">
+                <button
+                  className={factorMode === "single" ? "active" : ""}
+                  onClick={() => setFactorMode("single")}
+                >
+                  Multi-Symbol Dataset
+                </button>
+                <button
+                  className={factorMode === "basket" ? "active" : ""}
+                  onClick={() => setFactorMode("basket")}
+                >
+                  Dataset Basket ({factorBasket.length})
+                </button>
+              </div>
+              {factorMode === "single" ? (
+                <select
+                  value={factorDataset}
+                  onChange={(e) => setFactorDataset(e.target.value)}
+                  style={{ minWidth: 260 }}
+                >
+                  {datasets.map((d) => (
+                    <option key={d.name} value={d.name}>
+                      {d.name} ({d.symbols.length} sym: {d.symbols.slice(0, 4).join(", ")})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {datasets.map((d) => {
+                    const checked = factorBasket.includes(d.name);
+                    return (
+                      <label
+                        key={d.name}
+                        className="chip"
+                        style={{ cursor: "pointer", display: "flex", gap: 4, alignItems: "center" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setFactorBasket((prev) =>
+                              checked ? prev.filter((x) => x !== d.name) : [...prev, d.name]
+                            )
+                          }
+                        />
+                        {d.name}
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {!factorReport ? (
+            <div className="card muted" style={{ textAlign: "center", padding: 40 }}>
+              Choose a multi-symbol dataset (e.g., <code className="mono">synth-us-daily</code>) or select a basket of datasets and run the Cross-Sectional Factor Tearsheet
+            </div>
+          ) : (
+            <>
+              <div className="kpi-grid">
+                <div className="kpi-box">
+                  <div className="kpi-label">Factor / Lookback</div>
+                  <div className="kpi-val" style={{ fontSize: 16 }}>
+                    {factorReport.factor} ({factorReport.lookback})
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Symbols Evaluated</div>
+                  <div className="kpi-val">{factorReport.symbols.length}</div>
+                  <div className="kpi-sub">{factorReport.symbols.join(", ")}</div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Aligned Timestamps</div>
+                  <div className="kpi-val">{factorReport.observations}</div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Lag-1 Rank Autocorr</div>
+                  <div className="kpi-val">{factorReport.factor_autocorr_lag1.toFixed(3)}</div>
+                </div>
+              </div>
+
+              <div className="card" style={{ padding: 0, overflow: "auto" }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Horizon</th>
+                      <th>Mean Pearson IC</th>
+                      <th>Mean Rank IC</th>
+                      <th>IC Std</th>
+                      <th>IC IR</th>
+                      <th>t-stat</th>
+                      <th>Hit Rate</th>
+                      <th>L/S Mean Ret</th>
+                      <th>Mean Turnover</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {factorReport.periods.map((p) => {
+                      const row = factorReport.by_period[String(p)];
+                      if (!row) return null;
+                      const selected = activePeriodStats?.period === row.period;
+                      return (
+                        <tr
+                          key={row.period}
+                          onClick={() => setSelectedHorizon(row.period)}
+                          style={{
+                            cursor: "pointer",
+                            background: selected ? "var(--accent-bg)" : undefined,
+                          }}
+                        >
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {row.period} bar{row.period > 1 ? "s" : ""}
+                          </td>
+                          <td className={row.mean_pearson_ic >= 0 ? "num-pos mono" : "num-neg mono"}>
+                            {row.mean_pearson_ic.toFixed(4)}
+                          </td>
+                          <td className={row.mean_rank_ic >= 0 ? "num-pos mono" : "num-neg mono"}>
+                            {row.mean_rank_ic.toFixed(4)}
+                          </td>
+                          <td className="mono">{row.ic_std.toFixed(4)}</td>
+                          <td className="mono">{row.ic_ir.toFixed(3)}</td>
+                          <td className="mono">{row.t_stat.toFixed(2)}</td>
+                          <td className="mono">{row.hit_rate_pct.toFixed(1)}%</td>
+                          <td
+                            className={
+                              row.long_short_mean_return >= 0 ? "num-pos mono" : "num-neg mono"
+                            }
+                          >
+                            {fmtPct(row.long_short_mean_return * 100)}
+                          </td>
+                          <td className="mono">{row.mean_turnover_pct.toFixed(1)}%</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {activePeriodStats && (
+                <div className="grid-2">
+                  <div className="card">
+                    <div className="card-title">
+                      <span>
+                        Quantile Cumulative Returns (H={activePeriodStats.period}, Q1..Q
+                        {factorReport.quantiles} + L/S)
+                      </span>
+                    </div>
+                    <TupleLineChart
+                      seriesList={[
+                        ...activePeriodStats.quantile_cumulative.map((pts, i) => ({
+                          label: `Q${i + 1}`,
+                          points: pts,
+                        })),
+                        {
+                          label: `LS (Q${factorReport.quantiles}-Q1)`,
+                          points: activePeriodStats.long_short_cumulative,
+                        },
+                      ]}
+                      height={240}
+                    />
+                  </div>
+                  <div className="card">
+                    <div className="card-title">
+                      <span>Rolling Rank IC (H={activePeriodStats.period})</span>
+                    </div>
+                    <TupleLineChart
+                      seriesList={[
+                        { label: "Rolling Rank IC", points: activePeriodStats.rolling_rank_ic },
+                        { label: "Raw Rank IC", points: activePeriodStats.rank_ic_series },
+                      ]}
+                      height={240}
+                    />
+                  </div>
+                  <div className="card" style={{ gridColumn: "1 / -1" }}>
+                    <div className="card-title">
+                      <span>Quantile Mean Forward Return (H={activePeriodStats.period})</span>
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {activePeriodStats.quantile_mean_returns.map((val, qi) => (
+                        <div className="lat-row" key={qi}>
+                          <span className="mono" style={{ fontWeight: 700 }}>
+                            Q{qi + 1}
+                          </span>
+                          <div className="lat-bar-track" style={{ height: 11 }}>
+                            <div
+                              className="lat-bar-fill"
+                              style={{
+                                width: `${(Math.abs(val) / maxQuantileAbs) * 100}%`,
+                                background: val >= 0 ? "var(--ok)" : "var(--bad)",
+                              }}
+                            />
+                          </div>
+                          <span
+                            className={val >= 0 ? "num-pos mono" : "num-neg mono"}
+                            style={{ textAlign: "right" }}
+                          >
+                            {fmtPct(val * 100)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <>
       {/* Control Bar */}
       <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
@@ -506,6 +956,8 @@ ${plotLines}
               </div>
             </div>
           </div>
+        </>
+      )}
         </>
       )}
     </div>

@@ -1,6 +1,6 @@
-# QuantLab v2.3 User Manual & Developer Guide
+# QuantLab v3.1.0 User Manual & Developer Guide
 
-**QuantLab v2.3** is a 100% self-hosted, local-first quantitative research, backtesting, parameter optimization, multi-strategy portfolio construction, and live millisecond paper trading workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust microsecond/millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
+**QuantLab v3.1.0** is a 100% self-hosted, local-first quantitative research, backtesting, cross-sectional factor analytics, async parameter optimization, multi-strategy portfolio construction, multi-currency FX accounting, and live multi-broker execution workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust sub-millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
 
 ---
 
@@ -323,4 +323,24 @@ Use `/object-store` (or `ctx.store_get(key)` / `ctx.store_set(key, val)` in Rhai
 2. **Python Strategy Validation Error**:
    - Ensure Python 3.10+ is installed (`.venv\Scripts\python.exe` or `python` in `PATH`). Check `/settings` to confirm `Python QCAlgorithm Worker: ONLINE`.
 3. **Synthetic vs Historical Data**:
-   - Built-in `synth-*` datasets are deterministic Geometric Brownian Motion / microstructure simulations intended for instant functional verification and latency benchmarking. Use `/data` to import your own CSV/Parquet files or fetch real historical bars from Binance Vision, Yahoo Finance, or Coinbase Exchange for empirical strategy research.
+   - Built-in `synth-*` datasets are deterministic Geometric Brownian Motion / microstructure simulations intended for instant functional verification and latency benchmarking. Use `/data` to import your own CSV/Parquet files or fetch real historical bars from Binance Spot/Futures, Bybit V5, OKX V5, Yahoo Finance, Coinbase Exchange, or Stooq for empirical strategy research.
+
+---
+
+## 16. What's New in QuantLab v3.1.0
+
+1. **Auto Corporate Actions & Perpetual Funding Sync (`/data` & CLI)**:
+   - Yahoo Finance downloads (`events=div,split`) automatically extract splits and cash dividends into `DatasetInfo.corporate_actions`.
+   - Perpetual swap downloads across `binance_futures`, `bybit`, and `okx` automatically sync historical 8h funding-rate schedules while enforcing strict outbound SSRF IP guards (`validate_outbound_ip`).
+   - CLI `quantlab data fetch` supports `--provider` (default `yahoo`) and `--include-actions` (default `true`).
+   - Live and paper sessions track 8h UTC (`00:00`, `08:00`, `16:00 UTC`) and venue-reported `nextFundingTime` settlements via `LiveFundingTracker`—settling cash in `LocalPaper` and tracking `total_funding_cash` safely without double-counting remote `adapter.reconcile()` cash.
+2. **Multi-Currency Cash Book & FX Auto-Sweep**:
+   - `PortfolioAccountant` and `PortfolioSnapshot` track `base_currency` (default `USD`) and per-currency `cash_balances` while preserving the backward-compatible invariant `cash == sum_c cash_balances[c] * fx_rate_to_base(c)`.
+   - `ExecutionConfig` adds `auto_fx_sweep`, `fx_spread_bps` (default `2.0`), and `fx_borrow_apr_bps` (default `0.0`). Multi-currency cash pill breakdowns display automatically in Strategy IDE, Backtests, and Live Paper Trading views.
+3. **Web Cross-Sectional Factor Tearsheet (`/research`)**:
+   - Compute Alphalens-style cross-sectional factor analytics (`POST /api/research/factor-tearsheet`) natively in Rust across `momentum_roc`, `mean_reversion_zscore`, `rsi`, `realized_volatility`, `volume_shock`, and `vwap_deviation`—supporting multi-symbol datasets or custom dataset baskets with Pearson IC, average-tie Spearman Rank IC, `IC_IR`, t-stat, hit rate, `Q1..QN` cumulative & mean returns, `QN - Q1` long-short equity, turnover %, and CSV/JSON export.
+4. **Async Cancelable Optimization Queue (`/optimizer`)**:
+   - `OptimizationJobManager` supports bounded concurrent background jobs up to `5,000` trials (`POST /api/optimizations/jobs`, `GET /api/optimizations/jobs`, `GET /api/optimizations/jobs/{id}`, `POST /api/optimizations/jobs/{id}/cancel`), cooperative Rayon cancellation, throttled (`<= 10 Hz`) `/ws/engine` `optimization_progress` updates, and SQLite WAL persistence. Synchronous `POST /api/optimizations` remains preserved for CLI compatibility.
+5. **Meta-Portfolio Quiet-Market Reconcile & IBKR Multi-Sleeve Routing (`/portfolio`)**:
+   - `deploy_meta_portfolio` polls private WS/TWS events every `25 ms` and runs authoritative REST `reconcile()` every `15 s` even when zero market ticks arrive, enforcing all `v3.0.2` deduplication, pre-session filtering, and non-double-application invariants.
+   - `IbkrPaper` and explicitly armed `IbkrLive` are enabled for multi-sleeve Meta-Portfolios via `IbkrTwsAdapter` with multi-symbol `req_mkt_data` subscriptions, safety locks (`validate_pre_connect_safety`), and weight-scaled order routing.

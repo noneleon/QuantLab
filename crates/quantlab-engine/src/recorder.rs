@@ -394,7 +394,7 @@ impl LiveFeedRecorderManager {
                     }
                     MarketFeedSource::BybitWs => {
                         if let Some(url) = ws_override {
-                            let clean = feed_sym.replace('-', "").replace('/', "");
+                            let clean = feed_sym.replace(['-', '/'], "");
                             crate::adapters::stream_bybit_public_ws_url(
                                 clean, &url, true, pkt_tx, feed_stop,
                             )

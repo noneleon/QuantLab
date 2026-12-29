@@ -20,11 +20,12 @@ use quantlab_data::{
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
-    run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization, run_quantbook_research,
-    BacktestRequest, BacktestStatus, EngineStreamEvent, HftAnalyzeRequest, HftLatencySweepRequest,
-    IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager,
-    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
-    PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
+    run_backtest, run_factor_tearsheet, run_hft_latency_sweep, run_monte_carlo, run_optimization,
+    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
+    FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
+    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
+    OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
+    RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -40,9 +41,10 @@ use tokio::sync::broadcast;
 
 use crate::db::PlatformDb;
 use crate::http_client::{
-    http_get_bytes, normalize_stooq_symbol, parse_stooq_csv, percent_encode_component,
-    validate_public_symbol,
+    fetch_perp_funding_history, http_get_public_bytes, normalize_stooq_symbol, parse_stooq_csv,
+    parse_yahoo_corporate_actions, percent_encode_component, validate_public_symbol,
 };
+use crate::optimizer_jobs::OptimizationJobManager;
 
 pub struct AppState {
     pub repo_root: PathBuf,
@@ -52,6 +54,7 @@ pub struct AppState {
     pub db: Arc<PlatformDb>,
     pub paper: PaperEngineManager,
     pub recorder: LiveFeedRecorderManager,
+    pub opt_jobs: OptimizationJobManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
     pub allow_loopback_test_overrides: bool,
     pub vault: Arc<dyn quantlab_engine::brokers::SecretVault>,
@@ -191,6 +194,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         // QuantBook Local Rust Research, HFT Microstructure Lab & Multi-Strategy Portfolio Combiner
         .route("/api/research/analyze", post(execute_research))
+        .route(
+            "/api/research/factor-tearsheet",
+            post(execute_factor_tearsheet),
+        )
         .route("/api/hft/analyze", post(execute_hft_analyze))
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
@@ -203,10 +210,19 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             "/api/portfolio/meta/{id}/deploy",
             post(deploy_meta_portfolio_route),
         )
-        // Parameter Optimization (Rayon Parallel + Walk-Forward)
+        // Parameter Optimization (Rayon Parallel + Walk-Forward + Async Cancelable Job Queue)
         .route(
             "/api/optimizations",
             get(list_optimizations).post(execute_optimization),
+        )
+        .route(
+            "/api/optimizations/jobs",
+            get(list_optimization_jobs).post(submit_optimization_job),
+        )
+        .route("/api/optimizations/jobs/{id}", get(get_optimization_job))
+        .route(
+            "/api/optimizations/jobs/{id}/cancel",
+            post(cancel_optimization_job),
         )
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
@@ -250,7 +266,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.0.2 (Broker WS Callbacks + Reconcile Dedup + Deferred Brackets + Vault Recorder)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.1.0 (Multi-Currency FX Ledger + Auto Actions/Funding + Factor Tearsheet + Async Optimizer + IBKR Meta-Portfolio)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
@@ -950,11 +966,17 @@ struct FetchPublicDatasetReq {
     pub max_pages: Option<usize>,
     #[serde(default)]
     pub pacing_ms: Option<u64>,
+    /// Automatically ingest splits, dividends, or perpetual 8h funding-rate schedules.
+    #[serde(default = "default_true_flag")]
+    pub include_actions: bool,
     /// Optional loopback-only (`http://127.0.0.1:<port>`) base URL override for deterministic local/CI pagination tests.
     #[serde(default)]
     pub loopback_base_url: Option<String>,
 }
 
+fn default_true_flag() -> bool {
+    true
+}
 fn default_interval() -> String {
     "1h".into()
 }
@@ -1164,6 +1186,8 @@ async fn fetch_public_dataset(
         }
         _ => None,
     };
+    let allow_loopback = loopback_base.is_some();
+    let include_actions = req.include_actions;
     let progress_run_id = req
         .run_id
         .clone()
@@ -1172,7 +1196,8 @@ async fn fetch_public_dataset(
     let append_to_existing = req.append_to_existing;
 
     match req.provider.to_ascii_lowercase().as_str() {
-        "binance" | "binance_vision" => {
+        "binance" | "binance_vision" | "binance_futures" => {
+            let is_futures = req.provider.eq_ignore_ascii_case("binance_futures");
             let mut sym = raw_sym.replace(['-', '/', '_'], "");
             if sym.len() <= 4 && !sym.ends_with("USDT") && !sym.ends_with("BTC") {
                 sym.push_str("USDT");
@@ -1186,11 +1211,16 @@ async fn fetch_public_dataset(
                 "1d" => ("1d", Resolution::Daily, 86_400_000_i64),
                 _ => ("1h", Resolution::Hour, 3_600_000_i64),
             };
+            let ds_prefix = if is_futures {
+                "binance-perp"
+            } else {
+                "binance"
+            };
             let ds_name = req
                 .dataset_name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("binance-{}-{interval}", sym.to_lowercase()));
+                .unwrap_or_else(|| format!("{ds_prefix}-{}-{interval}", sym.to_lowercase()));
             start_ns = resolve_incremental_resume_start(
                 st.catalog.clone(),
                 &ds_name,
@@ -1199,17 +1229,27 @@ async fn fetch_public_dataset(
             )
             .await;
 
-            let base_url =
-                loopback_base.unwrap_or_else(|| "https://data-api.binance.vision".to_string());
+            let base_url = loopback_base.clone().unwrap_or_else(|| {
+                if is_futures {
+                    "https://fapi.binance.com".to_string()
+                } else {
+                    "https://data-api.binance.vision".to_string()
+                }
+            });
+            let kline_path = if is_futures {
+                "/fapi/v1/klines"
+            } else {
+                "/api/v3/klines"
+            };
             let sym_enc = percent_encode_component(&sym);
             let paginated = start_ns.is_some() || end_ns.is_some();
 
             let bars = if !paginated {
                 let limit = req.limit.clamp(50, 1000);
                 let url = format!(
-                    "{base_url}/api/v3/klines?symbol={sym_enc}&interval={interval}&limit={limit}"
+                    "{base_url}{kline_path}?symbol={sym_enc}&interval={interval}&limit={limit}"
                 );
-                let body = http_get_bytes(&url).await?;
+                let body = http_get_public_bytes(&url, allow_loopback).await?;
                 let fetched = parse_binance_kline_rows(&sym, &body)?;
                 let _ = st.stream_tx.send(EngineStreamEvent::Progress {
                     run_id: progress_run_id.clone(),
@@ -1242,9 +1282,9 @@ async fn fetch_public_dataset(
                         tokio::time::sleep(pacing).await;
                     }
                     let url = format!(
-                        "{base_url}/api/v3/klines?symbol={sym_enc}&interval={interval}&startTime={cursor_start_ms}&endTime={end_ms}&limit={page_limit}"
+                        "{base_url}{kline_path}?symbol={sym_enc}&interval={interval}&startTime={cursor_start_ms}&endTime={end_ms}&limit={page_limit}"
                     );
-                    let body = http_get_bytes(&url).await?;
+                    let body = http_get_public_bytes(&url, allow_loopback).await?;
                     let mut page_bars = parse_binance_kline_rows(&sym, &body)?;
                     page_bars.retain(|b| (b.ts_ns / 1_000_000) <= end_ms);
                     if page_bars.is_empty() {
@@ -1279,13 +1319,26 @@ async fn fetch_public_dataset(
             if bars.is_empty() {
                 return Err(anyhow::anyhow!("No valid klines returned for {sym}").into());
             }
-            let desc = format!("Binance Vision public historical klines ({sym} {interval})");
+            let min_bar_ms = bars.first().map(|b| b.ts_ns / 1_000_000);
+            let max_bar_ms = bars.last().map(|b| b.ts_ns / 1_000_000);
+            let desc = if is_futures {
+                format!("Binance USD-M perpetual historical klines ({sym} {interval})")
+            } else {
+                format!("Binance Vision public historical klines ({sym} {interval})")
+            };
+            let asset_class = if is_futures {
+                AssetClass::Futures
+            } else {
+                AssetClass::Crypto
+            };
             let stream_tx = st.stream_tx.clone();
-            let info = run_blocking(move || {
-                st.catalog.store_or_append_bars(
+            let ds_name_for_ca = ds_name.clone();
+            let cat_store = st.catalog.clone();
+            let mut info = run_blocking(move || {
+                cat_store.store_or_append_bars(
                     &ds_name,
                     &desc,
-                    AssetClass::Crypto,
+                    asset_class,
                     resolution,
                     DataProvenance::RealHistorical,
                     bars,
@@ -1293,6 +1346,25 @@ async fn fetch_public_dataset(
                 )
             })
             .await?;
+            if include_actions && (is_futures || sym.ends_with("USDT") || sym.ends_with("USDC")) {
+                let fund_res = fetch_perp_funding_history(
+                    "binance_futures",
+                    &sym,
+                    start_ns.map(|ns| ns / 1_000_000).or(min_bar_ms),
+                    end_ns.map(|ns| ns / 1_000_000).or(max_bar_ms),
+                    loopback_base.as_deref(),
+                )
+                .await;
+                if let Ok(funding_actions) = fund_res {
+                    if !funding_actions.is_empty() {
+                        let cat_ca = st.catalog.clone();
+                        info = run_blocking(move || {
+                            cat_ca.merge_corporate_actions(&ds_name_for_ca, funding_actions)
+                        })
+                        .await?;
+                    }
+                }
+            }
             let _ = stream_tx.send(EngineStreamEvent::Completed {
                 run_id: progress_run_id,
                 status: BacktestStatus::Completed,
@@ -1378,7 +1450,7 @@ async fn fetch_public_dataset(
 
             let mut bars = if !paginated {
                 let url = format!("{base_url}/products/{cb_enc}/candles?granularity={gran}");
-                let body = http_get_bytes(&url).await?;
+                let body = http_get_public_bytes(&url, allow_loopback).await?;
                 let mut out = parse_cb_rows(&body)?;
                 let limit = req.limit.clamp(50, 1000);
                 if out.len() > limit {
@@ -1427,7 +1499,7 @@ async fn fetch_public_dataset(
                     let url = format!(
                         "{base_url}/products/{cb_enc}/candles?granularity={gran}&start={s_iso}&end={e_iso}"
                     );
-                    let body = http_get_bytes(&url).await?;
+                    let body = http_get_public_bytes(&url, allow_loopback).await?;
                     let page_bars = parse_cb_rows(&body)?;
                     acc.extend(page_bars);
 
@@ -1509,7 +1581,7 @@ async fn fetch_public_dataset(
                     .to_string();
                 url.push_str(&format!("&d2={d2}"));
             }
-            let body = http_get_bytes(&url).await?;
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
             let mut bars = parse_stooq_csv(&display_sym, &body)?;
             if let Some(sns) = start_ns {
                 bars.retain(|b| b.ts_ns >= sns);
@@ -1576,27 +1648,38 @@ async fn fetch_public_dataset(
 
             let yh_enc = percent_encode_component(&yh_sym);
             let paginated = start_ns.is_some() || end_ns.is_some();
+            let events_qs = if include_actions {
+                "&events=div,split"
+            } else {
+                ""
+            };
+            let mut extracted_actions: Vec<CorporateAction> = Vec::new();
 
             let mut bars = if !paginated {
                 let body = if let Some(ref base) = loopback_base {
                     let url = format!(
-                        "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                        "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}{events_qs}"
                     );
-                    http_get_bytes(&url).await?
+                    http_get_public_bytes(&url, allow_loopback).await?
                 } else {
                     let url1 = format!(
-                        "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                        "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}{events_qs}"
                     );
-                    match http_get_bytes(&url1).await {
+                    match http_get_public_bytes(&url1, allow_loopback).await {
                         Ok(b) => b,
                         Err(_) => {
                             let url2 = format!(
-                                "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                                "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}{events_qs}"
                             );
-                            http_get_bytes(&url2).await?
+                            http_get_public_bytes(&url2, allow_loopback).await?
                         }
                     }
                 };
+                if include_actions {
+                    if let Ok(ca) = parse_yahoo_corporate_actions(&yh_sym, &body) {
+                        extracted_actions.extend(ca);
+                    }
+                }
                 let mut out = parse_yahoo_chart_bars(&yh_sym, &body)?;
                 let limit = req.limit.clamp(50, 5000);
                 if out.len() > limit {
@@ -1632,23 +1715,28 @@ async fn fetch_public_dataset(
                     let win_end = (cursor_sec + chunk_secs).min(end_sec);
                     let body = if let Some(ref base) = loopback_base {
                         let url = format!(
-                            "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                            "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}{events_qs}"
                         );
-                        http_get_bytes(&url).await?
+                        http_get_public_bytes(&url, allow_loopback).await?
                     } else {
                         let url1 = format!(
-                            "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                            "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}{events_qs}"
                         );
-                        match http_get_bytes(&url1).await {
+                        match http_get_public_bytes(&url1, allow_loopback).await {
                             Ok(b) => b,
                             Err(_) => {
                                 let url2 = format!(
-                                    "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                                    "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}{events_qs}"
                                 );
-                                http_get_bytes(&url2).await?
+                                http_get_public_bytes(&url2, allow_loopback).await?
                             }
                         }
                     };
+                    if include_actions {
+                        if let Ok(ca) = parse_yahoo_corporate_actions(&yh_sym, &body) {
+                            extracted_actions.extend(ca);
+                        }
+                    }
                     let page_bars = parse_yahoo_chart_bars(&yh_sym, &body)?;
                     acc.extend(page_bars);
 
@@ -1670,9 +1758,11 @@ async fn fetch_public_dataset(
 
             if let Some(sns) = start_ns {
                 bars.retain(|b| b.ts_ns >= sns);
+                extracted_actions.retain(|a| a.ts_ns >= sns);
             }
             if let Some(ens) = end_ns {
                 bars.retain(|b| b.ts_ns <= ens);
+                extracted_actions.retain(|a| a.ts_ns <= ens);
             }
             if bars.is_empty() {
                 return Err(
@@ -1682,8 +1772,10 @@ async fn fetch_public_dataset(
             let asset_class = SymbolProperties::preset_for(&yh_sym).asset_class;
             let desc = format!("Yahoo Finance historical OHLCV bars ({yh_sym} {yh_interval})");
             let stream_tx = st.stream_tx.clone();
-            let info = run_blocking(move || {
-                st.catalog.store_or_append_bars(
+            let ds_name_for_ca = ds_name.clone();
+            let cat_store = st.catalog.clone();
+            let mut info = run_blocking(move || {
+                cat_store.store_or_append_bars(
                     &ds_name,
                     &desc,
                     asset_class,
@@ -1694,6 +1786,260 @@ async fn fetch_public_dataset(
                 )
             })
             .await?;
+            if include_actions && !extracted_actions.is_empty() {
+                let cat_ca = st.catalog.clone();
+                info = run_blocking(move || {
+                    cat_ca.merge_corporate_actions(&ds_name_for_ca, extracted_actions)
+                })
+                .await?;
+            }
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
+            Ok(Json(json!(info)))
+        }
+        "bybit" | "bybit_perp" => {
+            let mut sym = raw_sym.replace(['-', '/', '_'], "");
+            if sym.len() <= 4 && !sym.ends_with("USDT") && !sym.ends_with("USDC") {
+                sym.push_str("USDT");
+            }
+            let (bb_iv, resolution) = match req.interval.as_str() {
+                "1m" => ("1", Resolution::Minute),
+                "5m" => ("5", Resolution::Minute),
+                "15m" => ("15", Resolution::Minute),
+                "30m" => ("30", Resolution::Minute),
+                "4h" => ("240", Resolution::Hour),
+                "1d" => ("D", Resolution::Daily),
+                _ => ("60", Resolution::Hour),
+            };
+            let ds_name = req
+                .dataset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("bybit-perp-{}-{}", sym.to_lowercase(), req.interval));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+            let base = loopback_base
+                .clone()
+                .unwrap_or_else(|| "https://api.bybit.com".to_string());
+            let limit = req.limit.clamp(1, 1000);
+            let sym_enc = percent_encode_component(&sym);
+            let mut url = format!(
+                "{base}/v5/market/kline?category=linear&symbol={sym_enc}&interval={bb_iv}&limit={limit}"
+            );
+            if let Some(s) = start_ns {
+                url.push_str(&format!("&start={}", s / 1_000_000));
+            }
+            if let Some(e) = end_ns {
+                url.push_str(&format!("&end={}", e / 1_000_000));
+            }
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            let val: Value = serde_json::from_slice(&body)
+                .map_err(|e| anyhow::anyhow!("Invalid Bybit klines JSON: {e}"))?;
+            let mut bars = Vec::new();
+            if let Some(list) = val.pointer("/result/list").and_then(|v| v.as_array()) {
+                for row in list {
+                    let Some(arr) = row.as_array() else { continue };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let ts_ms = arr[0]
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let pf = |i: usize| {
+                        arr[i]
+                            .as_str()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                    };
+                    if ts_ms > 0 && pf(4) > 0.0 {
+                        bars.push(Bar {
+                            symbol: sym.clone(),
+                            ts_ns: ts_ms.saturating_mul(1_000_000),
+                            open: pf(1),
+                            high: pf(2),
+                            low: pf(3),
+                            close: pf(4),
+                            volume: pf(5),
+                        });
+                    }
+                }
+            }
+            bars.sort_by_key(|b| b.ts_ns);
+            if bars.is_empty() {
+                return Err(anyhow::anyhow!("Bybit returned no valid klines for {sym}").into());
+            }
+            let min_bar_ms = bars.first().map(|b| b.ts_ns / 1_000_000);
+            let max_bar_ms = bars.last().map(|b| b.ts_ns / 1_000_000);
+            let desc = format!("Bybit V5 linear perpetual klines ({sym} {})", req.interval);
+            let ds_name_for_ca = ds_name.clone();
+            let stream_tx = st.stream_tx.clone();
+            let cat_store = st.catalog.clone();
+            let mut info = run_blocking(move || {
+                cat_store.store_or_append_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Futures,
+                    resolution,
+                    DataProvenance::RealHistorical,
+                    bars,
+                    append_to_existing,
+                )
+            })
+            .await?;
+            if include_actions {
+                if let Ok(funding_actions) = fetch_perp_funding_history(
+                    "bybit",
+                    &sym,
+                    start_ns.map(|ns| ns / 1_000_000).or(min_bar_ms),
+                    end_ns.map(|ns| ns / 1_000_000).or(max_bar_ms),
+                    loopback_base.as_deref(),
+                )
+                .await
+                {
+                    if !funding_actions.is_empty() {
+                        let cat_ca = st.catalog.clone();
+                        info = run_blocking(move || {
+                            cat_ca.merge_corporate_actions(&ds_name_for_ca, funding_actions)
+                        })
+                        .await?;
+                    }
+                }
+            }
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
+            Ok(Json(json!(info)))
+        }
+        "okx" | "okx_perp" => {
+            let inst_id = if raw_sym.contains('-') {
+                raw_sym.clone()
+            } else if let Some(base_s) = raw_sym.strip_suffix("USDT") {
+                format!("{base_s}-USDT-SWAP")
+            } else {
+                format!("{raw_sym}-USDT-SWAP")
+            };
+            let (ox_iv, resolution) = match req.interval.as_str() {
+                "1m" => ("1m", Resolution::Minute),
+                "5m" => ("5m", Resolution::Minute),
+                "15m" => ("15m", Resolution::Minute),
+                "30m" => ("30m", Resolution::Minute),
+                "4h" => ("4H", Resolution::Hour),
+                "1d" => ("1D", Resolution::Daily),
+                _ => ("1H", Resolution::Hour),
+            };
+            let ds_name = req
+                .dataset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("okx-perp-{}-{}", inst_id.to_lowercase(), req.interval));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+            let base = loopback_base
+                .clone()
+                .unwrap_or_else(|| "https://www.okx.com".to_string());
+            let limit = req.limit.clamp(1, 300);
+            let enc = percent_encode_component(&inst_id);
+            let mut url =
+                format!("{base}/api/v5/market/candles?instId={enc}&bar={ox_iv}&limit={limit}");
+            if let Some(e) = end_ns {
+                url.push_str(&format!("&after={}", e / 1_000_000));
+            }
+            if let Some(s) = start_ns {
+                url.push_str(&format!("&before={}", (s / 1_000_000).saturating_sub(1)));
+            }
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            let val: Value = serde_json::from_slice(&body)
+                .map_err(|e| anyhow::anyhow!("Invalid OKX candles JSON: {e}"))?;
+            let mut bars = Vec::new();
+            if let Some(list) = val.get("data").and_then(|v| v.as_array()) {
+                for row in list {
+                    let Some(arr) = row.as_array() else { continue };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let ts_ms = arr[0]
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let pf = |i: usize| {
+                        arr[i]
+                            .as_str()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                    };
+                    if ts_ms > 0 && pf(4) > 0.0 {
+                        bars.push(Bar {
+                            symbol: inst_id.clone(),
+                            ts_ns: ts_ms.saturating_mul(1_000_000),
+                            open: pf(1),
+                            high: pf(2),
+                            low: pf(3),
+                            close: pf(4),
+                            volume: pf(5),
+                        });
+                    }
+                }
+            }
+            bars.sort_by_key(|b| b.ts_ns);
+            if bars.is_empty() {
+                return Err(anyhow::anyhow!("OKX returned no valid candles for {inst_id}").into());
+            }
+            let min_bar_ms = bars.first().map(|b| b.ts_ns / 1_000_000);
+            let max_bar_ms = bars.last().map(|b| b.ts_ns / 1_000_000);
+            let desc = format!(
+                "OKX V5 swap historical candles ({inst_id} {})",
+                req.interval
+            );
+            let ds_name_for_ca = ds_name.clone();
+            let stream_tx = st.stream_tx.clone();
+            let cat_store = st.catalog.clone();
+            let mut info = run_blocking(move || {
+                cat_store.store_or_append_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Futures,
+                    resolution,
+                    DataProvenance::RealHistorical,
+                    bars,
+                    append_to_existing,
+                )
+            })
+            .await?;
+            if include_actions {
+                if let Ok(funding_actions) = fetch_perp_funding_history(
+                    "okx",
+                    &inst_id,
+                    start_ns.map(|ns| ns / 1_000_000).or(min_bar_ms),
+                    end_ns.map(|ns| ns / 1_000_000).or(max_bar_ms),
+                    loopback_base.as_deref(),
+                )
+                .await
+                {
+                    if !funding_actions.is_empty() {
+                        let cat_ca = st.catalog.clone();
+                        info = run_blocking(move || {
+                            cat_ca.merge_corporate_actions(&ds_name_for_ca, funding_actions)
+                        })
+                        .await?;
+                    }
+                }
+            }
             let _ = stream_tx.send(EngineStreamEvent::Completed {
                 run_id: progress_run_id,
                 status: BacktestStatus::Completed,
@@ -1966,7 +2312,7 @@ async fn upload_dataset(
             .trim_end_matches(".ndjson")
             .to_string();
     }
-    let resolved_schema = explicit_schema.or_else(|| {
+    let resolved_schema = explicit_schema.or({
         if is_tick {
             Some(DatasetSchemaKind::Ticks)
         } else {
@@ -2169,6 +2515,43 @@ async fn execute_research(
     Ok(Json(json!(rep)))
 }
 
+async fn execute_factor_tearsheet(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<FactorTearsheetRequest>,
+) -> ApiResult<Value> {
+    let rep = run_blocking(move || {
+        let mut names: Vec<String> = Vec::new();
+        if !req.datasets.is_empty() {
+            for d in &req.datasets {
+                let t = d.trim();
+                if !t.is_empty() && !names.iter().any(|x| x == t) {
+                    names.push(t.to_string());
+                }
+            }
+        } else if let Some(ref single) = req.dataset {
+            let t = single.trim();
+            if !t.is_empty() {
+                names.push(t.to_string());
+            }
+        }
+        if names.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Select a multi-symbol dataset or a basket of datasets for factor analysis"
+            ));
+        }
+        let mut combined_events: Vec<MarketEvent> = Vec::new();
+        let mut resolved_names: Vec<String> = Vec::with_capacity(names.len());
+        for name in &names {
+            let (info, mut events) = st.catalog.load_events(name)?;
+            resolved_names.push(info.name);
+            combined_events.append(&mut events);
+        }
+        run_factor_tearsheet(resolved_names, &combined_events, &req)
+    })
+    .await?;
+    Ok(Json(json!(rep)))
+}
+
 async fn execute_portfolio_combine(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PortfolioCombineRequest>,
@@ -2291,6 +2674,41 @@ async fn execute_optimization(
     })
     .await?;
     Ok(Json(json!(res)))
+}
+
+async fn list_optimization_jobs(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!(st.opt_jobs.list())))
+}
+
+async fn submit_optimization_job(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<OptimizationRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let snap = st.opt_jobs.submit(
+        req,
+        &st.projects,
+        st.catalog.clone(),
+        st.db.clone(),
+        st.runtime_dir.clone(),
+        st.stream_tx.clone(),
+    )?;
+    Ok((StatusCode::ACCEPTED, Json(json!(snap))))
+}
+
+async fn get_optimization_job(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.opt_jobs.get(&id)?;
+    Ok(Json(json!(snap)))
+}
+
+async fn cancel_optimization_job(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.opt_jobs.cancel(&id)?;
+    Ok(Json(json!(snap)))
 }
 
 // --- HFT Microstructure Profiler & Rayon Gateway-Latency Sweep ---

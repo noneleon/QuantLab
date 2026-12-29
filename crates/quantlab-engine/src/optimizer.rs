@@ -11,8 +11,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 use uuid::Uuid;
+
+pub const MAX_SYNC_OPTIMIZATION_TRIALS: usize = 200;
+pub const MAX_ASYNC_OPTIMIZATION_TRIALS: usize = 5_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizationProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub best_objective: Option<f64>,
+    pub elapsed_ms: f64,
+}
 
 use crate::analytics::{compute_metrics, resample_equity_for_returns};
 use crate::backtest::{run_backtest, BacktestRequest};
@@ -28,16 +41,12 @@ pub enum OptimizationMethod {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum WalkForwardMode {
+    #[default]
     Single,
     Rolling,
     Anchored,
-}
-
-impl Default for WalkForwardMode {
-    fn default() -> Self {
-        Self::Single
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,11 +176,11 @@ fn align_cut_to_ts_boundary(events: &[MarketEvent], raw_cut: usize) -> usize {
 /// Computes timestamp-aligned IS and OOS slices, carrying a warm-up prefix from the tail of IS
 /// into OOS (`oos_warmup_events`) so indicators start warm at the exact OOS boundary without
 /// splitting multi-symbol events that share the same timestamp.
-fn split_walk_forward_events<'a>(
-    events: &'a [MarketEvent],
+fn split_walk_forward_events(
+    events: &[MarketEvent],
     split_ratio: f64,
     min_warmup_events: usize,
-) -> (&'a [MarketEvent], Option<(&'a [MarketEvent], usize)>) {
+) -> (&[MarketEvent], Option<(&[MarketEvent], usize)>) {
     let ratio = split_ratio.clamp(0.4, 0.9);
     let raw_cut = ((events.len() as f64) * ratio) as usize;
     if raw_cut <= 10 || events.len().saturating_sub(raw_cut) <= 10 {
@@ -191,13 +200,13 @@ fn split_walk_forward_events<'a>(
 }
 
 /// Builds multi-window Rolling or Anchored walk-forward `(is_slice, oos_slice_with_warmup, oos_warmup_len)` folds.
-fn build_walk_forward_folds<'a>(
-    events: &'a [MarketEvent],
+fn build_walk_forward_folds(
+    events: &[MarketEvent],
     mode: WalkForwardMode,
     windows: usize,
     is_ratio: f64,
     min_warmup_events: usize,
-) -> Vec<(&'a [MarketEvent], &'a [MarketEvent], usize)> {
+) -> Vec<(&[MarketEvent], &[MarketEvent], usize)> {
     let k = windows.clamp(2, 10);
     let n = events.len();
     if n < (k + 2) * 12 {
@@ -307,6 +316,7 @@ fn objective_from_metrics(metrics: &BacktestMetrics, objective: &str) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_combo(
     idx: usize,
     combo: HashMap<String, Value>,
@@ -588,6 +598,7 @@ pub fn compute_deflated_sharpe_ratio(
 ) -> (f64, f64, f64) {
     let n_trials = all_trial_srs.len().max(1);
     let sr_std_ann = sample_std(all_trial_srs);
+    #[allow(clippy::approx_constant)]
     let gamma = 0.577_215_664_9_f64;
     let sr_0_ann = if n_trials <= 1 {
         0.0
@@ -611,6 +622,48 @@ pub fn compute_deflated_sharpe_ratio(
     (normal_cdf(z), sr_0_ann, sr_std_ann)
 }
 
+struct TrialControl<'a> {
+    max_trials_cap: usize,
+    cancel_flag: Option<&'a AtomicBool>,
+    progress_cb: Option<&'a (dyn Fn(OptimizationProgress) + Send + Sync)>,
+    completed: &'a AtomicUsize,
+    total_units: usize,
+    best_obj: &'a Mutex<Option<f64>>,
+    started: Instant,
+}
+
+impl<'a> TrialControl<'a> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn record_trial(&self, obj_val: f64) {
+        let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
+        let best_now = {
+            let mut guard = self.best_obj.lock().unwrap_or_else(|e| e.into_inner());
+            if obj_val.is_finite() {
+                match *guard {
+                    Some(cur) if cur >= obj_val => {}
+                    _ => *guard = Some(obj_val),
+                }
+            }
+            *guard
+        };
+        if let Some(cb) = self.progress_cb {
+            cb(OptimizationProgress {
+                completed: done.min(self.total_units.max(done)),
+                total: self.total_units.max(done),
+                best_objective: best_now,
+                elapsed_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+    }
+}
+
+type TrialEvalRow = (OptimizationTrial, f64, f64, usize);
+type TrialPassOutput = (Vec<TrialEvalRow>, usize, bool);
+
+#[allow(clippy::too_many_arguments)]
 fn run_single_pass_trials(
     project: &StrategyProject,
     project_dir: &Path,
@@ -619,8 +672,9 @@ fn run_single_pass_trials(
     is_events: &[MarketEvent],
     oos_plan: Option<(&[MarketEvent], usize)>,
     req: &OptimizationRequest,
-) -> (Vec<(OptimizationTrial, f64, f64, usize)>, usize, bool) {
-    let limit = req.max_trials.clamp(1, 200);
+    ctrl: &TrialControl<'_>,
+) -> TrialPassOutput {
+    let limit = req.max_trials.clamp(1, ctrl.max_trials_cap.max(1));
     if req.method == OptimizationMethod::BayesianTpe {
         let dims = req.param_ranges.len();
         let init_n = (limit / 3).max(6).min(limit);
@@ -644,7 +698,10 @@ fn run_single_pass_trials(
         let batch_res: Vec<_> = init_combos
             .into_par_iter()
             .filter_map(|(idx, combo)| {
-                evaluate_combo(
+                if ctrl.is_cancelled() {
+                    return None;
+                }
+                let out = evaluate_combo(
                     idx,
                     combo,
                     project,
@@ -654,7 +711,11 @@ fn run_single_pass_trials(
                     is_events,
                     oos_plan,
                     req,
-                )
+                );
+                if let Some(ref item) = out {
+                    ctrl.record_trial(item.0.objective_value);
+                }
+                out
             })
             .collect();
         for item in batch_res {
@@ -674,7 +735,7 @@ fn run_single_pass_trials(
         }
 
         let mut round = 0usize;
-        while results.len() < limit && !observed.is_empty() {
+        while results.len() < limit && !observed.is_empty() && !ctrl.is_cancelled() {
             round += 1;
             let remain = limit - results.len();
             let batch_sz = remain.min(6);
@@ -696,7 +757,10 @@ fn run_single_pass_trials(
             let round_res: Vec<_> = combos
                 .into_par_iter()
                 .filter_map(|(idx, combo)| {
-                    evaluate_combo(
+                    if ctrl.is_cancelled() {
+                        return None;
+                    }
+                    let out = evaluate_combo(
                         idx,
                         combo,
                         project,
@@ -706,7 +770,11 @@ fn run_single_pass_trials(
                         is_events,
                         oos_plan,
                         req,
-                    )
+                    );
+                    if let Some(ref item) = out {
+                        ctrl.record_trial(item.0.objective_value);
+                    }
+                    out
                 })
                 .collect();
             if round_res.is_empty() {
@@ -731,13 +799,16 @@ fn run_single_pass_trials(
         return (results, limit, false);
     }
 
-    let (combos, total_grid_size) = build_parameter_grid(req);
+    let (combos, total_grid_size) = build_parameter_grid(req, ctrl.max_trials_cap);
     let grid_truncated = total_grid_size > combos.len();
     let results: Vec<_> = combos
         .into_par_iter()
         .enumerate()
         .filter_map(|(idx, combo)| {
-            evaluate_combo(
+            if ctrl.is_cancelled() {
+                return None;
+            }
+            let out = evaluate_combo(
                 idx,
                 combo,
                 project,
@@ -747,7 +818,11 @@ fn run_single_pass_trials(
                 is_events,
                 oos_plan,
                 req,
-            )
+            );
+            if let Some(ref item) = out {
+                ctrl.record_trial(item.0.objective_value);
+            }
+            out
         })
         .collect();
     (results, total_grid_size, grid_truncated)
@@ -761,10 +836,36 @@ pub fn run_optimization(
     events: &[MarketEvent],
     req: &OptimizationRequest,
 ) -> Result<OptimizationResult> {
+    run_optimization_with_control(
+        project,
+        project_dir,
+        runtime_dir,
+        dataset_info,
+        events,
+        req,
+        MAX_SYNC_OPTIMIZATION_TRIALS,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_optimization_with_control(
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    dataset_info: &DatasetInfo,
+    events: &[MarketEvent],
+    req: &OptimizationRequest,
+    max_trials_cap: usize,
+    cancel_flag: Option<&AtomicBool>,
+    progress_cb: Option<&(dyn Fn(OptimizationProgress) + Send + Sync)>,
+) -> Result<OptimizationResult> {
     if req.param_ranges.is_empty() {
         return Err(anyhow!("Provide at least one parameter range to optimize"));
     }
     let started = Instant::now();
+    let eff_cap = max_trials_cap.clamp(1, MAX_ASYNC_OPTIMIZATION_TRIALS);
     let warmup_hint = infer_oos_warmup_events(req, dataset_info);
 
     let (is_events, oos_plan) = if req.walk_forward_mode == WalkForwardMode::Single {
@@ -777,6 +878,51 @@ pub fn run_optimization(
         (events, None)
     };
 
+    let planned_main = if req.method == OptimizationMethod::BayesianTpe {
+        req.max_trials.clamp(1, eff_cap)
+    } else {
+        build_parameter_grid(req, eff_cap).0.len().max(1)
+    };
+    let folds_planned = if req.walk_forward_mode != WalkForwardMode::Single {
+        let fold_count = req.walk_forward_windows.unwrap_or(4);
+        let split_ratio = req.walk_forward_split.unwrap_or(0.7);
+        build_walk_forward_folds(
+            events,
+            req.walk_forward_mode,
+            fold_count,
+            split_ratio,
+            warmup_hint,
+        )
+    } else {
+        Vec::new()
+    };
+    let fold_trial_budget = req.max_trials.clamp(1, eff_cap).min(24);
+    let total_units = planned_main + folds_planned.len() * fold_trial_budget;
+
+    let completed = AtomicUsize::new(0);
+    let best_obj = Mutex::new(None);
+    let ctrl = TrialControl {
+        max_trials_cap: eff_cap,
+        cancel_flag,
+        progress_cb,
+        completed: &completed,
+        total_units,
+        best_obj: &best_obj,
+        started,
+    };
+
+    if let Some(cb) = progress_cb {
+        cb(OptimizationProgress {
+            completed: 0,
+            total: total_units,
+            best_objective: None,
+            elapsed_ms: 0.0,
+        });
+    }
+    if ctrl.is_cancelled() {
+        return Err(anyhow!("Optimization cancelled"));
+    }
+
     let (mut evaluated, total_grid_size, grid_truncated) = run_single_pass_trials(
         project,
         project_dir,
@@ -785,7 +931,11 @@ pub fn run_optimization(
         is_events,
         oos_plan,
         req,
+        &ctrl,
     );
+    if ctrl.is_cancelled() {
+        return Err(anyhow!("Optimization cancelled"));
+    }
     if evaluated.is_empty() {
         return Err(anyhow!("No valid optimization trials completed"));
     }
@@ -817,25 +967,19 @@ pub fn run_optimization(
     let mut pbo_estimate = 0.0;
 
     if req.walk_forward_mode != WalkForwardMode::Single {
-        let fold_count = req.walk_forward_windows.unwrap_or(4);
-        let split_ratio = req.walk_forward_split.unwrap_or(0.7);
-        let folds = build_walk_forward_folds(
-            events,
-            req.walk_forward_mode,
-            fold_count,
-            split_ratio,
-            warmup_hint,
-        );
         let mut fold_req = req.clone();
         fold_req.walk_forward_mode = WalkForwardMode::Single;
         fold_req.walk_forward_split = None;
-        fold_req.max_trials = req.max_trials.min(24);
+        fold_req.max_trials = fold_trial_budget;
 
         let mut chain_capital = req.execution.initial_cash.max(1.0);
         let mut peak = chain_capital;
         let mut negative_oos_folds = 0usize;
 
-        for (fi, (f_is, f_oos, f_warm)) in folds.iter().enumerate() {
+        for (fi, (f_is, f_oos, f_warm)) in folds_planned.iter().enumerate() {
+            if ctrl.is_cancelled() {
+                return Err(anyhow!("Optimization cancelled"));
+            }
             let (mut f_res, _, _) = run_single_pass_trials(
                 project,
                 project_dir,
@@ -844,7 +988,11 @@ pub fn run_optimization(
                 f_is,
                 None,
                 &fold_req,
+                &ctrl,
             );
+            if ctrl.is_cancelled() {
+                return Err(anyhow!("Optimization cancelled"));
+            }
             if f_res.is_empty() {
                 continue;
             }
@@ -996,8 +1144,16 @@ pub fn run_optimization(
 
 /// Builds parameter combinations; supports Grid (uniform strided when over `max_trials`), Random,
 /// and stratified Latin Hypercube sampling.
-fn build_parameter_grid(req: &OptimizationRequest) -> (Vec<HashMap<String, Value>>, usize) {
-    let limit = req.max_trials.clamp(1, 200);
+fn build_parameter_grid(
+    req: &OptimizationRequest,
+    max_trials_cap: usize,
+) -> (Vec<HashMap<String, Value>>, usize) {
+    let limit = req.max_trials.clamp(1, max_trials_cap.max(1));
+    let axis_cap = if max_trials_cap > MAX_SYNC_OPTIMIZATION_TRIALS {
+        250
+    } else {
+        50
+    };
     match req.method {
         OptimizationMethod::Grid => {
             let mut axes: Vec<(String, Vec<Value>)> = Vec::new();
@@ -1005,7 +1161,7 @@ fn build_parameter_grid(req: &OptimizationRequest) -> (Vec<HashMap<String, Value
                 let mut vals = Vec::new();
                 let step = r.step.abs().max(1e-6);
                 let mut v = r.min;
-                while v <= r.max + 1e-9 && vals.len() < 50 {
+                while v <= r.max + 1e-9 && vals.len() < axis_cap {
                     if r.is_int {
                         vals.push(Value::from(v.round() as i64));
                     } else {
@@ -1130,7 +1286,7 @@ mod tests {
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
         };
-        let (combos, total) = build_parameter_grid(&req);
+        let (combos, total) = build_parameter_grid(&req, MAX_SYNC_OPTIMIZATION_TRIALS);
         assert_eq!(total, 100);
         assert_eq!(combos.len(), 10);
         let first_axis_vals: std::collections::HashSet<i64> = combos
@@ -1142,6 +1298,29 @@ mod tests {
             "Uniform strided grid must cover first axis across [1..10], got {:?}",
             first_axis_vals
         );
+
+        let mut async_req = req.clone();
+        async_req.param_ranges = vec![
+            ParamRange {
+                name: "a".into(),
+                min: 1.0,
+                max: 100.0,
+                step: 1.0,
+                is_int: true,
+            },
+            ParamRange {
+                name: "b".into(),
+                min: 1.0,
+                max: 50.0,
+                step: 1.0,
+                is_int: true,
+            },
+        ];
+        async_req.max_trials = MAX_ASYNC_OPTIMIZATION_TRIALS;
+        let (async_combos, async_total) =
+            build_parameter_grid(&async_req, MAX_ASYNC_OPTIMIZATION_TRIALS);
+        assert_eq!(async_total, 5_000);
+        assert_eq!(async_combos.len(), 5_000);
     }
 
     #[test]

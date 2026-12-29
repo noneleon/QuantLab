@@ -544,6 +544,8 @@ impl OkxAdapter {
                 }
             }
         }
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert("USDT".to_string(), cash);
         Ok(BrokerAccountSnapshot {
             account_id: if self.is_demo() {
                 "OKX-V5-DEMO".into()
@@ -555,6 +557,7 @@ impl OkxAdapter {
             equity,
             buying_power: Some(cash),
             positions,
+            cash_balances,
         })
     }
 }

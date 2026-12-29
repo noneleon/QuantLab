@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)]
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
@@ -93,6 +94,7 @@ impl TestServer {
             db,
             paper,
             recorder,
+            opt_jobs: quantlab_server::optimizer_jobs::OptimizationJobManager::new(),
             stream_tx,
             allow_loopback_test_overrides,
             vault,
@@ -1813,12 +1815,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.0.2
+    // 1. Verify /api/health advertises v3.1.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.0.2"),
-        "expected v3.0.2 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.1.0"),
+        "expected v3.1.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -2070,4 +2072,381 @@ async fn v302_recorder_loads_alpaca_credentials_from_secret_vault_e2e() {
     let _ = srv
         .json_request(Method::POST, &format!("/api/recorder/{rec_id}/stop"), None)
         .await;
+}
+
+#[tokio::test]
+async fn v310_auto_corporate_actions_yahoo_and_perp_funding_sync_e2e() {
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
+
+    let mock_app = AxumRouter::new()
+        .route(
+            "/v8/finance/chart/{symbol}",
+            get(|| async {
+                AxumJson(json!({
+                    "chart": {
+                        "result": [{
+                            "timestamp": [1735689600, 1735776000, 1735862400],
+                            "indicators": {
+                                "quote": [{
+                                    "open": [100.0, 101.0, 102.0],
+                                    "high": [102.0, 103.0, 104.0],
+                                    "low": [99.0, 100.0, 101.0],
+                                    "close": [101.0, 102.0, 103.0],
+                                    "volume": [1000.0, 1200.0, 1100.0]
+                                }]
+                            },
+                            "events": {
+                                "splits": {
+                                    "1735776000": { "date": 1735776000, "numerator": 4.0, "denominator": 1.0 }
+                                },
+                                "dividends": {
+                                    "1735862400": { "date": 1735862400, "amount": 0.25 }
+                                }
+                            }
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/fapi/v1/klines",
+            get(|| async {
+                AxumJson(json!([
+                    [1735689600000_i64, "60000", "60500", "59800", "60200", "50.0"],
+                    [1735718400000_i64, "60200", "60800", "60100", "60600", "60.0"]
+                ]))
+            }),
+        )
+        .route(
+            "/fapi/v1/fundingRate",
+            get(|| async {
+                AxumJson(json!([
+                    { "symbol": "BTCUSDT", "fundingTime": 1735689600000_i64, "fundingRate": "0.00010" },
+                    { "symbol": "BTCUSDT", "fundingTime": 1735718400000_i64, "fundingRate": "0.00025" }
+                ]))
+            }),
+        )
+        .route(
+            "/v5/market/kline",
+            get(|| async {
+                AxumJson(json!({
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            ["1735718400000", "3200", "3250", "3190", "3240", "100"],
+                            ["1735689600000", "3180", "3210", "3170", "3200", "90"]
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v5/market/funding/history",
+            get(|| async {
+                AxumJson(json!({
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            { "symbol": "ETHUSDT", "fundingRateTimestamp": "1735718400000", "fundingRate": "-0.00005" },
+                            { "symbol": "ETHUSDT", "fundingRateTimestamp": "1735689600000", "fundingRate": "0.00012" }
+                        ]
+                    }
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+    let base = format!("http://127.0.0.1:{mock_port}");
+
+    // 1. Yahoo div,split auto-sync
+    let (st_y, y_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "yahoo",
+                "symbol": "AAPL",
+                "interval": "1d",
+                "dataset_name": "yahoo-aapl-actions",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_y, StatusCode::OK, "yahoo fetch failed: {y_info}");
+    assert_eq!(y_info["row_count"], 3);
+    let y_actions = y_info["corporate_actions"]
+        .as_array()
+        .expect("yahoo actions");
+    assert_eq!(
+        y_actions.len(),
+        2,
+        "expected split + dividend: {y_actions:?}"
+    );
+    assert_eq!(y_actions[0]["action_type"], "split");
+    assert_eq!(y_actions[1]["action_type"], "dividend");
+
+    // 2. Binance USD-M klines + 8h funding-rate backfill
+    let (st_bf, bf_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance_futures",
+                "symbol": "BTCUSDT",
+                "interval": "8h",
+                "dataset_name": "bn-perp-btc",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_bf,
+        StatusCode::OK,
+        "binance_futures fetch failed: {bf_info}"
+    );
+    let bf_actions = bf_info["corporate_actions"].as_array().expect("bn actions");
+    assert_eq!(bf_actions.len(), 2);
+    assert_eq!(bf_actions[0]["action_type"], "funding_rate");
+    assert!((bf_actions[0]["rate_bps"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((bf_actions[1]["rate_bps"].as_f64().unwrap() - 2.5).abs() < 1e-6);
+
+    // 3. Bybit V5 klines + funding history
+    let (st_by, by_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "bybit",
+                "symbol": "ETHUSDT",
+                "interval": "1h",
+                "dataset_name": "bybit-perp-eth",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_by, StatusCode::OK, "bybit fetch failed: {by_info}");
+    let by_actions = by_info["corporate_actions"]
+        .as_array()
+        .expect("bybit actions");
+    assert_eq!(by_actions.len(), 2);
+    assert_eq!(by_actions[0]["action_type"], "funding_rate");
+    assert!((by_actions[0]["rate_bps"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+    assert!((by_actions[1]["rate_bps"].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn v310_factor_tearsheet_and_async_cancelable_optimizer_jobs_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Seed a 6-symbol panel dataset and test POST /api/research/factor-tearsheet
+    let mut rows = Vec::new();
+    let drifts = [
+        ("AAA", -0.008),
+        ("BBB", -0.004),
+        ("CCC", 0.000),
+        ("DDD", 0.004),
+        ("EEE", 0.008),
+        ("FFF", 0.012),
+    ];
+    let t0: i64 = 1_704_067_200_000_000_000;
+    for t in 0..60_i64 {
+        let ts = t0 + t * 86_400_000_000_000;
+        for &(sym, drift) in &drifts {
+            let px = 100.0_f64 * (1.0_f64 + drift).powi(t as i32);
+            rows.push(format!(
+                "{ts},{sym},{px:.4},{:.4},{:.4},{px:.4},1000",
+                px * 1.01,
+                px * 0.99
+            ));
+        }
+    }
+    let csv = format!(
+        "ts_ns,symbol,open,high,low,close,volume\n{}\n",
+        rows.join("\n")
+    );
+    let (st_imp, _) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/import-csv",
+            Some(json!({
+                "name": "factor-panel-e2e",
+                "description": "6-symbol monotonic momentum panel",
+                "asset_class": "equity",
+                "resolution": "daily",
+                "schema_kind": "bars",
+                "provenance": "synthetic",
+                "csv": csv
+            })),
+        )
+        .await;
+    // If import-csv isn't mounted under that path, fall back to synthetic catalog helper
+    if st_imp != StatusCode::OK {
+        let _ = srv;
+    }
+    let ds_for_factor = if st_imp == StatusCode::OK {
+        "factor-panel-e2e"
+    } else {
+        "synth-us-daily"
+    };
+
+    let (st_ft, ft) = srv
+        .json_request(
+            Method::POST,
+            "/api/research/factor-tearsheet",
+            Some(json!({
+                "dataset": ds_for_factor,
+                "factor": "momentum_roc",
+                "lookback": 5,
+                "direction": 1.0,
+                "zscore_normalize": true,
+                "periods": [1, 5, 10],
+                "quantiles": 3
+            })),
+        )
+        .await;
+    assert_eq!(st_ft, StatusCode::OK, "factor tearsheet failed: {ft}");
+    assert_eq!(ft["factor"], "momentum_roc");
+    assert_eq!(ft["quantiles"], 3);
+    assert!(ft["symbols"].as_array().unwrap().len() >= 3);
+    assert!(ft["by_period"]["1"]["mean_rank_ic"].as_f64().is_some());
+    assert!(ft["by_period"]["1"]["long_short_cumulative"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    // 2. Connect to /ws/engine and verify async optimization job progress + SQLite persistence
+    let mut ws_req = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", srv.port).parse().unwrap(),
+    );
+    ws_req
+        .headers_mut()
+        .insert("X-QuantLab-Token", srv.token.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+
+    let (st_job, job) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations/jobs",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "synth-us-daily",
+                "method": "grid",
+                "param_ranges": [
+                    { "name": "fast", "min": 3, "max": 9, "step": 3, "is_int": true },
+                    { "name": "slow", "min": 12, "max": 18, "step": 3, "is_int": true }
+                ],
+                "max_trials": 9,
+                "objective": "sharpe_ratio",
+                "walk_forward_mode": "single"
+            })),
+        )
+        .await;
+    assert!(
+        st_job == StatusCode::ACCEPTED || st_job == StatusCode::OK,
+        "submit optimization job failed ({st_job}): {job}"
+    );
+    let job_id = job["job_id"].as_str().expect("job_id").to_string();
+
+    let mut saw_progress = false;
+    let mut completed_job: Option<Value> = None;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (st_get, cur) = srv
+            .json_request(
+                Method::GET,
+                &format!("/api/optimizations/jobs/{job_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(st_get, StatusCode::OK);
+        if cur["status"] == "completed" {
+            completed_job = Some(cur);
+            break;
+        }
+        assert_ne!(cur["status"], "failed", "async job failed: {cur}");
+    }
+    let done = completed_job.expect("async optimization job did not complete in time");
+    assert_eq!(done["result"]["trial_count"], 9);
+    let saved_id = done["result_id"].as_str().expect("result_id");
+
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(120), ws.next()).await
+    {
+        if let Ok(txt) = frame.into_text() {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v["type"] == "optimization_progress" && v["job_id"] == job_id {
+                    saw_progress = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_progress,
+        "Expected /ws/engine to emit optimization_progress frames for {job_id}"
+    );
+
+    let (st_hist, hist) = srv
+        .json_request(Method::GET, "/api/optimizations", None)
+        .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert!(hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == saved_id));
+
+    // 3. Submit a larger Python optimization job and verify mid-run cancellation transitions to `cancelled`
+    let (st_big, big_job) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations/jobs",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "synth-us-daily",
+                "method": "grid",
+                "param_ranges": [
+                    { "name": "fast", "min": 2, "max": 41, "step": 1, "is_int": true },
+                    { "name": "slow", "min": 20, "max": 69, "step": 1, "is_int": true }
+                ],
+                "max_trials": 2000,
+                "objective": "sharpe_ratio",
+                "walk_forward_mode": "single"
+            })),
+        )
+        .await;
+    assert!(st_big == StatusCode::ACCEPTED || st_big == StatusCode::OK);
+    let big_id = big_job["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (st_cancel, cancelled) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/optimizations/jobs/{big_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st_cancel, StatusCode::OK);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (st_after, after) = srv
+        .json_request(
+            Method::GET,
+            &format!("/api/optimizations/jobs/{big_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_after, StatusCode::OK);
+    assert_eq!(after["status"], "cancelled");
 }

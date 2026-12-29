@@ -35,8 +35,10 @@ pub use ibkr::{
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
-    compute_deflated_sharpe_ratio, run_optimization, OptimizationMethod, OptimizationRequest,
-    OptimizationResult, OptimizationTrial, ParamRange, WalkForwardFold, WalkForwardMode,
+    compute_deflated_sharpe_ratio, run_optimization, run_optimization_with_control,
+    OptimizationMethod, OptimizationProgress, OptimizationRequest, OptimizationResult,
+    OptimizationTrial, ParamRange, WalkForwardFold, WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS,
+    MAX_SYNC_OPTIMIZATION_TRIALS,
 };
 pub use paper::{
     ManualOrderRequest, ObjectStorePersistFn, PaperDeployRequest, PaperEngineManager,
@@ -48,4 +50,7 @@ pub use portfolio_lab::{
 };
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
-pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};
+pub use research::{
+    run_factor_tearsheet, run_quantbook_research, FactorPreset, FactorTearsheetReport,
+    FactorTearsheetRequest, PeriodICStats, ResearchIndicatorReq, ResearchReport, ResearchRequest,
+};

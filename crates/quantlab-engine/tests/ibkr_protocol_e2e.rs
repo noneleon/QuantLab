@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)]
 use quantlab_core::{
     ExecutionConfig, OrderSide, OrderStatus, OrderType, RiskConfig, StrategyLanguage,
 };
@@ -1049,14 +1050,273 @@ fn on_tick(ctx, tick) {
     );
 
     // Verify real-time ObjectStore persistence sink received both init and tick StoreSet keys!
-    let saved = persisted_store.lock();
-    assert_eq!(saved.get("boot_flag").map(|s| s.as_str()), Some("1"));
-    assert_eq!(saved.get("ordered").map(|s| s.as_str()), Some("1"));
-    assert!(
-        saved.contains_key("last_tick_px"),
-        "Live StoreSet mutations must be persisted via ObjectStorePersistFn sink"
-    );
+    {
+        let saved = persisted_store.lock();
+        assert_eq!(saved.get("boot_flag").map(|s| s.as_str()), Some("1"));
+        assert_eq!(saved.get("ordered").map(|s| s.as_str()), Some("1"));
+        assert!(
+            saved.contains_key("last_tick_px"),
+            "Live StoreSet mutations must be persisted via ObjectStorePersistFn sink"
+        );
+    }
 
     manager.stop(&snap.id).await.unwrap();
     let _ = store.delete_project(&proj.id);
+}
+
+#[tokio::test]
+async fn v310_ibkr_multi_sleeve_meta_portfolio_e2e() {
+    use quantlab_engine::{AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mkt_data_symbols = Arc::new(Mutex::new(Vec::<String>::new()));
+    let placed_orders = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let mkt_bg = mkt_data_symbols.clone();
+    let ord_bg = placed_orders.clone();
+    let done_bg = done_flag.clone();
+
+    tokio::spawn(async move {
+        while !done_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap_or(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timeout",
+                )))
+            else {
+                break;
+            };
+            let mkt_conn = mkt_bg.clone();
+            let ord_conn = ord_bg.clone();
+            tokio::spawn(async move {
+                mock_accept_v100_handshake(&mut s, "DU7654321", 500).await;
+                let mut sent_ticks = false;
+                while let Some(frame) = mock_read_frame(&mut s).await {
+                    match frame.first().map(String::as_str) {
+                        // REQ_MKT_DATA (msg id 1): field 2 = req_id, field 4 = symbol
+                        Some("1") => {
+                            if let Some(sym) = frame.get(4) {
+                                let req_id = frame.get(2).cloned().unwrap_or_default();
+                                mkt_conn.lock().await.push(sym.clone());
+                                // Emit last tick price (tickType=4) immediately for this symbol
+                                let px = if sym == "AAPL" { "200.0" } else { "400.0" };
+                                mock_write_frame(&mut s, &["1", "6", &req_id, "4", px, "1", "0"])
+                                    .await;
+                                sent_ticks = true;
+                            }
+                        }
+                        // PLACE_ORDER (msg id 3): field 3 = symbol, field 17 = qty
+                        Some("3") => {
+                            let sym = frame.get(3).cloned().unwrap_or_default();
+                            let qty = frame.get(17).cloned().unwrap_or_default();
+                            ord_conn.lock().await.push((sym, qty));
+                        }
+                        Some("5") => {
+                            mock_write_frame(&mut s, &["53", "1"]).await;
+                        }
+                        Some("6") => {
+                            if frame.get(2).map(String::as_str) == Some("1") {
+                                mock_write_frame(
+                                    &mut s,
+                                    &["6", "2", "TotalCashValue", "100000.00", "USD", "DU7654321"],
+                                )
+                                .await;
+                                mock_write_frame(
+                                    &mut s,
+                                    &["6", "2", "NetLiquidation", "100000.00", "USD", "DU7654321"],
+                                )
+                                .await;
+                                mock_write_frame(&mut s, &["54", "1", "DU7654321"]).await;
+                            }
+                        }
+                        Some("61") => {
+                            mock_write_frame(&mut s, &["62", "1"]).await;
+                        }
+                        _ => {
+                            if sent_ticks {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let root = repo_root();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v310_ibkr_meta_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&root, &tmp_ws).unwrap();
+    let p_aapl = store
+        .create_project("IBKR Sleeve AAPL", "sleeve 1", StrategyLanguage::Rhai, None)
+        .unwrap();
+    let mut pa_manifest = p_aapl.manifest.clone();
+    pa_manifest.resolution = quantlab_core::Resolution::Tick;
+    store.update_manifest(&p_aapl.id, pa_manifest).unwrap();
+    store
+        .write_file(
+            &p_aapl.id,
+            "main.rhai",
+            r#"
+                fn initialize(ctx) { ctx.state_set("sent", "0"); }
+                fn on_tick(ctx, tick) {
+                    if tick.symbol == "AAPL" && ctx.state_str("sent") == "0" {
+                        ctx.state_set("sent", "1");
+                        ctx.market_order("AAPL", 10.0);
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+    let p_msft = store
+        .create_project("IBKR Sleeve MSFT", "sleeve 2", StrategyLanguage::Rhai, None)
+        .unwrap();
+    let mut pm_manifest = p_msft.manifest.clone();
+    pm_manifest.resolution = quantlab_core::Resolution::Tick;
+    store.update_manifest(&p_msft.id, pm_manifest).unwrap();
+    store
+        .write_file(
+            &p_msft.id,
+            "main.rhai",
+            r#"
+                fn initialize(ctx) { ctx.state_set("sent", "0"); }
+                fn on_tick(ctx, tick) {
+                    if tick.symbol == "MSFT" && ctx.state_str("sent") == "0" {
+                        ctx.state_set("sent", "1");
+                        ctx.market_order("MSFT", 20.0);
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+
+    let pa = store.get_project(&p_aapl.id).unwrap();
+    let pa_dir = store.project_dir(&p_aapl.id).unwrap();
+    let pm = store.get_project(&p_msft.id).unwrap();
+    let pm_dir = store.project_dir(&p_msft.id).unwrap();
+
+    let mgr = PaperEngineManager::new().with_reconcile_interval(Duration::from_secs(60));
+    let mut ibkr_cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port,
+        mode: IbkrTradingMode::Paper,
+        expected_account: "DU7654321".into(),
+        ..Default::default()
+    };
+
+    // 1. Disarmed IbkrLive on Meta-Portfolio must be rejected by safety locks
+    let mut live_spec = MetaPortfolioSpec {
+        id: "meta-ibkr-live-disarmed".into(),
+        name: "Disarmed Live IBKR".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 100_000.0,
+        rebalance_every_steps: 0,
+        rebalance_cost_bps: 0.0,
+        components: vec![MetaPortfolioComponent {
+            project_id: pa.id.clone(),
+            project_name: pa.manifest.name.clone(),
+            symbol: "AAPL".into(),
+            weight: 0.5,
+            parameters: HashMap::new(),
+        }],
+        execution: ExecutionConfig::default(),
+        risk: Some(RiskConfig::default()),
+        execution_venue: ExecutionVenue::IbkrLive,
+        feed_source: MarketFeedSource::IbkrTws,
+        credential_profile: None,
+        arm_live_trading: false,
+        broker_endpoint_override: None,
+        ws_endpoint_override: None,
+        ibkr: IbkrConfig {
+            host: "127.0.0.1".into(),
+            port: 7496,
+            mode: IbkrTradingMode::Live,
+            expected_account: "U9999999".into(),
+            arm_live_trading: false,
+            ..Default::default()
+        },
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    assert!(
+        mgr.deploy_meta_portfolio(
+            live_spec.clone(),
+            vec![(pa.clone(), pa_dir.clone())],
+            root.join("runtime"),
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .is_err(),
+        "Disarmed IbkrLive Meta-Portfolio must be rejected"
+    );
+
+    // 2. Armed IbkrPaper 2-sleeve Meta-Portfolio subscribes to both AAPL & MSFT and routes weight-scaled orders
+    ibkr_cfg.port = port;
+    live_spec.id = "meta-ibkr-paper-2sleeve".into();
+    live_spec.name = "IBKR Dual Sleeve".into();
+    live_spec.execution_venue = ExecutionVenue::IbkrPaper;
+    live_spec.ibkr = ibkr_cfg;
+    live_spec.components = vec![
+        MetaPortfolioComponent {
+            project_id: pa.id.clone(),
+            project_name: pa.manifest.name.clone(),
+            symbol: "AAPL".into(),
+            weight: 0.6,
+            parameters: HashMap::new(),
+        },
+        MetaPortfolioComponent {
+            project_id: pm.id.clone(),
+            project_name: pm.manifest.name.clone(),
+            symbol: "MSFT".into(),
+            weight: 0.4,
+            parameters: HashMap::new(),
+        },
+    ];
+
+    let snap = mgr
+        .deploy_meta_portfolio(
+            live_spec,
+            vec![(pa, pa_dir), (pm, pm_dir)],
+            root.join("runtime"),
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+    assert!(snap.broker_connected);
+    assert_eq!(snap.broker_account.as_deref(), Some("DU7654321"));
+
+    let mut got_both_orders = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if placed_orders.lock().await.len() >= 2 {
+            got_both_orders = true;
+            break;
+        }
+    }
+    let subs = mkt_data_symbols.lock().await.clone();
+    assert!(
+        subs.contains(&"AAPL".to_string()) && subs.contains(&"MSFT".to_string()),
+        "Expected multi-symbol req_mkt_data for AAPL and MSFT, got {subs:?}"
+    );
+    let ords = placed_orders.lock().await.clone();
+    assert!(
+        got_both_orders,
+        "Expected both IBKR sleeves to place weight-scaled orders, got {ords:?}"
+    );
+    assert!(
+        ords.iter().any(|(s, q)| s == "AAPL" && q.starts_with('6')),
+        "Expected AAPL order scaled by 0.6 (10 -> 6), got {ords:?}"
+    );
+    assert!(
+        ords.iter().any(|(s, q)| s == "MSFT" && q.starts_with('8')),
+        "Expected MSFT order scaled by 0.4 (20 -> 8), got {ords:?}"
+    );
+
+    done_flag.store(true, Ordering::Relaxed);
+    let _ = mgr.stop(&snap.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_ws);
 }

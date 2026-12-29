@@ -68,7 +68,7 @@ fn parse_alpaca_order(val: &Value) -> Option<Order> {
         .get("updated_at")
         .or_else(|| val.get("submitted_at"))
         .and_then(|x| x.as_str())
-        .and_then(|s| parse_timestamp_ns(s))
+        .and_then(parse_timestamp_ns)
         .unwrap_or_else(now_ns);
     Some(Order {
         id: format!("alp-{ex_id}"),
@@ -164,7 +164,7 @@ pub fn parse_alpaca_activity_fill(val: &Value) -> Option<Fill> {
     let ts_ns = val
         .get("transaction_time")
         .and_then(|x| x.as_str())
-        .and_then(|s| parse_timestamp_ns(s))
+        .and_then(parse_timestamp_ns)
         .unwrap_or_else(now_ns);
     let exec_id = canonical_alpaca_exec_id(act_id);
     Some(Fill {
@@ -224,7 +224,7 @@ pub fn parse_alpaca_ws_event(raw_json: &str) -> Option<BrokerEvent> {
             let ts_ns = data
                 .get("timestamp")
                 .and_then(|x| x.as_str())
-                .and_then(|s| parse_timestamp_ns(s))
+                .and_then(parse_timestamp_ns)
                 .unwrap_or_else(now_ns);
             Some(BrokerEvent::Fill(Fill {
                 fill_id,
@@ -520,6 +520,8 @@ impl AlpacaAdapter {
                 }
             }
         }
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert("USD".to_string(), cash);
         Ok(BrokerAccountSnapshot {
             account_id: acct_num,
             currency: "USD".into(),
@@ -527,6 +529,7 @@ impl AlpacaAdapter {
             equity,
             buying_power: bp,
             positions,
+            cash_balances,
         })
     }
 }
@@ -598,10 +601,10 @@ impl BrokerAdapter for AlpacaAdapter {
         if let Some(tp_pct) = req.trailing_pct {
             payload["trail_percent"] = json!(tp_pct.to_string());
         }
-        if req.take_profit.is_some() && req.stop_loss.is_some() {
+        if let (Some(tp), Some(sl)) = (req.take_profit, req.stop_loss) {
             payload["order_class"] = json!("bracket");
-            payload["take_profit"] = json!({ "limit_price": req.take_profit.unwrap().to_string() });
-            payload["stop_loss"] = json!({ "stop_price": req.stop_loss.unwrap().to_string() });
+            payload["take_profit"] = json!({ "limit_price": tp.to_string() });
+            payload["stop_loss"] = json!({ "stop_price": sl.to_string() });
         }
         let val = self.call("POST", "/v2/orders", Some(payload)).await?;
         let ex_id = val.get("id").and_then(|x| x.as_str()).unwrap_or("unknown");

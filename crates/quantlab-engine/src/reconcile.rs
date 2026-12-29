@@ -200,10 +200,8 @@ pub fn reconcile_live_session_against_backtest(
                 continue;
             }
             let dt = (bf.ts_ns - lf.ts_ns).abs();
-            if dt <= match_window_ns {
-                if best_idx.map(|(_, prev)| dt < prev).unwrap_or(true) {
-                    best_idx = Some((idx, dt));
-                }
+            if dt <= match_window_ns && best_idx.map(|(_, prev)| dt < prev).unwrap_or(true) {
+                best_idx = Some((idx, dt));
             }
         }
         if let Some((bidx, _)) = best_idx {

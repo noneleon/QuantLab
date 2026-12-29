@@ -7,7 +7,15 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone)]
 pub struct PortfolioAccountant {
     pub initial_cash: f64,
+    pub base_currency: String,
+    /// Total base-currency-equivalent cash (`sum_c cash_balances[c] * fx_rate_to_base(c)`).
+    /// Always kept synchronized with `cash_balances` for full backward compatibility.
     pub cash: f64,
+    /// Native per-currency settled cash ledger (e.g. `{"USD": 100000.0, "EUR": -1000.0}`).
+    pub cash_balances: BTreeMap<String, f64>,
+    pub auto_fx_sweep: bool,
+    pub fx_spread_bps: f64,
+    pub fx_borrow_apr_bps: f64,
     pub account_type: AccountType,
     pub symbols: SymbolPropertiesRegistry,
     pub total_fees: f64,
@@ -40,9 +48,21 @@ impl PortfolioAccountant {
         account_type: AccountType,
         symbols: SymbolPropertiesRegistry,
     ) -> Self {
+        let base_currency = if symbols.base_currency.trim().is_empty() {
+            "USD".to_string()
+        } else {
+            symbols.base_currency.trim().to_uppercase()
+        };
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert(base_currency.clone(), initial_cash);
         Self {
             initial_cash,
+            base_currency,
             cash: initial_cash,
+            cash_balances,
+            auto_fx_sweep: account_type == AccountType::Cash,
+            fx_spread_bps: 2.0,
+            fx_borrow_apr_bps: 0.0,
             account_type,
             symbols,
             total_fees: 0.0,
@@ -58,10 +78,130 @@ impl PortfolioAccountant {
         }
     }
 
+    pub fn with_fx_options(
+        mut self,
+        auto_fx_sweep: bool,
+        fx_spread_bps: f64,
+        fx_borrow_apr_bps: f64,
+    ) -> Self {
+        self.auto_fx_sweep = auto_fx_sweep || self.account_type == AccountType::Cash;
+        self.fx_spread_bps = if fx_spread_bps.is_finite() && fx_spread_bps >= 0.0 {
+            fx_spread_bps
+        } else {
+            2.0
+        };
+        self.fx_borrow_apr_bps = if fx_borrow_apr_bps.is_finite() && fx_borrow_apr_bps >= 0.0 {
+            fx_borrow_apr_bps
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn fx_rate_for_ccy(&self, currency: &str) -> f64 {
+        let cur = currency.trim().to_uppercase();
+        if cur.is_empty()
+            || cur == self.base_currency
+            || (self.base_currency == "USD" && matches!(cur.as_str(), "USDT" | "USDC"))
+        {
+            return 1.0;
+        }
+        self.symbols
+            .fx_rates_to_base
+            .get(&cur)
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    pub fn total_cash_in_base(&self) -> f64 {
+        let mut total = 0.0;
+        for (ccy, &bal) in &self.cash_balances {
+            total += bal * self.fx_rate_for_ccy(ccy);
+        }
+        total
+    }
+
+    pub fn sync_base_cash_cache(&mut self) {
+        self.cash = self.total_cash_in_base();
+    }
+
+    pub fn set_fx_rate(&mut self, currency: &str, rate_to_base: f64) {
+        self.symbols.set_fx_rate_to_base(currency, rate_to_base);
+        self.sync_base_cash_cache();
+    }
+
+    pub fn set_base_cash(&mut self, amount: f64) {
+        self.cash_balances.clear();
+        self.cash_balances
+            .insert(self.base_currency.clone(), amount);
+        self.cash = amount;
+    }
+
+    pub fn reset_cash_balances(&mut self, balances: BTreeMap<String, f64>) {
+        if balances.is_empty() {
+            return;
+        }
+        self.cash_balances.clear();
+        for (ccy, bal) in balances {
+            let norm = ccy.trim().to_uppercase();
+            if !norm.is_empty() && bal.is_finite() {
+                *self.cash_balances.entry(norm).or_insert(0.0) += bal;
+            }
+        }
+        self.sync_base_cash_cache();
+    }
+
+    /// Settles a cash delta directly into `currency`'s bucket. When `currency != base_currency`
+    /// and a negative balance arises in `AccountType::Cash` or when `auto_fx_sweep` is enabled,
+    /// the deficit is automatically swept against `base_currency` at `fx_rate_to_base` with
+    /// `fx_spread_bps` friction.
+    pub fn apply_cash_delta_in_ccy(&mut self, currency: &str, delta_ccy: f64) {
+        if !delta_ccy.is_finite() || delta_ccy == 0.0 {
+            return;
+        }
+        let ccy = {
+            let raw = currency.trim().to_uppercase();
+            if raw.is_empty() {
+                self.base_currency.clone()
+            } else {
+                raw
+            }
+        };
+        let entry = self.cash_balances.entry(ccy.clone()).or_insert(0.0);
+        *entry += delta_ccy;
+        let bal_after = *entry;
+
+        let should_sweep = (self.account_type == AccountType::Cash || self.auto_fx_sweep)
+            && ccy != self.base_currency
+            && bal_after < -1e-12;
+        if should_sweep {
+            let deficit = -bal_after;
+            let fx = self.fx_rate_for_ccy(&ccy);
+            let base_cost = deficit * fx;
+            let sweep_fee = base_cost * (self.fx_spread_bps.max(0.0) / 10_000.0);
+            self.cash_balances.remove(&ccy);
+            *self
+                .cash_balances
+                .entry(self.base_currency.clone())
+                .or_insert(0.0) -= base_cost + sweep_fee;
+            self.total_fees += sweep_fee;
+            self.realized_pnl -= sweep_fee;
+        } else if ccy != self.base_currency && bal_after.abs() <= 1e-12 {
+            self.cash_balances.remove(&ccy);
+        }
+
+        self.sync_base_cash_cache();
+    }
+
     pub fn apply_fill(&mut self, fill: &mut Fill) {
         let sym = fill.symbol.to_uppercase();
         self.symbols.update_fx_from_market_price(&sym, fill.price);
-        let unit_scale = self.symbols.unit_scale(&sym);
+        let props = self.symbols.resolve(&sym);
+        let quote_ccy = props.quote_currency.clone();
+        let fx = self.fx_rate_for_ccy(&quote_ccy).max(1e-12);
+        let mult = props.contract_multiplier;
+        let unit_scale = mult * fx;
 
         let signed_qty = match fill.side {
             OrderSide::Buy => fill.quantity,
@@ -69,12 +209,14 @@ impl PortfolioAccountant {
         };
         let notional = fill.quantity * fill.price * unit_scale;
         let signed_fill_base = signed_qty * fill.price * unit_scale;
+        let signed_fill_quote = signed_qty * fill.price * mult;
+        let fee_quote = if fx > 1e-12 { fill.fee / fx } else { fill.fee };
         self.total_traded_notional += notional;
         self.total_fees += fill.fee;
         self.total_slippage += fill.slippage;
 
-        // Cash impact in base currency: buying spends cash, selling adds cash; fee always deducted.
-        self.cash -= signed_fill_base + fill.fee;
+        // Settle notional and fee directly in the instrument's quote currency.
+        self.apply_cash_delta_in_ccy(&quote_ccy, -(signed_fill_quote + fee_quote));
 
         let pos = self
             .positions
@@ -117,7 +259,7 @@ impl PortfolioAccountant {
                 .open_base_cost
                 .get(&sym)
                 .copied()
-                .unwrap_or_else(|| old_qty * pos.avg_cost * unit_scale);
+                .unwrap_or(old_qty * pos.avg_cost * unit_scale);
             let closed_base_cost = prev_base_cost * close_ratio;
             let closed_proceeds_base = if old_qty > 0.0 {
                 closed * fill.price * unit_scale
@@ -181,6 +323,7 @@ impl PortfolioAccountant {
         for (sym, &px) in prices {
             self.symbols.update_fx_from_market_price(sym, px);
         }
+        self.sync_base_cash_cache();
         for (sym, pos) in self.positions.iter_mut() {
             if let Some(&px) = prices.get(sym) {
                 pos.market_price = px;
@@ -200,19 +343,26 @@ impl PortfolioAccountant {
     /// to any open position on `action.symbol` without introducing artificial equity/drawdown jumps.
     pub fn apply_corporate_action(&mut self, action: &CorporateAction) -> Option<String> {
         let sym = action.symbol.trim().to_uppercase();
-        let unit_scale = self.symbols.unit_scale(&sym);
-        let pos = self.positions.get_mut(&sym)?;
-        if pos.quantity.abs() <= 1e-12 {
-            return None;
-        }
+        let props = self.symbols.resolve(&sym);
+        let quote_ccy = props.quote_currency.clone();
+        let mult = props.contract_multiplier;
+        let fx = self.fx_rate_for_ccy(&quote_ccy).max(1e-12);
+        let unit_scale = mult * fx;
+
+        let (qty, avg_cost, mkt_px) = {
+            let pos = self.positions.get(&sym)?;
+            if pos.quantity.abs() <= 1e-12 {
+                return None;
+            }
+            (pos.quantity, pos.avg_cost, pos.market_price)
+        };
 
         match &action.kind {
             CorporateActionKind::Split { ratio } => {
                 if !ratio.is_finite() || *ratio <= 0.0 {
                     return None;
                 }
-                let old_qty = pos.quantity;
-                let old_avg = pos.avg_cost;
+                let pos = self.positions.get_mut(&sym)?;
                 pos.quantity *= *ratio;
                 pos.avg_cost /= *ratio;
                 pos.market_price /= *ratio;
@@ -224,7 +374,7 @@ impl PortfolioAccountant {
                     .unwrap_or(pos.quantity * pos.avg_cost * unit_scale);
                 pos.unrealized_pnl = pos.market_value - cur_base_cost;
                 Some(format!(
-                    "CorporateAction Split ({sym} {ratio}x): qty {old_qty:.4} -> {:.4}, avg_cost {old_avg:.4} -> {:.4}",
+                    "CorporateAction Split ({sym} {ratio}x): qty {qty:.4} -> {:.4}, avg_cost {avg_cost:.4} -> {:.4}",
                     pos.quantity, pos.avg_cost
                 ))
             }
@@ -232,29 +382,36 @@ impl PortfolioAccountant {
                 if !cash_per_share.is_finite() || cash_per_share.abs() <= 1e-12 {
                     return None;
                 }
-                let div_cash = pos.quantity * (*cash_per_share) * unit_scale;
-                self.cash += div_cash;
-                self.realized_pnl += div_cash;
-                pos.realized_pnl += div_cash;
-                self.total_dividend_cash += div_cash;
+                let div_quote = qty * (*cash_per_share) * mult;
+                let div_base = div_quote * fx;
+                self.apply_cash_delta_in_ccy(&quote_ccy, div_quote);
+                self.realized_pnl += div_base;
+                self.total_dividend_cash += div_base;
+                if let Some(pos) = self.positions.get_mut(&sym) {
+                    pos.realized_pnl += div_base;
+                }
                 Some(format!(
-                    "CorporateAction Dividend ({sym} ${cash_per_share:.4}/unit on qty {:.4}): cash {:+.2}",
-                    pos.quantity, div_cash
+                    "CorporateAction Dividend ({sym} {cash_per_share:.4} {quote_ccy}/unit on qty {qty:.4}): cash {div_base:+.2} {}",
+                    self.base_currency
                 ))
             }
             CorporateActionKind::FundingRate { rate_bps } => {
                 if !rate_bps.is_finite() || rate_bps.abs() <= 1e-12 {
                     return None;
                 }
-                let signed_notional = pos.quantity * pos.market_price * unit_scale;
-                let funding_cash = -signed_notional * (*rate_bps / 10_000.0);
-                self.cash += funding_cash;
-                self.realized_pnl += funding_cash;
-                pos.realized_pnl += funding_cash;
-                self.total_funding_cash += funding_cash;
+                let signed_notional_quote = qty * mkt_px * mult;
+                let funding_quote = -signed_notional_quote * (*rate_bps / 10_000.0);
+                let funding_base = funding_quote * fx;
+                self.apply_cash_delta_in_ccy(&quote_ccy, funding_quote);
+                self.realized_pnl += funding_base;
+                self.total_funding_cash += funding_base;
+                if let Some(pos) = self.positions.get_mut(&sym) {
+                    pos.realized_pnl += funding_base;
+                }
                 Some(format!(
-                    "CorporateAction FundingRate ({sym} {rate_bps:+.2} bps on notional {:+.2}): cash {:+.2}",
-                    signed_notional, funding_cash
+                    "CorporateAction FundingRate ({sym} {rate_bps:+.2} bps on notional {:+.2}): cash {funding_base:+.2} {}",
+                    signed_notional_quote * fx,
+                    self.base_currency
                 ))
             }
             CorporateActionKind::FuturesRoll {
@@ -264,14 +421,17 @@ impl PortfolioAccountant {
                 if !price_offset.is_finite() {
                     return None;
                 }
-                let basis_shift = pos.quantity * (*price_offset) * unit_scale;
-                pos.avg_cost += *price_offset;
-                pos.market_price += *price_offset;
-                pos.market_value += basis_shift;
-                *self.open_base_cost.entry(sym.clone()).or_insert(0.0) += basis_shift;
-                self.cash -= basis_shift;
-                let cur_base_cost = self.open_base_cost.get(&sym).copied().unwrap_or(0.0);
-                pos.unrealized_pnl = pos.market_value - cur_base_cost;
+                let basis_shift_quote = qty * (*price_offset) * mult;
+                let basis_shift_base = basis_shift_quote * fx;
+                self.apply_cash_delta_in_ccy(&quote_ccy, -basis_shift_quote);
+                *self.open_base_cost.entry(sym.clone()).or_insert(0.0) += basis_shift_base;
+                if let Some(pos) = self.positions.get_mut(&sym) {
+                    pos.avg_cost += *price_offset;
+                    pos.market_price += *price_offset;
+                    pos.market_value += basis_shift_base;
+                    let cur_base_cost = self.open_base_cost.get(&sym).copied().unwrap_or(0.0);
+                    pos.unrealized_pnl = pos.market_value - cur_base_cost;
+                }
                 Some(format!(
                     "CorporateAction FuturesRoll ({sym} -> {}, offset {:+.4}): basis adjusted cleanly",
                     if next_contract.is_empty() { "NEXT" } else { next_contract },
@@ -281,20 +441,101 @@ impl PortfolioAccountant {
         }
     }
 
-    /// Accrues daily margin-loan interest (`annual_margin_rate`) on borrowed spot cash and
-    /// short-borrow fees (`annual_short_borrow_rate`) on open short spot/equity positions.
+    /// Settles a live/paper perpetual futures funding boundary (`00:00`, `08:00`, `16:00 UTC`
+    /// or venue `nextFundingTime`).
+    /// When `apply_cash == false` (remote broker venues whose authoritative cash is overwritten
+    /// by periodic `adapter.reconcile()`), tracks `total_funding_cash` and returns the
+    /// structured `[FUNDING]` log entry without double-counting against `rec.account`.
+    pub fn settle_live_funding(
+        &mut self,
+        symbol: &str,
+        rate_bps: f64,
+        mark_price: f64,
+        apply_cash: bool,
+    ) -> Option<String> {
+        if !rate_bps.is_finite()
+            || rate_bps.abs() <= 1e-12
+            || !mark_price.is_finite()
+            || mark_price <= 0.0
+        {
+            return None;
+        }
+        let sym = symbol.trim().to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        let quote_ccy = props.quote_currency.clone();
+        let mult = props.contract_multiplier;
+        let fx = self.fx_rate_for_ccy(&quote_ccy).max(1e-12);
+        let qty = self.positions.get(&sym).map(|p| p.quantity).unwrap_or(0.0);
+        if qty.abs() <= 1e-12 {
+            return None;
+        }
+        let signed_notional_quote = qty * mark_price * mult;
+        let funding_quote = -signed_notional_quote * (rate_bps / 10_000.0);
+        let funding_base = funding_quote * fx;
+        if apply_cash {
+            self.apply_cash_delta_in_ccy(&quote_ccy, funding_quote);
+            self.realized_pnl += funding_base;
+            if let Some(pos) = self.positions.get_mut(&sym) {
+                pos.realized_pnl += funding_base;
+            }
+        }
+        self.total_funding_cash += funding_base;
+        let mode = if apply_cash {
+            "settled"
+        } else {
+            "tracked (exchange-reconciled)"
+        };
+        Some(format!(
+            "[FUNDING] {sym} rate={rate_bps:+.3}bps mark={mark_price:.2} qty={qty:+.4} cash={funding_base:+.4} {} ({mode})",
+            self.base_currency
+        ))
+    }
+
+    /// Accrues daily margin-loan interest (`annual_margin_rate`) on borrowed spot cash,
+    /// foreign-currency debit borrow carry (`fx_borrow_apr_bps`) on negative non-base currency
+    /// balances in `AccountType::Margin`, and short-borrow fees (`annual_short_borrow_rate`)
+    /// on open short spot/equity positions.
     pub fn accrue_daily_carry(
         &mut self,
         days_elapsed: u64,
         annual_margin_rate: f64,
         annual_short_borrow_rate: f64,
     ) -> f64 {
-        if days_elapsed == 0 || (annual_margin_rate <= 0.0 && annual_short_borrow_rate <= 0.0) {
+        if days_elapsed == 0
+            || (annual_margin_rate <= 0.0
+                && annual_short_borrow_rate <= 0.0
+                && self.fx_borrow_apr_bps <= 0.0)
+        {
             return 0.0;
         }
 
-        // Reconstruct true settled cash (excluding unfunded futures contract offsets and
-        // segregating short-sale proceeds so short credits do not mask a long margin loan).
+        let days = days_elapsed as f64;
+        let mut total_cost_base = 0.0;
+
+        // 1. Foreign-currency debit balance borrow carry (settled directly in each negative currency).
+        if self.account_type == AccountType::Margin && self.fx_borrow_apr_bps > 0.0 {
+            let fx_apr = self.fx_borrow_apr_bps / 10_000.0;
+            let debits: Vec<(String, f64)> = self
+                .cash_balances
+                .iter()
+                .filter(|(c, &b)| c.as_str() != self.base_currency.as_str() && b < -1e-12)
+                .map(|(c, &b)| (c.clone(), -b))
+                .collect();
+            for (ccy, debit_amt) in debits {
+                let interest_ccy = debit_amt * (fx_apr / 365.0) * days;
+                if interest_ccy > 1e-12 {
+                    let fx = self.fx_rate_for_ccy(&ccy);
+                    self.apply_cash_delta_in_ccy(&ccy, -interest_ccy);
+                    let cost_base = interest_ccy * fx;
+                    self.realized_pnl -= cost_base;
+                    self.total_carry_cost += cost_base;
+                    total_cost_base += cost_base;
+                }
+            }
+        }
+
+        // 2. Reconstruct true settled cash (excluding unfunded futures contract offsets and
+        //    segregating short-sale proceeds so short credits do not mask a long margin loan).
         let mut free_settled_cash = self.cash;
         let mut short_spot_notional = 0.0;
 
@@ -305,18 +546,25 @@ impl PortfolioAccountant {
             let props = self.symbols.resolve(sym);
             let base_cost = self.open_base_cost.get(sym).copied().unwrap_or(0.0);
             if props.asset_class == AssetClass::Futures {
-                // Variation-margin futures do not spend/borrow upfront notional principal;
-                // add back the synthetic notional cash offset plus current variation margin.
                 free_settled_cash += base_cost + pos.unrealized_pnl;
             } else if pos.quantity < 0.0 {
-                // Short sale proceeds are held as short collateral and accrue short-borrow carry.
                 free_settled_cash -= base_cost.abs();
                 short_spot_notional += pos.market_value.abs();
             }
         }
 
-        let borrowed_margin_loan = (-free_settled_cash).max(0.0);
-        let days = days_elapsed as f64;
+        let borrowed_margin_loan = if self.fx_borrow_apr_bps > 0.0 {
+            // Avoid double-charging foreign currency debits already accrued above.
+            let non_base_debit_base: f64 = self
+                .cash_balances
+                .iter()
+                .filter(|(c, &b)| c.as_str() != self.base_currency.as_str() && b < -1e-12)
+                .map(|(c, &b)| (-b) * self.fx_rate_for_ccy(c))
+                .sum();
+            (-free_settled_cash - non_base_debit_base).max(0.0)
+        } else {
+            (-free_settled_cash).max(0.0)
+        };
         let margin_interest = if annual_margin_rate.is_finite() && annual_margin_rate > 0.0 {
             borrowed_margin_loan * (annual_margin_rate / 365.0) * days
         } else {
@@ -330,11 +578,13 @@ impl PortfolioAccountant {
 
         let carry_cost = margin_interest + borrow_fee;
         if carry_cost > 1e-12 {
-            self.cash -= carry_cost;
+            let base_ccy = self.base_currency.clone();
+            self.apply_cash_delta_in_ccy(&base_ccy, -carry_cost);
             self.realized_pnl -= carry_cost;
             self.total_carry_cost += carry_cost;
+            total_cost_base += carry_cost;
         }
-        carry_cost
+        total_cost_base
     }
 
     pub fn snapshot(&self, ts_ns: TimestampNs) -> PortfolioSnapshot {
@@ -357,7 +607,8 @@ impl PortfolioAccountant {
             }
         }
 
-        let equity = self.cash + holdings_value;
+        let cash_base = self.total_cash_in_base();
+        let equity = cash_base + holdings_value;
         let free_margin = equity - initial_margin_req;
         let margin_call = self.account_type == AccountType::Margin
             && maintenance_margin_req > 0.0
@@ -365,7 +616,7 @@ impl PortfolioAccountant {
 
         PortfolioSnapshot {
             ts_ns,
-            cash: self.cash,
+            cash: cash_base,
             equity,
             holdings_value,
             unrealized_pnl,
@@ -379,6 +630,8 @@ impl PortfolioAccountant {
             total_carry_cost: self.total_carry_cost,
             total_dividend_cash: self.total_dividend_cash,
             total_funding_cash: self.total_funding_cash,
+            base_currency: self.base_currency.clone(),
+            cash_balances: self.cash_balances.clone(),
         }
     }
 }
@@ -594,5 +847,145 @@ mod tests {
         });
         assert!((acct_perp.total_funding_cash - (-6.0)).abs() < 1e-6);
         assert!((acct_perp.snapshot(60_000).equity - 49_994.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_currency_cash_book_fx_moves_sweep_and_margin_borrow_carry() {
+        // 1. Margin account with auto_fx_sweep = false keeps EUR deficit separate & accrues FX borrow carry
+        let mut reg = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        let mut sap = SymbolProperties::preset_for("SAP");
+        sap.symbol = "SAP".into();
+        sap.quote_currency = "EUR".into();
+        sap.contract_multiplier = 1.0;
+        reg.upsert(sap);
+        reg.set_fx_rate_to_base("EUR", 1.10);
+
+        let mut acct = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, reg)
+            .with_fx_options(false, 2.0, 500.0); // 5% APR EUR debit carry
+
+        // Buy 100 SAP @ 100 EUR (EUR notional = 10,000, USD notional = 11,000)
+        let mut buy_sap = Fill {
+            fill_id: "eur1".into(),
+            order_id: "oeur1".into(),
+            symbol: "SAP".into(),
+            side: OrderSide::Buy,
+            quantity: 100.0,
+            price: 100.0,
+            fee: 11.0, // $11 = 10 EUR fee
+            slippage: 0.0,
+            ts_ns: 1_000,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut buy_sap);
+        let snap1 = acct.snapshot(1_000);
+        assert_eq!(snap1.base_currency, "USD");
+        assert!((snap1.cash_balances["USD"] - 100_000.0).abs() < 1e-6);
+        assert!((snap1.cash_balances["EUR"] - (-10_010.0)).abs() < 1e-6);
+        assert!((snap1.cash - (100_000.0 - 10_010.0 * 1.10)).abs() < 1e-6);
+        assert!((snap1.equity - (100_000.0 - 11.0)).abs() < 1e-6);
+
+        // Dividend of 2.00 EUR/share settles into EUR bucket (+200 EUR -> -9,810 EUR)
+        acct.apply_corporate_action(&CorporateAction {
+            symbol: "SAP".into(),
+            ts_ns: 2_000,
+            kind: CorporateActionKind::Dividend {
+                cash_per_share: 2.0,
+            },
+        });
+        assert!((acct.cash_balances["EUR"] - (-9_810.0)).abs() < 1e-6);
+        assert!((acct.total_dividend_cash - 220.0).abs() < 1e-6);
+
+        // FX move: EUR/USD moves 1.10 -> 1.20; total USD cash & mark-to-market reflect new FX
+        acct.set_fx_rate("EUR", 1.20);
+        let mut marks = HashMap::new();
+        marks.insert("SAP".to_string(), 100.0);
+        acct.mark_to_market(&marks);
+        let snap_fx = acct.snapshot(3_000);
+        assert!((snap_fx.cash - (100_000.0 - 9_810.0 * 1.20)).abs() < 1e-6);
+        assert!((snap_fx.equity - (100_000.0 - 10.0 * 1.20 + 200.0 * 1.20)).abs() < 1e-5);
+
+        // 365 days carry at 5% EUR borrow APR & 10% USD margin rate:
+        // free_settled_cash is positive, so only EUR borrow carry (9,810 * 5% = 490.50 EUR) accrues!
+        let carry_usd = acct.accrue_daily_carry(365, 0.10, 0.0);
+        assert!((carry_usd - (9_810.0 * 0.05 * 1.20)).abs() < 1e-4);
+        assert!((acct.cash_balances["EUR"] - (-9_810.0 * 1.05)).abs() < 1e-6);
+        assert!((acct.cash_balances["USD"] - 100_000.0).abs() < 1e-6);
+
+        // 2. Cash / auto_fx_sweep = true sweeps EUR deficit immediately against USD with spread bps
+        let mut reg_sweep = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        let mut sap2 = SymbolProperties::preset_for("SAP");
+        sap2.symbol = "SAP".into();
+        sap2.quote_currency = "EUR".into();
+        sap2.contract_multiplier = 1.0;
+        reg_sweep.upsert(sap2);
+        reg_sweep.set_fx_rate_to_base("EUR", 1.10);
+        let mut acct_sweep =
+            PortfolioAccountant::with_config(50_000.0, AccountType::Cash, reg_sweep)
+                .with_fx_options(true, 10.0, 0.0); // 10 bps FX spread
+
+        let mut buy_sap2 = Fill {
+            fill_id: "eur2".into(),
+            order_id: "oeur2".into(),
+            symbol: "SAP".into(),
+            side: OrderSide::Buy,
+            quantity: 100.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: 4_000,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct_sweep.apply_fill(&mut buy_sap2);
+        let snap_sw = acct_sweep.snapshot(4_000);
+        assert!(
+            !snap_sw.cash_balances.contains_key("EUR"),
+            "EUR deficit must be swept into USD"
+        );
+        let expected_sweep_fee = 11_000.0 * 0.0010;
+        assert!((snap_sw.cash - (50_000.0 - 11_000.0 - expected_sweep_fee)).abs() < 1e-6);
+        assert!((acct_sweep.total_fees - expected_sweep_fee).abs() < 1e-6);
+
+        // 3. Margin account with both USD and EUR deficits must NOT double-charge foreign debit
+        let mut reg_dbl = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        reg_dbl.set_fx_rate_to_base("EUR", 1.00);
+        let mut acct_dbl = PortfolioAccountant::with_config(0.0, AccountType::Margin, reg_dbl)
+            .with_fx_options(false, 0.0, 500.0); // 5% EUR debit carry
+        acct_dbl.apply_cash_delta_in_ccy("USD", -10_000.0);
+        acct_dbl.apply_cash_delta_in_ccy("EUR", -20_000.0);
+        let carry_dbl = acct_dbl.accrue_daily_carry(365, 0.10, 0.0);
+        // Expected: EUR 20,000 * 5% = 1,000 + USD 10,000 * 10% = 1,000 => 2,000 total (not 4,000!)
+        assert!(
+            (carry_dbl - 2_000.0).abs() < 1e-4,
+            "expected 2000.0 without double-charging EUR debit, got {carry_dbl}"
+        );
+
+        // 4. Reconcile-safe live funding tracking (`apply_cash = false`)
+        let mut reg_perp = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Crypto));
+        reg_perp.upsert(SymbolProperties::preset_for("BTCUSDT"));
+        let mut acct_perp =
+            PortfolioAccountant::with_config(50_000.0, AccountType::Margin, reg_perp);
+        let mut buy_btc = Fill {
+            fill_id: "bf1".into(),
+            order_id: "obf1".into(),
+            symbol: "BTCUSDT".into(),
+            side: OrderSide::Buy,
+            quantity: 1.0,
+            price: 60_000.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: 1,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct_perp.apply_fill(&mut buy_btc);
+        let cash_before = acct_perp.cash;
+        let msg = acct_perp
+            .settle_live_funding("BTCUSDT", 2.0, 60_000.0, false)
+            .expect("funding message");
+        assert!(msg.contains("[FUNDING]") && msg.contains("exchange-reconciled"));
+        assert!((acct_perp.total_funding_cash - (-12.0)).abs() < 1e-6);
+        assert!((acct_perp.cash - cash_before).abs() < 1e-6);
     }
 }

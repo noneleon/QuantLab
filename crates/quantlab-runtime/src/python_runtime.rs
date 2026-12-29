@@ -507,10 +507,10 @@ impl PythonStrategyRuntime {
         view: &RuntimeContextView<'_>,
         focus_symbol: Option<&str>,
     ) -> Result<Vec<StrategyAction>> {
-        let ind_map = if !self.full_sync_done || focus_symbol.is_none() {
-            view.indicators.snapshot_all()
+        let ind_map = if let Some(sym) = focus_symbol.filter(|_| self.full_sync_done) {
+            view.indicators.snapshot_for_symbol(sym)
         } else {
-            view.indicators.snapshot_for_symbol(focus_symbol.unwrap())
+            view.indicators.snapshot_all()
         };
         let ind_delta = if ind_map.is_empty() {
             None
@@ -518,15 +518,15 @@ impl PythonStrategyRuntime {
             Some(ind_map)
         };
 
-        let micro_map = if !self.full_sync_done || focus_symbol.is_none() {
-            view.microstructure.snapshot_all()
-        } else {
+        let micro_map = if let Some(sym) = focus_symbol.filter(|_| self.full_sync_done) {
             let mut m = HashMap::new();
-            let up = focus_symbol.unwrap().to_uppercase();
+            let up = sym.to_uppercase();
             if let Some(snap) = view.microstructure.get(&up) {
                 m.insert(up, snap.clone());
             }
             m
+        } else {
+            view.microstructure.snapshot_all()
         };
         let micro_delta = if micro_map.is_empty() {
             None

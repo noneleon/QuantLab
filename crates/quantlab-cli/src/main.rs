@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.0.2 headless quantitative trading CLI"
+    about = "QuantLab v3.1.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -98,12 +98,17 @@ enum DataAction {
     Fetch {
         #[arg(long)]
         symbol: String,
+        #[arg(long, default_value = "yahoo")]
+        provider: String,
         #[arg(long)]
         name: Option<String>,
         #[arg(long, default_value = "1d")]
         interval: String,
         #[arg(long, default_value = "1y")]
         range: String,
+        /// Automatically ingest splits, dividends, or perpetual 8h funding-rate schedules.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        include_actions: bool,
     },
     /// Resample an existing bar/tick dataset into a higher bar resolution.
     Resample {
@@ -451,15 +456,19 @@ async fn run() -> Result<()> {
             }
             DataAction::Fetch {
                 symbol,
+                provider,
                 name,
                 interval,
                 range,
+                include_actions,
             } => {
                 let payload = json!({
+                    "provider": provider,
                     "symbol": symbol,
-                    "name": name.unwrap_or_else(|| format!("{}-{}", symbol.to_lowercase(), interval)),
+                    "dataset_name": name.unwrap_or_else(|| format!("{}-{}-{}", provider.to_lowercase(), symbol.to_lowercase(), interval)),
                     "interval": interval,
                     "range": range,
+                    "include_actions": include_actions,
                 });
                 let resp = daemon_request(
                     &cli.server_url,

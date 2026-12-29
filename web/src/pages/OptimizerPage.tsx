@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   api,
@@ -6,6 +6,7 @@ import {
   fmtLatencyUs,
   fmtPct,
   type DatasetInfo,
+  type OptimizationJobSnapshot,
   type OptimizationResult,
   type ParamRange,
   type StrategyProject,
@@ -13,6 +14,7 @@ import {
 import { EquityDrawdownChart, heatmapCellStyle } from "../components/Charts";
 import { IconPlay, IconPlus, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
+import { useReconnectingWebSocket } from "../hooks/useReconnectingWebSocket";
 import { useTheme } from "../theme";
 
 function inferParamRanges(parameters: Record<string, unknown>): ParamRange[] {
@@ -72,6 +74,7 @@ export function OptimizerPage() {
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [history, setHistory] = useState<OptimizationResult[]>([]);
   const [activeResult, setActiveResult] = useState<OptimizationResult | null>(null);
+  const [activeJob, setActiveJob] = useState<OptimizationJobSnapshot | null>(null);
 
   const [projectId, setProjectId] = useState("");
   const [dataset, setDataset] = useState("synth-spy-1m");
@@ -89,6 +92,97 @@ export function OptimizerPage() {
     { name: "slow", min: 25, max: 55, step: 10, is_int: true },
   ]);
   const [running, setRunning] = useState(false);
+  const activeJobIdRef = useRef<string | null>(null);
+  const handledTerminalRef = useRef<Set<string>>(new Set());
+
+  const finalizeJob = useCallback(
+    async (jobId: string, statusHint?: string) => {
+      if (handledTerminalRef.current.has(jobId)) return;
+      handledTerminalRef.current.add(jobId);
+      try {
+        const snap = await api.getOptimizationJob(jobId);
+        if (activeJobIdRef.current === jobId) {
+          setActiveJob(snap);
+          setRunning(false);
+        }
+        if (snap.status === "completed" && snap.result) {
+          setActiveResult(snap.result);
+          setHistory((prev) => [
+            snap.result!,
+            ...prev.filter((item) => item.id !== snap.result!.id),
+          ]);
+          notify(
+            `Rayon completed ${snap.result.trial_count} parallel trials in ${snap.result.elapsed_ms.toFixed(1)} ms`,
+            "ok"
+          );
+        } else if (snap.status === "cancelled" || statusHint === "cancelled") {
+          notify("Optimization job cancelled", "info");
+        } else if (snap.status === "failed") {
+          notify(snap.error || "Optimization job failed", "err");
+        }
+      } catch (e) {
+        if (activeJobIdRef.current === jobId) {
+          setRunning(false);
+        }
+        notify((e as Error).message, "err");
+      }
+    },
+    [notify]
+  );
+
+  useReconnectingWebSocket("/ws/engine", (raw) => {
+    try {
+      const msg = JSON.parse(raw) as Record<string, unknown>;
+      if (msg.type !== "optimization_progress") return;
+      const jid = String(msg.job_id ?? "");
+      if (!jid || jid !== activeJobIdRef.current) return;
+      const st = String(msg.status ?? "running") as OptimizationJobSnapshot["status"];
+      setActiveJob((prev) =>
+        prev && prev.job_id === jid
+          ? {
+              ...prev,
+              status: st,
+              completed: Number(msg.completed ?? prev.completed),
+              total: Number(msg.total ?? prev.total),
+              pct: Number(msg.pct ?? prev.pct),
+              best_objective:
+                typeof msg.best_objective === "number"
+                  ? msg.best_objective
+                  : prev.best_objective,
+              elapsed_ms: Number(msg.elapsed_ms ?? prev.elapsed_ms),
+            }
+          : prev
+      );
+      if (st === "completed" || st === "cancelled" || st === "failed") {
+        void finalizeJob(jid, st);
+      }
+    } catch {
+      // Ignore unrelated malformed frames.
+    }
+  });
+
+  // HTTP poll fallback when WebSocket updates are delayed or unavailable.
+  useEffect(() => {
+    if (!running || !activeJob?.job_id) return;
+    const jid = activeJob.job_id;
+    const id = window.setInterval(() => {
+      if (handledTerminalRef.current.has(jid)) return;
+      void api
+        .getOptimizationJob(jid)
+        .then((snap) => {
+          if (activeJobIdRef.current !== jid) return;
+          if (snap.status === "running") {
+            setActiveJob(snap);
+          } else {
+            void finalizeJob(jid, snap.status);
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors while WS may still be active.
+        });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [running, activeJob?.job_id, finalizeJob]);
 
   const syncProjectDefaults = useCallback(
     (proj: StrategyProject | undefined, dsList: DatasetInfo[]) => {
@@ -132,7 +226,7 @@ export function OptimizerPage() {
     setRunning(true);
     try {
       const proj = projects.find((x) => x.id === projectId);
-      const res = await api.runOptimization({
+      const job = await api.startOptimizationJob({
         project_id: projectId,
         dataset,
         method,
@@ -145,16 +239,27 @@ export function OptimizerPage() {
         base_parameters: proj?.manifest.parameters ?? {},
         execution: DEFAULT_EXECUTION,
       });
-      setActiveResult(res);
-      setHistory((prev) => [res, ...prev]);
-      notify(
-        `Rayon completed ${res.trial_count} parallel trials in ${res.elapsed_ms.toFixed(1)} ms`,
-        "ok"
-      );
+      activeJobIdRef.current = job.job_id;
+      setActiveJob(job);
+      if (job.status !== "running") {
+        void finalizeJob(job.job_id, job.status);
+      }
+    } catch (e) {
+      setRunning(false);
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const handleCancelJob = async () => {
+    if (!activeJob || activeJob.status !== "running") return;
+    try {
+      const cancelled = await api.cancelOptimizationJob(activeJob.job_id);
+      handledTerminalRef.current.add(activeJob.job_id);
+      setActiveJob(cancelled);
+      setRunning(false);
+      notify("Optimization job cancelled", "info");
     } catch (e) {
       notify((e as Error).message, "err");
-    } finally {
-      setRunning(false);
     }
   };
 
@@ -277,7 +382,7 @@ export function OptimizerPage() {
                 type="number"
                 value={maxTrials}
                 min={2}
-                max={200}
+                max={5000}
                 onChange={(e) => setMaxTrials(Number(e.target.value))}
               />
             </div>
@@ -423,9 +528,79 @@ export function OptimizerPage() {
             </div>
           ))}
 
-          <button className="btn-primary" onClick={handleRun} disabled={running}>
-            <IconPlay size={13} /> {running ? "Running Parallel Sweep..." : "Launch Parallel Optimization"}
-          </button>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              className="btn-primary"
+              style={{ flex: 1 }}
+              onClick={handleRun}
+              disabled={running}
+            >
+              <IconPlay size={13} />{" "}
+              {running ? "Running Parallel Sweep..." : "Launch Parallel Optimization"}
+            </button>
+            {running && activeJob && (
+              <button
+                className="btn-bad"
+                onClick={handleCancelJob}
+                title="Cooperatively cancel the running optimization job"
+              >
+                Cancel Optimization
+              </button>
+            )}
+          </div>
+
+          {activeJob && (
+            <div
+              className="card"
+              style={{
+                padding: 10,
+                background: "var(--panel-2)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+              data-testid="optimizer-job-progress"
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  fontSize: 11.5,
+                }}
+              >
+                <span style={{ fontWeight: 700, textTransform: "uppercase" }}>
+                  Job Status: {activeJob.status}
+                </span>
+                <span className="mono muted">
+                  {activeJob.completed} / {activeJob.total} ({activeJob.pct.toFixed(1)}%)
+                </span>
+              </div>
+              <div className="lat-bar-track" style={{ height: 8 }}>
+                <div
+                  className="lat-bar-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, activeJob.pct))}%`,
+                    background:
+                      activeJob.status === "cancelled"
+                        ? "var(--warn)"
+                        : activeJob.status === "failed"
+                          ? "var(--bad)"
+                          : "var(--accent)",
+                  }}
+                />
+              </div>
+              <div
+                className="mono muted"
+                style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
+              >
+                <span>
+                  Best: {activeJob.best_objective !== null ? activeJob.best_objective.toFixed(3) : "—"}
+                </span>
+                <span>{activeJob.elapsed_ms.toFixed(0)} ms</span>
+              </div>
+            </div>
+          )}
 
           {history.length > 0 && (
             <div style={{ marginTop: 8 }}>

@@ -134,6 +134,7 @@ pub trait SecretVault: Send + Sync {
 /// - Windows Credential Manager
 /// - macOS Keychain
 /// - Linux Kernel Keyring (`linux-native`)
+///
 /// Never writes secrets to SQLite, TOML, or JSON files on disk.
 #[derive(Default)]
 pub struct OsKeyringVault {

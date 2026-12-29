@@ -5,16 +5,12 @@ use crate::types::{AssetClass, OrderSide, TimestampNs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DatasetSchemaKind {
+    #[default]
     Bars,
     Ticks,
     OrderBookL2,
-}
-
-impl Default for DatasetSchemaKind {
-    fn default() -> Self {
-        Self::Bars
-    }
 }
 
 fn default_quote_currency() -> String {
@@ -576,6 +572,30 @@ pub enum CorporateActionKind {
         #[serde(default)]
         next_contract: String,
     },
+}
+
+/// Canonical deduplication key matching `(ts_ns, symbol, action_type)`.
+pub fn corporate_action_dedup_key(ca: &CorporateAction) -> (i64, String, &'static str) {
+    let kind_tag = match ca.kind {
+        CorporateActionKind::Split { .. } => "split",
+        CorporateActionKind::Dividend { .. } => "dividend",
+        CorporateActionKind::FundingRate { .. } => "funding_rate",
+        CorporateActionKind::FuturesRoll { .. } => "futures_roll",
+    };
+    (ca.ts_ns, ca.symbol.trim().to_uppercase(), kind_tag)
+}
+
+/// Normalizes symbols to uppercase, sorts chronologically by `(ts_ns, symbol)`, and deduplicates
+/// by `(ts_ns, symbol, action_type)` (keeping the last entry for identical keys so refetches update values).
+pub fn dedup_sort_corporate_actions(actions: &mut Vec<CorporateAction>) {
+    for ca in actions.iter_mut() {
+        ca.symbol = ca.symbol.trim().to_uppercase();
+    }
+    let mut map: BTreeMap<(i64, String, &'static str), CorporateAction> = BTreeMap::new();
+    for ca in actions.drain(..) {
+        map.insert(corporate_action_dedup_key(&ca), ca);
+    }
+    actions.extend(map.into_values());
 }
 
 #[cfg(test)]

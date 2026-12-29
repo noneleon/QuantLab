@@ -1,6 +1,7 @@
 import type { EditorState } from "@codemirror/state";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
 
 import {
   api,
@@ -1967,6 +1968,15 @@ export function IdeWorkspace() {
                       </div>
                     )}
                   </div>
+
+                  <CurrencyBreakdown
+                    baseCurrency={result.metrics.base_currency}
+                    cashBalances={result.metrics.cash_balances}
+                    equity={result.metrics.final_equity}
+                    dividendCash={result.metrics.total_dividend_cash}
+                    fundingCash={result.metrics.total_funding_cash}
+                    carryCost={result.metrics.total_carry_cost}
+                  />
 
                   <div className="card" style={{ padding: 10 }}>
                     <div className="card-title">Equity Curve vs Benchmark</div>

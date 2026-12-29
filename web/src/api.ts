@@ -343,6 +343,9 @@ export interface ExecutionConfig {
   queue_position_model?: boolean;
   annual_margin_rate?: number;
   annual_short_borrow_rate?: number;
+  auto_fx_sweep?: boolean;
+  fx_spread_bps?: number;
+  fx_borrow_apr_bps?: number;
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
@@ -496,6 +499,8 @@ export interface BacktestMetrics {
   total_carry_cost?: number;
   total_dividend_cash?: number;
   total_funding_cash?: number;
+  base_currency?: string;
+  cash_balances?: Record<string, number>;
 }
 
 export interface EquityPoint {
@@ -737,6 +742,7 @@ export interface MetaPortfolioSpec {
   arm_live_trading?: boolean;
   broker_endpoint_override?: string | null;
   ws_endpoint_override?: string | null;
+  ibkr?: Partial<IbkrConfig>;
   created_at: string;
 }
 
@@ -801,6 +807,71 @@ export interface OptimizationResult {
   pbo_estimate?: number;
 }
 
+export type FactorPreset =
+  | "momentum_roc"
+  | "mean_reversion_zscore"
+  | "rsi"
+  | "realized_volatility"
+  | "volume_shock"
+  | "vwap_deviation";
+
+export interface PeriodICStats {
+  period: number;
+  mean_pearson_ic: number;
+  mean_rank_ic: number;
+  ic_std: number;
+  ic_ir: number;
+  t_stat: number;
+  hit_rate_pct: number;
+  rank_ic_series: [number, number][];
+  rolling_rank_ic: [number, number][];
+  quantile_mean_returns: number[];
+  quantile_cumulative: [number, number][][];
+  long_short_mean_return: number;
+  long_short_cumulative: [number, number][];
+  mean_turnover: number;
+  mean_turnover_pct: number;
+}
+
+export interface FactorTearsheetReport {
+  factor: string;
+  lookback: number;
+  direction: number;
+  zscore_normalize: boolean;
+  dataset_names: string[];
+  symbols: string[];
+  periods: number[];
+  quantiles: number;
+  observations: number;
+  factor_autocorr_lag1: number;
+  by_period: Record<string, PeriodICStats>;
+}
+
+export type OptimizationJobStatus =
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface OptimizationJobSnapshot {
+  job_id: string;
+  project_id: string;
+  dataset: string;
+  method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
+  objective: string;
+  status: OptimizationJobStatus;
+  completed: number;
+  total: number;
+  pct: number;
+  best_objective: number | null;
+  elapsed_ms: number;
+  created_at: string;
+  finished_at: string | null;
+  error: string | null;
+  result_id: string | null;
+  result?: OptimizationResult | null;
+}
+
 export interface Position {
   symbol: string;
   quantity: number;
@@ -826,6 +897,8 @@ export interface PortfolioSnapshot {
   total_carry_cost?: number;
   total_dividend_cash?: number;
   total_funding_cash?: number;
+  base_currency?: string;
+  cash_balances?: Record<string, number>;
   positions: Record<string, Position>;
 }
 
@@ -1309,7 +1382,7 @@ export const api = {
       body: form,
     }),
   fetchPublicDataset: (body: {
-    provider: "binance" | "yahoo" | "coinbase" | "stooq";
+    provider: "binance" | "binance_futures" | "bybit" | "okx" | "yahoo" | "coinbase" | "stooq";
     symbol: string;
     interval: string;
     limit: number;
@@ -1317,6 +1390,7 @@ export const api = {
     start_ts?: string;
     end_ts?: string;
     append_to_existing?: boolean;
+    include_actions?: boolean;
     run_id?: string;
     max_pages?: number;
     pacing_ms?: number;
@@ -1447,6 +1521,22 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  runFactorTearsheet: (body: {
+    dataset?: string;
+    datasets?: string[];
+    factor: FactorPreset;
+    lookback: number;
+    direction?: number;
+    zscore_normalize?: boolean;
+    periods: number[];
+    quantiles: number;
+  }) =>
+    req<FactorTearsheetReport>("/api/research/factor-tearsheet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
   analyzeHft: (body: { dataset: string; symbol?: string }) =>
     req<HftMicrostructureReport>("/api/hft/analyze", {
       method: "POST",
@@ -1522,6 +1612,36 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  listOptimizationJobs: () =>
+    req<OptimizationJobSnapshot[]>("/api/optimizations/jobs"),
+  getOptimizationJob: (jobId: string) =>
+    req<OptimizationJobSnapshot>(
+      `/api/optimizations/jobs/${encodeURIComponent(jobId)}`
+    ),
+  startOptimizationJob: (body: {
+    project_id: string;
+    dataset: string;
+    method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
+    param_ranges: ParamRange[];
+    max_trials: number;
+    objective: string;
+    walk_forward_split: number | null;
+    walk_forward_mode?: "single" | "rolling" | "anchored";
+    walk_forward_windows?: number | null;
+    base_parameters: Record<string, unknown>;
+    execution: ExecutionConfig;
+    risk?: RiskConfig | null;
+  }) =>
+    req<OptimizationJobSnapshot>("/api/optimizations/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  cancelOptimizationJob: (jobId: string) =>
+    req<OptimizationJobSnapshot>(
+      `/api/optimizations/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" }
+    ),
 
   listPaperSessions: () => req<PaperSessionSnapshot[]>("/api/paper"),
   deployPaper: (body: {

@@ -1265,7 +1265,7 @@ impl RhaiStrategyRuntime {
         }
 
         let mut scope = Scope::new();
-        let _ = engine.run_ast_with_scope(&mut scope, &ast)?;
+        engine.run_ast_with_scope(&mut scope, &ast)?;
 
         let shared = Arc::new(Mutex::new(SharedState {
             parameters,

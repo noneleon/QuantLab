@@ -64,18 +64,14 @@ pub fn parse_timestamp_ns(raw: &str) -> Option<TimestampNs> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Resolution {
     Tick,
     Second,
+    #[default]
     Minute,
     Hour,
     Daily,
-}
-
-impl Default for Resolution {
-    fn default() -> Self {
-        Self::Minute
-    }
 }
 
 impl Resolution {
@@ -115,7 +111,9 @@ impl Resolution {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AssetClass {
+    #[default]
     Equity,
     Crypto,
     Futures,
@@ -123,25 +121,15 @@ pub enum AssetClass {
     Custom,
 }
 
-impl Default for AssetClass {
-    fn default() -> Self {
-        Self::Equity
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DataProvenance {
+    #[default]
     RealHistorical,
     LiveRecorded,
     Synthetic,
     Sample,
-}
-
-impl Default for DataProvenance {
-    fn default() -> Self {
-        Self::RealHistorical
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,17 +230,13 @@ pub enum OrderType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum TimeInForce {
+    #[default]
     Gtc,
     Ioc,
     Fok,
     Day,
-}
-
-impl Default for TimeInForce {
-    fn default() -> Self {
-        Self::Gtc
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -427,11 +411,17 @@ pub struct PortfolioSnapshot {
     pub total_dividend_cash: f64,
     #[serde(default)]
     pub total_funding_cash: f64,
+    #[serde(default = "default_base_currency")]
+    pub base_currency: String,
+    #[serde(default)]
+    pub cash_balances: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum BrokeragePreset {
+    #[default]
     Custom,
     InteractiveBrokers,
     BinanceSpot,
@@ -440,39 +430,25 @@ pub enum BrokeragePreset {
     HftMakerRebate,
 }
 
-impl Default for BrokeragePreset {
-    fn default() -> Self {
-        Self::Custom
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AccountType {
+    #[default]
     Margin,
     Cash,
-}
-
-impl Default for AccountType {
-    fn default() -> Self {
-        Self::Margin
-    }
 }
 
 /// Controls when orders submitted from a bar event are eligible to fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum BarFillMode {
     /// Causal default: orders placed on bar N fill on bar N+1 open (zero look-ahead bias).
+    #[default]
     NextBarOpen,
     /// Explicit closing-auction simulation: marketable orders on bar N may fill at bar N close.
     SameBarClose,
-}
-
-impl Default for BarFillMode {
-    fn default() -> Self {
-        Self::NextBarOpen
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +479,17 @@ pub struct ExecutionConfig {
     /// Annualized stock-loan fee rate accrued daily on open short notional (e.g., `0.015` = 1.5%/yr).
     #[serde(default)]
     pub annual_short_borrow_rate: f64,
+    /// Automatically sweep foreign-currency cash deficits against `base_currency`
+    /// (always enforced in `AccountType::Cash`; optional in `AccountType::Margin`).
+    #[serde(default)]
+    pub auto_fx_sweep: bool,
+    /// FX conversion friction in basis points applied during `auto_fx_sweep` (default `2.0`).
+    #[serde(default = "default_fx_spread_bps")]
+    pub fx_spread_bps: f64,
+    /// Annualized borrow interest rate in basis points accrued daily on negative non-base
+    /// currency debit balances in `AccountType::Margin` (default `0.0`).
+    #[serde(default)]
+    pub fx_borrow_apr_bps: f64,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -532,6 +519,9 @@ fn default_slippage_bps() -> f64 {
 fn default_spread_bps() -> f64 {
     1.0
 }
+fn default_fx_spread_bps() -> f64 {
+    2.0
+}
 fn default_true() -> bool {
     true
 }
@@ -560,6 +550,9 @@ impl Default for ExecutionConfig {
             queue_position_model: false,
             annual_margin_rate: 0.0,
             annual_short_borrow_rate: 0.0,
+            auto_fx_sweep: false,
+            fx_spread_bps: default_fx_spread_bps(),
+            fx_borrow_apr_bps: 0.0,
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             start_ts_ns: None,
@@ -624,9 +617,16 @@ impl ExecutionConfig {
                 }
             }
         }
+        if !cfg.fx_spread_bps.is_finite() || cfg.fx_spread_bps < 0.0 {
+            cfg.fx_spread_bps = 0.0;
+        }
+        if !cfg.fx_borrow_apr_bps.is_finite() || cfg.fx_borrow_apr_bps < 0.0 {
+            cfg.fx_borrow_apr_bps = 0.0;
+        }
         if cfg.account_type == AccountType::Cash {
             cfg.allow_short = false;
             cfg.max_leverage = 1.0;
+            cfg.auto_fx_sweep = true;
         }
         cfg
     }
@@ -837,6 +837,10 @@ pub struct BacktestMetrics {
     pub total_dividend_cash: f64,
     #[serde(default)]
     pub total_funding_cash: f64,
+    #[serde(default = "default_base_currency")]
+    pub base_currency: String,
+    #[serde(default)]
+    pub cash_balances: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

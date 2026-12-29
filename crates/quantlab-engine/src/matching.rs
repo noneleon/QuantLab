@@ -2300,6 +2300,7 @@ fn check_and_ratchet_tick(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use quantlab_core::{BrokeragePreset, RiskConfig};

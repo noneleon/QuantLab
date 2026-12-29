@@ -1565,3 +1565,285 @@ async fn v302_alpaca_dedup_binance_reconcile_trades_and_no_double_apply_e2e() {
     let _ = mgr.stop(&snap.id).await;
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn v310_live_perp_funding_settlement_reconcile_safe_e2e() {
+    use quantlab_core::{Fill, OrderSide, SymbolProperties, SymbolPropertiesRegistry};
+    use quantlab_engine::paper::LiveFundingTracker;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+
+    let mut reg = SymbolPropertiesRegistry::new("USD", Some(quantlab_core::AssetClass::Crypto));
+    reg.upsert(SymbolProperties::preset_for("BTCUSDT"));
+    let mut remote_acct = PortfolioAccountant::with_config(
+        100_000.0,
+        quantlab_core::AccountType::Margin,
+        reg.clone(),
+    );
+    let mut local_acct =
+        PortfolioAccountant::with_config(100_000.0, quantlab_core::AccountType::Margin, reg);
+    let fill = Fill {
+        fill_id: "f1".into(),
+        order_id: "o1".into(),
+        symbol: "BTCUSDT".into(),
+        side: OrderSide::Buy,
+        quantity: 2.0,
+        price: 50_000.0,
+        fee: 0.0,
+        slippage: 0.0,
+        ts_ns: 1_000,
+        realized_pnl: 0.0,
+        is_maker: false,
+    };
+    remote_acct.apply_fill(&mut fill.clone());
+    local_acct.apply_fill(&mut fill.clone());
+
+    let eight_h_ns: i64 = 8 * 3_600 * 1_000_000_000;
+    let t_before_boundary = eight_h_ns * 2_000 - 60_000_000_000;
+    let t_after_boundary = eight_h_ns * 2_000 + 1_000_000_000;
+    let t_venue_next = t_after_boundary + 30_000_000_000;
+
+    let mut tracker_remote = LiveFundingTracker::default();
+    let mut tracker_local = LiveFundingTracker::default();
+
+    // First packet seeds bucket and funding rate without retroactively firing mid-interval funding.
+    assert!(tracker_remote
+        .on_market_packet(
+            "BTCUSDT",
+            t_before_boundary,
+            50_000.0,
+            Some(1.0), // +1 bps paid by long => -$10.00 on $100k notional
+            Some(t_venue_next),
+            ExecutionVenue::BybitTestnet,
+            &mut remote_acct,
+            false,
+        )
+        .is_none());
+    assert!(tracker_local
+        .on_market_packet(
+            "BTCUSDT",
+            t_before_boundary,
+            50_000.0,
+            Some(1.0),
+            None,
+            ExecutionVenue::LocalPaper,
+            &mut local_acct,
+            true,
+        )
+        .is_none());
+
+    // Crossing 8h UTC boundary settles funding:
+    // - Remote broker session tracks total_funding_cash & emits [FUNDING] log, leaving cash untouched for reconcile()
+    // - LocalPaper session actually adjusts cash balance
+    let remote_msg = tracker_remote
+        .on_market_packet(
+            "BTCUSDT",
+            t_after_boundary,
+            50_000.0,
+            Some(1.0),
+            Some(t_venue_next),
+            ExecutionVenue::BybitTestnet,
+            &mut remote_acct,
+            false,
+        )
+        .expect("expected 8h funding event on remote perp");
+    assert!(remote_msg.contains("[FUNDING]") && remote_msg.contains("exchange-reconciled"));
+    assert!((remote_acct.total_funding_cash - (-10.0)).abs() < 1e-6);
+    assert!(
+        (remote_acct.cash - 0.0).abs() < 1e-6,
+        "remote funding must not double-mutate cash overwritten by reconcile()"
+    );
+
+    let local_msg = tracker_local
+        .on_market_packet(
+            "BTCUSDT",
+            t_after_boundary,
+            50_000.0,
+            Some(1.0),
+            None,
+            ExecutionVenue::LocalPaper,
+            &mut local_acct,
+            true,
+        )
+        .expect("expected 8h funding event on local paper perp");
+    assert!(local_msg.contains("[FUNDING]") && local_msg.contains("settled"));
+    assert!((local_acct.total_funding_cash - (-10.0)).abs() < 1e-6);
+    assert!((local_acct.cash - (-10.0)).abs() < 1e-6);
+
+    // Venue-scheduled nextFundingTime triggers even within the same 8h bucket.
+    let next_msg = tracker_remote
+        .on_market_packet(
+            "BTCUSDT",
+            t_venue_next,
+            50_000.0,
+            Some(-0.5), // longs receive +$5.00
+            None,
+            ExecutionVenue::BybitTestnet,
+            &mut remote_acct,
+            false,
+        )
+        .expect("expected nextFundingTime settlement");
+    assert!(next_msg.contains("[FUNDING]"));
+    assert!((remote_acct.total_funding_cash - (-5.0)).abs() < 1e-6);
+    assert!((remote_acct.cash - 0.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn v310_meta_portfolio_quiet_market_ws_and_reconcile_e2e() {
+    use quantlab_core::{ExecutionConfig, RiskConfig, StrategyLanguage};
+    use quantlab_engine::{
+        AllocationMode, MarketFeedSource, MetaPortfolioComponent, MetaPortfolioSpec,
+        PaperEngineManager,
+    };
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let pre_session_ms = now_ms - 3_600_000;
+    let rec_hits = Arc::new(AtomicUsize::new(0));
+    let rec_hits_srv = rec_hits.clone();
+
+    let (port, _) = spawn_mock_http_server(move |_m, path, _, _| {
+        if path.starts_with("/api/v3/account") {
+            return (
+                200,
+                r#"{"balances":[{"asset":"USDT","free":"88000.0","locked":"0.0"},{"asset":"BTC","free":"0.5","locked":"0.0"}]}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v3/userDataStream") {
+            return (200, r#"{"listenKey":"lk-meta-quiet"}"#.into());
+        }
+        if path.starts_with("/api/v3/openOrders") {
+            return (200, "[]".into());
+        }
+        if path.starts_with("/api/v3/myTrades") {
+            rec_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                200,
+                format!(
+                    r#"[
+                        {{"id":10,"orderId":7001,"symbol":"BTCUSDT","isBuyer":true,"qty":"0.5","price":"50000.0","commission":"0.0","isMaker":true,"time":{pre_session_ms}}},
+                        {{"id":20,"orderId":7002,"symbol":"BTCUSDT","isBuyer":true,"qty":"0.5","price":"50000.0","commission":"0.0","isMaker":true,"time":{now_ms}}}
+                    ]"#
+                ),
+            );
+        }
+        (200, "{}".into())
+    })
+    .await;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v310_meta_quiet_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+    let proj = store
+        .create_project(
+            "Quiet Meta Sleeve",
+            "v3.1.0 quiet market reconcile E2E",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    store
+        .write_file(
+            &proj.id,
+            "main.rhai",
+            r#"
+                fn initialize(ctx) {}
+                fn on_order_event(ctx, ord) {
+                    ctx.log("META_REC_CB id=" + ord.id + " status=" + ord.status);
+                }
+            "#,
+        )
+        .unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    // Point public WS at a closed loopback port so ZERO market ticks arrive!
+    let vault = make_vault("meta-quiet-prof", None);
+    let mgr = PaperEngineManager::new()
+        .with_secret_vault(vault)
+        .with_loopback_overrides(true)
+        .with_reconcile_interval(Duration::from_millis(60));
+
+    let spec = MetaPortfolioSpec {
+        id: "meta-quiet-e2e".into(),
+        name: "Quiet Market Meta".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 100_000.0,
+        rebalance_every_steps: 0,
+        rebalance_cost_bps: 0.0,
+        components: vec![MetaPortfolioComponent {
+            project_id: proj.id.clone(),
+            project_name: proj.manifest.name.clone(),
+            symbol: "BTCUSDT".into(),
+            weight: 1.0,
+            parameters: HashMap::new(),
+        }],
+        execution: ExecutionConfig::default(),
+        risk: Some(RiskConfig::default()),
+        execution_venue: ExecutionVenue::BinanceSpotTestnet,
+        feed_source: MarketFeedSource::SimulatedTick,
+        credential_profile: Some("meta-quiet-prof".into()),
+        arm_live_trading: false,
+        broker_endpoint_override: Some(format!("http://127.0.0.1:{port}")),
+        ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
+        ibkr: Default::default(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let snap = mgr
+        .deploy_meta_portfolio(
+            spec,
+            vec![(proj, proj_dir)],
+            repo_root.join("runtime"),
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut verified = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(cur) = mgr.get(&snap.id) {
+            if !cur.recent_fills.is_empty()
+                && cur
+                    .logs
+                    .iter()
+                    .any(|l| l.message.contains("META_REC_CB id=bn-7002"))
+            {
+                let ids: Vec<&str> = cur
+                    .recent_fills
+                    .iter()
+                    .map(|f| f.fill_id.as_str())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    vec!["bn-t-20"],
+                    "pre-session fill bn-t-10 must be filtered"
+                );
+                assert!(
+                    (cur.portfolio.cash - 88_000.0).abs() < 1e-6,
+                    "reconcile() must overwrite authoritative cash without double-applying fill cash, got {}",
+                    cur.portfolio.cash
+                );
+                verified = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        verified,
+        "Expected quiet-market reconcile_timer to fire with zero market ticks (hits={})",
+        rec_hits.load(Ordering::SeqCst)
+    );
+    let _ = mgr.stop(&snap.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

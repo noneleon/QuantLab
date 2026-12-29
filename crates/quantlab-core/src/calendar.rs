@@ -8,17 +8,13 @@ use crate::types::{AssetClass, TimestampNs};
 /// Supported exchange market-hours calendars with timezone-aware DST, holidays, and early closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ExchangeCalendar {
     Nyse,
     Cme,
     Fx24x5,
+    #[default]
     Crypto24x7,
-}
-
-impl Default for ExchangeCalendar {
-    fn default() -> Self {
-        Self::Crypto24x7
-    }
 }
 
 impl ExchangeCalendar {
