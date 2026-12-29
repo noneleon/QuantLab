@@ -6,6 +6,7 @@ members = [
     "crates/quantlab-runtime",
     "crates/quantlab-engine",
     "crates/quantlab-server",
+    "crates/quantlab-cli",
 ]
 
 [workspace.package]
@@ -20,6 +21,8 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
 dashmap = "6"
 futures-util = "0.3"
@@ -29,6 +32,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+nalgebra = "0.35"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 parking_lot = "0.12"
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
 rand = "0.8"

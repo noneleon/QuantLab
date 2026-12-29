@@ -1,0 +1,25 @@
+[package]
+name = "quantlab-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "quantlab"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+quantlab-core = { path = "../quantlab-core" }
+quantlab-data = { path = "../quantlab-data" }
+quantlab-engine = { path = "../quantlab-engine" }
+quantlab-runtime = { path = "../quantlab-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true

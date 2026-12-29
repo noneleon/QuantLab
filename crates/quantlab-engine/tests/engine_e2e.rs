@@ -288,6 +288,11 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
             mode: AllocationMode::InverseVolatility,
             custom_weights: Vec::new(),
             initial_capital: 100_000.0,
+            min_weight: 0.0,
+            max_weight: 1.0,
+            rebalance_every_steps: 0,
+            rebalance_cost_bps: 5.0,
+            risk_free_rate_ann: 0.0,
         },
     )
     .unwrap();
@@ -424,6 +429,8 @@ fn parallel_grid_optimization_runs_all_trials() {
         max_trials: 12,
         objective: "sharpe_ratio".into(),
         walk_forward_split: Some(0.7),
+        walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
+        walk_forward_windows: None,
         base_parameters: HashMap::from([("symbol".into(), json!("SPY"))]),
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),

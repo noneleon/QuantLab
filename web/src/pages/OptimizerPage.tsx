@@ -10,7 +10,7 @@ import {
   type ParamRange,
   type StrategyProject,
 } from "../api";
-import { heatmapCellStyle } from "../components/Charts";
+import { EquityDrawdownChart, heatmapCellStyle } from "../components/Charts";
 import { IconPlay, IconPlus, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
 import { useTheme } from "../theme";
@@ -75,10 +75,14 @@ export function OptimizerPage() {
 
   const [projectId, setProjectId] = useState("");
   const [dataset, setDataset] = useState("synth-spy-1m");
-  const [method, setMethod] = useState<"grid" | "random">("grid");
+  const [method, setMethod] = useState<
+    "grid" | "random" | "latin_hypercube" | "bayesian_tpe"
+  >("grid");
   const [objective, setObjective] = useState("sharpe_ratio");
   const [maxTrials, setMaxTrials] = useState(27);
   const [wfEnabled, setWfEnabled] = useState(true);
+  const [wfMode, setWfMode] = useState<"single" | "rolling" | "anchored">("single");
+  const [wfWindows, setWfWindows] = useState(4);
   const [wfSplit, setWfSplit] = useState(0.7);
   const [ranges, setRanges] = useState<ParamRange[]>([
     { name: "fast", min: 5, max: 20, step: 5, is_int: true },
@@ -136,6 +140,8 @@ export function OptimizerPage() {
         max_trials: maxTrials,
         objective,
         walk_forward_split: wfEnabled ? wfSplit : null,
+        walk_forward_mode: wfEnabled ? wfMode : "single",
+        walk_forward_windows: wfEnabled && wfMode !== "single" ? wfWindows : null,
         base_parameters: proj?.manifest.parameters ?? {},
         execution: DEFAULT_EXECUTION,
       });
@@ -237,10 +243,20 @@ export function OptimizerPage() {
               <label>Search Method</label>
               <select
                 value={method}
-                onChange={(e) => setMethod(e.target.value as "grid" | "random")}
+                onChange={(e) =>
+                  setMethod(
+                    e.target.value as
+                      | "grid"
+                      | "random"
+                      | "latin_hypercube"
+                      | "bayesian_tpe"
+                  )
+                }
               >
                 <option value="grid">Grid Search</option>
                 <option value="random">Random Search</option>
+                <option value="latin_hypercube">Latin Hypercube (LHS)</option>
+                <option value="bayesian_tpe">Bayesian (TPE)</option>
               </select>
             </div>
             <div className="form-row">
@@ -286,6 +302,34 @@ export function OptimizerPage() {
               />
             </div>
           </div>
+          {wfEnabled && (
+            <div className="grid-2">
+              <div className="form-row">
+                <label>Walk-Forward Mode</label>
+                <select
+                  value={wfMode}
+                  onChange={(e) =>
+                    setWfMode(e.target.value as "single" | "rolling" | "anchored")
+                  }
+                >
+                  <option value="single">Single Split (IS / OOS)</option>
+                  <option value="rolling">Rolling Matrix (Multi-Fold)</option>
+                  <option value="anchored">Anchored Matrix (Expanding IS)</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Matrix Folds</label>
+                <input
+                  type="number"
+                  min={2}
+                  max={10}
+                  disabled={wfMode === "single"}
+                  value={wfWindows}
+                  onChange={(e) => setWfWindows(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="card-title" style={{ marginTop: 6, marginBottom: 2 }}>
             <span>Parameter Space (Name / Min / Max / Step)</span>
@@ -488,9 +532,102 @@ export function OptimizerPage() {
                         -{activeResult.best_trial.max_drawdown_pct.toFixed(2)}%
                       </div>
                     </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">Deflated Sharpe (DSR)</div>
+                      <div
+                        className={`kpi-val ${
+                          (activeResult.deflated_sharpe_ratio ?? 0) >= 0.5
+                            ? "num-pos"
+                            : "num-neg"
+                        }`}
+                      >
+                        {((activeResult.deflated_sharpe_ratio ?? 0) * 100).toFixed(1)}%
+                      </div>
+                      <div className="kpi-sub">
+                        E[max SR] {(activeResult.expected_max_sharpe ?? 0).toFixed(2)}
+                        {activeResult.pbo_estimate !== undefined &&
+                        (activeResult.walk_forward_folds?.length ?? 0) > 0
+                          ? ` · PBO ${(activeResult.pbo_estimate * 100).toFixed(0)}%`
+                          : ""}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
+
+              {activeResult.walk_forward_folds &&
+                activeResult.walk_forward_folds.length > 0 && (
+                  <div className="card">
+                    <div className="card-title">
+                      <span>
+                        Walk-Forward Matrix ({activeResult.walk_forward_mode?.toUpperCase()} ·{" "}
+                        {activeResult.walk_forward_folds.length} Folds)
+                      </span>
+                      {activeResult.stitched_oos_metrics && (
+                        <span className="mono muted">
+                          Composite OOS Return{" "}
+                          {fmtPct(activeResult.stitched_oos_metrics.total_return_pct)} · Sharpe{" "}
+                          {activeResult.stitched_oos_metrics.sharpe_ratio.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
+                    {activeResult.stitched_oos_equity &&
+                      activeResult.stitched_oos_equity.length > 1 && (
+                        <div style={{ marginBottom: 12 }}>
+                          <EquityDrawdownChart
+                            points={activeResult.stitched_oos_equity}
+                            height={180}
+                          />
+                        </div>
+                      )}
+                    <div className="table-scroll">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Fold</th>
+                            <th>Best Params</th>
+                            <th>IS Sharpe</th>
+                            <th>OOS Sharpe</th>
+                            <th>OOS Return</th>
+                            <th>OOS Max DD</th>
+                            <th>Efficiency</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activeResult.walk_forward_folds.map((f) => (
+                            <tr key={f.fold_index}>
+                              <td className="mono">#{f.fold_index}</td>
+                              <td className="mono" style={{ fontSize: 10.5 }}>
+                                {Object.entries(f.best_parameters)
+                                  .map(([k, v]) => `${k}=${String(v)}`)
+                                  .join(", ")}
+                              </td>
+                              <td className="mono">{f.is_sharpe.toFixed(2)}</td>
+                              <td
+                                className={
+                                  f.oos_sharpe >= 0 ? "num-pos mono" : "num-neg mono"
+                                }
+                              >
+                                {f.oos_sharpe.toFixed(2)}
+                              </td>
+                              <td
+                                className={
+                                  f.oos_return_pct >= 0 ? "num-pos" : "num-neg"
+                                }
+                              >
+                                {fmtPct(f.oos_return_pct)}
+                              </td>
+                              <td className="num-neg">
+                                -{f.oos_max_dd_pct.toFixed(2)}%
+                              </td>
+                              <td className="mono">{f.efficiency_ratio.toFixed(2)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
               {heatmap2D && (
                 <div className="card">

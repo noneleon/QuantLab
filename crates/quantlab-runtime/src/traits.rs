@@ -1,15 +1,20 @@
 use anyhow::Result;
+use parking_lot::RwLock;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, MicrostructureRegistry, Order, OrderBookSnapshot,
-    PortfolioSnapshot, StrategyAction, StrategyLanguage, Tick, TimestampNs,
+    Bar, ConsolidatorRegistry, HistoryBuffer, IndicatorRegistry, MicrostructureRegistry, Order,
+    OrderBookSnapshot, PortfolioSnapshot, StrategyAction, StrategyLanguage, Tick, TimestampNs,
+    UniverseCandidate,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::project_store::StrategyProject;
 use crate::python_runtime::PythonStrategyRuntime;
 use crate::rhai_runtime::RhaiStrategyRuntime;
+
+pub type SharedHistory = Arc<RwLock<HistoryBuffer>>;
 
 pub struct StrategyInitContext<'a> {
     pub parameters: &'a HashMap<String, Value>,
@@ -27,6 +32,7 @@ pub struct RuntimeContextView<'a> {
     pub microstructure: &'a MicrostructureRegistry,
     pub last_prices: &'a HashMap<String, f64>,
     pub object_store: &'a HashMap<String, String>,
+    pub history: Option<&'a SharedHistory>,
 }
 
 pub trait StrategyRuntime: Send {
@@ -56,6 +62,23 @@ pub trait StrategyRuntime: Send {
     fn on_schedule(
         &mut self,
         _name: &str,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
+    /// Optional dynamic Coarse/Fine universe selector callback. Returning `Some(symbols)` replaces
+    /// the active subscribed universe; returning `None` falls back to default quantitative filters.
+    fn on_universe_selection(
+        &mut self,
+        _candidates: &[UniverseCandidate],
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    fn on_securities_changed(
+        &mut self,
+        _added: &[String],
+        _removed: &[String],
         _view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
         Ok(Vec::new())

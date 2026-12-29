@@ -1,12 +1,16 @@
+pub mod calendar;
 pub mod consolidator;
 pub mod contracts;
+pub mod history;
 pub mod indicators;
 pub mod latency;
 pub mod microstructure;
 pub mod types;
 
+pub use calendar::{DateRule, ExchangeCalendar, ScheduledRule, TimeRule};
 pub use consolidator::{BarConsolidator, ConsolidatedBarEvent, ConsolidatorRegistry};
 pub use contracts::*;
+pub use history::{HistoryBuffer, UniverseCandidate, DEFAULT_HISTORY_CAPACITY};
 pub use indicators::{
     compute_indicator_series, list_supported_indicators, IndicatorDescriptor, IndicatorRegistry,
     IndicatorValue,

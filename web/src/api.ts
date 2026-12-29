@@ -676,11 +676,21 @@ export interface ResearchReport {
   catalog_indicators: IndicatorDescriptor[];
 }
 
+export type AllocationMode =
+  | "equal_weight"
+  | "inverse_volatility"
+  | "custom"
+  | "max_sharpe"
+  | "min_variance"
+  | "min_cvar"
+  | "hrp";
+
 export interface PortfolioCombineResult {
   initial_capital: number;
-  mode: "equal_weight" | "inverse_volatility" | "custom";
+  mode: AllocationMode;
   allocations: {
     run_id: string;
+    project_id?: string;
     project_name: string;
     weight: number;
     standalone_return_pct: number;
@@ -692,6 +702,28 @@ export interface PortfolioCombineResult {
   correlation_matrix: number[][];
   avg_standalone_dd_pct: number;
   drawdown_reduction_pct: number;
+  total_turnover_pct?: number;
+  total_rebalance_cost_usd?: number;
+  rebalance_count?: number;
+}
+
+export interface MetaPortfolioSpec {
+  id: string;
+  name: string;
+  mode: AllocationMode;
+  initial_capital: number;
+  rebalance_every_steps: number;
+  rebalance_cost_bps: number;
+  components: {
+    project_id: string;
+    project_name: string;
+    symbol: string;
+    weight: number;
+    parameters?: Record<string, unknown>;
+  }[];
+  execution?: ExecutionConfig;
+  risk?: RiskConfig | null;
+  created_at: string;
 }
 
 export interface ParamRange {
@@ -717,12 +749,26 @@ export interface OptimizationTrial {
   oos_sharpe: number | null;
 }
 
+export interface WalkForwardFold {
+  fold_index: number;
+  is_start_ts: number;
+  is_end_ts: number;
+  oos_start_ts: number;
+  oos_end_ts: number;
+  best_parameters: Record<string, unknown>;
+  is_sharpe: number;
+  oos_sharpe: number;
+  oos_return_pct: number;
+  oos_max_dd_pct: number;
+  efficiency_ratio: number;
+}
+
 export interface OptimizationResult {
   id: string;
   project_id: string;
   project_name: string;
   dataset_name: string;
-  method: "grid" | "random";
+  method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
   objective: string;
   elapsed_ms: number;
   trial_count: number;
@@ -731,6 +777,14 @@ export interface OptimizationResult {
   created_at: string;
   best_trial: OptimizationTrial | null;
   trials: OptimizationTrial[];
+  walk_forward_mode?: "single" | "rolling" | "anchored";
+  walk_forward_folds?: WalkForwardFold[];
+  stitched_oos_equity?: EquityPoint[];
+  stitched_oos_metrics?: BacktestMetrics | null;
+  deflated_sharpe_ratio?: number;
+  expected_max_sharpe?: number;
+  trial_sharpe_std?: number;
+  pbo_estimate?: number;
 }
 
 export interface Position {
@@ -1401,9 +1455,14 @@ export const api = {
 
   combinePortfolios: (body: {
     run_ids: string[];
-    mode: "equal_weight" | "inverse_volatility" | "custom";
+    mode: AllocationMode;
     custom_weights: number[];
     initial_capital: number;
+    min_weight?: number;
+    max_weight?: number;
+    rebalance_every_steps?: number;
+    rebalance_cost_bps?: number;
+    risk_free_rate_ann?: number;
   }) =>
     req<PortfolioCombineResult>("/api/portfolio/combine", {
       method: "POST",
@@ -1411,15 +1470,34 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  listMetaPortfolios: () => req<MetaPortfolioSpec[]>("/api/portfolio/meta"),
+  createMetaPortfolio: (spec: MetaPortfolioSpec) =>
+    req<MetaPortfolioSpec>("/api/portfolio/meta", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+    }),
+  deleteMetaPortfolio: (id: string) =>
+    req<{ ok: boolean }>(`/api/portfolio/meta/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  deployMetaPortfolio: (id: string) =>
+    req<PaperSessionSnapshot>(
+      `/api/portfolio/meta/${encodeURIComponent(id)}/deploy`,
+      { method: "POST" }
+    ),
+
   listOptimizations: () => req<OptimizationResult[]>("/api/optimizations"),
   runOptimization: (body: {
     project_id: string;
     dataset: string;
-    method: "grid" | "random";
+    method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
     param_ranges: ParamRange[];
     max_trials: number;
     objective: string;
     walk_forward_split: number | null;
+    walk_forward_mode?: "single" | "rolling" | "anchored";
+    walk_forward_windows?: number | null;
     base_parameters: Record<string, unknown>;
     execution: ExecutionConfig;
     risk?: RiskConfig | null;

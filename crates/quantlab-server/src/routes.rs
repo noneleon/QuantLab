@@ -194,6 +194,15 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/hft/analyze", post(execute_hft_analyze))
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
+        .route(
+            "/api/portfolio/meta",
+            get(list_meta_portfolios).post(create_meta_portfolio),
+        )
+        .route("/api/portfolio/meta/{id}", delete(delete_meta_portfolio))
+        .route(
+            "/api/portfolio/meta/{id}/deploy",
+            post(deploy_meta_portfolio_route),
+        )
         // Parameter Optimization (Rayon Parallel + Walk-Forward)
         .route(
             "/api/optimizations",
@@ -2174,6 +2183,77 @@ async fn execute_portfolio_combine(
     })
     .await?;
     Ok(Json(json!(res)))
+}
+
+async fn list_meta_portfolios(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    let db = st.db.clone();
+    let list = run_blocking(move || db.list_meta_portfolios()).await?;
+    Ok(Json(json!(list)))
+}
+
+async fn create_meta_portfolio(
+    State(st): State<Arc<AppState>>,
+    Json(mut spec): Json<quantlab_engine::MetaPortfolioSpec>,
+) -> ApiResult<Value> {
+    if spec.name.trim().is_empty() {
+        return Err(anyhow::anyhow!("Meta-portfolio name cannot be empty").into());
+    }
+    if spec.components.is_empty() {
+        return Err(
+            anyhow::anyhow!("Meta-portfolio requires at least one component strategy").into(),
+        );
+    }
+    if spec.id.trim().is_empty() {
+        spec.id = uuid::Uuid::new_v4().to_string();
+    }
+    if spec.created_at.trim().is_empty() {
+        spec.created_at = chrono::Utc::now().to_rfc3339();
+    }
+    let db = st.db.clone();
+    let saved = spec.clone();
+    run_blocking(move || db.save_meta_portfolio(&saved)).await?;
+    Ok(Json(json!(spec)))
+}
+
+async fn delete_meta_portfolio(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let db = st.db.clone();
+    run_blocking(move || db.delete_meta_portfolio(&id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn deploy_meta_portfolio_route(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let st_bg = st.clone();
+    let (spec, loaded_components, store_map, default_risk) = run_blocking(move || {
+        let spec = st_bg.db.get_meta_portfolio(&id)?;
+        let mut loaded = Vec::with_capacity(spec.components.len());
+        for c in &spec.components {
+            let proj = st_bg.projects.get_project(&c.project_id)?;
+            let dir = st_bg.projects.project_dir(&c.project_id)?;
+            loaded.push((proj, dir));
+        }
+        let store_map = st_bg.db.load_object_store_map()?;
+        let default_risk = st_bg.db.get_default_risk();
+        Ok::<_, anyhow::Error>((spec, loaded, store_map, default_risk))
+    })
+    .await?;
+
+    let snap = st
+        .paper
+        .deploy_meta_portfolio(
+            spec,
+            loaded_components,
+            st.runtime_dir.clone(),
+            store_map,
+            default_risk,
+        )
+        .await?;
+    Ok(Json(json!(snap)))
 }
 
 // --- Optimization ---

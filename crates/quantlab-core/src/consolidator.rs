@@ -1,3 +1,4 @@
+use crate::calendar::ExchangeCalendar;
 use crate::types::{Bar, MarketEvent, Tick, TimestampNs};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,14 +12,16 @@ pub struct ConsolidatedBarEvent {
 }
 
 /// Aggregates streaming ticks or fine-grained bars into higher-timeframe session-aware OHLCV bars.
-/// Supports optional `session_offset_secs` alignment (e.g., RTH open offset), forces clean bar
-/// closure across trading-day boundaries, and supports end-of-session/end-of-backtest `flush()`.
+/// Supports optional `session_offset_secs` alignment (e.g., RTH open offset) or timezone-aware
+/// `ExchangeCalendar` session boundaries, forces clean bar closure across trading-day boundaries,
+/// and supports end-of-session/end-of-backtest `flush()`.
 #[derive(Debug, Clone)]
 pub struct BarConsolidator {
     pub symbol: String,
     pub period_ns: TimestampNs,
     pub period_secs: i64,
     pub session_offset_ns: TimestampNs,
+    pub calendar: Option<ExchangeCalendar>,
     current_bucket: Option<i64>,
     current_day: Option<i64>,
     working: Option<Bar>,
@@ -36,13 +39,26 @@ impl BarConsolidator {
             period_secs: secs,
             period_ns: secs.saturating_mul(1_000_000_000),
             session_offset_ns: session_offset_secs.saturating_mul(1_000_000_000),
+            calendar: None,
             current_bucket: None,
             current_day: None,
             working: None,
         }
     }
 
+    pub fn with_calendar(symbol: &str, period_secs: i64, calendar: ExchangeCalendar) -> Self {
+        let mut c = Self::with_session_offset(symbol, period_secs, 0);
+        c.calendar = Some(calendar);
+        c
+    }
+
     fn bucket_and_day(&self, ts_ns: TimestampNs) -> (i64, i64) {
+        if let Some(cal) = self.calendar {
+            let day = cal.session_day_key(ts_ns);
+            let shifted = ts_ns - self.session_offset_ns;
+            let bucket = shifted.div_euclid(self.period_ns);
+            return (bucket, day);
+        }
         let shifted = ts_ns - self.session_offset_ns;
         let day = shifted.div_euclid(DAY_NS);
         let bucket = shifted.div_euclid(self.period_ns);
@@ -162,6 +178,26 @@ impl ConsolidatorRegistry {
         self.slots.entry(key).or_insert_with(|| {
             BarConsolidator::with_session_offset(&sym, secs, session_offset_secs)
         });
+    }
+
+    pub fn register_with_calendar(
+        &mut self,
+        symbol: &str,
+        period_secs: i64,
+        calendar: ExchangeCalendar,
+    ) {
+        let sym = symbol.to_uppercase();
+        let secs = period_secs.max(1);
+        let key = format!("{sym}:{secs}");
+        self.slots
+            .entry(key)
+            .or_insert_with(|| BarConsolidator::with_calendar(&sym, secs, calendar));
+    }
+
+    pub fn set_calendar(&mut self, calendar: ExchangeCalendar) {
+        for c in self.slots.values_mut() {
+            c.calendar = Some(calendar);
+        }
     }
 
     pub fn is_empty(&self) -> bool {

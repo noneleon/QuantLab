@@ -1,19 +1,22 @@
 use anyhow::Result;
 use quantlab_core::{
     BacktestMetrics, Bar, ConsolidatorRegistry, CorporateAction, CorporateActionKind,
-    DataProvenance, EquityPoint, ExecutionConfig, Fill, IndicatorRegistry, LatencyReport,
-    LatencyTracker, LogEntry, MarketEvent, MicrostructureRegistry, MonthlyReturnCell, Order,
-    PlotPoint, RiskConfig, RollingMetricPoint, RoundTripTrade, StrategyAction, StrategyActionKind,
-    StrategyLanguage, SymbolPropertiesRegistry, TimestampNs,
+    DataProvenance, DateRule, EquityPoint, ExchangeCalendar, ExecutionConfig, Fill, HistoryBuffer,
+    IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
+    MicrostructureRegistry, MonthlyReturnCell, Order, PlotPoint, RiskConfig, RollingMetricPoint,
+    RoundTripTrade, ScheduledRule, StrategyAction, StrategyActionKind, StrategyLanguage,
+    SymbolPropertiesRegistry, TimeRule, TimestampNs,
 };
 use quantlab_data::DatasetInfo;
 use quantlab_runtime::{
-    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
+    build_runtime, OnnxFeatureBinding, OnnxModelRegistry, RuntimeContextView, SharedHistory,
+    StrategyInitContext, StrategyProject, StrategyRuntime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -179,6 +182,16 @@ pub fn run_backtest(
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
+    let mut schedule_rules: Vec<ScheduledRule> = Vec::new();
+    let mut active_calendar = ExchangeCalendar::default_for_asset_class(dataset_info.asset_class);
+    let mut universe_cfg: Option<UniverseRuleConfig> = None;
+    let mut active_universe: HashSet<String> = HashSet::new();
+    let mut last_universe_day: Option<i64> = None;
+    let mut onnx_registry = OnnxModelRegistry::new(Some(project_dir.to_path_buf()));
+    let mut onnx_bindings: Vec<OnnxFeatureBinding> = Vec::new();
+    let mut onnx_feat_scratch: Vec<f64> = Vec::with_capacity(16);
+    let shared_history: SharedHistory =
+        Arc::new(parking_lot::RwLock::new(HistoryBuffer::default()));
     let mut portfolio = PortfolioAccountant::with_config(
         exec_cfg.initial_cash,
         exec_cfg.account_type,
@@ -230,6 +243,18 @@ pub fn run_backtest(
     let mut prev_utc_day: Option<i64> = None;
 
     for act in init_actions {
+        apply_runtime_config_action(
+            &act,
+            &mut active_calendar,
+            &mut indicators,
+            &mut consolidators,
+            &mut schedules,
+            &mut schedule_rules,
+            &mut universe_cfg,
+            &mut onnx_registry,
+            &mut onnx_bindings,
+            object_store,
+        );
         handle_non_order_action(
             &act,
             start_ts,
@@ -241,6 +266,8 @@ pub fn run_backtest(
             &id,
         );
     }
+    consolidators.set_calendar(active_calendar);
+    indicators.set_calendar(active_calendar);
 
     let total_events = active_events.len();
     let warmup_bars = exec_cfg.warmup_bars;
@@ -307,10 +334,117 @@ pub fn run_backtest(
         }
 
         last_prices.insert(sym.clone(), px);
+        shared_history.write().push_event(event);
+
+        // 3. Daily Coarse/Fine dynamic universe selection (when registered)
+        if let Some(ref ucfg) = universe_cfg {
+            let ex_day = active_calendar.session_day_key(ts_ns);
+            if last_universe_day != Some(ex_day) {
+                let candidates = shared_history
+                    .read()
+                    .build_universe_candidates(ts_ns, ucfg.lookback_bars);
+                let has_min_bars = candidates
+                    .iter()
+                    .any(|c| c.bar_count >= ucfg.lookback_bars.min(2));
+                if !candidates.is_empty() && has_min_bars {
+                    last_universe_day = Some(ex_day);
+                    let snap_u = portfolio.snapshot(ts_ns);
+                    let selected_opt = {
+                        let view_u = RuntimeContextView {
+                            ts_ns,
+                            is_warming_up,
+                            portfolio: &snap_u,
+                            indicators: &indicators,
+                            microstructure: &microstructure,
+                            last_prices: &last_prices,
+                            object_store,
+                            history: Some(&shared_history),
+                        };
+                        runtime.on_universe_selection(&candidates, &view_u)?
+                    };
+                    let desired_vec: Vec<String> = selected_opt.unwrap_or_else(|| {
+                        let mut filtered: Vec<&quantlab_core::UniverseCandidate> = candidates
+                            .iter()
+                            .filter(|c| {
+                                ucfg.min_dollar_volume
+                                    .map(|m| c.avg_dollar_volume >= m)
+                                    .unwrap_or(true)
+                                    && ucfg
+                                        .max_volatility_pct
+                                        .map(|mv| c.volatility_pct <= mv)
+                                        .unwrap_or(true)
+                            })
+                            .collect();
+                        if let Some(n) = ucfg.top_n {
+                            filtered.truncate(n);
+                        }
+                        filtered.into_iter().map(|c| c.symbol.clone()).collect()
+                    });
+                    let desired_set: HashSet<String> = desired_vec
+                        .into_iter()
+                        .map(|s| s.trim().to_uppercase())
+                        .collect();
+                    let added: Vec<String> =
+                        desired_set.difference(&active_universe).cloned().collect();
+                    let removed: Vec<String> =
+                        active_universe.difference(&desired_set).cloned().collect();
+                    if !added.is_empty() || !removed.is_empty() {
+                        for rem in &removed {
+                            indicators.remove_symbol(rem);
+                        }
+                        active_universe = desired_set;
+                        let snap_c = portfolio.snapshot(ts_ns);
+                        let sc_actions = {
+                            let view_c = RuntimeContextView {
+                                ts_ns,
+                                is_warming_up,
+                                portfolio: &snap_c,
+                                indicators: &indicators,
+                                microstructure: &microstructure,
+                                last_prices: &last_prices,
+                                object_store,
+                                history: Some(&shared_history),
+                            };
+                            runtime.on_securities_changed(&added, &removed, &view_c)?
+                        };
+                        runtime.flush_dynamic_indicators(&mut indicators);
+                        for act in sc_actions {
+                            apply_runtime_config_action(
+                                &act,
+                                &mut active_calendar,
+                                &mut indicators,
+                                &mut consolidators,
+                                &mut schedules,
+                                &mut schedule_rules,
+                                &mut universe_cfg,
+                                &mut onnx_registry,
+                                &mut onnx_bindings,
+                                object_store,
+                            );
+                            handle_non_order_action(
+                                &act,
+                                ts_ns,
+                                &mut logs,
+                                &mut plots,
+                                object_store,
+                                &mut dirty_store_keys,
+                                stream_tx,
+                                &id,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let in_universe =
+            universe_cfg.is_none() || active_universe.is_empty() || active_universe.contains(&sym);
 
         let bid_ask = match event {
             MarketEvent::Bar(bar) => {
-                indicators.update_bar(bar);
+                if in_universe {
+                    indicators.update_bar(bar);
+                }
                 microstructure.update_event(event);
                 if bar.symbol == primary_symbol {
                     primary_bars.push(bar.clone());
@@ -318,18 +452,56 @@ pub fn run_backtest(
                 None
             }
             MarketEvent::Tick(tick) => {
-                indicators.update_price(&tick.symbol, tick.price, tick.size);
+                if in_universe {
+                    indicators.update_price(&tick.symbol, tick.price, tick.size);
+                }
                 microstructure.update_tick(tick);
                 Some((tick.bid, tick.ask))
             }
             MarketEvent::OrderBook(ob) => {
                 let bid = ob.bids.first().map(|l| l.price).unwrap_or(px);
                 let ask = ob.asks.first().map(|l| l.price).unwrap_or(px);
-                indicators.update_price(&ob.symbol, px, 0.0);
+                if in_universe {
+                    indicators.update_price(&ob.symbol, px, 0.0);
+                }
                 microstructure.update_orderbook(ob);
                 Some((bid, ask))
             }
         };
+
+        // Evaluate declarative Rust-side ONNX feature bindings natively without IPC overhead
+        if !onnx_bindings.is_empty() {
+            let micro_snap = microstructure.get(&sym);
+            for b in &onnx_bindings {
+                onnx_feat_scratch.clear();
+                for fname in &b.feature_names {
+                    let fv = match fname.as_str() {
+                        "price" | "close" => px,
+                        "ofi" => micro_snap.map(|m| m.ofi).unwrap_or(0.0),
+                        "ofi_zscore" | "ofi_z" => micro_snap.map(|m| m.ofi_zscore).unwrap_or(0.0),
+                        "microprice" => micro_snap.map(|m| m.microprice).unwrap_or(px),
+                        "microprice_div_bps" | "micro_div_bps" => {
+                            micro_snap.map(|m| m.microprice_div_bps).unwrap_or(0.0)
+                        }
+                        "spread_bps" => micro_snap.map(|m| m.spread_bps).unwrap_or(0.0),
+                        "obi" | "obi_l1" => micro_snap.map(|m| m.obi_l1).unwrap_or(0.0),
+                        "obi_l5" => micro_snap.map(|m| m.obi_l5).unwrap_or(0.0),
+                        "tfi" => micro_snap.map(|m| m.tfi).unwrap_or(0.0),
+                        "vpin" => micro_snap.map(|m| m.vpin).unwrap_or(0.0),
+                        "realized_vol_bps" | "vol_bps" => {
+                            micro_snap.map(|m| m.realized_vol_bps).unwrap_or(1.0)
+                        }
+                        "kyle_lambda" => micro_snap.map(|m| m.kyle_lambda).unwrap_or(0.0),
+                        "tick_rate_hz" => micro_snap.map(|m| m.tick_rate_hz).unwrap_or(0.0),
+                        other => indicators.get(other).map(|v| v.value).unwrap_or(0.0),
+                    };
+                    onnx_feat_scratch.push(fv);
+                }
+                if let Ok(score) = onnx_registry.predict_scalar(&b.alias, &onnx_feat_scratch) {
+                    indicators.set_external_value(&format!("onnx:{}", b.alias), score);
+                }
+            }
+        }
 
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
         let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
@@ -346,6 +518,7 @@ pub fn run_backtest(
                     microstructure: &microstructure,
                     last_prices: &last_prices,
                     object_store,
+                    history: Some(&shared_history),
                 };
                 runtime.on_order_event(&ord, &view)?
             };
@@ -369,6 +542,7 @@ pub fn run_backtest(
                     &mut portfolio,
                     &last_prices,
                     object_store,
+                    &shared_history,
                     &mut dirty_store_keys,
                     &mut logs,
                     &mut plots,
@@ -391,11 +565,14 @@ pub fn run_backtest(
                 microstructure: &microstructure,
                 last_prices: &last_prices,
                 object_store,
+                history: Some(&shared_history),
             };
-            match event {
-                MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
-                MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
-                MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
+            if in_universe {
+                match event {
+                    MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
+                    MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
+                    MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
+                }
             }
 
             // Dispatch multi-timeframe consolidated bars if any completed
@@ -409,14 +586,35 @@ pub fn run_backtest(
                 }
             }
 
-            // Dispatch scheduled interval callbacks
+            // Dispatch bar-count scheduled interval callbacks
             for (every_n, sched_name) in &schedules {
                 if *every_n > 0 && (idx + 1) % *every_n == 0 {
                     actions.extend(runtime.on_schedule(sched_name, &view)?);
                 }
             }
+
+            // Dispatch timezone-aware ExchangeCalendar DateRule/TimeRule callbacks
+            for rule in &mut schedule_rules {
+                if rule.check_and_fire(ts_ns) {
+                    actions.extend(runtime.on_schedule(&rule.name, &view)?);
+                }
+            }
         }
         runtime.flush_dynamic_indicators(&mut indicators);
+        for act in &actions {
+            apply_runtime_config_action(
+                act,
+                &mut active_calendar,
+                &mut indicators,
+                &mut consolidators,
+                &mut schedules,
+                &mut schedule_rules,
+                &mut universe_cfg,
+                &mut onnx_registry,
+                &mut onnx_bindings,
+                object_store,
+            );
+        }
 
         // During warm-up period, ignore order placement actions while allowing indicator/log/plot updates.
         process_actions(
@@ -438,6 +636,7 @@ pub fn run_backtest(
             &mut portfolio,
             &last_prices,
             object_store,
+            &shared_history,
             &mut dirty_store_keys,
             &mut logs,
             &mut plots,
@@ -514,6 +713,7 @@ pub fn run_backtest(
                         microstructure: &microstructure,
                         last_prices: &last_prices,
                         object_store,
+                        history: Some(&shared_history),
                     };
                     for c_evt in flushed {
                         flush_actions.extend(runtime.on_consolidated_bar(
@@ -543,6 +743,7 @@ pub fn run_backtest(
                         &mut portfolio,
                         &last_prices,
                         object_store,
+                        &shared_history,
                         &mut dirty_store_keys,
                         &mut logs,
                         &mut plots,
@@ -565,6 +766,7 @@ pub fn run_backtest(
             microstructure: &microstructure,
             last_prices: &last_prices,
             object_store,
+            history: Some(&shared_history),
         };
         if let Ok(end_acts) = runtime.on_end_of_algorithm(&view) {
             for a in end_acts {
@@ -678,6 +880,7 @@ fn process_actions(
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    shared_history: &SharedHistory,
     dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
@@ -707,6 +910,7 @@ fn process_actions(
                     portfolio,
                     last_prices,
                     object_store,
+                    shared_history,
                     dirty_store_keys,
                     logs,
                     plots,
@@ -779,6 +983,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        shared_history,
                         dirty_store_keys,
                         logs,
                         plots,
@@ -814,6 +1019,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        shared_history,
                         dirty_store_keys,
                         logs,
                         plots,
@@ -872,6 +1078,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        shared_history,
                         dirty_store_keys,
                         logs,
                         plots,
@@ -958,6 +1165,7 @@ fn submit_and_notify(
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    shared_history: &SharedHistory,
     dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
@@ -997,6 +1205,7 @@ fn submit_and_notify(
                 microstructure,
                 last_prices,
                 object_store,
+                history: Some(shared_history),
             };
             runtime.on_order_event(&ord, &view)?
         };
@@ -1020,6 +1229,7 @@ fn submit_and_notify(
                 portfolio,
                 last_prices,
                 object_store,
+                shared_history,
                 dirty_store_keys,
                 logs,
                 plots,
@@ -1029,6 +1239,82 @@ fn submit_and_notify(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct UniverseRuleConfig {
+    lookback_bars: usize,
+    top_n: Option<usize>,
+    min_dollar_volume: Option<f64>,
+    max_volatility_pct: Option<f64>,
+}
+
+fn apply_runtime_config_action(
+    action: &StrategyAction,
+    active_calendar: &mut ExchangeCalendar,
+    indicators: &mut IndicatorRegistry,
+    consolidators: &mut ConsolidatorRegistry,
+    _schedules: &mut Vec<(usize, String)>,
+    schedule_rules: &mut Vec<ScheduledRule>,
+    universe_cfg: &mut Option<UniverseRuleConfig>,
+    onnx_registry: &mut OnnxModelRegistry,
+    onnx_bindings: &mut Vec<OnnxFeatureBinding>,
+    object_store: &HashMap<String, String>,
+) {
+    match &action.kind {
+        StrategyActionKind::SetCalendar { calendar } => {
+            if let Some(cal) = ExchangeCalendar::parse(calendar) {
+                *active_calendar = cal;
+                consolidators.set_calendar(cal);
+                indicators.set_calendar(cal);
+            }
+        }
+        StrategyActionKind::RegisterScheduleRule {
+            name,
+            date_rule,
+            time_rule,
+            calendar,
+        } => {
+            let cal = calendar
+                .as_deref()
+                .and_then(ExchangeCalendar::parse)
+                .unwrap_or(*active_calendar);
+            if let (Some(dr), Some(tr)) = (DateRule::parse(date_rule), TimeRule::parse(time_rule)) {
+                schedule_rules.push(ScheduledRule::new(name.clone(), cal, dr, tr));
+            }
+        }
+        StrategyActionKind::RegisterUniverse {
+            lookback_bars,
+            top_n,
+            min_dollar_volume,
+            max_volatility_pct,
+        } => {
+            *universe_cfg = Some(UniverseRuleConfig {
+                lookback_bars: (*lookback_bars).max(2),
+                top_n: *top_n,
+                min_dollar_volume: *min_dollar_volume,
+                max_volatility_pct: *max_volatility_pct,
+            });
+        }
+        StrategyActionKind::OnnxBind {
+            alias,
+            model_path,
+            features,
+        } => {
+            let loaded = onnx_registry
+                .load_file(alias, model_path)
+                .or_else(|_| onnx_registry.load_from_object_store(alias, model_path, object_store));
+            if loaded.is_ok() {
+                let normalized = alias.trim().to_lowercase();
+                onnx_bindings.retain(|b| b.alias != normalized);
+                onnx_bindings.push(OnnxFeatureBinding {
+                    alias: normalized,
+                    feature_names: features.clone(),
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

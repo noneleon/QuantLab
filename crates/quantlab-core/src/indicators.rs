@@ -1100,12 +1100,13 @@ impl ZScore {
 const DAY_NS: i64 = 86_400_000_000_000;
 
 /// Session-aware VWAP that resets automatically on each UTC/exchange trading day boundary
-/// (with optional `session_offset_secs` to align with exchange local day rollover).
+/// (with optional `session_offset_secs` or timezone-aware `ExchangeCalendar` alignment).
 #[derive(Debug, Clone)]
 pub struct Vwap {
     cum_pv: f64,
     cum_vol: f64,
     session_offset_ns: i64,
+    calendar: Option<crate::calendar::ExchangeCalendar>,
     current_session_day: Option<i64>,
 }
 
@@ -1119,8 +1120,15 @@ impl Vwap {
             cum_pv: 0.0,
             cum_vol: 0.0,
             session_offset_ns: offset_secs.saturating_mul(1_000_000_000),
+            calendar: None,
             current_session_day: None,
         }
+    }
+
+    pub fn with_calendar(calendar: crate::calendar::ExchangeCalendar) -> Self {
+        let mut v = Self::new();
+        v.calendar = Some(calendar);
+        v
     }
 
     pub fn reset(&mut self) {
@@ -1130,7 +1138,10 @@ impl Vwap {
 
     pub fn update_with_ts(&mut self, ts_ns: i64, price: f64, volume: f64) -> IndicatorValue {
         if ts_ns > 0 {
-            let day = (ts_ns - self.session_offset_ns).div_euclid(DAY_NS);
+            let day = match self.calendar {
+                Some(cal) => cal.session_day_key(ts_ns),
+                None => (ts_ns - self.session_offset_ns).div_euclid(DAY_NS),
+            };
             if let Some(cur) = self.current_session_day {
                 if day != cur {
                     self.reset();
@@ -1384,6 +1395,7 @@ impl IndicatorSlot {
 #[derive(Debug, Default, Clone)]
 pub struct IndicatorRegistry {
     slots: HashMap<String, (String, IndicatorSlot)>,
+    external_values: HashMap<String, IndicatorValue>,
 }
 
 impl IndicatorRegistry {
@@ -1392,7 +1404,7 @@ impl IndicatorRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slots.is_empty() && self.external_values.is_empty()
     }
 
     fn insert_slot(&mut self, key: String, symbol: &str, slot: IndicatorSlot) -> String {
@@ -1561,6 +1573,38 @@ impl IndicatorRegistry {
             IndicatorSlot::Vwap(Vwap::with_session_offset_secs(offset_secs)),
         )
     }
+    pub fn register_vwap_with_calendar(
+        &mut self,
+        symbol: &str,
+        calendar: crate::calendar::ExchangeCalendar,
+    ) -> String {
+        self.insert_slot(
+            format!("vwap:{}", symbol.to_uppercase()),
+            symbol,
+            IndicatorSlot::Vwap(Vwap::with_calendar(calendar)),
+        )
+    }
+    /// Aligns all registered session-resetting VWAP indicators to `calendar`.
+    pub fn set_calendar(&mut self, calendar: crate::calendar::ExchangeCalendar) {
+        for (_, slot) in self.slots.values_mut() {
+            if let IndicatorSlot::Vwap(ref mut v) = slot {
+                v.calendar = Some(calendar);
+            }
+        }
+    }
+    /// Removes all indicator slots associated with `symbol` (e.g., on dynamic universe eviction).
+    pub fn remove_symbol(&mut self, symbol: &str) -> usize {
+        let sym = symbol.trim().to_uppercase();
+        let before = self.slots.len();
+        self.slots.retain(|_, (s, _)| s != &sym);
+        before.saturating_sub(self.slots.len())
+    }
+    pub fn set_external_value(&mut self, key: &str, value: f64) {
+        self.external_values.insert(
+            key.to_string(),
+            IndicatorValue::simple(value, value.is_finite()),
+        );
+    }
     pub fn register_rolling_vwap(&mut self, symbol: &str, period: usize) -> String {
         self.insert_slot(
             format!("rolling_vwap:{}:{}", symbol.to_uppercase(), period),
@@ -1595,23 +1639,36 @@ impl IndicatorRegistry {
     }
 
     pub fn get(&self, key: &str) -> Option<IndicatorValue> {
-        self.slots.get(key).map(|(_, slot)| slot.current())
+        self.slots
+            .get(key)
+            .map(|(_, slot)| slot.current())
+            .or_else(|| self.external_values.get(key).cloned())
     }
 
     pub fn snapshot_all(&self) -> HashMap<String, IndicatorValue> {
-        self.slots
+        let mut out: HashMap<String, IndicatorValue> = self
+            .slots
             .iter()
             .map(|(k, (_, slot))| (k.clone(), slot.current()))
-            .collect()
+            .collect();
+        for (k, v) in &self.external_values {
+            out.insert(k.clone(), v.clone());
+        }
+        out
     }
 
     pub fn snapshot_for_symbol(&self, symbol: &str) -> HashMap<String, IndicatorValue> {
         let sym = symbol.to_uppercase();
-        self.slots
+        let mut out: HashMap<String, IndicatorValue> = self
+            .slots
             .iter()
             .filter(|(_, (slot_sym, _))| *slot_sym == sym)
             .map(|(k, (_, slot))| (k.clone(), slot.current()))
-            .collect()
+            .collect();
+        for (k, v) in &self.external_values {
+            out.insert(k.clone(), v.clone());
+        }
+        out
     }
 }
 

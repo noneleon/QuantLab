@@ -1736,3 +1736,74 @@ async fn issue_17_intraday_risk_alerts_and_live_reconciliation_e2e() {
         .as_f64()
         .is_some());
 }
+
+#[tokio::test]
+async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
+    let srv = TestServer::spawn().await;
+    let (st_create, mp) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/meta",
+            Some(json!({
+                "id": "",
+                "name": "Dual Sleeve Meta",
+                "mode": "hrp",
+                "initial_capital": 100000.0,
+                "rebalance_every_steps": 21,
+                "rebalance_cost_bps": 5.0,
+                "components": [
+                    {
+                        "project_id": "sma_crossover_rhai",
+                        "project_name": "SMA Crossover",
+                        "symbol": "SPY",
+                        "weight": 0.6
+                    },
+                    {
+                        "project_id": "rsi_reversion_rhai",
+                        "project_name": "RSI Reversion",
+                        "symbol": "QQQ",
+                        "weight": 0.4
+                    }
+                ],
+                "created_at": ""
+            })),
+        )
+        .await;
+    assert_eq!(st_create, StatusCode::OK, "create meta failed: {mp}");
+    let mp_id = mp["id"].as_str().unwrap().to_string();
+
+    let (st_list, list) = srv
+        .json_request(Method::GET, "/api/portfolio/meta", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert!(list.as_array().unwrap().iter().any(|x| x["id"] == mp_id));
+
+    let (st_dep, dep) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/portfolio/meta/{mp_id}/deploy"),
+            None,
+        )
+        .await;
+    assert_eq!(st_dep, StatusCode::OK, "deploy meta failed: {dep}");
+    let sid = dep["id"].as_str().unwrap().to_string();
+    assert!(dep["project_name"]
+        .as_str()
+        .unwrap()
+        .contains("Dual Sleeve Meta"));
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let (st_stop, _) = srv
+        .json_request(Method::POST, &format!("/api/paper/{sid}/stop"), None)
+        .await;
+    assert_eq!(st_stop, StatusCode::OK);
+
+    let (st_del, _) = srv
+        .json_request(
+            Method::DELETE,
+            &format!("/api/portfolio/meta/{mp_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK);
+}

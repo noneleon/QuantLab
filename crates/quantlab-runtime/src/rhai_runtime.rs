@@ -2,17 +2,18 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{
     Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
-    OrderBookSnapshot, OrderRequest, OrderSide, OrderType, PortfolioSnapshot, StrategyAction,
-    StrategyActionKind, StrategyLanguage, Tick, TimeInForce,
+    OrderBookSnapshot, OrderRequest, OrderSide, OrderType, PortfolioSnapshot, Resolution,
+    StrategyAction, StrategyActionKind, StrategyLanguage, Tick, TimeInForce, UniverseCandidate,
 };
-use rhai::{Dynamic, Engine, ImmutableString, Map, Scope, AST};
+use rhai::{Array, Dynamic, Engine, ImmutableString, Map, Scope, AST};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::traits::{RuntimeContextView, StrategyInitContext, StrategyRuntime};
+use crate::onnx_runtime::OnnxModelRegistry;
+use crate::traits::{RuntimeContextView, SharedHistory, StrategyInitContext, StrategyRuntime};
 
 #[derive(Default)]
 struct SharedState {
@@ -27,6 +28,8 @@ struct SharedState {
     portfolio: Option<PortfolioSnapshot>,
     last_prices: HashMap<String, f64>,
     object_store: HashMap<String, String>,
+    history: Option<SharedHistory>,
+    onnx: Arc<Mutex<OnnxModelRegistry>>,
     ts_ns: i64,
     is_warming_up: bool,
 }
@@ -398,6 +401,99 @@ impl ScriptContext {
                 name: name.to_string(),
             },
         });
+    }
+
+    fn set_calendar(&mut self, calendar: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SetCalendar {
+                calendar: calendar.to_string(),
+            },
+        });
+    }
+
+    fn schedule_rule(
+        &mut self,
+        name: ImmutableString,
+        date_rule: ImmutableString,
+        time_rule: ImmutableString,
+    ) {
+        self.schedule_rule_cal(name, date_rule, time_rule, ImmutableString::new());
+    }
+
+    fn schedule_rule_cal(
+        &mut self,
+        name: ImmutableString,
+        date_rule: ImmutableString,
+        time_rule: ImmutableString,
+        calendar: ImmutableString,
+    ) {
+        let cal_opt = if calendar.trim().is_empty() {
+            None
+        } else {
+            Some(calendar.to_string())
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::RegisterScheduleRule {
+                name: name.to_string(),
+                date_rule: date_rule.to_string(),
+                time_rule: time_rule.to_string(),
+                calendar: cal_opt,
+            },
+        });
+    }
+
+    fn register_universe(
+        &mut self,
+        lookback_bars: i64,
+        top_n: i64,
+        min_dollar_volume: f64,
+        max_volatility_pct: f64,
+    ) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::RegisterUniverse {
+                lookback_bars: lookback_bars.max(2) as usize,
+                top_n: if top_n > 0 {
+                    Some(top_n as usize)
+                } else {
+                    None
+                },
+                min_dollar_volume: if min_dollar_volume > 0.0 {
+                    Some(min_dollar_volume)
+                } else {
+                    None
+                },
+                max_volatility_pct: if max_volatility_pct > 0.0 {
+                    Some(max_volatility_pct)
+                } else {
+                    None
+                },
+            },
+        });
+    }
+
+    fn history(&mut self, symbol: ImmutableString, count: i64) -> Array {
+        self.history_res(symbol, count, ImmutableString::new())
+    }
+
+    fn history_res(
+        &mut self,
+        symbol: ImmutableString,
+        count: i64,
+        resolution: ImmutableString,
+    ) -> Array {
+        let hist_opt = self.inner.lock().history.clone();
+        let Some(hist) = hist_opt else {
+            return Array::new();
+        };
+        let res = if resolution.trim().is_empty() {
+            None
+        } else {
+            Resolution::parse(resolution.as_str())
+        };
+        let bars = hist
+            .read()
+            .window(symbol.as_str(), count.max(0) as usize, res);
+        bars.iter().map(|b| Dynamic::from(bar_to_map(b))).collect()
     }
 
     // --- Portfolio Inspection ---
@@ -908,6 +1004,64 @@ impl ScriptContext {
     fn now_ns(&mut self) -> i64 {
         self.inner.lock().ts_ns
     }
+
+    fn onnx_load(&mut self, alias: ImmutableString, rel_path: ImmutableString) -> bool {
+        let onnx = self.inner.lock().onnx.clone();
+        let res = onnx.lock().load_file(alias.as_str(), rel_path.as_str());
+        if let Err(err) = res {
+            self.warn(format!("onnx_load('{alias}') failed: {err}").into());
+            return false;
+        }
+        true
+    }
+
+    fn onnx_load_store(&mut self, alias: ImmutableString, key: ImmutableString) -> bool {
+        let (onnx, store) = {
+            let g = self.inner.lock();
+            (g.onnx.clone(), g.object_store.clone())
+        };
+        let res = onnx
+            .lock()
+            .load_from_object_store(alias.as_str(), key.as_str(), &store);
+        if let Err(err) = res {
+            self.warn(format!("onnx_load_store('{alias}') failed: {err}").into());
+            return false;
+        }
+        true
+    }
+
+    fn onnx_predict(&mut self, alias: ImmutableString, features: Array) -> f64 {
+        let vec: Vec<f64> = features
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        g.predict_scalar(alias.as_str(), &vec).unwrap_or(0.0)
+    }
+
+    fn onnx_predict_vec(&mut self, alias: ImmutableString, features: Array) -> Array {
+        let vec: Vec<f64> = features
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        match g.predict_vec(alias.as_str(), &vec) {
+            Ok(out) => out.into_iter().map(Dynamic::from).collect(),
+            Err(_) => Array::new(),
+        }
+    }
 }
 
 pub fn create_rhai_engine() -> Engine {
@@ -957,6 +1111,12 @@ pub fn create_rhai_engine() -> Engine {
         // Consolidators & Schedules
         .register_fn("consolidate", ScriptContext::consolidate)
         .register_fn("schedule_every", ScriptContext::schedule_every)
+        .register_fn("set_calendar", ScriptContext::set_calendar)
+        .register_fn("schedule_rule", ScriptContext::schedule_rule)
+        .register_fn("schedule_rule", ScriptContext::schedule_rule_cal)
+        .register_fn("register_universe", ScriptContext::register_universe)
+        .register_fn("history", ScriptContext::history)
+        .register_fn("history", ScriptContext::history_res)
         // Portfolio
         .register_fn("cash", ScriptContext::cash)
         .register_fn("equity", ScriptContext::equity)
@@ -1002,7 +1162,12 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("plot", ScriptContext::plot)
         .register_fn("store_get", ScriptContext::store_get)
         .register_fn("store_set", ScriptContext::store_set)
-        .register_fn("now_ns", ScriptContext::now_ns);
+        .register_fn("now_ns", ScriptContext::now_ns)
+        // In-Process ONNX Runtime Microsecond ML Inference
+        .register_fn("onnx_load", ScriptContext::onnx_load)
+        .register_fn("onnx_load_store", ScriptContext::onnx_load_store)
+        .register_fn("onnx_predict", ScriptContext::onnx_predict)
+        .register_fn("onnx_predict_vec", ScriptContext::onnx_predict_vec);
 
     engine
 }
@@ -1055,6 +1220,8 @@ pub struct RhaiStrategyRuntime {
     has_on_orderbook: bool,
     has_on_consolidated_bar: bool,
     has_on_schedule: bool,
+    has_on_universe_selection: bool,
+    has_on_securities_changed: bool,
     has_on_order_event: bool,
     has_on_end: bool,
 }
@@ -1077,6 +1244,8 @@ impl RhaiStrategyRuntime {
         let mut has_on_orderbook = false;
         let mut has_on_consolidated_bar = false;
         let mut has_on_schedule = false;
+        let mut has_on_universe_selection = false;
+        let mut has_on_securities_changed = false;
         let mut has_on_order_event = false;
         let mut has_on_end = false;
         for f in ast.iter_functions() {
@@ -1087,6 +1256,8 @@ impl RhaiStrategyRuntime {
                 ("on_orderbook", 2) => has_on_orderbook = true,
                 ("on_consolidated_bar", 3) => has_on_consolidated_bar = true,
                 ("on_schedule", 2) => has_on_schedule = true,
+                ("on_universe_selection", 2) => has_on_universe_selection = true,
+                ("on_securities_changed", 3) => has_on_securities_changed = true,
                 ("on_order_event", 2) => has_on_order_event = true,
                 ("on_end_of_algorithm", 1) => has_on_end = true,
                 _ => {}
@@ -1098,6 +1269,9 @@ impl RhaiStrategyRuntime {
 
         let shared = Arc::new(Mutex::new(SharedState {
             parameters,
+            onnx: Arc::new(Mutex::new(OnnxModelRegistry::new(Some(
+                project_dir.to_path_buf(),
+            )))),
             ..Default::default()
         }));
 
@@ -1112,6 +1286,8 @@ impl RhaiStrategyRuntime {
             has_on_orderbook,
             has_on_consolidated_bar,
             has_on_schedule,
+            has_on_universe_selection,
+            has_on_securities_changed,
             has_on_order_event,
             has_on_end,
         })
@@ -1126,6 +1302,7 @@ impl RhaiStrategyRuntime {
         g.microstructure = view.microstructure.snapshot_all();
         g.last_prices = view.last_prices.clone();
         g.object_store = view.object_store.clone();
+        g.history = view.history.cloned();
     }
 
     fn drain_actions(&self) -> Vec<StrategyAction> {
@@ -1408,6 +1585,79 @@ impl StrategyRuntime for RhaiStrategyRuntime {
                 (self.ctx.clone(), ImmutableString::from(name)),
             )
             .map_err(|e| anyhow!("Rhai on_schedule() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_universe_selection(
+        &mut self,
+        candidates: &[UniverseCandidate],
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Option<Vec<String>>> {
+        if !self.has_on_universe_selection {
+            return Ok(None);
+        }
+        self.sync_view(view);
+        let arr: Array = candidates
+            .iter()
+            .map(|c| {
+                let mut m = Map::new();
+                m.insert("symbol".into(), Dynamic::from(c.symbol.clone()));
+                m.insert("ts_ns".into(), Dynamic::from(c.ts_ns));
+                m.insert("price".into(), Dynamic::from(c.price));
+                m.insert("volume".into(), Dynamic::from(c.volume));
+                m.insert("dollar_volume".into(), Dynamic::from(c.dollar_volume));
+                m.insert(
+                    "avg_dollar_volume".into(),
+                    Dynamic::from(c.avg_dollar_volume),
+                );
+                m.insert("volatility_pct".into(), Dynamic::from(c.volatility_pct));
+                m.insert("momentum_pct".into(), Dynamic::from(c.momentum_pct));
+                m.insert("bar_count".into(), Dynamic::from(c.bar_count as i64));
+                Dynamic::from(m)
+            })
+            .collect();
+        let ret = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_universe_selection",
+                (self.ctx.clone(), arr),
+            )
+            .map_err(|e| anyhow!("Rhai on_universe_selection() error: {e}"))?;
+        if let Ok(list) = ret.into_array() {
+            let syms: Vec<String> = list
+                .into_iter()
+                .filter_map(|v| v.into_string().ok())
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            return Ok(Some(syms));
+        }
+        Ok(None)
+    }
+
+    fn on_securities_changed(
+        &mut self,
+        added: &[String],
+        removed: &[String],
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_securities_changed {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let a_arr: Array = added.iter().map(|s| Dynamic::from(s.clone())).collect();
+        let r_arr: Array = removed.iter().map(|s| Dynamic::from(s.clone())).collect();
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_securities_changed",
+                (self.ctx.clone(), a_arr, r_arr),
+            )
+            .map_err(|e| anyhow!("Rhai on_securities_changed() error: {e}"))?;
         Ok(self.drain_actions())
     }
 

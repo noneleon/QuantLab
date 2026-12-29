@@ -16,6 +16,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 keyring.workspace = true
+nalgebra.workspace = true
 parking_lot.workspace = true
 quantlab-core = { path = "../quantlab-core" }
 quantlab-data = { path = "../quantlab-data" }
