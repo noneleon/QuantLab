@@ -100,6 +100,17 @@ impl Resolution {
             Resolution::Daily => Some(("1 Y", "1 day")),
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tick" | "ticks" => Some(Self::Tick),
+            "s" | "sec" | "second" | "seconds" | "1s" => Some(Self::Second),
+            "m" | "min" | "minute" | "minutes" | "1m" => Some(Self::Minute),
+            "h" | "hr" | "hour" | "hours" | "1h" => Some(Self::Hour),
+            "d" | "day" | "daily" | "1d" => Some(Self::Daily),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -883,6 +894,31 @@ pub enum StrategyActionKind {
         every_n_bars: usize,
         name: String,
     },
+    SetCalendar {
+        calendar: String,
+    },
+    RegisterScheduleRule {
+        name: String,
+        date_rule: String,
+        time_rule: String,
+        #[serde(default)]
+        calendar: Option<String>,
+    },
+    RegisterUniverse {
+        #[serde(default = "default_universe_lookback")]
+        lookback_bars: usize,
+        #[serde(default)]
+        top_n: Option<usize>,
+        #[serde(default)]
+        min_dollar_volume: Option<f64>,
+        #[serde(default)]
+        max_volatility_pct: Option<f64>,
+    },
+    OnnxBind {
+        alias: String,
+        model_path: String,
+        features: Vec<String>,
+    },
     Log {
         level: String,
         message: String,
@@ -896,6 +932,10 @@ pub enum StrategyActionKind {
         key: String,
         value: String,
     },
+}
+
+fn default_universe_lookback() -> usize {
+    20
 }
 
 fn default_quote_tol_bps() -> f64 {

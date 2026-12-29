@@ -101,7 +101,14 @@ impl PlatformDb {
                 has_api_secret INTEGER NOT NULL DEFAULT 0,
                 has_passphrase INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS meta_portfolios (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_meta_portfolios_created_at ON meta_portfolios(created_at DESC);",
         )?;
 
         let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
@@ -476,6 +483,50 @@ impl PlatformDb {
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('alert_config', ?1)",
             params![json],
         )?;
+        Ok(())
+    }
+
+    pub fn save_meta_portfolio(&self, spec: &quantlab_engine::MetaPortfolioSpec) -> Result<()> {
+        let payload = serde_json::to_string(spec)?;
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_portfolios (id, name, created_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![spec.id, spec.name, spec.created_at, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_meta_portfolios(&self) -> Result<Vec<quantlab_engine::MetaPortfolioSpec>> {
+        let conn = self.read_conn();
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM meta_portfolios ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let s = row?;
+            if let Ok(spec) = serde_json::from_str::<quantlab_engine::MetaPortfolioSpec>(&s) {
+                out.push(spec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_meta_portfolio(&self, id: &str) -> Result<quantlab_engine::MetaPortfolioSpec> {
+        let conn = self.read_conn();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM meta_portfolios WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|_| anyhow!("Meta-portfolio not found: {id}"))?;
+        Ok(serde_json::from_str(&payload)?)
+    }
+
+    pub fn delete_meta_portfolio(&self, id: &str) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute("DELETE FROM meta_portfolios WHERE id = ?1", params![id])?;
         Ok(())
     }
 }

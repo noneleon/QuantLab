@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use quantlab_core::{
     Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
     OrderBookSnapshot, PortfolioSnapshot, StrategyAction, StrategyActionKind, StrategyLanguage,
-    Tick,
+    Tick, UniverseCandidate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +43,8 @@ struct WorkerResponse {
     actions: Vec<StrategyAction>,
     #[serde(default)]
     indicators: Vec<IndicatorRegistration>,
+    #[serde(default)]
+    selected_symbols: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,8 @@ struct EventRequest<'a, P: Serialize> {
     object_store_delta: Option<&'a HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     object_store_removed: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_delta: Option<&'a [Bar]>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +105,17 @@ struct ConsolidatedBarPayload<'a> {
 #[derive(Serialize)]
 struct SchedulePayload<'a> {
     name: &'a str,
+}
+
+#[derive(Serialize)]
+struct UniversePayload<'a> {
+    candidates: &'a [UniverseCandidate],
+}
+
+#[derive(Serialize)]
+struct SecuritiesChangedPayload<'a> {
+    added: &'a [String],
+    removed: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -199,6 +214,8 @@ pub struct PythonStrategyRuntime {
     synced_last_prices: HashMap<String, f64>,
     /// Tracks whether an initial full indicator/microstructure sync has been sent.
     full_sync_done: bool,
+    /// Tracks latest bar timestamp already sent per symbol so Python maintains a bounded history ring buffer via deltas.
+    synced_history_ts: HashMap<String, i64>,
     /// Dynamic indicators registered during runtime callbacks (flushed into engine registry).
     pending_dynamic_indicators: Vec<IndicatorRegistration>,
 }
@@ -312,6 +329,7 @@ impl PythonStrategyRuntime {
             synced_object_store: HashMap::new(),
             synced_last_prices: HashMap::new(),
             full_sync_done: false,
+            synced_history_ts: HashMap::new(),
             pending_dynamic_indicators: Vec::new(),
         })
     }
@@ -518,6 +536,7 @@ impl PythonStrategyRuntime {
 
         let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
         let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
+        let hist_delta = self.compute_history_delta(view.history, focus_symbol);
         self.full_sync_done = true;
 
         let req = EventRequest {
@@ -531,6 +550,11 @@ impl PythonStrategyRuntime {
             last_prices_delta: lp_delta.as_ref(),
             object_store_delta: os_delta.as_ref(),
             object_store_removed: os_removed.as_deref(),
+            history_delta: if hist_delta.is_empty() {
+                None
+            } else {
+                Some(&hist_delta)
+            },
         };
 
         let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
@@ -544,6 +568,36 @@ impl PythonStrategyRuntime {
             }
         }
         Ok(resp.actions)
+    }
+
+    fn compute_history_delta(
+        &mut self,
+        history: Option<&crate::traits::SharedHistory>,
+        focus_symbol: Option<&str>,
+    ) -> Vec<Bar> {
+        let Some(hist_arc) = history else {
+            return Vec::new();
+        };
+        let hist = hist_arc.read();
+        let symbols: Vec<String> = match focus_symbol {
+            Some(s) if self.full_sync_done => vec![s.trim().to_uppercase()],
+            _ => hist.symbols(),
+        };
+        let mut out = Vec::new();
+        for sym in symbols {
+            if let Some(latest) = hist.latest_bar(&sym) {
+                let prev_ts = self
+                    .synced_history_ts
+                    .get(&sym)
+                    .copied()
+                    .unwrap_or(i64::MIN);
+                if latest.ts_ns > prev_ts {
+                    out.push(latest.clone());
+                    self.synced_history_ts.insert(sym, latest.ts_ns);
+                }
+            }
+        }
+        out
     }
 
     fn apply_indicators(reg: &mut IndicatorRegistry, items: Vec<IndicatorRegistration>) {
@@ -716,6 +770,47 @@ impl StrategyRuntime for PythonStrategyRuntime {
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
         self.send_event("on_schedule", SchedulePayload { name }, view, None)
+    }
+
+    fn on_universe_selection(
+        &mut self,
+        candidates: &[UniverseCandidate],
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Option<Vec<String>>> {
+        let hist_delta = self.compute_history_delta(view.history, None);
+        let req = EventRequest {
+            op: "on_universe_selection",
+            ts_ns: view.ts_ns,
+            is_warming_up: view.is_warming_up,
+            payload: UniversePayload { candidates },
+            portfolio: view.portfolio,
+            indicators_delta: None,
+            microstructure_delta: None,
+            last_prices_delta: None,
+            object_store_delta: None,
+            object_store_removed: None,
+            history_delta: if hist_delta.is_empty() {
+                None
+            } else {
+                Some(&hist_delta)
+            },
+        };
+        let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
+        Ok(resp.selected_symbols)
+    }
+
+    fn on_securities_changed(
+        &mut self,
+        added: &[String],
+        removed: &[String],
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        self.send_event(
+            "on_securities_changed",
+            SecuritiesChangedPayload { added, removed },
+            view,
+            None,
+        )
     }
 
     fn on_order_event(
@@ -892,6 +987,7 @@ class StressAlgo(QCAlgorithm):
                 microstructure: &micro,
                 last_prices: &last_prices,
                 object_store: &object_store,
+                history: None,
             };
             let acts = rt.on_bar(&bar, &view).expect("on_bar succeeded");
             rt.flush_dynamic_indicators(&mut indicators);
@@ -965,6 +1061,7 @@ class HangAlgo(QCAlgorithm):
             microstructure: &micro,
             last_prices: &last_prices,
             object_store: &object_store,
+            history: None,
         };
         let err = rt.on_bar(&bar, &view).unwrap_err();
         assert!(

@@ -34,15 +34,16 @@ pub use ibkr::{
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
-    run_optimization, OptimizationMethod, OptimizationRequest, OptimizationResult,
-    OptimizationTrial, ParamRange,
+    compute_deflated_sharpe_ratio, run_optimization, OptimizationMethod, OptimizationRequest,
+    OptimizationResult, OptimizationTrial, ParamRange, WalkForwardFold, WalkForwardMode,
 };
 pub use paper::{
     ManualOrderRequest, ObjectStorePersistFn, PaperDeployRequest, PaperEngineManager,
     PaperSessionSnapshot, PaperWsEvent,
 };
 pub use portfolio_lab::{
-    combine_backtest_portfolios, AllocationMode, PortfolioCombineRequest, PortfolioCombineResult,
+    combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,
+    PortfolioCombineRequest, PortfolioCombineResult,
 };
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};

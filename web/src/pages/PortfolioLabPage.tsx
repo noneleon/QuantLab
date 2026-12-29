@@ -4,7 +4,9 @@ import {
   api,
   fmtPct,
   fmtUsd,
+  type AllocationMode,
   type BacktestSummaryItem,
+  type MetaPortfolioSpec,
   type PortfolioCombineResult,
 } from "../api";
 import {
@@ -12,26 +14,31 @@ import {
   DrawdownChart,
   EquityDrawdownChart,
 } from "../components/Charts";
-import { IconPlay } from "../components/Icons";
+import { IconPlay, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
 export function PortfolioLabPage() {
   const { notify } = useToast();
   const [runs, setRuns] = useState<BacktestSummaryItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [mode, setMode] = useState<"equal_weight" | "inverse_volatility" | "custom">(
-    "inverse_volatility"
-  );
+  const [mode, setMode] = useState<AllocationMode>("hrp");
   const [weights, setWeights] = useState<Record<string, number>>({});
   const [capital, setCapital] = useState(100000);
+  const [minWeight, setMinWeight] = useState(0);
+  const [maxWeight, setMaxWeight] = useState(1);
+  const [rebalSteps, setRebalSteps] = useState(21);
+  const [rebalCostBps, setRebalCostBps] = useState(5);
+  const [metaName, setMetaName] = useState("Core Multi-Strategy");
+  const [metaSymbol, setMetaSymbol] = useState("SPY");
+  const [metas, setMetas] = useState<MetaPortfolioSpec[]>([]);
   const [result, setResult] = useState<PortfolioCombineResult | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    api
-      .listBacktests()
-      .then((list) => {
+    Promise.all([api.listBacktests(), api.listMetaPortfolios()])
+      .then(([list, metaList]) => {
         setRuns(list);
+        setMetas(metaList);
         const initIds = list.slice(0, 3).map((x) => x.id);
         setSelectedIds(initIds);
         const wMap: Record<string, number> = {};
@@ -61,13 +68,65 @@ export function PortfolioLabPage() {
         mode,
         custom_weights: selectedIds.map((id) => weights[id] ?? 1),
         initial_capital: capital,
+        min_weight: minWeight,
+        max_weight: maxWeight,
+        rebalance_every_steps: rebalSteps,
+        rebalance_cost_bps: rebalCostBps,
       });
       setResult(res);
-      notify("Combined multi-strategy portfolio equity & correlation matrix", "ok");
+      notify(`Synthesized ${mode.toUpperCase()} multi-strategy portfolio`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSaveMeta = async () => {
+    if (!result || result.allocations.length === 0) return;
+    try {
+      const runMap = new Map(runs.map((r) => [r.id, r]));
+      const spec = await api.createMetaPortfolio({
+        id: "",
+        name: metaName.trim() || "Meta-Portfolio",
+        mode: result.mode,
+        initial_capital: capital,
+        rebalance_every_steps: rebalSteps,
+        rebalance_cost_bps: rebalCostBps,
+        components: result.allocations.map((a) => ({
+          project_id: a.project_id || runMap.get(a.run_id)?.project_id || "",
+          project_name: a.project_name,
+          symbol: metaSymbol.trim().toUpperCase() || "SPY",
+          weight: a.weight,
+        })),
+        created_at: "",
+      });
+      setMetas((prev) => [spec, ...prev]);
+      notify(`Saved Meta-Portfolio "${spec.name}"`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const handleDeployMeta = async (id: string, name: string) => {
+    try {
+      const snap = await api.deployMetaPortfolio(id);
+      notify(
+        `Deployed "${name}" unified-capital session (${snap.id.slice(0, 8)}) — view in Paper/Live Console`,
+        "ok"
+      );
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const handleDeleteMeta = async (id: string) => {
+    try {
+      await api.deleteMetaPortfolio(id);
+      setMetas((prev) => prev.filter((m) => m.id !== id));
+      notify("Deleted Meta-Portfolio blueprint", "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
     }
   };
 
@@ -77,7 +136,7 @@ export function PortfolioLabPage() {
         <div>
           <h1>Multi-Strategy Portfolio Construction Lab</h1>
           <div className="muted">
-            Synthesize multiple uncorrelated strategy runs into a unified portfolio ledger using Inverse-Volatility Risk-Parity, Equal-Weight, or Custom allocations
+            Synthesize uncorrelated strategy runs using Max-Sharpe, Min-Variance, Min-CVaR (95%), Hierarchical Risk Parity (HRP), or Risk-Parity with box constraints, rebalance friction costs, and unified-capital Meta-Portfolio deployment
           </div>
         </div>
       </div>
@@ -85,7 +144,7 @@ export function PortfolioLabPage() {
       <div className="split-workspace">
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="card-title">Select Component Backtests ({selectedIds.length} selected)</div>
-          <div style={{ maxHeight: 340, overflowY: "auto", display: "flex", flexDirection: "column", gap: 5 }}>
+          <div style={{ maxHeight: 280, overflowY: "auto", display: "flex", flexDirection: "column", gap: 5 }}>
             {runs.length < 2 ? (
               <div className="muted" style={{ padding: 14 }}>
                 Execute at least 2 strategy backtests in Strategy IDE first to construct a multi-strategy portfolio.
@@ -135,12 +194,12 @@ export function PortfolioLabPage() {
               <label>Allocation Model</label>
               <select
                 value={mode}
-                onChange={(e) =>
-                  setMode(
-                    e.target.value as "equal_weight" | "inverse_volatility" | "custom"
-                  )
-                }
+                onChange={(e) => setMode(e.target.value as AllocationMode)}
               >
+                <option value="hrp">Hierarchical Risk Parity (HRP)</option>
+                <option value="max_sharpe">Mean-Variance Max-Sharpe</option>
+                <option value="min_variance">Mean-Variance Min-Variance</option>
+                <option value="min_cvar">Minimum CVaR (95% Tail)</option>
                 <option value="inverse_volatility">Inverse-Volatility (Risk-Parity)</option>
                 <option value="equal_weight">Equal Weight (1/N)</option>
                 <option value="custom">Custom Weights</option>
@@ -156,6 +215,53 @@ export function PortfolioLabPage() {
             </div>
           </div>
 
+          <div className="grid-2">
+            <div className="form-row">
+              <label>Min Weight (0–0.5)</label>
+              <input
+                type="number"
+                step="0.05"
+                min={0}
+                max={0.5}
+                value={minWeight}
+                onChange={(e) => setMinWeight(Number(e.target.value))}
+              />
+            </div>
+            <div className="form-row">
+              <label>Max Weight (0.2–1.0)</label>
+              <input
+                type="number"
+                step="0.05"
+                min={0.1}
+                max={1}
+                value={maxWeight}
+                onChange={(e) => setMaxWeight(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div className="form-row">
+              <label>Rebalance Every (steps, 0=drift)</label>
+              <input
+                type="number"
+                min={0}
+                value={rebalSteps}
+                onChange={(e) => setRebalSteps(Number(e.target.value))}
+              />
+            </div>
+            <div className="form-row">
+              <label>Rebalance Cost (bps)</label>
+              <input
+                type="number"
+                step="0.5"
+                min={0}
+                value={rebalCostBps}
+                onChange={(e) => setRebalCostBps(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
           <button
             className="btn-primary"
             onClick={handleCombine}
@@ -163,12 +269,49 @@ export function PortfolioLabPage() {
           >
             <IconPlay size={13} /> {loading ? "Synthesizing..." : "Synthesize Portfolio"}
           </button>
+
+          {metas.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <div className="card-title">Saved Executable Meta-Portfolios</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                {metas.map((m) => (
+                  <div
+                    key={m.id}
+                    className="tree-item"
+                    style={{ justifyContent: "space-between", gap: 6 }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600 }}>{m.name}</div>
+                      <div className="muted mono" style={{ fontSize: 10.5 }}>
+                        {m.mode} · {m.components.length} sleeves · {fmtUsd(m.initial_capital)}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button
+                        className="btn-ok btn-sm"
+                        onClick={() => handleDeployMeta(m.id, m.name)}
+                      >
+                        Deploy
+                      </button>
+                      <button
+                        className="btn-ghost btn-sm"
+                        aria-label={`Delete ${m.name}`}
+                        onClick={() => handleDeleteMeta(m.id)}
+                      >
+                        <IconTrash size={11} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
           {!result ? (
             <div className="card muted" style={{ textAlign: "center", padding: 48 }}>
-              Check 2 or more backtest records on the left and click &ldquo;Synthesize Portfolio&rdquo; to compute Risk-Parity weights and diversification metrics
+              Check 2 or more backtest records on the left and click &ldquo;Synthesize Portfolio&rdquo; to solve institutional allocations, model turnover costs, and export an executable Meta-Portfolio
             </div>
           ) : (
             <>
@@ -195,16 +338,32 @@ export function PortfolioLabPage() {
                     -{result.metrics.max_drawdown_pct.toFixed(2)}%
                   </div>
                   <div className="kpi-sub">
-                    Avg Standalone DD -{result.avg_standalone_dd_pct.toFixed(2)}%
+                    DD Reduction {result.drawdown_reduction_pct.toFixed(1)}%
                   </div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">Drawdown Reduction</div>
-                  <div className="kpi-val num-pos">
-                    {result.drawdown_reduction_pct.toFixed(1)}%
+                  <div className="kpi-label">Turnover / Rebal Cost</div>
+                  <div className="kpi-val">
+                    {(result.total_turnover_pct ?? 0).toFixed(1)}%
                   </div>
-                  <div className="kpi-sub">Diversification Benefit</div>
+                  <div className="kpi-sub">
+                    {result.rebalance_count ?? 0} rebal · {fmtUsd(result.total_rebalance_cost_usd ?? 0)}
+                  </div>
                 </div>
+              </div>
+
+              <div className="card" style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
+                <div className="form-row" style={{ flex: 1, minWidth: 160, margin: 0 }}>
+                  <label>Meta-Portfolio Name</label>
+                  <input value={metaName} onChange={(e) => setMetaName(e.target.value)} />
+                </div>
+                <div className="form-row" style={{ width: 110, margin: 0 }}>
+                  <label>Default Symbol</label>
+                  <input value={metaSymbol} onChange={(e) => setMetaSymbol(e.target.value)} />
+                </div>
+                <button className="btn-ok" onClick={handleSaveMeta}>
+                  Save as Executable Meta-Portfolio
+                </button>
               </div>
 
               <div className="card">

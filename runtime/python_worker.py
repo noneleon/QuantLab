@@ -240,6 +240,58 @@ class Resolution:
     DAILY = "daily"
 
 
+class _DateRules:
+    def every_day(self, _symbol: str | None = None) -> str:
+        return "every_trading_day"
+
+    def week_start(self, _symbol: str | None = None) -> str:
+        return "week_start"
+
+    def week_end(self, _symbol: str | None = None) -> str:
+        return "week_end"
+
+    def month_start(self, _symbol: str | None = None) -> str:
+        return "month_start"
+
+    def month_end(self, _symbol: str | None = None) -> str:
+        return "month_end"
+
+
+class _TimeRules:
+    def after_market_open(self, _symbol_or_mins: Any = 0, minutes: int | None = None) -> str:
+        mins = int(minutes if minutes is not None else _symbol_or_mins)
+        return f"after_open:{max(0, mins)}"
+
+    def before_market_close(self, _symbol_or_mins: Any = 0, minutes: int | None = None) -> str:
+        mins = int(minutes if minutes is not None else _symbol_or_mins)
+        return f"before_close:{max(0, mins)}"
+
+    def at(self, hour: int, minute: int = 0) -> str:
+        return f"at:{int(hour):02d}:{int(minute):02d}"
+
+
+class _ScheduleManager:
+    def __init__(self, algo: "QCAlgorithm") -> None:
+        self._algo = algo
+
+    def on(
+        self,
+        date_rule: str,
+        time_rule: str,
+        callback: Any,
+        name: str | None = None,
+        calendar: str | None = None,
+    ) -> None:
+        rule_name = (
+            name
+            or getattr(callback, "__name__", None)
+            or f"rule_{len(self._algo._schedule_callbacks)}"
+        )
+        self._algo.schedule_rule(
+            rule_name, date_rule, time_rule, calendar=calendar, callback=callback
+        )
+
+
 class QCAlgorithm:
     """Base class for dynamic QuantLab Python strategies (QuantConnect-compatible API)."""
 
@@ -251,6 +303,13 @@ class QCAlgorithm:
         self._actions: list[dict[str, Any]] = []
         self._last_prices: dict[str, float] = {}
         self._object_store: dict[str, str] = {}
+        self._history: dict[str, list[dict[str, Any]]] = {}
+        self._history_cap: int = 2048
+        self._schedule_callbacks: dict[str, Any] = {}
+        self._universe_selector: Any = None
+        self.date_rules = _DateRules()
+        self.time_rules = _TimeRules()
+        self.schedule = _ScheduleManager(self)
         self.portfolio: PortfolioView = PortfolioView()
         self.object_store: ObjectStoreView = ObjectStoreView(self)
         self.ts_ns: int = 0
@@ -277,6 +336,14 @@ class QCAlgorithm:
     def on_schedule(self, name: str) -> None:
         pass
 
+    def on_universe_selection(self, candidates: list[dict[str, Any]]) -> list[str] | None:
+        if self._universe_selector is not None:
+            return self._universe_selector(candidates)
+        return None
+
+    def on_securities_changed(self, added: list[str], removed: list[str]) -> None:
+        pass
+
     def on_order_event(self, order: dict[str, Any]) -> None:
         pass
 
@@ -293,7 +360,63 @@ class QCAlgorithm:
     def add_crypto(self, symbol: str, resolution: str = Resolution.MINUTE) -> str:
         return symbol.upper()
 
-    # --- Consolidators & Schedules ---
+    def set_calendar(self, calendar: str) -> None:
+        self._actions.append({"action": "set_calendar", "calendar": str(calendar)})
+
+    def history(
+        self,
+        symbols: str | list[str],
+        periods: int,
+        resolution: str = Resolution.MINUTE,
+    ) -> Any:
+        """Returns trailing `periods` OHLCV dicts for a symbol (list) or multiple symbols (dict)."""
+        n = max(0, int(periods))
+        res_s = str(resolution or "minute").lower()
+        target_sec = {"tick": 0, "second": 1, "minute": 60, "hour": 3600, "daily": 86400, "day": 86400}.get(
+            res_s, 60
+        )
+
+        def _fetch_one(sym: str) -> list[dict[str, Any]]:
+            key = str(sym).upper()
+            raw = self._history.get(key, [])
+            if not raw or n == 0:
+                return []
+            if target_sec <= 60 or len(raw) < 2:
+                return [dict(b) for b in raw[-n:]]
+            dt_ns = max(1, int(raw[1]["ts_ns"]) - int(raw[0]["ts_ns"]))
+            tp_ns = target_sec * 1_000_000_000
+            if tp_ns <= dt_ns * 2:
+                return [dict(b) for b in raw[-n:]]
+            out: list[dict[str, Any]] = []
+            cur_bucket = None
+            for b in raw:
+                bk = int(b["ts_ns"]) // tp_ns
+                if bk == cur_bucket and out:
+                    last = out[-1]
+                    last["high"] = max(last["high"], b["high"])
+                    last["low"] = min(last["low"], b["low"])
+                    last["close"] = b["close"]
+                    last["volume"] += b["volume"]
+                else:
+                    cur_bucket = bk
+                    out.append(
+                        {
+                            "symbol": key,
+                            "ts_ns": bk * tp_ns,
+                            "open": b["open"],
+                            "high": b["high"],
+                            "low": b["low"],
+                            "close": b["close"],
+                            "volume": b["volume"],
+                        }
+                    )
+            return out[-n:]
+
+        if isinstance(symbols, str):
+            return _fetch_one(symbols)
+        return {str(s).upper(): _fetch_one(s) for s in symbols}
+
+    # --- Consolidators, Calendars, Schedules & Dynamic Universe ---
     def consolidate(self, symbol: str, period_secs: int) -> None:
         self._actions.append(
             {
@@ -311,6 +434,66 @@ class QCAlgorithm:
                 "name": str(name),
             }
         )
+
+    def schedule_rule(
+        self,
+        name: str,
+        date_rule: str,
+        time_rule: str,
+        calendar: str | None = None,
+        callback: Any = None,
+    ) -> None:
+        rule_name = str(name)
+        if callback is not None:
+            self._schedule_callbacks[rule_name] = callback
+        self._actions.append(
+            {
+                "action": "register_schedule_rule",
+                "name": rule_name,
+                "date_rule": str(date_rule),
+                "time_rule": str(time_rule),
+                "calendar": str(calendar) if calendar else None,
+            }
+        )
+
+    def add_universe(
+        self,
+        selector_fn: Any = None,
+        lookback_bars: int = 20,
+        top_n: int | None = None,
+        min_dollar_volume: float | None = None,
+        max_volatility_pct: float | None = None,
+    ) -> None:
+        if callable(selector_fn):
+            self._universe_selector = selector_fn
+        self._actions.append(
+            {
+                "action": "register_universe",
+                "lookback_bars": max(2, int(lookback_bars)),
+                "top_n": int(top_n) if top_n is not None and top_n > 0 else None,
+                "min_dollar_volume": float(min_dollar_volume) if min_dollar_volume is not None else None,
+                "max_volatility_pct": float(max_volatility_pct) if max_volatility_pct is not None else None,
+            }
+        )
+
+    def onnx_bind(self, alias: str, model_path: str, features: list[str]) -> None:
+        """Registers a declarative Rust-side ONNX model evaluated natively on every event."""
+        self._actions.append(
+            {
+                "action": "onnx_bind",
+                "alias": str(alias).strip().lower(),
+                "model_path": str(model_path),
+                "features": [str(f) for f in features],
+            }
+        )
+
+    def onnx_score(self, alias: str, default: float = 0.0) -> float:
+        """Reads the latest native Rust ONNX inference score without IPC tensor overhead."""
+        key = f"onnx:{str(alias).strip().lower()}"
+        entry = self._indicators.get(key)
+        if not entry or not entry.get("ready", False):
+            return float(default)
+        return float(entry.get("value", default))
 
     # --- 21 Native Rust Indicators ---
     def _reg_p(self, kind: str, symbol: str, period: int) -> IndicatorHandle:
@@ -728,6 +911,18 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
             for k in msg["object_store_removed"]:
                 algo._object_store.pop(k, None)
 
+    # Incremental bar history ring-buffer sync
+    if "history_delta" in msg and msg["history_delta"]:
+        for bar in msg["history_delta"]:
+            sym = str(bar["symbol"]).upper()
+            buf = algo._history.setdefault(sym, [])
+            if buf and int(buf[-1]["ts_ns"]) == int(bar["ts_ns"]):
+                buf[-1] = bar
+            else:
+                buf.append(bar)
+                if len(buf) > algo._history_cap:
+                    del buf[: len(buf) - algo._history_cap]
+
 
 def main() -> None:
     if len(sys.argv) < 3:
@@ -761,6 +956,7 @@ def main() -> None:
         line = line.strip()
         if not line:
             continue
+        selected_symbols: list[str] | None = None
         try:
             msg = json.loads(line)
             op = msg.get("op")
@@ -806,7 +1002,22 @@ def main() -> None:
                 algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
             elif op == "on_schedule":
                 _sync(algo, msg)
-                algo.on_schedule(str(msg.get("name", "")))
+                sname = str(msg.get("name", ""))
+                cb = algo._schedule_callbacks.get(sname)
+                if callable(cb):
+                    cb()
+                else:
+                    algo.on_schedule(sname)
+            elif op == "on_universe_selection":
+                _sync(algo, msg)
+                res = algo.on_universe_selection(list(msg.get("candidates") or []))
+                if res is not None:
+                    selected_symbols = [str(s).upper() for s in res if str(s).strip()]
+            elif op == "on_securities_changed":
+                _sync(algo, msg)
+                algo.on_securities_changed(
+                    list(msg.get("added") or []), list(msg.get("removed") or [])
+                )
             elif op == "on_order_event":
                 _sync(algo, msg)
                 algo.on_order_event(msg.get("order") or {})
@@ -815,11 +1026,13 @@ def main() -> None:
                 algo.on_end_of_algorithm()
 
             stdout_catcher.flush()
-            resp = {
+            resp: dict[str, Any] = {
                 "ok": True,
                 "actions": algo._actions,
                 "indicators": algo._pending_indicators,
             }
+            if selected_symbols is not None:
+                resp["selected_symbols"] = selected_symbols
         except Exception as exc:
             stdout_catcher.flush()
             resp = {

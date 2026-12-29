@@ -143,6 +143,19 @@ pub enum PaperWsEvent {
     Log { session_id: String, entry: LogEntry },
 }
 
+struct MetaChildRuntime {
+    name: String,
+    symbol: String,
+    weight: f64,
+    resolution: Resolution,
+    runtime: Box<dyn StrategyRuntime>,
+    indicators: IndicatorRegistry,
+    consolidators: ConsolidatorRegistry,
+    primary_consolidators: HashMap<String, BarConsolidator>,
+    schedules: Vec<(usize, String)>,
+    primary_event_count: usize,
+}
+
 enum SessionCommand {
     ManualOrder(ManualOrderRequest),
     CancelOrder(String),
@@ -734,6 +747,384 @@ impl PaperEngineManager {
                 ws_tx,
             ));
         }
+
+        Ok(init_snap)
+    }
+
+    /// Deploys a combined multi-strategy Meta-Portfolio where all component runtimes share a
+    /// single unified `PortfolioAccountant`, `MatchingEngine`, and `RiskGate` capital & margin pool.
+    pub async fn deploy_meta_portfolio(
+        &self,
+        spec: crate::portfolio_lab::MetaPortfolioSpec,
+        components: Vec<(StrategyProject, PathBuf)>,
+        runtime_dir: PathBuf,
+        initial_object_store: HashMap<String, String>,
+        default_risk: RiskConfig,
+    ) -> Result<PaperSessionSnapshot> {
+        if spec.components.is_empty() || components.len() != spec.components.len() {
+            return Err(anyhow!(
+                "Meta-portfolio requires matching component specs and loaded projects"
+            ));
+        }
+        let active_count = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().snapshot.read().running)
+            .count();
+        if active_count >= self.max_active_sessions {
+            return Err(anyhow!(
+                "Active paper/live session limit reached ({}/{}). Stop an existing session before deploying a meta-portfolio.",
+                active_count,
+                self.max_active_sessions
+            ));
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let mut exec_cfg = spec.execution.normalized();
+        exec_cfg.initial_cash = spec.initial_capital.max(100.0);
+        let risk_cfg = spec.risk.clone().unwrap_or(default_risk);
+        let mut unique_symbols: Vec<String> = Vec::new();
+        let mut children: Vec<MetaChildRuntime> = Vec::with_capacity(components.len());
+
+        for (comp_spec, (project, project_dir)) in
+            spec.components.iter().zip(components.into_iter())
+        {
+            let mut merged_params: HashMap<String, Value> = project
+                .manifest
+                .parameters
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (k, v) in &comp_spec.parameters {
+                merged_params.insert(k.clone(), v.clone());
+            }
+            let sym = comp_spec.symbol.trim().to_uppercase();
+            let sym = if sym.is_empty() {
+                "SPY".to_string()
+            } else {
+                sym
+            };
+            if !unique_symbols.contains(&sym) {
+                unique_symbols.push(sym.clone());
+            }
+            let mut runtime =
+                build_runtime(&project, &project_dir, &runtime_dir, merged_params.clone())?;
+            let mut indicators = IndicatorRegistry::new();
+            let mut consolidators = ConsolidatorRegistry::new();
+            let mut schedules = Vec::new();
+            let _ = runtime.initialize(&mut StrategyInitContext {
+                parameters: &merged_params,
+                indicators: &mut indicators,
+                consolidators: &mut consolidators,
+                schedules: &mut schedules,
+                object_store: &initial_object_store,
+            })?;
+            children.push(MetaChildRuntime {
+                name: project.manifest.name.clone(),
+                symbol: sym,
+                weight: comp_spec.weight.max(0.0),
+                resolution: project.manifest.resolution,
+                runtime,
+                indicators,
+                consolidators,
+                primary_consolidators: HashMap::new(),
+                schedules,
+                primary_event_count: 0,
+            });
+        }
+
+        let symbol_label = unique_symbols.join(",");
+        let init_portfolio = PortfolioSnapshot {
+            ts_ns: now_ns(),
+            cash: exec_cfg.initial_cash,
+            equity: exec_cfg.initial_cash,
+            holdings_value: 0.0,
+            unrealized_pnl: 0.0,
+            realized_pnl: 0.0,
+            total_fees: 0.0,
+            positions: BTreeMap::new(),
+            ..Default::default()
+        };
+        let init_snap = PaperSessionSnapshot {
+            id: id.clone(),
+            project_id: spec.id.clone(),
+            project_name: format!("Meta: {}", spec.name),
+            language: StrategyLanguage::Rhai,
+            symbol: symbol_label.clone(),
+            execution_venue: ExecutionVenue::LocalPaper,
+            feed_source: MarketFeedSource::SimulatedTick,
+            resolution: Resolution::Minute,
+            tick_interval_ms: 150,
+            running: true,
+            kill_switch_active: false,
+            broker_connected: false,
+            broker_account: Some(format!("META-{}", &spec.id[..spec.id.len().min(8)])),
+            broker_endpoint: None,
+            broker_server_version: None,
+            risk_config: risk_cfg.clone(),
+            portfolio: init_portfolio,
+            last_tick: None,
+            orderbook: None,
+            microstructure: None,
+            open_orders: Vec::new(),
+            recent_orders: Vec::new(),
+            recent_fills: Vec::new(),
+            logs: vec![LogEntry {
+                ts_ns: now_ns(),
+                level: "INFO".into(),
+                message: format!(
+                    "Deployed Meta-Portfolio '{}' with {} sleeve(s) sharing ${:.2} capital pool ({symbol_label})",
+                    spec.name,
+                    children.len(),
+                    exec_cfg.initial_cash
+                ),
+            }],
+            latency: LatencyReport::default(),
+            ticks_processed: 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let snap_arc = Arc::new(RwLock::new(init_snap.clone()));
+        let archived_ticks = Arc::new(RwLock::new(Vec::new()));
+        let (ws_tx, _) = broadcast::channel::<PaperWsEvent>(256);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(128);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        self.sessions.insert(
+            id.clone(),
+            LiveSessionHandle {
+                snapshot: snap_arc.clone(),
+                archived_ticks,
+                deploy_exec: exec_cfg.clone(),
+                deploy_params: HashMap::new(),
+                cmd_tx,
+                stop_tx,
+                ws_tx: ws_tx.clone(),
+            },
+        );
+
+        let persist_store = self.persist_store.clone();
+        let alerts = self.alert_dispatcher.clone();
+        let sid = id.clone();
+
+        tokio::spawn(async move {
+            let symbol_specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
+            let mut portfolio = PortfolioAccountant::with_config(
+                exec_cfg.initial_cash,
+                exec_cfg.account_type,
+                symbol_specs.clone(),
+            );
+            let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
+            let mut kill_switch_active = false;
+            let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
+            let mut microstructure = MicrostructureRegistry::new();
+            let mut object_store = initial_object_store;
+            let mut last_prices: HashMap<String, f64> = HashMap::new();
+            let mut tracker = LatencyTracker::new(50_000);
+            let mut rng = ChaCha8Rng::seed_from_u64(9001);
+            let mut prices: HashMap<String, f64> = unique_symbols
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.clone(), 100.0 + i as f64 * 50.0))
+                .collect();
+            let mut ticks_done = 0u64;
+            let mut interval = tokio::time::interval(Duration::from_millis(150));
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            SessionCommand::Stop => break,
+                            SessionCommand::CancelAll => {
+                                let _ = matcher.cancel_all(None, now_ns());
+                            }
+                            SessionCommand::CancelOrder(oid) => {
+                                let _ = matcher.cancel_order(&oid, now_ns());
+                            }
+                            SessionCommand::UpdateRisk(cfg) => {
+                                risk.config = cfg.clone();
+                                snap_arc.write().risk_config = cfg;
+                            }
+                            SessionCommand::SetKillSwitch(active) => {
+                                kill_switch_active = active;
+                                snap_arc.write().kill_switch_active = active;
+                                if active {
+                                    let _ = matcher.cancel_all(None, now_ns());
+                                }
+                            }
+                            SessionCommand::ManualOrder(mreq) => {
+                                let rpx = last_prices.get(&mreq.symbol.to_uppercase()).copied().unwrap_or(100.0);
+                                let req = OrderRequest {
+                                    client_order_id: None,
+                                    symbol: mreq.symbol.to_uppercase(),
+                                    side: mreq.side,
+                                    order_type: mreq.order_type,
+                                    quantity: mreq.quantity,
+                                    limit_price: mreq.limit_price,
+                                    stop_price: mreq.stop_price,
+                                    trailing_amount: None,
+                                    trailing_pct: mreq.trailing_pct,
+                                    take_profit: mreq.take_profit,
+                                    stop_loss: mreq.stop_loss,
+                                    oco_group: None,
+                                    time_in_force: TimeInForce::Gtc,
+                                    post_only: false,
+                                    tag: "meta_manual".into(),
+                                };
+                                matcher.submit_order(req, now_ns(), rpx, None, false, &risk, &mut portfolio);
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let t0 = Instant::now();
+                        let ts_ns = now_ns();
+                        let mut new_logs: Vec<LogEntry> = Vec::new();
+                        let mut last_tick: Option<Tick> = None;
+
+                        for sym in &unique_symbols {
+                            let prev = *prices.get(sym).unwrap_or(&100.0);
+                            let drift = rng.gen_range(-0.002..0.0022);
+                            let px = (prev * (1.0 + drift)).max(1.0);
+                            prices.insert(sym.clone(), px);
+                            let tick = Tick {
+                                symbol: sym.clone(),
+                                ts_ns,
+                                price: px,
+                                size: rng.gen_range(5.0..50.0),
+                                bid: px * 0.9999,
+                                ask: px * 1.0001,
+                                bid_size: 100.0,
+                                ask_size: 100.0,
+                            };
+                            last_prices.insert(sym.clone(), px);
+                            microstructure.update_tick(&tick);
+                            matcher.match_resting_orders(&MarketEvent::Tick(tick.clone()), &risk, &mut portfolio);
+                            portfolio.mark_to_market(&last_prices);
+                            let snap = portfolio.snapshot(ts_ns);
+                            risk.update_equity_at(snap.equity, ts_ns);
+                            if let Some(msg) = risk.check_daily_loss_breach(snap.equity) {
+                                if let Some(disp) = &alerts {
+                                    disp.emit(AlertEvent::new(
+                                        format!("meta_dll:{sid}"),
+                                        "daily_loss_limit",
+                                        AlertSeverity::Critical,
+                                        "Meta-Portfolio Daily Loss Limit Breached",
+                                        msg.clone(),
+                                        Some(sid.clone()),
+                                    ));
+                                }
+                                new_logs.push(LogEntry { ts_ns, level: "ERROR".into(), message: msg });
+                            }
+
+                            for child in &mut children {
+                                if child.symbol != *sym && !child.symbol.contains(',') {
+                                    continue;
+                                }
+                                let actions = evaluate_strategy_on_tick(
+                                    child.runtime.as_mut(),
+                                    child.resolution,
+                                    &tick,
+                                    &snap,
+                                    &mut child.indicators,
+                                    &microstructure,
+                                    &mut child.consolidators,
+                                    &mut child.primary_consolidators,
+                                    &child.schedules,
+                                    &mut child.primary_event_count,
+                                    &last_prices,
+                                    &object_store,
+                                    &mut new_logs,
+                                );
+                                child.runtime.flush_dynamic_indicators(&mut child.indicators);
+                                let allow = !kill_switch_active && !risk.daily_loss_triggered;
+                                for act in actions {
+                                    match act.kind {
+                                        StrategyActionKind::SetHoldings { symbol: s, target_weight, tag } if allow => {
+                                            if let Some(oreq) = MatchingEngine::build_target_weight_order(
+                                                &s,
+                                                target_weight * child.weight,
+                                                format!("meta:{}:{tag}", child.name),
+                                                &portfolio,
+                                                &last_prices,
+                                            ) {
+                                                let rpx = last_prices.get(&oreq.symbol.to_uppercase()).copied().unwrap_or(px);
+                                                matcher.submit_order(oreq, ts_ns, rpx, Some((tick.bid, tick.ask)), false, &risk, &mut portfolio);
+                                            }
+                                        }
+                                        StrategyActionKind::SubmitOrder { mut request } if allow => {
+                                            request.quantity *= child.weight.max(0.0);
+                                            if request.quantity > 1e-6 {
+                                                let rpx = last_prices.get(&request.symbol.to_uppercase()).copied().unwrap_or(px);
+                                                matcher.submit_order(request, ts_ns, rpx, Some((tick.bid, tick.ask)), false, &risk, &mut portfolio);
+                                            }
+                                        }
+                                        StrategyActionKind::RebalancePortfolio { targets, tag } if allow => {
+                                            let scaled: BTreeMap<String, f64> = targets
+                                                .into_iter()
+                                                .map(|(k, v)| (k, v * child.weight))
+                                                .collect();
+                                            for oreq in MatchingEngine::build_portfolio_rebalance_orders(
+                                                &scaled,
+                                                &format!("meta:{}:{tag}", child.name),
+                                                &portfolio,
+                                                &last_prices,
+                                            ) {
+                                                let rpx = last_prices.get(&oreq.symbol.to_uppercase()).copied().unwrap_or(px);
+                                                matcher.submit_order(oreq, ts_ns, rpx, Some((tick.bid, tick.ask)), false, &risk, &mut portfolio);
+                                            }
+                                        }
+                                        StrategyActionKind::StoreSet { key, value } => {
+                                            if let Some(sink) = &persist_store {
+                                                sink(&key, &value);
+                                            }
+                                            object_store.insert(key, value);
+                                        }
+                                        StrategyActionKind::Log { level, message } => {
+                                            new_logs.push(LogEntry { ts_ns, level, message: format!("[{}] {message}", child.name) });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            last_tick = Some(tick);
+                            ticks_done += 1;
+                        }
+                        tracker.record_ns(t0.elapsed().as_nanos() as u64);
+                        portfolio.mark_to_market(&last_prices);
+                        let end_snap = portfolio.snapshot(ts_ns);
+                        let snapshot_copy = {
+                            let mut s = snap_arc.write();
+                            s.portfolio = end_snap;
+                            s.last_tick = last_tick;
+                            s.open_orders = matcher.open_orders.clone();
+                            s.recent_orders = matcher.all_orders.iter().rev().take(120).cloned().collect();
+                            s.recent_fills = matcher.fills.iter().rev().take(120).cloned().collect();
+                            s.latency = tracker.report();
+                            s.ticks_processed = ticks_done;
+                            s.kill_switch_active = kill_switch_active;
+                            if !new_logs.is_empty() {
+                                s.logs.extend(new_logs);
+                                if s.logs.len() > 200 {
+                                    let drain = s.logs.len() - 200;
+                                    s.logs.drain(0..drain);
+                                }
+                            }
+                            s.clone()
+                        };
+                        let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: snapshot_copy });
+                    }
+                }
+            }
+            for child in &mut children {
+                let _ = child.runtime.shutdown();
+            }
+            snap_arc.write().running = false;
+        });
 
         Ok(init_snap)
     }
@@ -2077,7 +2468,11 @@ async fn dispatch_ibkr_strategy_actions(
                     }
                 }
             }
-            StrategyActionKind::Plot { .. } => {}
+            StrategyActionKind::Plot { .. }
+            | StrategyActionKind::SetCalendar { .. }
+            | StrategyActionKind::RegisterScheduleRule { .. }
+            | StrategyActionKind::RegisterUniverse { .. }
+            | StrategyActionKind::OnnxBind { .. } => {}
         }
     }
 }
@@ -2605,6 +3000,7 @@ async fn run_ibkr_broker_session(
                                             microstructure: &microstructure,
                                             last_prices: &last_prices,
                                             object_store: &object_store,
+                                            history: None,
                                         };
                                         let _ = runtime.on_consolidated_bar(
                                             c_evt.period_secs,
@@ -3269,6 +3665,7 @@ fn dispatch_live_order_event(
         microstructure,
         last_prices,
         object_store,
+        history: None,
     };
     let mut order_actions = Vec::new();
     match runtime.on_order_event(ord, &view) {
@@ -3337,6 +3734,7 @@ fn evaluate_strategy_on_tick(
             microstructure,
             last_prices,
             object_store,
+            history: None,
         };
         match runtime.on_tick(tick, &view) {
             Ok(acts) => acts,
@@ -3363,6 +3761,7 @@ fn evaluate_strategy_on_tick(
                 microstructure,
                 last_prices,
                 object_store,
+                history: None,
             };
             match runtime.on_consolidated_bar(c_evt.period_secs, &c_evt.bar, &view) {
                 Ok(acts) => all_actions.extend(acts),
@@ -3391,6 +3790,7 @@ fn evaluate_strategy_on_tick(
                 microstructure,
                 last_prices,
                 object_store,
+                history: None,
             };
             match runtime.on_bar(&finished_bar, &view) {
                 Ok(acts) => all_actions.extend(acts),
@@ -3427,6 +3827,7 @@ fn evaluate_strategy_on_tick(
                 microstructure,
                 last_prices,
                 object_store,
+                history: None,
             };
             for (every_n, sched_name) in schedules {
                 if *every_n > 0 && (*primary_event_count) % *every_n == 0 {

@@ -1,0 +1,569 @@
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Utc, Weekday};
+use chrono_tz::America::{Chicago, New_York};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+
+use crate::types::{AssetClass, TimestampNs};
+
+/// Supported exchange market-hours calendars with timezone-aware DST, holidays, and early closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeCalendar {
+    Nyse,
+    Cme,
+    Fx24x5,
+    Crypto24x7,
+}
+
+impl Default for ExchangeCalendar {
+    fn default() -> Self {
+        Self::Crypto24x7
+    }
+}
+
+impl ExchangeCalendar {
+    pub fn default_for_asset_class(asset_class: AssetClass) -> Self {
+        match asset_class {
+            AssetClass::Equity => Self::Nyse,
+            AssetClass::Futures => Self::Cme,
+            AssetClass::Forex => Self::Fx24x5,
+            AssetClass::Crypto | AssetClass::Custom => Self::Crypto24x7,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nyse" | "nasdaq" | "us_equity" | "equity" | "arca" => Some(Self::Nyse),
+            "cme" | "globex" | "cbot" | "nymex" | "comex" | "futures" => Some(Self::Cme),
+            "fx" | "forex" | "fx_24x5" | "fx24x5" => Some(Self::Fx24x5),
+            "crypto" | "crypto_24x7" | "crypto24x7" | "24x7" | "utc" => Some(Self::Crypto24x7),
+            _ => None,
+        }
+    }
+
+    pub fn tz(self) -> Tz {
+        match self {
+            Self::Nyse | Self::Fx24x5 => New_York,
+            Self::Cme => Chicago,
+            Self::Crypto24x7 => chrono_tz::UTC,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nyse => "nyse",
+            Self::Cme => "cme",
+            Self::Fx24x5 => "fx_24x5",
+            Self::Crypto24x7 => "crypto_24x7",
+        }
+    }
+
+    /// Returns the local exchange session date for a UTC timestamp.
+    /// Overnight sessions (CME 17:00 CT open, FX 17:00 ET open) roll onto the next trade date.
+    pub fn session_date(self, ts_ns: TimestampNs) -> NaiveDate {
+        let dt_utc = Utc.timestamp_nanos(ts_ns);
+        match self {
+            Self::Crypto24x7 => dt_utc.date_naive(),
+            Self::Nyse => dt_utc.with_timezone(&New_York).date_naive(),
+            Self::Cme => {
+                let local = dt_utc.with_timezone(&Chicago);
+                if local.hour() >= 17 {
+                    local.date_naive() + Duration::days(1)
+                } else {
+                    local.date_naive()
+                }
+            }
+            Self::Fx24x5 => {
+                let local = dt_utc.with_timezone(&New_York);
+                if local.hour() >= 17 {
+                    local.date_naive() + Duration::days(1)
+                } else {
+                    local.date_naive()
+                }
+            }
+        }
+    }
+
+    /// Integer session-day bucket key (days since Unix epoch) aligned to this exchange's timezone
+    /// and rollover convention. Used by `BarConsolidator` and session-resetting `Vwap`.
+    pub fn session_day_key(self, ts_ns: TimestampNs) -> i64 {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        (self.session_date(ts_ns) - epoch).num_days()
+    }
+
+    pub fn is_holiday(self, date: NaiveDate) -> bool {
+        match self {
+            Self::Nyse => is_nyse_holiday(date),
+            Self::Cme => is_cme_holiday(date),
+            Self::Fx24x5 => {
+                matches!((date.month(), date.day()), (1, 1) | (12, 25))
+            }
+            Self::Crypto24x7 => false,
+        }
+    }
+
+    pub fn is_early_close(self, date: NaiveDate) -> bool {
+        if !self.is_trading_day(date) {
+            return false;
+        }
+        match self {
+            Self::Nyse | Self::Cme => is_us_early_close(date),
+            Self::Fx24x5 | Self::Crypto24x7 => false,
+        }
+    }
+
+    pub fn is_trading_day(self, date: NaiveDate) -> bool {
+        match self {
+            Self::Crypto24x7 => true,
+            Self::Nyse | Self::Cme | Self::Fx24x5 => {
+                !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) && !self.is_holiday(date)
+            }
+        }
+    }
+
+    /// Regular or extended session `(open_ts_ns, close_ts_ns)` in UTC nanoseconds for `date`.
+    /// Returns `None` on weekends or full exchange holidays.
+    pub fn session_bounds_utc(
+        self,
+        date: NaiveDate,
+        extended: bool,
+    ) -> Option<(TimestampNs, TimestampNs)> {
+        if !self.is_trading_day(date) {
+            return None;
+        }
+        let early = self.is_early_close(date);
+        match self {
+            Self::Nyse => {
+                let open_t = if extended {
+                    NaiveTime::from_hms_opt(4, 0, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(9, 30, 0)?
+                };
+                let close_t = if early {
+                    NaiveTime::from_hms_opt(13, 0, 0)?
+                } else if extended {
+                    NaiveTime::from_hms_opt(20, 0, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(16, 0, 0)?
+                };
+                let open = local_to_utc_ns(&New_York, date, open_t)?;
+                let close = local_to_utc_ns(&New_York, date, close_t)?;
+                Some((open, close))
+            }
+            Self::Cme => {
+                let open_date = date - Duration::days(1);
+                let open_t = NaiveTime::from_hms_opt(17, 0, 0)?;
+                let close_t = if early {
+                    NaiveTime::from_hms_opt(12, 15, 0)?
+                } else if extended {
+                    NaiveTime::from_hms_opt(16, 0, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(15, 15, 0)?
+                };
+                let open = local_to_utc_ns(&Chicago, open_date, open_t)?;
+                let close = local_to_utc_ns(&Chicago, date, close_t)?;
+                Some((open, close))
+            }
+            Self::Fx24x5 => {
+                let open_date = date - Duration::days(1);
+                let open_t = NaiveTime::from_hms_opt(17, 0, 0)?;
+                let close_t = NaiveTime::from_hms_opt(17, 0, 0)?;
+                let open = local_to_utc_ns(&New_York, open_date, open_t)?;
+                let close = local_to_utc_ns(&New_York, date, close_t)?;
+                Some((open, close))
+            }
+            Self::Crypto24x7 => {
+                let open = Utc
+                    .from_utc_datetime(&date.and_hms_opt(0, 0, 0)?)
+                    .timestamp_nanos_opt()?;
+                let close = Utc
+                    .from_utc_datetime(&(date + Duration::days(1)).and_hms_opt(0, 0, 0)?)
+                    .timestamp_nanos_opt()?;
+                Some((open, close))
+            }
+        }
+    }
+
+    pub fn is_market_open(self, ts_ns: TimestampNs, extended: bool) -> bool {
+        let sdate = self.session_date(ts_ns);
+        match self.session_bounds_utc(sdate, extended) {
+            Some((open, close)) => ts_ns >= open && ts_ns < close,
+            None => false,
+        }
+    }
+
+    pub fn is_week_start(self, date: NaiveDate) -> bool {
+        if !self.is_trading_day(date) {
+            return false;
+        }
+        let mut d = date - Duration::days(1);
+        while d.iso_week() == date.iso_week() {
+            if self.is_trading_day(d) {
+                return false;
+            }
+            d -= Duration::days(1);
+        }
+        true
+    }
+
+    pub fn is_week_end(self, date: NaiveDate) -> bool {
+        if !self.is_trading_day(date) {
+            return false;
+        }
+        let mut d = date + Duration::days(1);
+        while d.iso_week() == date.iso_week() {
+            if self.is_trading_day(d) {
+                return false;
+            }
+            d += Duration::days(1);
+        }
+        true
+    }
+
+    pub fn is_month_start(self, date: NaiveDate) -> bool {
+        if !self.is_trading_day(date) {
+            return false;
+        }
+        let mut d = date - Duration::days(1);
+        while d.month() == date.month() && d.year() == date.year() {
+            if self.is_trading_day(d) {
+                return false;
+            }
+            d -= Duration::days(1);
+        }
+        true
+    }
+
+    pub fn is_month_end(self, date: NaiveDate) -> bool {
+        if !self.is_trading_day(date) {
+            return false;
+        }
+        let mut d = date + Duration::days(1);
+        while d.month() == date.month() && d.year() == date.year() {
+            if self.is_trading_day(d) {
+                return false;
+            }
+            d += Duration::days(1);
+        }
+        true
+    }
+}
+
+fn local_to_utc_ns(tz: &Tz, date: NaiveDate, time: NaiveTime) -> Option<TimestampNs> {
+    let naive = date.and_time(time);
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&naive).latest())
+        .and_then(|dt| dt.with_timezone(&Utc).timestamp_nanos_opt())
+}
+
+fn observed_date(date: NaiveDate) -> NaiveDate {
+    match date.weekday() {
+        Weekday::Sat => date - Duration::days(1),
+        Weekday::Sun => date + Duration::days(1),
+        _ => date,
+    }
+}
+
+fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, n: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let mut delta = (weekday.num_days_from_monday() as i64
+        - first.weekday().num_days_from_monday() as i64)
+        .rem_euclid(7);
+    delta += (n.saturating_sub(1) as i64) * 7;
+    first + Duration::days(delta)
+}
+
+fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
+    let next_month_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+    };
+    let last = next_month_first - Duration::days(1);
+    let back = (last.weekday().num_days_from_monday() as i64
+        - weekday.num_days_from_monday() as i64)
+        .rem_euclid(7);
+    last - Duration::days(back)
+}
+
+/// Anonymous Gregorian Computus algorithm for Easter Sunday.
+fn easter_sunday(year: i32) -> NaiveDate {
+    let a = year % 19;
+    let b = year / 100;
+    let c = year % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = ((h + l - 7 * m + 114) / 31) as u32;
+    let day = (((h + l - 7 * m + 114) % 31) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+fn is_nyse_holiday(date: NaiveDate) -> bool {
+    let y = date.year();
+    let new_years = observed_date(NaiveDate::from_ymd_opt(y, 1, 1).unwrap());
+    // Dec 31 observed when Jan 1 of next year falls on Saturday (rare, e.g. 2021)
+    let next_new_years_obs = observed_date(NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap());
+    let mlk = nth_weekday_of_month(y, 1, Weekday::Mon, 3);
+    let presidents = nth_weekday_of_month(y, 2, Weekday::Mon, 3);
+    let good_friday = easter_sunday(y) - Duration::days(2);
+    let memorial = last_weekday_of_month(y, 5, Weekday::Mon);
+    let juneteenth = if y >= 2022 {
+        Some(observed_date(NaiveDate::from_ymd_opt(y, 6, 19).unwrap()))
+    } else {
+        None
+    };
+    let july4 = observed_date(NaiveDate::from_ymd_opt(y, 7, 4).unwrap());
+    let labor = nth_weekday_of_month(y, 9, Weekday::Mon, 1);
+    let thanksgiving = nth_weekday_of_month(y, 11, Weekday::Thu, 4);
+    let christmas = observed_date(NaiveDate::from_ymd_opt(y, 12, 25).unwrap());
+
+    // NYSE rule: if Jan 1 falls on Saturday, Friday Dec 31 is NOT closed in NYSE Rule 7.2
+    let _ = next_new_years_obs;
+    date == new_years
+        || (y >= 1998 && date == mlk)
+        || date == presidents
+        || date == good_friday
+        || date == memorial
+        || juneteenth == Some(date)
+        || date == july4
+        || date == labor
+        || date == thanksgiving
+        || date == christmas
+}
+
+fn is_cme_holiday(date: NaiveDate) -> bool {
+    is_nyse_holiday(date)
+}
+
+fn is_us_early_close(date: NaiveDate) -> bool {
+    let y = date.year();
+    let thanksgiving = nth_weekday_of_month(y, 11, Weekday::Thu, 4);
+    let black_friday = thanksgiving + Duration::days(1);
+    let july3 = NaiveDate::from_ymd_opt(y, 7, 3).unwrap();
+    let xmas_eve = NaiveDate::from_ymd_opt(y, 12, 24).unwrap();
+    date == black_friday
+        || (date == july3 && !matches!(date.weekday(), Weekday::Sat | Weekday::Sun))
+        || (date == xmas_eve && !matches!(date.weekday(), Weekday::Sat | Weekday::Sun))
+}
+
+/// Declarative calendar date rule for scheduled strategy callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateRule {
+    EveryTradingDay,
+    WeekStart,
+    WeekEnd,
+    MonthStart,
+    MonthEnd,
+}
+
+impl DateRule {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "every_trading_day" | "every_day" | "daily" => Some(Self::EveryTradingDay),
+            "week_start" | "weekly_start" => Some(Self::WeekStart),
+            "week_end" | "weekly_end" => Some(Self::WeekEnd),
+            "month_start" | "monthly_start" => Some(Self::MonthStart),
+            "month_end" | "monthly_end" => Some(Self::MonthEnd),
+            _ => None,
+        }
+    }
+
+    pub fn matches(self, calendar: ExchangeCalendar, date: NaiveDate) -> bool {
+        match self {
+            Self::EveryTradingDay => calendar.is_trading_day(date),
+            Self::WeekStart => calendar.is_week_start(date),
+            Self::WeekEnd => calendar.is_week_end(date),
+            Self::MonthStart => calendar.is_month_start(date),
+            Self::MonthEnd => calendar.is_month_end(date),
+        }
+    }
+}
+
+/// Declarative exchange-local time rule relative to market open/close or wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimeRule {
+    AfterMarketOpen { minutes: i64 },
+    BeforeMarketClose { minutes: i64 },
+    At { hour: u32, minute: u32 },
+}
+
+impl TimeRule {
+    /// Parses compact string specifications: `"after_open:5"`, `"before_close:15"`, `"at:10:30"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = s
+            .strip_prefix("after_open:")
+            .or_else(|| s.strip_prefix("after_market_open:"))
+        {
+            let m = rest.trim().parse::<i64>().ok()?;
+            return Some(Self::AfterMarketOpen {
+                minutes: m.clamp(0, 1440),
+            });
+        }
+        if let Some(rest) = s
+            .strip_prefix("before_close:")
+            .or_else(|| s.strip_prefix("before_market_close:"))
+        {
+            let m = rest.trim().parse::<i64>().ok()?;
+            return Some(Self::BeforeMarketClose {
+                minutes: m.clamp(0, 1440),
+            });
+        }
+        if let Some(rest) = s.strip_prefix("at:") {
+            let mut parts = rest.split(':');
+            let hour = parts.next()?.trim().parse::<u32>().ok()?;
+            let minute = parts.next()?.trim().parse::<u32>().ok()?;
+            if hour < 24 && minute < 60 {
+                return Some(Self::At { hour, minute });
+            }
+        }
+        None
+    }
+
+    pub fn trigger_ts_utc(
+        self,
+        calendar: ExchangeCalendar,
+        date: NaiveDate,
+    ) -> Option<TimestampNs> {
+        let (open_ns, close_ns) = calendar.session_bounds_utc(date, false)?;
+        match self {
+            Self::AfterMarketOpen { minutes } => Some(open_ns + minutes * 60 * 1_000_000_000),
+            Self::BeforeMarketClose { minutes } => Some(close_ns - minutes * 60 * 1_000_000_000),
+            Self::At { hour, minute } => {
+                let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+                let tz = calendar.tz();
+                local_to_utc_ns(&tz, date, time)
+            }
+        }
+    }
+}
+
+/// Stateful calendar schedule rule that fires at most once per matching exchange trading day.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledRule {
+    pub name: String,
+    pub calendar: ExchangeCalendar,
+    pub date_rule: DateRule,
+    pub time_rule: TimeRule,
+    #[serde(skip)]
+    last_fired_date: Option<NaiveDate>,
+}
+
+impl ScheduledRule {
+    pub fn new(
+        name: String,
+        calendar: ExchangeCalendar,
+        date_rule: DateRule,
+        time_rule: TimeRule,
+    ) -> Self {
+        Self {
+            name,
+            calendar,
+            date_rule,
+            time_rule,
+            last_fired_date: None,
+        }
+    }
+
+    /// Returns `true` when `ts_ns` crosses this rule's target trigger time on a matching session
+    /// date that has not yet fired.
+    pub fn check_and_fire(&mut self, ts_ns: TimestampNs) -> bool {
+        let date = self.calendar.session_date(ts_ns);
+        if self.last_fired_date == Some(date) {
+            return false;
+        }
+        if !self.date_rule.matches(self.calendar, date) {
+            return false;
+        }
+        let Some(trigger) = self.time_rule.trigger_ts_utc(self.calendar, date) else {
+            return false;
+        };
+        if ts_ns >= trigger {
+            self.last_fired_date = Some(date);
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nyse_handles_dst_holidays_and_early_closes() {
+        let cal = ExchangeCalendar::Nyse;
+        // 2026-01-19 is MLK Day (holiday)
+        let mlk = NaiveDate::from_ymd_opt(2026, 1, 19).unwrap();
+        assert!(!cal.is_trading_day(mlk));
+        assert!(cal.session_bounds_utc(mlk, false).is_none());
+
+        // 2026-04-03 is Good Friday
+        let gf = NaiveDate::from_ymd_opt(2026, 4, 3).unwrap();
+        assert!(!cal.is_trading_day(gf));
+
+        // 2026-11-27 is Black Friday (early close at 13:00 ET = 18:00 UTC in EST)
+        let bf = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        assert!(cal.is_early_close(bf));
+        let (open_bf, close_bf) = cal.session_bounds_utc(bf, false).unwrap();
+        assert_eq!(Utc.timestamp_nanos(open_bf).hour(), 14);
+        assert_eq!(Utc.timestamp_nanos(open_bf).minute(), 30);
+        assert_eq!(Utc.timestamp_nanos(close_bf).hour(), 18);
+
+        // Summer DST day: 2026-07-06 open 09:30 EDT = 13:30 UTC, close 16:00 EDT = 20:00 UTC
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
+        let (open_s, close_s) = cal.session_bounds_utc(summer, false).unwrap();
+        assert_eq!(Utc.timestamp_nanos(open_s).hour(), 13);
+        assert_eq!(Utc.timestamp_nanos(close_s).hour(), 20);
+    }
+
+    #[test]
+    fn scheduled_rule_fires_once_per_matching_trading_day() {
+        let mut rule = ScheduledRule::new(
+            "nyse_open_plus_5".into(),
+            ExchangeCalendar::Nyse,
+            DateRule::EveryTradingDay,
+            TimeRule::AfterMarketOpen { minutes: 5 },
+        );
+        // 2026-07-06 13:34 UTC (09:34 EDT) -> not yet
+        let t1 = Utc
+            .with_ymd_and_hms(2026, 7, 6, 13, 34, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        // 2026-07-06 13:35 UTC (09:35 EDT) -> fires!
+        let t2 = t1 + 60 * 1_000_000_000;
+        // 2026-07-06 13:36 UTC -> already fired today
+        let t3 = t2 + 60 * 1_000_000_000;
+        assert!(!rule.check_and_fire(t1));
+        assert!(rule.check_and_fire(t2));
+        assert!(!rule.check_and_fire(t3));
+
+        // Next day 2026-07-07 13:35 UTC -> fires again
+        let t_next = t2 + 86_400 * 1_000_000_000;
+        assert!(rule.check_and_fire(t_next));
+    }
+
+    #[test]
+    fn week_and_month_boundary_rules_respect_holidays() {
+        let cal = ExchangeCalendar::Nyse;
+        // Jan 1 2026 is Thursday holiday; Jan 2 is Friday: first trading day of month & last of week (Dec 29-31 were Mon-Wed)
+        assert!(cal.is_month_start(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()));
+        assert!(!cal.is_week_start(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()));
+        assert!(cal.is_week_end(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()));
+        // Jan 19 2026 is MLK Day Monday; Tuesday Jan 20 is week_start
+        assert!(cal.is_week_start(NaiveDate::from_ymd_opt(2026, 1, 20).unwrap()));
+        // 2026-11-27 (Black Friday) is last trading day of that week
+        assert!(cal.is_week_end(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()));
+    }
+}

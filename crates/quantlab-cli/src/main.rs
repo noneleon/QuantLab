@@ -1,0 +1,734 @@
+use anyhow::{anyhow, Context, Result};
+use clap::{Parser, Subcommand};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use quantlab_core::{
+    AssetClass, BarConsolidator, DataProvenance, ExecutionConfig, MarketEvent, Resolution,
+    StrategyLanguage,
+};
+use quantlab_data::DataCatalog;
+use quantlab_engine::{
+    render_backtest_html_report, run_backtest, run_optimization, BacktestRequest,
+    OptimizationRequest,
+};
+use quantlab_runtime::StrategyProjectStore;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::net::TcpStream;
+
+#[derive(Parser)]
+#[command(
+    name = "quantlab",
+    version,
+    about = "QuantLab v3.0 headless quantitative trading CLI"
+)]
+struct Cli {
+    /// Repository root containing `strategies/` and `runtime/`.
+    #[arg(long, env = "QUANTLAB_ROOT")]
+    root: Option<PathBuf>,
+    /// Data directory containing Parquet datasets and `.api_token`.
+    #[arg(long, env = "QUANTLAB_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// QuantLab HTTP server URL for live paper session control.
+    #[arg(
+        long,
+        env = "QUANTLAB_SERVER_URL",
+        default_value = "http://127.0.0.1:8765"
+    )]
+    server_url: String,
+    /// Emit machine-readable JSON output for scripts and CI gates.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Manage Parquet market datasets.
+    Data {
+        #[command(subcommand)]
+        action: DataAction,
+    },
+    /// Manage strategy workspace projects.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// Execute headless strategy backtests.
+    Backtest {
+        #[command(subcommand)]
+        action: BacktestAction,
+    },
+    /// Execute parallel parameter optimization & walk-forward matrix.
+    Optimize {
+        #[command(subcommand)]
+        action: OptimizeAction,
+    },
+    /// Control running paper/live execution sessions via local daemon.
+    Paper {
+        #[command(subcommand)]
+        action: PaperAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataAction {
+    /// List available Parquet datasets.
+    List,
+    /// Import a CSV, JSONL, or Parquet dataset into the catalog.
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "equity")]
+        asset_class: String,
+        #[arg(long, default_value = "minute")]
+        resolution: String,
+    },
+    /// Fetch historical bars via configured public/IBKR source via daemon or local spec.
+    Fetch {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "1d")]
+        interval: String,
+        #[arg(long, default_value = "1y")]
+        range: String,
+    },
+    /// Resample an existing bar/tick dataset into a higher bar resolution.
+    Resample {
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        out: String,
+        #[arg(long, default_value_t = 300)]
+        period_secs: i64,
+    },
+    /// Start a background LiveFeedRecorder session via the local QuantLab server.
+    Record {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, default_value = "binance_hft_l2")]
+        source: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// List strategy projects in workspace.
+    List,
+    /// Create a new blank or template-backed strategy project.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "rhai")]
+        language: String,
+        #[arg(long)]
+        template: Option<String>,
+    },
+    /// Validate syntax/entry point of a strategy project.
+    Validate {
+        #[arg(long)]
+        project: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BacktestAction {
+    /// Run a strategy backtest headlessly with optional CI threshold gates.
+    Run {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        dataset: String,
+        /// Repeatable `key=value` strategy parameter overrides.
+        #[arg(long = "params", value_name = "KEY=VAL")]
+        params: Vec<String>,
+        /// Optional JSON object of parameter overrides.
+        #[arg(long)]
+        params_json: Option<String>,
+        /// Optional path to write standalone HTML tearsheet report.
+        #[arg(long)]
+        html_out: Option<PathBuf>,
+        /// CI gate: exit with code 2 if Sharpe ratio is below this threshold.
+        #[arg(long)]
+        min_sharpe: Option<f64>,
+        /// CI gate: exit with code 2 if Max Drawdown (%) exceeds this threshold.
+        #[arg(long)]
+        max_drawdown: Option<f64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OptimizeAction {
+    /// Run a Rayon parallel parameter optimization from a TOML config file.
+    Run {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum PaperAction {
+    /// Deploy a paper/live execution session on the running QuantLab server.
+    Start {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, default_value = "local_paper")]
+        venue: String,
+        #[arg(long, default_value = "simulated_tick")]
+        feed: String,
+    },
+    /// Inspect running paper/live sessions.
+    Status {
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Stop a running paper/live session.
+    Stop {
+        #[arg(long)]
+        id: String,
+    },
+    /// Engage kill switch (cancel all orders and flatten positions) on a session.
+    Flatten {
+        #[arg(long)]
+        id: String,
+    },
+}
+
+fn resolve_root(opt: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = opt {
+        return p;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.join("strategies").exists() || cwd.join("Cargo.toml").exists() {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("Cargo.toml").exists() {
+                return anc.to_path_buf();
+            }
+        }
+    }
+    cwd
+}
+
+fn parse_asset_class(s: &str) -> AssetClass {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "crypto" => AssetClass::Crypto,
+        "futures" => AssetClass::Futures,
+        "forex" | "fx" => AssetClass::Forex,
+        "custom" => AssetClass::Custom,
+        _ => AssetClass::Equity,
+    }
+}
+
+fn parse_language(s: &str) -> StrategyLanguage {
+    if s.trim().eq_ignore_ascii_case("python") || s.trim().eq_ignore_ascii_case("py") {
+        StrategyLanguage::Python
+    } else {
+        StrategyLanguage::Rhai
+    }
+}
+
+fn parse_param_overrides(kvs: &[String], raw_json: Option<&str>) -> Result<HashMap<String, Value>> {
+    let mut out = HashMap::new();
+    if let Some(j) = raw_json {
+        let map: HashMap<String, Value> =
+            serde_json::from_str(j).context("parse --params-json as JSON object")?;
+        out.extend(map);
+    }
+    for kv in kvs {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(anyhow!("Invalid --params entry '{kv}', expected KEY=VAL"));
+        };
+        let parsed: Value =
+            serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
+        out.insert(k.trim().to_string(), parsed);
+    }
+    Ok(out)
+}
+
+fn emit_output(json_mode: bool, val: &Value, human: String) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!("{human}");
+    }
+}
+
+fn read_api_token(data_dir: &Path) -> Result<String> {
+    if let Ok(tok) = std::env::var("QUANTLAB_API_TOKEN") {
+        if !tok.trim().is_empty() {
+            return Ok(tok.trim().to_string());
+        }
+    }
+    let tok_path = data_dir.join(".api_token");
+    fs::read_to_string(&tok_path)
+        .map(|s| s.trim().to_string())
+        .with_context(|| {
+            format!(
+                "read daemon token from {} (start quantlab-server or set QUANTLAB_API_TOKEN)",
+                tok_path.display()
+            )
+        })
+}
+
+async fn daemon_request(
+    server_url: &str,
+    data_dir: &Path,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let base = server_url.trim_end_matches('/');
+    let full = format!("{base}{path}");
+    let uri: hyper::Uri = full
+        .parse()
+        .with_context(|| format!("invalid URL {full}"))?;
+    let host = uri.host().unwrap_or("127.0.0.1");
+    let port = uri.port_u16().unwrap_or(8765);
+    let addr = format!("{host}:{port}");
+    let token = read_api_token(data_dir)?;
+
+    let stream = TcpStream::connect(&addr)
+        .await
+        .with_context(|| format!("connect to QuantLab daemon at {addr}"))?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let bytes = match body {
+        Some(v) => Bytes::from(serde_json::to_vec(&v)?),
+        None => Bytes::new(),
+    };
+    let req_path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(path);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(req_path)
+        .header("host", format!("{host}:{port}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-requested-with", "QuantLab-CLI");
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder.body(Full::new(bytes))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let body_bytes = resp.into_body().collect().await?.to_bytes();
+    let text = String::from_utf8_lossy(&body_bytes);
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Daemon returned HTTP {}: {}",
+            status.as_u16(),
+            text.trim()
+        ));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text })))
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("Error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let repo_root = resolve_root(cli.root);
+    let data_dir = cli.data_dir.unwrap_or_else(|| repo_root.join("data"));
+    let runtime_dir = repo_root.join("runtime");
+
+    match cli.command {
+        Commands::Data { action } => match action {
+            DataAction::List => {
+                let catalog = DataCatalog::open(&data_dir)?;
+                let list = catalog.list()?;
+                let human = if list.is_empty() {
+                    "No datasets in catalog.".to_string()
+                } else {
+                    list.iter()
+                        .map(|d| {
+                            format!(
+                                "{}  ({:?}, {:?}, {} rows, {:?})",
+                                d.name, d.asset_class, d.resolution, d.row_count, d.provenance
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                emit_output(cli.json, &json!(list), human);
+            }
+            DataAction::Import {
+                file,
+                name,
+                asset_class,
+                resolution,
+            } => {
+                let catalog = DataCatalog::open(&data_dir)?;
+                let ac = parse_asset_class(&asset_class);
+                let res = Resolution::parse(&resolution).unwrap_or(Resolution::Minute);
+                let fname = file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("data.csv");
+                let (info, report) = catalog.import_file(
+                    &name,
+                    "Imported via quantlab-cli",
+                    fname,
+                    &name.to_uppercase(),
+                    ac,
+                    res,
+                    DataProvenance::RealHistorical,
+                    false,
+                    &file,
+                )?;
+                emit_output(
+                    cli.json,
+                    &json!({ "dataset": info, "validation": report }),
+                    format!("Imported '{}' ({} rows)", info.name, info.row_count),
+                );
+            }
+            DataAction::Fetch {
+                symbol,
+                name,
+                interval,
+                range,
+            } => {
+                let payload = json!({
+                    "symbol": symbol,
+                    "name": name.unwrap_or_else(|| format!("{}-{}", symbol.to_lowercase(), interval)),
+                    "interval": interval,
+                    "range": range,
+                });
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    "/api/datasets/fetch",
+                    Some(payload),
+                )
+                .await?;
+                emit_output(cli.json, &resp, format!("Fetched dataset for {symbol}"));
+            }
+            DataAction::Resample {
+                dataset,
+                out,
+                period_secs,
+            } => {
+                let catalog = DataCatalog::open(&data_dir)?;
+                let (info, events) = catalog.load_events(&dataset)?;
+                let mut consolidators: HashMap<String, BarConsolidator> = HashMap::new();
+                let mut bars = Vec::new();
+                for ev in &events {
+                    let sym = ev.symbol().to_uppercase();
+                    let cons = consolidators
+                        .entry(sym.clone())
+                        .or_insert_with(|| BarConsolidator::new(&sym, period_secs.max(1)));
+                    let emitted = match ev {
+                        MarketEvent::Bar(b) => cons.update_bar(b),
+                        MarketEvent::Tick(t) => cons.update_tick(t),
+                        MarketEvent::OrderBook(_) => None,
+                    };
+                    if let Some(b) = emitted {
+                        bars.push(b);
+                    }
+                }
+                for cons in consolidators.values_mut() {
+                    if let Some(b) = cons.flush() {
+                        bars.push(b);
+                    }
+                }
+                bars.sort_by_key(|b| b.ts_ns);
+                let out_res = if period_secs >= 86_400 {
+                    Resolution::Daily
+                } else if period_secs >= 3_600 {
+                    Resolution::Hour
+                } else if period_secs >= 60 {
+                    Resolution::Minute
+                } else {
+                    Resolution::Second
+                };
+                let saved = catalog.store_bars(
+                    &out,
+                    &format!("Resampled from {} ({}s)", info.name, period_secs),
+                    info.asset_class,
+                    out_res,
+                    if info.provenance == DataProvenance::Synthetic {
+                        DataProvenance::Synthetic
+                    } else {
+                        DataProvenance::RealHistorical
+                    },
+                    bars,
+                )?;
+                emit_output(
+                    cli.json,
+                    &json!(saved),
+                    format!(
+                        "Resampled '{}' -> '{}' ({} bars)",
+                        dataset, saved.name, saved.row_count
+                    ),
+                );
+            }
+            DataAction::Record {
+                symbol,
+                source,
+                name,
+            } => {
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    "/api/recorder/start",
+                    Some(json!({
+                        "symbol": symbol,
+                        "source": source,
+                        "dataset_prefix": name.unwrap_or_else(|| symbol.to_lowercase()),
+                    })),
+                )
+                .await?;
+                emit_output(cli.json, &resp, format!("Started recorder for {symbol}"));
+            }
+        },
+        Commands::Project { action } => {
+            let store = StrategyProjectStore::open(&repo_root)?;
+            match action {
+                ProjectAction::List => {
+                    let list = store.list_projects()?;
+                    let human = list
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{}  [{}]  {:?}  entry={}",
+                                p.id, p.manifest.name, p.manifest.language, p.manifest.entry_file
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    emit_output(cli.json, &json!(list), human);
+                }
+                ProjectAction::Create {
+                    name,
+                    language,
+                    template,
+                } => {
+                    let lang = parse_language(&language);
+                    let proj = store.create_project(
+                        &name,
+                        "Created via quantlab-cli",
+                        lang,
+                        template.as_deref(),
+                    )?;
+                    emit_output(
+                        cli.json,
+                        &json!(proj),
+                        format!("Created project '{}' ({})", proj.manifest.name, proj.id),
+                    );
+                }
+                ProjectAction::Validate { project } => {
+                    let out = store.validate_project(&project)?;
+                    emit_output(
+                        cli.json,
+                        &json!(out),
+                        format!("Project '{project}' valid={}", out.ok),
+                    );
+                    if !out.ok {
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+        Commands::Backtest { action } => match action {
+            BacktestAction::Run {
+                project,
+                dataset,
+                params,
+                params_json,
+                html_out,
+                min_sharpe,
+                max_drawdown,
+            } => {
+                let store = StrategyProjectStore::open(&repo_root)?;
+                let proj = store.get_project(&project)?;
+                let proj_dir = store.project_dir(&project)?;
+                let catalog = DataCatalog::open(&data_dir)?;
+                let (info, events) = catalog.load_events(&dataset)?;
+                let parameters = parse_param_overrides(&params, params_json.as_deref())?;
+                let req = BacktestRequest {
+                    run_id: None,
+                    project_id: proj.id.clone(),
+                    dataset: info.name.clone(),
+                    parameters,
+                    execution: ExecutionConfig::default(),
+                    risk: None,
+                    benchmark_symbol: None,
+                };
+                let mut object_store = HashMap::new();
+                let rec = run_backtest(
+                    None,
+                    &proj,
+                    &proj_dir,
+                    &runtime_dir,
+                    &info,
+                    &events,
+                    &req,
+                    &mut object_store,
+                    None,
+                )?;
+                if let Some(out_path) = html_out {
+                    let html = render_backtest_html_report(&rec);
+                    fs::write(&out_path, html)
+                        .with_context(|| format!("write HTML report {}", out_path.display()))?;
+                }
+                let gate_failed = min_sharpe
+                    .map(|m| rec.metrics.sharpe_ratio < m)
+                    .unwrap_or(false)
+                    || max_drawdown
+                        .map(|m| rec.metrics.max_drawdown_pct > m)
+                        .unwrap_or(false);
+                emit_output(
+                    cli.json,
+                    &json!({
+                        "id": rec.id,
+                        "project_id": rec.project_id,
+                        "dataset": rec.dataset_name,
+                        "metrics": rec.metrics,
+                        "latency": rec.latency,
+                        "gate_failed": gate_failed,
+                    }),
+                    format!(
+                        "Backtest {} | Return: {:+.2}% | Sharpe: {:.2} | MaxDD: -{:.2}% | Trades: {} | P50: {:.1}us",
+                        rec.project_name,
+                        rec.metrics.total_return_pct,
+                        rec.metrics.sharpe_ratio,
+                        rec.metrics.max_drawdown_pct,
+                        rec.metrics.total_trades,
+                        rec.latency.p50_us
+                    ),
+                );
+                if gate_failed {
+                    eprintln!("CI gate breached (min_sharpe={min_sharpe:?}, max_drawdown={max_drawdown:?})");
+                    std::process::exit(2);
+                }
+            }
+        },
+        Commands::Optimize { action } => match action {
+            OptimizeAction::Run {
+                project,
+                dataset,
+                config,
+            } => {
+                let raw = fs::read_to_string(&config)
+                    .with_context(|| format!("read optimize config {}", config.display()))?;
+                let mut req: OptimizationRequest =
+                    toml::from_str(&raw).context("parse optimize TOML config")?;
+                req.project_id = project.clone();
+                req.dataset = dataset.clone();
+                let store = StrategyProjectStore::open(&repo_root)?;
+                let proj = store.get_project(&project)?;
+                let proj_dir = store.project_dir(&project)?;
+                let catalog = DataCatalog::open(&data_dir)?;
+                let (info, events) = catalog.load_events(&dataset)?;
+                let res = run_optimization(&proj, &proj_dir, &runtime_dir, &info, &events, &req)?;
+                emit_output(
+                    cli.json,
+                    &json!(res),
+                    format!(
+                        "Optimized {} ({:?}, {} trials, DSR={:.1}%) in {:.1}ms",
+                        res.project_name,
+                        res.method,
+                        res.trial_count,
+                        res.deflated_sharpe_ratio * 100.0,
+                        res.elapsed_ms
+                    ),
+                );
+            }
+        },
+        Commands::Paper { action } => match action {
+            PaperAction::Start {
+                project,
+                symbol,
+                venue,
+                feed,
+            } => {
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    "/api/paper",
+                    Some(json!({
+                        "project_id": project,
+                        "symbol": symbol,
+                        "execution_venue": venue,
+                        "feed_source": feed,
+                    })),
+                )
+                .await?;
+                emit_output(
+                    cli.json,
+                    &resp,
+                    format!("Started paper session: {}", resp["id"]),
+                );
+            }
+            PaperAction::Status { id } => {
+                let path = match id {
+                    Some(sid) => format!("/api/paper/{sid}"),
+                    None => "/api/paper".to_string(),
+                };
+                let resp =
+                    daemon_request(&cli.server_url, &data_dir, Method::GET, &path, None).await?;
+                emit_output(cli.json, &resp, serde_json::to_string_pretty(&resp)?);
+            }
+            PaperAction::Stop { id } => {
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    &format!("/api/paper/{id}/stop"),
+                    None,
+                )
+                .await?;
+                emit_output(cli.json, &resp, format!("Stopped session {id}"));
+            }
+            PaperAction::Flatten { id } => {
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    &format!("/api/paper/{id}/kill-switch"),
+                    Some(json!({ "active": true })),
+                )
+                .await?;
+                emit_output(
+                    cli.json,
+                    &resp,
+                    format!("Activated kill switch / flatten on session {id}"),
+                );
+            }
+        },
+    }
+    Ok(())
+}

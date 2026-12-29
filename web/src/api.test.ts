@@ -254,6 +254,55 @@ describe("API security headers, CSRF meta token & CSV/JSONL/v2.6 endpoints", () 
       "/api/paper/sess-42/reconcile",
     ]);
   });
+
+  it("calls v2.8 institutional portfolio, meta-portfolio, and optimizer endpoints", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "v28-tok");
+    document.head.appendChild(meta);
+
+    const calls: { url: string; method: string }[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method ?? "GET" });
+      return new Response(JSON.stringify({ ok: true, id: "mp-1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await api.combinePortfolios({
+      run_ids: ["r1", "r2"],
+      mode: "hrp",
+      custom_weights: [],
+      initial_capital: 100000,
+      min_weight: 0.1,
+      max_weight: 0.7,
+      rebalance_every_steps: 21,
+      rebalance_cost_bps: 5,
+    });
+    await api.listMetaPortfolios();
+    await api.deployMetaPortfolio("mp-1");
+    await api.runOptimization({
+      project_id: "p1",
+      dataset: "ds",
+      method: "bayesian_tpe",
+      param_ranges: [{ name: "fast", min: 2, max: 10, step: 1, is_int: true }],
+      max_trials: 12,
+      objective: "sharpe_ratio",
+      walk_forward_split: 0.7,
+      walk_forward_mode: "rolling",
+      walk_forward_windows: 4,
+      base_parameters: {},
+      execution: (await import("./api")).DEFAULT_EXECUTION,
+    });
+
+    expect(calls).toEqual([
+      { url: "/api/portfolio/combine", method: "POST" },
+      { url: "/api/portfolio/meta", method: "GET" },
+      { url: "/api/portfolio/meta/mp-1/deploy", method: "POST" },
+      { url: "/api/optimizations", method: "POST" },
+    ]);
+  });
 });
 
 
