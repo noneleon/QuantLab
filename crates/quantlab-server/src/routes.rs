@@ -167,6 +167,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             post(generate_synth_options),
         )
         .route(
+            "/api/datasets/futures/continuous",
+            post(stitch_continuous_futures),
+        )
+        .route(
             "/api/datasets/{name}",
             get(get_dataset_summary).delete(delete_dataset),
         )
@@ -2664,6 +2668,19 @@ async fn generate_synth_options(
     Ok(Json(json!(info)))
 }
 
+async fn stitch_continuous_futures(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<quantlab_data::ContinuousFuturesRequest>,
+) -> ApiResult<Value> {
+    let cat = st.catalog.clone();
+    let (info, rolls) =
+        run_blocking(move || quantlab_data::build_continuous_futures_dataset(&cat, &req)).await?;
+    Ok(Json(json!({
+        "dataset": info,
+        "rolls": rolls,
+    })))
+}
+
 #[derive(Deserialize)]
 struct OptionChainQuery {
     #[serde(default = "default_last_snap")]
@@ -2777,7 +2794,22 @@ async fn execute_backtest(
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
-        let (dataset_info, events) = st_bg.catalog.load_events(&req.dataset)?;
+        let (primary_info, primary_events) = st_bg.catalog.load_events(&req.dataset)?;
+        let (dataset_info, events) = if req.auxiliary_datasets.is_empty() {
+            (primary_info, primary_events)
+        } else {
+            let mut aux_infos = Vec::with_capacity(req.auxiliary_datasets.len());
+            let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
+            streams.push(primary_events);
+            for aux_name in &req.auxiliary_datasets {
+                let (a_info, a_events) = st_bg.catalog.load_events(aux_name)?;
+                aux_infos.push(a_info);
+                streams.push(a_events);
+            }
+            let merged_info = quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos);
+            let merged_events = quantlab_data::merge_event_streams_kway(streams);
+            (merged_info, merged_events)
+        };
         let mut object_store = st_bg.db.load_object_store_map()?;
         let tx = st_bg.stream_tx.clone();
 

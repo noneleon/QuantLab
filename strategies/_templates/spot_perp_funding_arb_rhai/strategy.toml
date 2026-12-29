@@ -1,0 +1,17 @@
+name = "Spot-Perp Funding Arbitrage (Rhai)"
+description = "Delta-neutral Spot vs. Perpetual Futures cash-and-carry strategy demonstrating qualified multi-venue symbols (`BTCUSDT@BINANCE_SPOT` / `BTCUSDT@BINANCE_PERP`) and synchronized basis arbitrage."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-ticks"
+resolution = "tick"
+tags = ["rhai", "arbitrage", "multi-venue", "spot-perp", "funding", "basis"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+spot_symbol = "BTCUSDT"
+perp_symbol = "BTCUSDT"
+spot_venue = "binance_spot"
+perp_venue = "binance_usdm_futures"
+entry_basis_bps = 15.0
+exit_basis_bps = 3.0
+trade_qty = 0.05

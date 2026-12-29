@@ -50,6 +50,9 @@ pub struct BacktestRequest {
     pub risk: Option<RiskConfig>,
     #[serde(default)]
     pub benchmark_symbol: Option<String>,
+    /// Optional auxiliary datasets merged chronologically via K-way min-heap replay.
+    #[serde(default)]
+    pub auxiliary_datasets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

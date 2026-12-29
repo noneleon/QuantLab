@@ -115,6 +115,7 @@ fn rhai_avellaneda_stoikov_hft_market_maker_earns_maker_rebates_with_fifo_queue(
         execution: exec,
         risk: Some(RiskConfig::default()),
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
 
     let mut store = HashMap::new();

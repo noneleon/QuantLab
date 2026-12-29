@@ -3,6 +3,7 @@ pub mod binance;
 pub mod bybit;
 pub mod ibkr_adapter;
 pub mod local_paper;
+pub mod multi_venue;
 pub mod okx;
 pub mod vault;
 
@@ -23,6 +24,7 @@ pub use binance::{BinanceSpotAdapter, BinanceUsdmFuturesAdapter};
 pub use bybit::BybitAdapter;
 pub use ibkr_adapter::IbkrTwsAdapter;
 pub use local_paper::LocalPaperAdapter;
+pub use multi_venue::{MultiVenueAdapter, VenueBinding};
 pub use okx::OkxAdapter;
 pub use vault::{
     validate_profile_id, BrokerCredentials, CredentialProfileMeta, InMemoryVault, OsKeyringVault,

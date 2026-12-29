@@ -83,6 +83,7 @@ fn dynamic_rhai_tick_backtest_runs_sub_millisecond() {
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("BTCUSDT".into()),
+        auxiliary_datasets: Vec::new(),
     };
     let mut obj_store = HashMap::new();
     let rec = run_backtest(
@@ -198,6 +199,7 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("SPY".into()),
+        auxiliary_datasets: Vec::new(),
     };
     let mut obj_store = HashMap::new();
     let rec1 = run_backtest(
@@ -276,6 +278,7 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
             benchmark_symbol: Some("SPY".into()),
+            auxiliary_datasets: Vec::new(),
         },
         &mut HashMap::new(),
         None,
@@ -352,6 +355,7 @@ fn dynamic_python_qcalgorithm_backtest_executes() {
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("SPY".into()),
+        auxiliary_datasets: Vec::new(),
     };
     let mut obj_store = HashMap::new();
     let rec = run_backtest(
@@ -535,6 +539,7 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("BTCUSDT".into()),
+        auxiliary_datasets: Vec::new(),
     };
     let rec = run_backtest(
         None,
@@ -681,6 +686,7 @@ fn on_bar(ctx, bar) {
             ..RiskConfig::default()
         }),
         benchmark_symbol: Some("ES".into()),
+        auxiliary_datasets: Vec::new(),
     };
 
     let rec = run_backtest(
@@ -852,6 +858,7 @@ fn on_bar(ctx, bar) {
             ..RiskConfig::default()
         }),
         benchmark_symbol: Some("NVDA".into()),
+        auxiliary_datasets: Vec::new(),
     };
 
     let rec = run_backtest(
@@ -1052,6 +1059,7 @@ fn on_orderbook(ctx, ob) {
         execution: exec,
         risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("TESTL2".into()),
+        auxiliary_datasets: Vec::new(),
     };
 
     let rec = run_backtest(
@@ -1312,6 +1320,7 @@ fn v320_exec_algo_vwap_risk_gate_and_tca_e2e() {
         },
         risk: Some(quantlab_core::RiskConfig::default()),
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut obj_store = std::collections::HashMap::new();
     let rec = run_backtest(
@@ -1461,6 +1470,7 @@ fn on_option_chain(ctx, chain) {
         },
         risk: Some(quantlab_core::RiskConfig::default()),
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut obj_store = std::collections::HashMap::new();
     let rec = run_backtest(
@@ -2259,6 +2269,7 @@ class PitAlgo(QCAlgorithm):
             execution: exec,
             risk: None,
             benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
         };
         let res = quantlab_engine::backtest::run_backtest(
             None,

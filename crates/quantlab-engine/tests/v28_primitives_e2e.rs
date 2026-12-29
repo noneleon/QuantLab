@@ -160,6 +160,7 @@ fn on_bar(ctx, bar) {
         execution: ExecutionConfig::default(),
         risk: None,
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut store = HashMap::new();
     let rec = run_backtest(
@@ -247,6 +248,7 @@ class PyV28(QCAlgorithm):
         execution: ExecutionConfig::default(),
         risk: None,
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut store = HashMap::new();
     let rec = run_backtest(
@@ -417,6 +419,7 @@ fn on_tick(ctx, tick) {{
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
             },
             HashMap::new(),
         )

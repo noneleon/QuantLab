@@ -1330,6 +1330,8 @@ pub struct ComboOrderRequest {
     #[serde(default)]
     pub net_limit_price: Option<f64>,
     #[serde(default)]
+    pub venue: Option<String>,
+    #[serde(default)]
     pub tag: String,
 }
 

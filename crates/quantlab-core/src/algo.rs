@@ -147,6 +147,8 @@ pub struct AlgoOrderSpec {
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
+    pub venue: Option<String>,
+    #[serde(default)]
     pub tag: String,
 }
 

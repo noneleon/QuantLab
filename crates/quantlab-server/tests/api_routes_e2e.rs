@@ -2734,3 +2734,132 @@ async fn v340_option_chain_fetcher_and_wal_crash_recovery_e2e() {
     );
     assert!(persisted.is_array());
 }
+
+#[tokio::test]
+async fn v340_continuous_futures_and_auxiliary_datasets_backtest_e2e() {
+    let srv = TestServer::spawn().await;
+    let ns_day = 86_400_000_000_000_i64;
+    let t0 = 1_704_067_200_000_000_000_i64;
+
+    // Upload two dated futures contracts with contango spread (+40 points).
+    let mut csv_h = String::from("timestamp,symbol,open,high,low,close,volume\n");
+    let mut csv_m = String::from("timestamp,symbol,open,high,low,close,volume\n");
+    for d in 0..10 {
+        let ts_s = (t0 + d * ns_day) / 1_000_000_000;
+        let vh = if d < 6 { 1000.0 } else { 200.0 };
+        let vm = if d < 6 { 300.0 } else { 1500.0 };
+        csv_h.push_str(&format!(
+            "{ts_s},ESH26,{:.2},{:.2},{:.2},{:.2},{:.1}\n",
+            5000.0 + d as f64,
+            5002.0 + d as f64,
+            4999.0 + d as f64,
+            5000.0 + d as f64,
+            vh
+        ));
+        csv_m.push_str(&format!(
+            "{ts_s},ESM26,{:.2},{:.2},{:.2},{:.2},{:.1}\n",
+            5040.0 + d as f64,
+            5042.0 + d as f64,
+            5039.0 + d as f64,
+            5040.0 + d as f64,
+            vm
+        ));
+    }
+
+    let boundary = "----QuantLabContFutE2E";
+    for (name, sym, body) in [
+        ("es-h26-e2e", "ESH26", csv_h),
+        ("es-m26-e2e", "ESM26", csv_m),
+    ] {
+        let mp = build_multipart_body(
+            boundary,
+            &[
+                ("name", name),
+                ("symbol", sym),
+                ("asset_class", "futures"),
+                ("resolution", "daily"),
+                ("provenance", "real_historical"),
+                ("is_tick", "false"),
+            ],
+            &format!("{name}.csv"),
+            body.as_bytes(),
+        );
+        let (st, _, res_bytes) = srv
+            .raw_request(
+                Method::POST,
+                "/api/datasets/upload",
+                Some(&format!("multipart/form-data; boundary={boundary}")),
+                mp,
+                true,
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "upload {name} failed: {}",
+            String::from_utf8_lossy(&res_bytes)
+        );
+    }
+
+    let (st_stitch, stitched) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/futures/continuous",
+            Some(json!({
+                "output_dataset": "es-cont-e2e",
+                "continuous_symbol": "ES1!",
+                "contracts": [
+                    { "symbol": "ESH26", "dataset": "es-h26-e2e", "expiry_ts_ns": t0 + 15 * ns_day },
+                    { "symbol": "ESM26", "dataset": "es-m26-e2e", "expiry_ts_ns": t0 + 100 * ns_day }
+                ],
+                "roll_rule": { "mode": "volume_crossover", "consecutive_bars": 1 },
+                "adjustment": "panama_additive"
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_stitch,
+        StatusCode::OK,
+        "continuous futures stitch failed: {stitched}"
+    );
+    assert_eq!(stitched["dataset"]["row_count"], 10);
+    assert_eq!(stitched["rolls"].as_array().unwrap().len(), 1);
+    assert_eq!(stitched["rolls"][0]["from_contract"], "ESH26");
+    assert_eq!(stitched["rolls"][0]["to_contract"], "ESM26");
+
+    // Run a backtest co-replaying primary + auxiliary dataset cleanly.
+    let (st_p, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Aux Dataset E2E",
+                "language": "rhai",
+                "template_id": "spot_perp_funding_arb_rhai"
+            })),
+        )
+        .await;
+    assert_eq!(st_p, StatusCode::OK, "create project failed: {proj}");
+    let pid = proj["id"].as_str().unwrap();
+
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "es-h26-e2e",
+                "auxiliary_datasets": ["es-m26-e2e"],
+                "parameters": {
+                    "spot_symbol": "ESH26",
+                    "perp_symbol": "ESM26",
+                    "entry_basis_bps": 10.0,
+                    "exit_basis_bps": 1.0,
+                    "trade_qty": 1.0
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "aux backtest failed: {bt}");
+    assert_eq!(bt["status"], "completed");
+}

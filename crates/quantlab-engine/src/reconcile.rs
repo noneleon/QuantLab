@@ -172,6 +172,7 @@ pub fn reconcile_live_session_against_backtest(
         run_id: Some(format!("reconcile-{}", archive.session_id)),
         project_id: project.id.clone(),
         dataset: dataset_info.name.clone(),
+        auxiliary_datasets: Vec::new(),
         parameters: params,
         execution: archive.execution.clone(),
         risk: Some(archive.risk.clone()),

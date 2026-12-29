@@ -10,10 +10,65 @@ use quantlab_core::{
     parse_timestamp_ns, Bar, MarketEvent, OrderBookLevel, OrderBookSnapshot, Tick,
 };
 use serde_json::{json, Value};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 use std::sync::Arc;
+
+fn market_event_priority(ev: &MarketEvent) -> u8 {
+    match ev {
+        MarketEvent::TradingHalt { .. } => 0,
+        MarketEvent::Bar(_) => 1,
+        MarketEvent::Tick(_) => 2,
+        MarketEvent::OrderBook(_) => 3,
+        MarketEvent::OptionChain(_) => 4,
+    }
+}
+
+/// Deterministically merges heterogeneous `MarketEvent` streams (`Bar`, `Tick`, `OrderBook`,
+/// `OptionChain`) using a K-way min-heap ordered by `(ts_ns, event_priority, dataset_rank, row_seq)`.
+pub fn merge_event_streams_kway(streams: Vec<Vec<MarketEvent>>) -> Vec<MarketEvent> {
+    if streams.is_empty() {
+        return Vec::new();
+    }
+    if streams.len() == 1 {
+        return streams.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = streams.iter().map(Vec::len).sum();
+    let mut iters: Vec<std::vec::IntoIter<MarketEvent>> =
+        streams.into_iter().map(IntoIterator::into_iter).collect();
+    let mut heap: BinaryHeap<Reverse<(i64, u8, usize, usize)>> =
+        BinaryHeap::with_capacity(iters.len());
+    let mut heads: Vec<Option<MarketEvent>> = vec![None; iters.len()];
+    let mut seqs: Vec<usize> = vec![0; iters.len()];
+
+    for (rank, iter) in iters.iter_mut().enumerate() {
+        if let Some(ev) = iter.next() {
+            heap.push(Reverse((ev.ts_ns(), market_event_priority(&ev), rank, 0)));
+            heads[rank] = Some(ev);
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    while let Some(Reverse((_, _, rank, _))) = heap.pop() {
+        if let Some(ev) = heads[rank].take() {
+            out.push(ev);
+        }
+        if let Some(next_ev) = iters[rank].next() {
+            seqs[rank] += 1;
+            heap.push(Reverse((
+                next_ev.ts_ns(),
+                market_event_priority(&next_ev),
+                rank,
+                seqs[rank],
+            )));
+            heads[rank] = Some(next_ev);
+        }
+    }
+    out
+}
 
 fn bar_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -1578,5 +1633,59 @@ mod tests {
         assert!((back[0].contracts[1].strike - 505.0).abs() < 1e-6);
         assert_eq!(back[0].contracts[1].right, quantlab_core::OptionRight::Put);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn kway_merger_orders_heterogeneous_events_deterministically() {
+        let s_bar = vec![MarketEvent::Bar(Bar {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: 200,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 10.0,
+        })];
+        let s_tick = vec![
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT@PERP".into(),
+                ts_ns: 100,
+                price: 100.0,
+                size: 1.0,
+                bid: 99.9,
+                ask: 100.1,
+                bid_size: 5.0,
+                ask_size: 5.0,
+            }),
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT@PERP".into(),
+                ts_ns: 200,
+                price: 100.6,
+                size: 2.0,
+                bid: 100.5,
+                ask: 100.7,
+                bid_size: 5.0,
+                ask_size: 5.0,
+            }),
+        ];
+        let s_book = vec![MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: 200,
+            bids: vec![OrderBookLevel {
+                price: 100.4,
+                size: 10.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.6,
+                size: 10.0,
+            }],
+        })];
+        let merged = merge_event_streams_kway(vec![s_tick, s_bar, s_book]);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].ts_ns(), 100);
+        // At ts=200: Bar (priority 1) < Tick (priority 2) < OrderBook (priority 3)
+        assert!(matches!(merged[1], MarketEvent::Bar(_)));
+        assert!(matches!(merged[2], MarketEvent::Tick(_)));
+        assert!(matches!(merged[3], MarketEvent::OrderBook(_)));
     }
 }

@@ -132,6 +132,18 @@ enum DataAction {
         #[arg(long, default_value_t = 0.22)]
         atm_iv: f64,
     },
+    /// Stitch dated futures contract datasets into a continuous front-month Parquet dataset.
+    StitchFutures {
+        /// Output continuous dataset name.
+        #[arg(long)]
+        out: String,
+        /// Output continuous ticker symbol (e.g. `ES1!`).
+        #[arg(long)]
+        symbol: String,
+        /// Path to a JSON file containing `ContinuousFuturesRequest` (`contracts`, `roll_rule`, `adjustment`).
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Start a background LiveFeedRecorder session via the local QuantLab server.
     Record {
         #[arg(long)]
@@ -171,6 +183,9 @@ enum BacktestAction {
         project: String,
         #[arg(long)]
         dataset: String,
+        /// Repeatable auxiliary dataset names merged via deterministic K-way timestamp min-heap.
+        #[arg(long = "auxiliary-dataset")]
+        auxiliary_datasets: Vec<String>,
         /// Repeatable `key=value` strategy parameter overrides.
         #[arg(long = "params", value_name = "KEY=VAL")]
         params: Vec<String>,
@@ -586,6 +601,32 @@ async fn run() -> Result<()> {
                     ),
                 );
             }
+            DataAction::StitchFutures {
+                out,
+                symbol,
+                config,
+            } => {
+                let raw = fs::read_to_string(&config)
+                    .with_context(|| format!("read stitch config {}", config.display()))?;
+                let mut req: quantlab_data::ContinuousFuturesRequest =
+                    serde_json::from_str(&raw).context("parse ContinuousFuturesRequest JSON")?;
+                req.output_dataset = out;
+                req.continuous_symbol = symbol;
+                let catalog = DataCatalog::open(&data_dir)?;
+                let (info, rolls) =
+                    quantlab_data::build_continuous_futures_dataset(&catalog, &req)?;
+                emit_output(
+                    cli.json,
+                    &json!({ "dataset": info, "rolls": rolls }),
+                    format!(
+                        "Stitched continuous futures '{}' -> '{}' ({} bars, {} roll(s))",
+                        info.symbols.join(","),
+                        info.name,
+                        info.row_count,
+                        rolls.len()
+                    ),
+                );
+            }
             DataAction::Record {
                 symbol,
                 source,
@@ -658,6 +699,7 @@ async fn run() -> Result<()> {
             BacktestAction::Run {
                 project,
                 dataset,
+                auxiliary_datasets,
                 params,
                 params_json,
                 initial_cash,
@@ -672,7 +714,23 @@ async fn run() -> Result<()> {
                 let proj = store.get_project(&project)?;
                 let proj_dir = store.project_dir(&project)?;
                 let catalog = DataCatalog::open(&data_dir)?;
-                let (info, events) = catalog.load_events(&dataset)?;
+                let (primary_info, primary_events) = catalog.load_events(&dataset)?;
+                let (info, events) = if auxiliary_datasets.is_empty() {
+                    (primary_info, primary_events)
+                } else {
+                    let mut aux_infos = Vec::with_capacity(auxiliary_datasets.len());
+                    let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
+                    streams.push(primary_events);
+                    for aux in &auxiliary_datasets {
+                        let (a_info, a_events) = catalog.load_events(aux)?;
+                        aux_infos.push(a_info);
+                        streams.push(a_events);
+                    }
+                    (
+                        quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos),
+                        quantlab_data::merge_event_streams_kway(streams),
+                    )
+                };
                 let parameters = parse_param_overrides(&params, params_json.as_deref())?;
                 let mut execution = ExecutionConfig::default();
                 if let Some(cash) = initial_cash {
@@ -701,6 +759,7 @@ async fn run() -> Result<()> {
                     run_id: None,
                     project_id: proj.id.clone(),
                     dataset: info.name.clone(),
+                    auxiliary_datasets,
                     parameters,
                     execution,
                     risk: None,

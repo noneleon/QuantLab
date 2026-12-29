@@ -194,6 +194,7 @@ impl ExecAlgoScheduler {
             display_qty: None,
             parent_algo_id: Some(parent_id.clone()),
             extended_hours: false,
+            venue: spec.venue.clone(),
             tag: spec.tag.clone(),
         };
         let decision = risk.check_order_with_specs(
@@ -1114,6 +1115,7 @@ mod tests {
                 urgency: ChildUrgency::MidpointOrTouchPeg,
             },
             seed: Some(42),
+            venue: None,
             tag: "test".into(),
         };
 
@@ -1178,6 +1180,7 @@ mod tests {
                     max_lag_pct: 0.2,
                 },
                 seed: Some(7),
+                venue: None,
                 tag: "".into(),
             },
             0,
@@ -1241,6 +1244,7 @@ mod tests {
                     max_child_qty: 100.0,
                 },
                 seed: Some(1),
+                venue: None,
                 tag: "".into(),
             },
             0,
@@ -1295,6 +1299,7 @@ mod tests {
                     prefer_venue_native: true,
                 },
                 seed: Some(9),
+                venue: None,
                 tag: "".into(),
             },
             1_000,
@@ -1331,6 +1336,7 @@ mod tests {
                     prefer_venue_native: true,
                 },
                 seed: Some(9),
+                venue: None,
                 tag: "".into(),
             },
             0,
@@ -1444,6 +1450,7 @@ mod tests {
                     urgency: ChildUrgency::MidpointOrTouchPeg,
                 },
                 seed: Some(1),
+                venue: None,
                 tag: "".into(),
             },
             0,
@@ -1475,6 +1482,7 @@ mod tests {
                     urgency: ChildUrgency::MidpointOrTouchPeg,
                 },
                 seed: Some(1),
+                venue: None,
                 tag: "".into(),
             },
             0,

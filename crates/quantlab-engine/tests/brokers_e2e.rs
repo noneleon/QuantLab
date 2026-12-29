@@ -1297,6 +1297,7 @@ async fn v302_broker_ws_fill_dispatches_on_order_event_and_routes_followup_e2e()
                 arm_live_trading: false,
                 broker_endpoint_override: Some(format!("http://127.0.0.1:{http_port}")),
                 ws_endpoint_override: Some(format!("ws://127.0.0.1:{ws_port}")),
+                extra_venues: Vec::new(),
             },
             HashMap::new(),
         )
@@ -1522,6 +1523,7 @@ async fn v302_alpaca_dedup_binance_reconcile_trades_and_no_double_apply_e2e() {
                 arm_live_trading: false,
                 broker_endpoint_override: Some(format!("http://127.0.0.1:{sport}")),
                 ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
+                extra_venues: Vec::new(),
             },
             HashMap::new(),
         )
@@ -1890,6 +1892,7 @@ async fn v320_native_iceberg_binance_spot_and_alpaca_synthetic_fallback_e2e() {
                 prefer_venue_native: true,
             },
             seed: Some(7),
+            venue: None,
             tag: "fallback".into(),
         },
         0,
@@ -2004,6 +2007,7 @@ async fn v320_bybit_and_okx_option_combo_routing_e2e() {
             },
         ],
         net_limit_price: None,
+        venue: None,
         tag: "opt-test".into(),
     };
     let (byb_ords, byb_warns) = byb.submit_combo(&combo, 95_000.0).await.unwrap();
@@ -2166,6 +2170,7 @@ async fn v321_bybit_cancel_all_options_and_combo_rollback_errors() {
             },
         ],
         net_limit_price: None,
+        venue: None,
         tag: "rb-test".into(),
     };
     let byb_err = byb
@@ -2197,4 +2202,84 @@ async fn v321_bybit_cancel_all_options_and_combo_rollback_errors() {
         okx_err.to_string().contains("rollback failures on 1"),
         "expected surfaced OKX rollback failure, got: {okx_err}"
     );
+}
+
+#[tokio::test]
+async fn v340_multi_venue_router_routes_reconciles_and_flattens_across_venues() {
+    use quantlab_core::{ExecutionConfig, RiskConfig};
+    use quantlab_engine::brokers::{LocalPaperAdapter, MultiVenueAdapter};
+
+    let exec_spot = ExecutionConfig {
+        initial_cash: 50_000.0,
+        ..ExecutionConfig::default()
+    };
+    let exec_perp = ExecutionConfig {
+        initial_cash: 50_000.0,
+        ..ExecutionConfig::default()
+    };
+    let risk = RiskConfig::default();
+
+    let spot = LocalPaperAdapter::new(exec_spot, risk.clone());
+    let perp = LocalPaperAdapter::new(exec_perp, risk);
+    let mut router = MultiVenueAdapter::new("spot", Box::new(spot));
+    router.add_venue("perp", Box::new(perp));
+
+    let acct = router.connect().await.unwrap();
+    assert!((acct.cash - 100_000.0).abs() < 1e-6);
+    assert_eq!(router.venue_aliases(), vec!["perp", "spot"]);
+
+    // Submit qualified symbol `BTCUSDT@SPOT` and explicit `venue: Some("perp")` leg.
+    let spot_req = OrderRequest::simple(
+        "BTCUSDT@SPOT".to_string(),
+        OrderSide::Buy,
+        OrderType::Market,
+        0.25,
+    );
+    let spot_ord = router.submit_order(&spot_req, 60_000.0).await.unwrap();
+    assert!(spot_ord.id.starts_with("spot::"));
+    assert_eq!(spot_ord.symbol, "BTCUSDT");
+
+    let mut perp_req = OrderRequest::simple(
+        "BTCUSDT".to_string(),
+        OrderSide::Sell,
+        OrderType::Market,
+        0.25,
+    );
+    perp_req.venue = Some("perp".into());
+    let perp_ord = router.submit_order(&perp_req, 60_100.0).await.unwrap();
+    assert!(perp_ord.id.starts_with("perp::"));
+    assert_eq!(perp_ord.symbol, "BTCUSDT");
+
+    // Reconcile aggregates positions (+0.25 spot - 0.25 perp = 0.0 net delta-neutral BTC) and fills.
+    let rec = router.reconcile().await.unwrap();
+    let net_qty = rec
+        .account
+        .positions
+        .get("BTCUSDT")
+        .map(|p| p.quantity)
+        .unwrap_or(0.0);
+    assert!(
+        net_qty.abs() < 1e-9,
+        "expected delta-neutral BTC net qty 0, got {net_qty}"
+    );
+    assert!(rec
+        .recent_fills
+        .iter()
+        .any(|f| f.fill_id.starts_with("spot::")));
+    assert!(rec
+        .recent_fills
+        .iter()
+        .any(|f| f.fill_id.starts_with("perp::")));
+
+    // Kill-switch flatten_all flattens BOTH legs atomically across venues.
+    let flat = router.flatten_all(None).await.unwrap();
+    assert_eq!(flat.len(), 2);
+    assert!(flat
+        .iter()
+        .any(|o| o.id.starts_with("spot::") && o.side == OrderSide::Sell));
+    assert!(flat
+        .iter()
+        .any(|o| o.id.starts_with("perp::") && o.side == OrderSide::Buy));
+
+    router.disconnect().await.unwrap();
 }

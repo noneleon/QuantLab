@@ -27,7 +27,7 @@ use crate::adapters::{LiveMarketPacket, MarketFeedSource};
 use crate::alerting::{AlertDispatcher, AlertEvent, AlertSeverity};
 use crate::brokers::{
     build_api_broker_adapter_with_ws, BrokerAdapter, BrokerCredentials, IbkrTwsAdapter,
-    LocalPaperAdapter, OsKeyringVault, SecretVault,
+    LocalPaperAdapter, MultiVenueAdapter, OsKeyringVault, SecretVault, VenueBinding,
 };
 use crate::exec_algos::ExecAlgoScheduler;
 use crate::ibkr::{ExecutionVenue, IbkrConfig, IbkrTradingMode};
@@ -92,6 +92,9 @@ pub struct PaperDeployRequest {
     /// Optional loopback-only WebSocket override URL (accepted strictly when `allow_loopback_overrides` is enabled).
     #[serde(default)]
     pub ws_endpoint_override: Option<String>,
+    /// Optional extra bound venues for Spot+Perp or Cross-Exchange multi-venue execution routing.
+    #[serde(default)]
+    pub extra_venues: Vec<VenueBinding>,
 }
 
 fn default_tick_ms() -> u64 {
@@ -949,6 +952,88 @@ impl PaperEngineManager {
             }
         };
 
+        let (adapter, broker_connected, broker_account, broker_endpoint, broker_server_version): ConnectedAdapterInit = if !req.extra_venues.is_empty() {
+            let mut mv = MultiVenueAdapter::new(venue.provider_id(), adapter);
+            let mut extra_connected = broker_connected;
+            for b in &req.extra_venues {
+                let b_alias = b.alias.trim().to_lowercase();
+                if b_alias.is_empty() {
+                    return Err(anyhow!("VenueBinding alias cannot be empty"));
+                }
+                let extra_adapter: Box<dyn BrokerAdapter> = match b.venue {
+                    ExecutionVenue::LocalPaper => Box::new(LocalPaperAdapter::with_symbol_properties(
+                        exec_cfg.clone(),
+                        risk_cfg.clone(),
+                        symbol_specs.clone(),
+                    )),
+                    ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                        let mut ib_c = b.ibkr.clone();
+                        if b.venue == ExecutionVenue::IbkrPaper {
+                            ib_c.mode = IbkrTradingMode::Paper;
+                            ib_c.arm_live_trading = false;
+                        } else {
+                            ib_c.mode = IbkrTradingMode::Live;
+                            if b.arm_live_trading {
+                                ib_c.arm_live_trading = true;
+                            }
+                        }
+                        let mut ib = IbkrTwsAdapter::new(b.venue, ib_c);
+                        let _ = ib.connect().await?;
+                        let _ = ib.subscribe_market_data(&universe_symbols, false).await;
+                        extra_connected = true;
+                        Box::new(ib)
+                    }
+                    other if other.requires_credentials() => {
+                        let mut api = build_api_broker_adapter_with_ws(
+                            other,
+                            b.credential_profile.as_deref(),
+                            b.arm_live_trading,
+                            b.broker_endpoint_override.as_deref(),
+                            b.ws_endpoint_override.as_deref(),
+                            self.allow_loopback_overrides,
+                            &self.vault,
+                        )?;
+                        let _ = api.connect().await?;
+                        extra_connected = true;
+                        api
+                    }
+                    _ => Box::new(LocalPaperAdapter::with_symbol_properties(
+                        exec_cfg.clone(),
+                        risk_cfg.clone(),
+                        symbol_specs.clone(),
+                    )),
+                };
+                mv.add_venue(b_alias, extra_adapter);
+            }
+            let merged_ep = mv.endpoint();
+            let merged_acct = mv.account_id().or(broker_account);
+            logs.push(LogEntry {
+                ts_ns: now_ns(),
+                level: "INFO".into(),
+                message: format!(
+                    "MultiVenueRouter bound {} venue(s): {:?} [{}]",
+                    mv.venue_aliases().len(),
+                    mv.venue_aliases(),
+                    merged_ep
+                ),
+            });
+            (
+                Box::new(mv),
+                extra_connected,
+                merged_acct,
+                Some(merged_ep),
+                broker_server_version,
+            )
+        } else {
+            (
+                adapter,
+                broker_connected,
+                broker_account,
+                broker_endpoint,
+                broker_server_version,
+            )
+        };
+
         let mut portfolio = PortfolioAccountant::with_config(
             exec_cfg.initial_cash,
             exec_cfg.account_type,
@@ -1574,6 +1659,7 @@ impl PaperEngineManager {
                                     display_qty: None,
                                     parent_algo_id: None,
                                     extended_hours: false,
+                                    venue: None,
                                     tag: "meta_manual".into(),
                                 };
                                 submit_meta_order(
@@ -2754,6 +2840,7 @@ mod tests {
             arm_live_trading: false,
             broker_endpoint_override: None,
             ws_endpoint_override: None,
+            extra_venues: Vec::new(),
         };
 
         let s1 = mgr
@@ -3152,6 +3239,7 @@ mod tests {
                 },
             ],
             net_limit_price: Some(-1.0),
+            venue: None,
             tag: "bag-miss".into(),
         };
         let combo_valid = quantlab_core::ComboOrderRequest {
@@ -3174,6 +3262,7 @@ mod tests {
                 },
             ],
             net_limit_price: Some(-1.0),
+            venue: None,
             tag: "bag-ok".into(),
         };
 
@@ -3352,6 +3441,7 @@ mod tests {
                 urgency: quantlab_core::ChildUrgency::MidpointOrTouchPeg,
             },
             seed: Some(42),
+            venue: None,
             tag: "rec-test".into(),
         };
         let (parent, _children, _) = sched.submit(
@@ -3437,6 +3527,7 @@ mod tests {
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
             },
             effective_execution: ExecutionConfig::default(),
             effective_risk: risk.config.clone(),

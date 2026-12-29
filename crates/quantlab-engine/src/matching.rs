@@ -3812,6 +3812,7 @@ mod tests {
                 },
             ],
             net_limit_price: Some(limit),
+            venue: None,
             tag: "ic-test".into(),
         };
 

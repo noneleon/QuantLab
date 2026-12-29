@@ -317,15 +317,32 @@ pub struct OrderRequest {
     pub parent_algo_id: Option<String>,
     #[serde(default)]
     pub extended_hours: bool,
+    /// Optional venue alias/qualifier for multi-venue execution routing (e.g. `binance_futures`).
+    #[serde(default)]
+    pub venue: Option<String>,
     #[serde(default)]
     pub tag: String,
 }
 
+/// Splits a venue-qualified symbol (`BTCUSDT@BINANCE_PERP`) into `("BTCUSDT", Some("BINANCE_PERP"))`.
+pub fn parse_qualified_symbol(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((sym, venue)) = trimmed.split_once('@') {
+        let s = sym.trim().to_uppercase();
+        let v = venue.trim().to_lowercase();
+        if !s.is_empty() && !v.is_empty() {
+            return (s, Some(v));
+        }
+    }
+    (trimmed.to_uppercase(), None)
+}
+
 impl OrderRequest {
     pub fn simple(symbol: String, side: OrderSide, order_type: OrderType, quantity: f64) -> Self {
+        let (clean_sym, parsed_venue) = parse_qualified_symbol(&symbol);
         Self {
             client_order_id: None,
-            symbol,
+            symbol: clean_sym,
             side,
             order_type,
             quantity,
@@ -342,6 +359,7 @@ impl OrderRequest {
             display_qty: None,
             parent_algo_id: None,
             extended_hours: false,
+            venue: parsed_venue,
             tag: String::new(),
         }
     }

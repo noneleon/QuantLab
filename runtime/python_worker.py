@@ -850,33 +850,39 @@ class QCAlgorithm:
         post_only: bool = False,
         extended_hours: bool = False,
         tag: str = "",
+        venue: str | None = None,
     ) -> None:
         qty = float(quantity)
         if abs(qty) <= 1e-12:
             return
+        req: dict[str, Any] = {
+            "symbol": str(symbol).upper(),
+            "side": "buy" if qty > 0 else "sell",
+            "order_type": order_type,
+            "quantity": abs(qty),
+            "limit_price": limit_price,
+            "stop_price": stop_price,
+            "trailing_pct": trailing_pct,
+            "take_profit": take_profit,
+            "stop_loss": stop_loss,
+            "time_in_force": time_in_force,
+            "post_only": bool(post_only),
+            "extended_hours": bool(extended_hours),
+            "tag": str(tag),
+        }
+        if venue is not None and str(venue).strip():
+            req["venue"] = str(venue).strip()
         self._actions.append(
             {
                 "action": "submit_order",
-                "request": {
-                    "symbol": str(symbol).upper(),
-                    "side": "buy" if qty > 0 else "sell",
-                    "order_type": order_type,
-                    "quantity": abs(qty),
-                    "limit_price": limit_price,
-                    "stop_price": stop_price,
-                    "trailing_pct": trailing_pct,
-                    "take_profit": take_profit,
-                    "stop_loss": stop_loss,
-                    "time_in_force": time_in_force,
-                    "post_only": bool(post_only),
-                    "extended_hours": bool(extended_hours),
-                    "tag": str(tag),
-                },
+                "request": req,
             }
         )
 
-    def market_order(self, symbol: str, quantity: float, tag: str = "") -> None:
-        self._submit(symbol, quantity, "market", tag=tag)
+    def market_order(
+        self, symbol: str, quantity: float, tag: str = "", venue: str | None = None
+    ) -> None:
+        self._submit(symbol, quantity, "market", tag=tag, venue=venue)
 
     def market_on_open(self, symbol: str, quantity: float, tag: str = "moo") -> None:
         self._submit(symbol, quantity, "market", time_in_force="opg", tag=tag)
@@ -915,6 +921,7 @@ class QCAlgorithm:
         limit_price: float,
         tag: str = "",
         extended_hours: bool = False,
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -923,17 +930,34 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             extended_hours=extended_hours,
             tag=tag,
+            venue=venue,
         )
 
     def post_only_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "post-only"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "post-only",
+        venue: str | None = None,
     ) -> None:
         self._submit(
-            symbol, quantity, "limit", limit_price=float(limit_price), post_only=True, tag=tag
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            post_only=True,
+            tag=tag,
+            venue=venue,
         )
 
     def ioc_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "ioc"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "ioc",
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -942,10 +966,16 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             time_in_force="ioc",
             tag=tag,
+            venue=venue,
         )
 
     def fok_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "fok"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "fok",
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -954,6 +984,7 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             time_in_force="fok",
             tag=tag,
+            venue=venue,
         )
 
     def quote_two_sided(

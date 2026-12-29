@@ -100,6 +100,7 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
         };
         let mut obj_store = HashMap::new();
         let rec = run_backtest(
@@ -154,6 +155,7 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
         },
         &mut HashMap::new(),
         None,
@@ -186,6 +188,7 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
         },
         &mut HashMap::new(),
         None,

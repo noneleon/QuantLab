@@ -201,6 +201,7 @@ fn on_bar(ctx, bar) {
         execution: ExecutionConfig::default(),
         risk: None,
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut store = HashMap::new();
     let r_rec = run_backtest(
@@ -248,6 +249,7 @@ class PyOnnx(QCAlgorithm):
         execution: ExecutionConfig::default(),
         risk: None,
         benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
     };
     let mut store2 = HashMap::new();
     let p_rec = run_backtest(
@@ -317,6 +319,7 @@ class LivePyOnnx(QCAlgorithm):
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
             },
             HashMap::new(),
         )
