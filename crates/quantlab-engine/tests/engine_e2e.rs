@@ -496,6 +496,7 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
         file_path: String::new(),
         warnings: Vec::new(),
         created_at: String::new(),
+        ..Default::default()
     };
     let req = BacktestRequest {
         run_id: None,
@@ -529,4 +530,491 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
 
     let _ = store.delete_project(&proj.id);
 }
+
+#[test]
+fn cme_es_futures_multiplier_tick_quantization_and_roll_backtest() {
+    use quantlab_core::{
+        Bar, BarFillMode, BrokeragePreset, CorporateAction, CorporateActionKind, DataProvenance,
+        MarketEvent,
+    };
+
+    let root = repo_root();
+    let tmp = std::env::temp_dir().join(format!("ql_es_fut_e2e_{}", uuid::Uuid::new_v4()));
+    let store = StrategyProjectStore::open_with_workspace(&root, &tmp.join("ws")).unwrap();
+    let proj = store
+        .create_project(
+            "ES Futures Roll Test",
+            "CME ES 50x multiplier + 0.25 tick quantization + continuous roll",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+
+    // Strategy submits fractional qty 1.7 at off-tick limit 5800.19 on bar 0 -> quantized to 1 lot @ 5800.00.
+    // After +10pt gain (5800 -> 5810), roll offset +25.0 shifts prices to 5835, then +4pt gain (5835 -> 5839) closes.
+    let code = r#"
+fn initialize(ctx) {
+    ctx.state_set("placed", false);
+}
+fn on_bar(ctx, bar) {
+    if !ctx.state_get("placed") && bar.close < 5805.0 && ctx.position_qty("ES") == 0.0 {
+        ctx.state_set("placed", true);
+        ctx.limit_order("ES", 1.7, 5800.19);
+    } else if bar.close >= 5838.0 && ctx.position_qty("ES") > 0.0 {
+        ctx.liquidate("ES");
+    }
+}
+"#;
+    store.write_file(&proj.id, "main.rhai", code).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let day = 86_400_000_000_000_i64;
+    let t0 = 1_735_689_600_000_000_000_i64; // 2025-01-01
+    let events = vec![
+        MarketEvent::Bar(Bar {
+            symbol: "ES".into(),
+            ts_ns: t0,
+            open: 5800.0,
+            high: 5801.0,
+            low: 5799.0,
+            close: 5800.0,
+            volume: 10_000.0,
+        }),
+        MarketEvent::Bar(Bar {
+            symbol: "ES".into(),
+            ts_ns: t0 + day,
+            open: 5799.75,
+            high: 5811.0,
+            low: 5799.50,
+            close: 5810.0,
+            volume: 12_000.0,
+        }),
+        // Roll happens at t0 + 2*day (+25.00 basis jump from 5810.0 -> 5835.0, followed by +4.0 move to 5839.0)
+        MarketEvent::Bar(Bar {
+            symbol: "ES".into(),
+            ts_ns: t0 + 2 * day,
+            open: 5835.0,
+            high: 5840.0,
+            low: 5834.5,
+            close: 5839.0,
+            volume: 15_000.0,
+        }),
+    ];
+
+    let info = quantlab_data::DatasetInfo {
+        id: "es-fut-id".into(),
+        name: "es-fut-daily".into(),
+        description: "CME ES futures".into(),
+        asset_class: AssetClass::Futures,
+        resolution: Resolution::Daily,
+        provenance: DataProvenance::RealHistorical,
+        symbols: vec!["ES".into()],
+        row_count: events.len(),
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 2 * day),
+        corporate_actions: vec![CorporateAction {
+            symbol: "ES".into(),
+            ts_ns: t0 + 2 * day,
+            kind: CorporateActionKind::FuturesRoll {
+                price_offset: 25.0,
+                next_contract: "ESM25".into(),
+            },
+        }],
+        ..Default::default()
+    };
+
+    let mut exec = ExecutionConfig::default();
+    exec.initial_cash = 100_000.0;
+    exec.brokerage_preset = BrokeragePreset::Custom;
+    exec.fee_bps = 0.0;
+    exec.min_fee = 0.0;
+    exec.slippage_bps = 0.0;
+    exec.spread_bps = 0.0;
+    exec.max_leverage = 5.0;
+    exec.bar_fill_mode = BarFillMode::SameBarClose;
+    // Even if annual_margin_rate is non-zero, variation-margin futures must NOT accrue phantom loan carry
+    exec.annual_margin_rate = 0.10;
+
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: info.name.clone(),
+        parameters: HashMap::new(),
+        execution: exec,
+        risk: Some(RiskConfig {
+            max_order_qty: 10.0,
+            max_order_notional: 1_000_000.0,
+            max_position_weight: 5.0,
+            max_drawdown_pct: 50.0,
+            fat_finger_bps: 500.0,
+            kill_switch_active: false,
+        }),
+        benchmark_symbol: Some("ES".into()),
+    };
+
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &root.join("runtime"),
+        &info,
+        &events,
+        &req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rec.orders.len(), 2);
+    // Buy limit order 1.7 @ 5800.19 quantized to 1.0 lot @ 5800.00 (ES 0.25 tick floor)
+    assert!((rec.orders[0].quantity - 1.0).abs() < 1e-9);
+    assert!((rec.orders[0].limit_price.unwrap() - 5800.00).abs() < 1e-9);
+
+    // True price appreciation excluding +25.00 roll offset: (5810 - 5800) + (5839 - 5835) = +14.00 pts * $50 = $700.00
+    assert!(
+        (rec.metrics.net_profit - 700.0).abs() < 1e-6,
+        "Expected exact $700.00 ES 50x net profit excluding +25pt roll jump, got {}",
+        rec.metrics.net_profit
+    );
+    assert!(
+        rec.metrics.total_carry_cost.abs() < 1e-9,
+        "Variation-margin futures must not accrue spot margin loan interest, got {}",
+        rec.metrics.total_carry_cost
+    );
+    assert_eq!(rec.round_trips.len(), 1);
+    assert!((rec.round_trips[0].gross_pnl - 700.0).abs() < 1e-6);
+}
+
+#[test]
+fn equity_split_dividend_and_margin_carry_backtest() {
+    use quantlab_core::{
+        Bar, BarFillMode, BrokeragePreset, CorporateAction, CorporateActionKind, DataProvenance,
+        MarketEvent,
+    };
+
+    let root = repo_root();
+    let tmp = std::env::temp_dir().join(format!("ql_eq_ca_e2e_{}", uuid::Uuid::new_v4()));
+    let store = StrategyProjectStore::open_with_workspace(&root, &tmp.join("ws")).unwrap();
+    let proj = store
+        .create_project(
+            "Equity Split & Dividend Test",
+            "10-for-1 split + cash dividend + borrowed margin carry",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+
+    // Borrow on 1.5x margin ($150k notional on $100k cash => 150 shares @ $1000 pre-split, plus resting TP limit @ $1200).
+    // Day 1: 10-for-1 split -> 1500 shares @ $100, resting TP limit scales to 1500 shares @ $120!
+    // Day 2: $0.50/share dividend on 1500 shares -> +$750 cash, price reaches $120 -> resting TP limit fills!
+    let code = r#"
+fn initialize(ctx) {
+    ctx.state_set("tp_placed", false);
+}
+fn on_bar(ctx, bar) {
+    if ctx.position_qty("NVDA") == 0.0 && bar.close > 900.0 {
+        ctx.market_order("NVDA", 150.0);
+    } else if !ctx.state_get("tp_placed") && ctx.position_qty("NVDA") == 150.0 {
+        ctx.state_set("tp_placed", true);
+        ctx.limit_order("NVDA", -150.0, 1200.0);
+    }
+}
+"#;
+    store.write_file(&proj.id, "main.rhai", code).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let day = 86_400_000_000_000_i64;
+    let t0 = 1_735_689_600_000_000_000_i64;
+    let events = vec![
+        MarketEvent::Bar(Bar {
+            symbol: "NVDA".into(),
+            ts_ns: t0,
+            open: 1000.0,
+            high: 1000.0,
+            low: 1000.0,
+            close: 1000.0,
+            volume: 100_000.0,
+        }),
+        MarketEvent::Bar(Bar {
+            symbol: "NVDA".into(),
+            ts_ns: t0 + day,
+            open: 1000.0,
+            high: 1010.0,
+            low: 1000.0,
+            close: 1000.0,
+            volume: 100_000.0,
+        }),
+        // 10-for-1 split effective at t0 + 2*day: price is now $105 ($1050 pre-split equivalent)
+        MarketEvent::Bar(Bar {
+            symbol: "NVDA".into(),
+            ts_ns: t0 + 2 * day,
+            open: 105.0,
+            high: 105.0,
+            low: 100.0,
+            close: 105.0,
+            volume: 1_000_000.0,
+        }),
+        // Dividend $0.50/sh effective at t0 + 3*day, high reaches $121 triggering scaled 1500 @ $120 limit sell
+        MarketEvent::Bar(Bar {
+            symbol: "NVDA".into(),
+            ts_ns: t0 + 3 * day,
+            open: 110.0,
+            high: 121.0,
+            low: 110.0,
+            close: 120.0,
+            volume: 1_000_000.0,
+        }),
+    ];
+
+    let info = quantlab_data::DatasetInfo {
+        id: "nvda-ca-id".into(),
+        name: "nvda-ca-daily".into(),
+        description: "NVDA split & dividend".into(),
+        asset_class: AssetClass::Equity,
+        resolution: Resolution::Daily,
+        provenance: DataProvenance::RealHistorical,
+        symbols: vec!["NVDA".into()],
+        row_count: events.len(),
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 3 * day),
+        corporate_actions: vec![
+            CorporateAction {
+                symbol: "NVDA".into(),
+                ts_ns: t0 + 2 * day,
+                kind: CorporateActionKind::Split { ratio: 10.0 },
+            },
+            CorporateAction {
+                symbol: "NVDA".into(),
+                ts_ns: t0 + 3 * day,
+                kind: CorporateActionKind::Dividend {
+                    cash_per_share: 0.50,
+                },
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut exec = ExecutionConfig::default();
+    exec.initial_cash = 100_000.0;
+    exec.brokerage_preset = BrokeragePreset::Custom;
+    exec.fee_bps = 0.0;
+    exec.min_fee = 0.0;
+    exec.slippage_bps = 0.0;
+    exec.spread_bps = 0.0;
+    exec.bar_fill_mode = BarFillMode::SameBarClose;
+    exec.annual_margin_rate = 0.073; // 7.3% APY => 0.02%/day => $10/day on $50,000 margin loan
+
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: info.name.clone(),
+        parameters: HashMap::new(),
+        execution: exec,
+        risk: Some(RiskConfig {
+            max_order_qty: 5_000.0,
+            max_order_notional: 500_000.0,
+            max_position_weight: 3.0,
+            max_drawdown_pct: 50.0,
+            fat_finger_bps: 5_000.0,
+            kill_switch_active: false,
+        }),
+        benchmark_symbol: Some("NVDA".into()),
+    };
+
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &root.join("runtime"),
+        &info,
+        &events,
+        &req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    // 10-for-1 split must NOT create a fake 90% crash drawdown!
+    assert!(
+        rec.metrics.max_drawdown_pct < 1.0,
+        "Split must not distort equity curve drawdown, got {}%",
+        rec.metrics.max_drawdown_pct
+    );
+    // Resting sell limit (150 @ $1200) must have scaled to 1500 @ $120 and filled cleanly!
+    assert_eq!(rec.fills.len(), 2);
+    assert!((rec.fills[1].quantity - 1500.0).abs() < 1e-6);
+    assert!((rec.fills[1].price - 120.0).abs() < 1e-6);
+
+    // Dividend: 1500 shares * $0.50 = $750.00
+    assert!((rec.metrics.total_dividend_cash - 750.0).abs() < 1e-6);
+    // Carry: $50,000 margin loan over 3 days at 7.3% APY ($10/day) -> $30.00
+    assert!(
+        (rec.metrics.total_carry_cost - 30.0).abs() < 1.0,
+        "Expected ~$30 margin carry over 3 days, got {}",
+        rec.metrics.total_carry_cost
+    );
+    // Price profit: 1500 * ($120 - $100) = $30,000 + $750 div - $30 carry = $30,720
+    assert!((rec.metrics.net_profit - (30_000.0 + 750.0 - rec.metrics.total_carry_cost)).abs() < 1e-4);
+}
+
+#[test]
+fn l2_orderbook_walk_the_book_vwap_and_queue_depletion_backtest() {
+    use quantlab_core::{
+        BrokeragePreset, DataProvenance, DatasetSchemaKind, MarketEvent, OrderBookLevel,
+        OrderBookSnapshot, SymbolProperties,
+    };
+    use std::collections::BTreeMap;
+
+    let root = repo_root();
+    let tmp = std::env::temp_dir().join(format!("ql_l2_depth_e2e_{}", uuid::Uuid::new_v4()));
+    let store = StrategyProjectStore::open_with_workspace(&root, &tmp.join("ws")).unwrap();
+    let proj = store
+        .create_project(
+            "L2 Walk-The-Book & Queue Depletion",
+            "Passive maker queue depletion via L2 depth shrinkage + multi-level VWAP sweep",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+
+    let code = r#"
+fn initialize(ctx) {}
+fn on_orderbook(ctx, ob) {
+    if ob.ts_ns == 1000000 {
+        // Place passive maker buy of 10.0 at best bid 100.00 (behind 8.0 resting ahead in queue)
+        ctx.limit_order("TESTL2", 10.0, 100.0);
+    } else if ob.ts_ns == 4000000 && ctx.position_qty("TESTL2") == 10.0 {
+        // Sweep 3-level bid ladder (3 @ 101.0, 3 @ 100.5, 4 @ 100.0 => VWAP = 100.45)
+        ctx.market_order("TESTL2", -10.0);
+    }
+}
+"#;
+    store.write_file(&proj.id, "main.rhai", code).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let events = vec![
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "TESTL2".into(),
+            ts_ns: 1_000_000,
+            bids: vec![OrderBookLevel { price: 100.0, size: 8.0 }],
+            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+        }),
+        // Order arrives at exchange and joins behind 8.0 resting contracts
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "TESTL2".into(),
+            ts_ns: 1_500_000,
+            bids: vec![OrderBookLevel { price: 100.0, size: 8.0 }],
+            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+        }),
+        // Queue ahead shrinks 8.0 -> 3.0 (5.0 depleted, 3.0 remaining ahead -> not filled yet)
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "TESTL2".into(),
+            ts_ns: 2_000_000,
+            bids: vec![OrderBookLevel { price: 100.0, size: 3.0 }],
+            asks: vec![OrderBookLevel { price: 100.5, size: 8.0 }],
+        }),
+        // Best bid level 100.0 clears completely (best bid drops to 99.5) -> remaining 3.0 queue depleted & passive maker order fills at 100.0!
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "TESTL2".into(),
+            ts_ns: 3_000_000,
+            bids: vec![OrderBookLevel { price: 99.5, size: 12.0 }],
+            asks: vec![OrderBookLevel { price: 100.0, size: 5.0 }],
+        }),
+        // 3-level bid ladder for walk-the-book market sell of 10.0 units
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "TESTL2".into(),
+            ts_ns: 4_000_000,
+            bids: vec![
+                OrderBookLevel { price: 101.0, size: 3.0 },
+                OrderBookLevel { price: 100.5, size: 3.0 },
+                OrderBookLevel { price: 100.0, size: 10.0 },
+            ],
+            asks: vec![OrderBookLevel { price: 101.5, size: 10.0 }],
+        }),
+    ];
+
+    let mut props_map = BTreeMap::new();
+    props_map.insert(
+        "TESTL2".into(),
+        SymbolProperties {
+            symbol: "TESTL2".into(),
+            asset_class: AssetClass::Crypto,
+            tick_size: 0.01,
+            lot_size: 0.01,
+            min_order_qty: 0.01,
+            min_notional: 1.0,
+            ..Default::default()
+        },
+    );
+
+    let info = quantlab_data::DatasetInfo {
+        id: "l2-depth-id".into(),
+        name: "l2-depth-test".into(),
+        description: "L2 depth test".into(),
+        asset_class: AssetClass::Crypto,
+        resolution: Resolution::Tick,
+        provenance: DataProvenance::LiveRecorded,
+        is_tick: true,
+        schema_kind: DatasetSchemaKind::OrderBookL2,
+        symbols: vec!["TESTL2".into()],
+        row_count: events.len(),
+        start_ts_ns: Some(1_000_000),
+        end_ts_ns: Some(4_000_000),
+        symbol_properties: props_map,
+        ..Default::default()
+    };
+
+    let mut exec = ExecutionConfig::default();
+    exec.initial_cash = 100_000.0;
+    exec.brokerage_preset = BrokeragePreset::ZeroCommission;
+    exec.fee_bps = 0.0;
+    exec.slippage_bps = 0.0;
+    exec.spread_bps = 0.0;
+    exec.queue_position_model = true;
+
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: info.name.clone(),
+        parameters: HashMap::new(),
+        execution: exec,
+        risk: Some(RiskConfig::default()),
+        benchmark_symbol: Some("TESTL2".into()),
+    };
+
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &root.join("runtime"),
+        &info,
+        &events,
+        &req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rec.fills.len(), 2);
+    // Fill 0: Passive maker buy filled at ts_ns = 3_000_000 after L2 queue depletion (not immediately at 1_000_000 or 2_000_000!)
+    assert_eq!(rec.fills[0].ts_ns, 3_000_000);
+    assert!(rec.fills[0].is_maker);
+    assert!((rec.fills[0].price - 100.0).abs() < 1e-9);
+    assert!((rec.fills[0].quantity - 10.0).abs() < 1e-9);
+
+    // Fill 1: Aggressive market sell walked 3 bid levels: (3*101.0 + 3*100.5 + 4*100.0) / 10 = 100.45
+    assert_eq!(rec.fills[1].ts_ns, 4_000_000);
+    assert!(!rec.fills[1].is_maker);
+    assert!(
+        (rec.fills[1].price - 100.45).abs() < 1e-9,
+        "Expected exact 3-level walk-the-book VWAP 100.45, got {}",
+        rec.fills[1].price
+    );
+    // Dollar depth impact relative to top bid 101.0: (101.0 - 100.45) * 10 = $5.50
+    assert!((rec.fills[1].slippage - 5.50).abs() < 1e-6);
+}
+
 

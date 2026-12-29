@@ -1381,6 +1381,46 @@ export function IdeWorkspace() {
                   style={{ width: 62, marginLeft: 5 }}
                 />
               </label>
+              <label
+                style={{ fontSize: 11 }}
+                title="Annualized margin loan interest rate (% APY) accrued daily on borrowed spot cash"
+              >
+                Margin APY(%)
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step="0.25"
+                  value={Number(((execCfg.annual_margin_rate ?? 0) * 100).toFixed(2))}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      annual_margin_rate: Math.max(0, Number(e.target.value) / 100),
+                    })
+                  }
+                  style={{ width: 58, marginLeft: 5 }}
+                />
+              </label>
+              <label
+                style={{ fontSize: 11 }}
+                title="Annualized short-borrow carry fee (% APY) accrued daily on open short spot/equity positions"
+              >
+                Borrow APY(%)
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step="0.25"
+                  value={Number(((execCfg.annual_short_borrow_rate ?? 0) * 100).toFixed(2))}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      annual_short_borrow_rate: Math.max(0, Number(e.target.value) / 100),
+                    })
+                  }
+                  style={{ width: 58, marginLeft: 5 }}
+                />
+              </label>
               <label style={{ fontSize: 11 }}>
                 Benchmark
                 <input
@@ -1791,7 +1831,9 @@ export function IdeWorkspace() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <span
                   className={`badge ${
-                    result.provenance === "real_historical" ? "badge-ok" : "badge-muted"
+                    result.provenance === "real_historical" || result.provenance === "live_recorded"
+                      ? "badge-ok"
+                      : "badge-muted"
                   }`}
                 >
                   {result.dataset_name} · {fmtProvenance(result.provenance)}
@@ -1893,6 +1935,34 @@ export function IdeWorkspace() {
                           {result.metrics.total_fees < 0
                             ? `+${fmtUsd(Math.abs(result.metrics.total_fees))} Rebate`
                             : `OTR ${(result.metrics.order_to_trade_ratio ?? 0).toFixed(1)}x`}
+                        </div>
+                      </div>
+                    )}
+                    {(Math.abs(result.metrics.total_carry_cost ?? 0) > 0.005 ||
+                      Math.abs(result.metrics.total_dividend_cash ?? 0) > 0.005 ||
+                      Math.abs(result.metrics.total_funding_cash ?? 0) > 0.005) && (
+                      <div className="kpi-box">
+                        <div className="kpi-label">Carry / Div / Funding</div>
+                        <div
+                          className={`kpi-val ${
+                            (result.metrics.total_dividend_cash ?? 0) +
+                              (result.metrics.total_funding_cash ?? 0) -
+                              (result.metrics.total_carry_cost ?? 0) >=
+                            0
+                              ? "num-pos"
+                              : "num-neg"
+                          }`}
+                          style={{ fontSize: 14 }}
+                        >
+                          {fmtUsd(
+                            (result.metrics.total_dividend_cash ?? 0) +
+                              (result.metrics.total_funding_cash ?? 0) -
+                              (result.metrics.total_carry_cost ?? 0)
+                          )}
+                        </div>
+                        <div className="kpi-sub">
+                          Carry -{fmtUsd(result.metrics.total_carry_cost ?? 0)} · Div{" "}
+                          {fmtUsd(result.metrics.total_dividend_cash ?? 0)}
                         </div>
                       </div>
                     )}

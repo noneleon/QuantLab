@@ -153,13 +153,13 @@ function AppInner() {
       <div className={`app-shell ${expanded ? "nav-expanded" : ""}`}>
         <nav className="nav-rail" aria-label="Primary Navigation">
           <div className="brand-row">
-            <div className="brand-mark" title="QuantLab v2.5 · Sub-Millisecond HFT + IBKR Live">
+            <div className="brand-mark" title="QuantLab v2.6 · L2 Depth + Multi-Asset Contracts + IBKR Live">
               Q
             </div>
             {expanded && (
               <div className="brand-text">
                 <span className="brand-title">QuantLab</span>
-                <span className="brand-caption">Rust HFT v2.5</span>
+                <span className="brand-caption">Rust HFT v2.6</span>
               </div>
             )}
           </div>

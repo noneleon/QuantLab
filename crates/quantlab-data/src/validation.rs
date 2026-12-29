@@ -1,4 +1,4 @@
-use quantlab_core::{Bar, Tick};
+use quantlab_core::{Bar, MarketEvent, OrderBookSnapshot, Tick};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -126,6 +126,158 @@ pub fn validate_and_sort_ticks(raw: Vec<Tick>) -> (Vec<Tick>, ValidationReport) 
         symbols: symbols.into_iter().collect(),
         start_ts_ns: cleaned.first().map(|t| t.ts_ns),
         end_ts_ns: cleaned.last().map(|t| t.ts_ns),
+    };
+    (cleaned, report)
+}
+
+pub fn sanitize_orderbook_snapshot(mut ob: OrderBookSnapshot) -> Option<(OrderBookSnapshot, bool)> {
+    ob.symbol = ob.symbol.trim().to_uppercase();
+    if ob.symbol.is_empty() {
+        return None;
+    }
+    ob.bids
+        .retain(|l| l.price.is_finite() && l.price > 0.0 && l.size.is_finite() && l.size > 0.0);
+    ob.asks
+        .retain(|l| l.price.is_finite() && l.price > 0.0 && l.size.is_finite() && l.size > 0.0);
+    if ob.bids.is_empty() && ob.asks.is_empty() {
+        return None;
+    }
+    ob.bids.sort_by(|a, b| {
+        b.price
+            .partial_cmp(&a.price)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ob.asks.sort_by(|a, b| {
+        a.price
+            .partial_cmp(&b.price)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut repaired_cross = false;
+    if let (Some(b0), Some(a0)) = (ob.bids.first().map(|l| l.price), ob.asks.first().map(|l| l.price)) {
+        if b0 > a0 {
+            // Trim crossed levels against mid so top-of-book remains non-inverted
+            let mid = (b0 + a0) * 0.5;
+            ob.bids.retain(|l| l.price <= mid);
+            ob.asks.retain(|l| l.price >= mid);
+            if ob.bids.is_empty() && ob.asks.is_empty() {
+                return None;
+            }
+            repaired_cross = true;
+        }
+    }
+    Some((ob, repaired_cross))
+}
+
+pub fn validate_and_sort_orderbooks(
+    raw: Vec<OrderBookSnapshot>,
+) -> (Vec<OrderBookSnapshot>, ValidationReport) {
+    let mut warnings = Vec::new();
+    let mut dropped = 0usize;
+    let mut cleaned = Vec::with_capacity(raw.len());
+
+    for ob in raw {
+        let ts_ns = ob.ts_ns;
+        let sym_hint = ob.symbol.clone();
+        match sanitize_orderbook_snapshot(ob) {
+            Some((clean_ob, crossed)) => {
+                if crossed && warnings.len() < 10 {
+                    warnings.push(format!(
+                        "Trimmed crossed L2 order book levels for {sym_hint} at ts={ts_ns}"
+                    ));
+                }
+                cleaned.push(clean_ob);
+            }
+            None => {
+                dropped += 1;
+            }
+        }
+    }
+
+    cleaned.sort_by(|a, b| a.ts_ns.cmp(&b.ts_ns).then_with(|| a.symbol.cmp(&b.symbol)));
+    let mut symbols = BTreeSet::new();
+    for ob in &cleaned {
+        symbols.insert(ob.symbol.clone());
+    }
+    if dropped > 0 {
+        warnings.push(format!(
+            "Dropped {dropped} invalid L2 order book rows during import."
+        ));
+    }
+    let report = ValidationReport {
+        valid_rows: cleaned.len(),
+        dropped_rows: dropped,
+        duplicate_rows: 0,
+        warnings,
+        symbols: symbols.into_iter().collect(),
+        start_ts_ns: cleaned.first().map(|o| o.ts_ns),
+        end_ts_ns: cleaned.last().map(|o| o.ts_ns),
+    };
+    (cleaned, report)
+}
+
+pub fn validate_and_sort_l2_events(raw: Vec<MarketEvent>) -> (Vec<MarketEvent>, ValidationReport) {
+    let mut warnings = Vec::new();
+    let mut dropped = 0usize;
+    let mut cleaned = Vec::with_capacity(raw.len());
+
+    for ev in raw {
+        match ev {
+            MarketEvent::OrderBook(ob) => match sanitize_orderbook_snapshot(ob) {
+                Some((clean_ob, crossed)) => {
+                    if crossed && warnings.len() < 10 {
+                        warnings.push(format!(
+                            "Trimmed crossed L2 order book levels for {} at ts={}",
+                            clean_ob.symbol, clean_ob.ts_ns
+                        ));
+                    }
+                    cleaned.push(MarketEvent::OrderBook(clean_ob));
+                }
+                None => dropped += 1,
+            },
+            MarketEvent::Tick(mut t) => {
+                t.symbol = t.symbol.trim().to_uppercase();
+                if t.symbol.is_empty()
+                    || !t.price.is_finite()
+                    || t.price <= 0.0
+                    || !t.size.is_finite()
+                    || t.size < 0.0
+                {
+                    dropped += 1;
+                    continue;
+                }
+                if !t.bid.is_finite() || t.bid <= 0.0 {
+                    t.bid = t.price * 0.9999;
+                }
+                if !t.ask.is_finite() || t.ask <= 0.0 || t.ask < t.bid {
+                    t.ask = (t.price * 1.0001).max(t.bid);
+                }
+                cleaned.push(MarketEvent::Tick(t));
+            }
+            MarketEvent::Bar(_) => {
+                dropped += 1;
+            }
+        }
+    }
+
+    cleaned.sort_by(|a, b| a.ts_ns().cmp(&b.ts_ns()).then_with(|| a.symbol().cmp(b.symbol())));
+    let mut symbols = BTreeSet::new();
+    for ev in &cleaned {
+        symbols.insert(ev.symbol().to_string());
+    }
+    if dropped > 0 {
+        warnings.push(format!(
+            "Dropped {dropped} invalid L2/trade rows during import."
+        ));
+    }
+    let report = ValidationReport {
+        valid_rows: cleaned.len(),
+        dropped_rows: dropped,
+        duplicate_rows: 0,
+        warnings,
+        symbols: symbols.into_iter().collect(),
+        start_ts_ns: cleaned.first().map(MarketEvent::ts_ns),
+        end_ts_ns: cleaned.last().map(MarketEvent::ts_ns),
     };
     (cleaned, report)
 }

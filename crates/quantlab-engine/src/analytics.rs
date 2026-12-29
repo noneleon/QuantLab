@@ -1,7 +1,7 @@
 use chrono::{Datelike, TimeZone, Utc};
 use quantlab_core::{
-    BacktestMetrics, EquityPoint, Fill, MonthlyReturnCell, OrderSide, RollingMetricPoint,
-    RoundTripTrade,
+    BacktestMetrics, CorporateAction, CorporateActionKind, EquityPoint, Fill, MonthlyReturnCell,
+    OrderSide, RollingMetricPoint, RoundTripTrade, SymbolPropertiesRegistry,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -424,6 +424,9 @@ pub fn compute_metrics(
         taker_fills,
         maker_ratio_pct: clamp_finite(maker_ratio_pct),
         order_to_trade_ratio: 0.0,
+        total_carry_cost: 0.0,
+        total_dividend_cash: 0.0,
+        total_funding_cash: 0.0,
     }
 }
 
@@ -436,13 +439,52 @@ struct OpenLot {
     ts_ns: i64,
 }
 
-/// FIFO round-trip trade pairing across all fills.
+/// FIFO round-trip trade pairing across all fills using default contract presets.
 pub fn extract_round_trips(fills: &[Fill]) -> Vec<RoundTripTrade> {
+    let default_specs = SymbolPropertiesRegistry::default();
+    extract_round_trips_with_specs(fills, &default_specs, &[])
+}
+
+/// Multiplier-, FX-, split-, and futures-roll-aware FIFO round-trip trade pairing.
+pub fn extract_round_trips_with_specs(
+    fills: &[Fill],
+    symbol_specs: &SymbolPropertiesRegistry,
+    corporate_actions: &[CorporateAction],
+) -> Vec<RoundTripTrade> {
     let mut books: HashMap<String, VecDeque<OpenLot>> = HashMap::new();
     let mut out = Vec::new();
+    let mut sorted_actions = corporate_actions.to_vec();
+    sorted_actions.sort_by_key(|a| a.ts_ns);
+    let mut ca_idx = 0usize;
 
     for f in fills {
+        while ca_idx < sorted_actions.len() && sorted_actions[ca_idx].ts_ns <= f.ts_ns {
+            let ca = &sorted_actions[ca_idx];
+            ca_idx += 1;
+            let ca_sym = ca.symbol.trim().to_uppercase();
+            if let Some(queue) = books.get_mut(&ca_sym) {
+                match &ca.kind {
+                    CorporateActionKind::Split { ratio } if ratio.is_finite() && *ratio > 0.0 => {
+                        for lot in queue.iter_mut() {
+                            lot.qty *= *ratio;
+                            lot.price /= *ratio;
+                            lot.fee_per_unit /= *ratio;
+                        }
+                    }
+                    CorporateActionKind::FuturesRoll { price_offset, .. }
+                        if price_offset.is_finite() =>
+                    {
+                        for lot in queue.iter_mut() {
+                            lot.price += *price_offset;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let sym = f.symbol.to_uppercase();
+        let unit_scale = symbol_specs.unit_scale(&sym);
         let queue = books.entry(sym.clone()).or_default();
         let mut rem = f.quantity;
         let exit_fee_per_unit = if f.quantity > 0.0 {
@@ -477,12 +519,12 @@ pub fn extract_round_trips(fills: &[Fill]) -> Vec<RoundTripTrade> {
             let mut lot = queue.pop_front().unwrap();
             let matched = rem.min(lot.qty);
             let gross = match lot.side {
-                OrderSide::Buy => (f.price - lot.price) * matched,
-                OrderSide::Sell => (lot.price - f.price) * matched,
+                OrderSide::Buy => (f.price - lot.price) * matched * unit_scale,
+                OrderSide::Sell => (lot.price - f.price) * matched * unit_scale,
             };
             let fees = matched * (lot.fee_per_unit + exit_fee_per_unit);
             let net = gross - fees;
-            let entry_notional = (lot.price * matched).max(1e-9);
+            let entry_notional = (lot.price * matched * unit_scale).max(1e-9);
 
             out.push(RoundTripTrade {
                 symbol: sym.clone(),

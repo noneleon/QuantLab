@@ -1,17 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import {
   api,
+  fmtBytes,
+  fmtDateTime,
   fmtProvenance,
   fmtTimeShort,
+  wsUrl,
   type AssetClass,
+  type CorporateAction,
   type DataProvenance,
   type DatasetInfo,
+  type DatasetSchemaKind,
   type DatasetSummary,
+  type MarketFeedSource,
+  type RecorderSessionSnapshot,
   type Resolution,
+  type SymbolProperties,
 } from "../api";
 import { CandlestickTradesChart } from "../components/Charts";
-import { IconTrash } from "../components/Icons";
+import { IconTrash, IconZap } from "../components/Icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
 
@@ -27,32 +36,63 @@ const PUBLIC_PRESETS: {
   { label: "ETHUSDT 15m", provider: "binance", symbol: "ETHUSDT", interval: "15m" },
   { label: "SPY 1d", provider: "yahoo", symbol: "SPY", interval: "1d" },
   { label: "NVDA 1d", provider: "yahoo", symbol: "NVDA", interval: "1d" },
-  { label: "QQQ 1h", provider: "yahoo", symbol: "QQQ", interval: "1h" },
+  { label: "ES=F 1h", provider: "yahoo", symbol: "ES=F", interval: "1h" },
   { label: "BTC-USD 1h", provider: "coinbase", symbol: "BTC-USD", interval: "1h" },
 ];
 
+interface BackfillProgressState {
+  runId: string;
+  processed: number;
+  total: number;
+  pct: number;
+  pages: number;
+}
+
+function provenanceBadgeClass(p: DataProvenance): string {
+  if (p === "real_historical") return "badge-ok";
+  if (p === "live_recorded") return "badge-python";
+  return "badge-warn";
+}
+
+function schemaLabel(d: DatasetInfo): string {
+  if (d.schema_kind === "order_book_l2") return "L2 DEPTH";
+  if (d.is_tick || d.schema_kind === "ticks") return "TICK";
+  return d.resolution.toUpperCase();
+}
+
 export function DataCatalogPage() {
+  const navigate = useNavigate();
   const { notify } = useToast();
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [selected, setSelected] = useState<DatasetSummary | null>(null);
+  const [symbolPresets, setSymbolPresets] = useState<SymbolProperties[]>([]);
 
+  // 1. Upload state
   const [file, setFile] = useState<File | null>(null);
   const [upName, setUpName] = useState("");
   const [upSymbol, setUpSymbol] = useState("SPY");
   const [upAsset, setUpAsset] = useState<AssetClass>("equity");
   const [upRes, setUpRes] = useState<Resolution>("minute");
   const [upProv, setUpProv] = useState<DataProvenance>("real_historical");
-  const [upTick, setUpTick] = useState(false);
+  const [upSchema, setUpSchema] = useState<DatasetSchemaKind>("bars");
 
+  // 2. Paginated Historical Backfill state
   const [dlProvider, setDlProvider] = useState<PublicProvider>("binance");
   const [dlSymbol, setDlSymbol] = useState("BTCUSDT");
   const [dlInterval, setDlInterval] = useState("1h");
   const [dlLimit, setDlLimit] = useState(500);
+  const [dlStartDate, setDlStartDate] = useState("");
+  const [dlEndDate, setDlEndDate] = useState("");
+  const [dlDatasetName, setDlDatasetName] = useState("");
+  const [dlAppend, setDlAppend] = useState(false);
   const [ibkrDuration, setIbkrDuration] = useState("5 D");
   const [ibkrBarSize, setIbkrBarSize] = useState("1 hour");
   const [ibkrWhat, setIbkrWhat] = useState("TRADES");
   const [dlLoading, setDlLoading] = useState(false);
+  const [backfillProgress, setBackfillProgress] = useState<BackfillProgressState | null>(null);
+  const activeBackfillRunIdRef = useRef<string | null>(null);
 
+  // 3. Synthetic Generator state
   const [genMode, setGenMode] = useState<"bars" | "ticks">("ticks");
   const [genName, setGenName] = useState("synth-ethusdt-10ms");
   const [genSym, setGenSym] = useState("ETHUSDT");
@@ -60,14 +100,45 @@ export function DataCatalogPage() {
   const [genIntervalMs, setGenIntervalMs] = useState(10);
   const [genPrice, setGenPrice] = useState(3400);
 
+  // 4. Live Market Data Recorder (`LiveRecorded`) state
+  const [recorders, setRecorders] = useState<RecorderSessionSnapshot[]>([]);
+  const [recFeed, setRecFeed] = useState<MarketFeedSource>("binance_hft_l2");
+  const [recSymbol, setRecSymbol] = useState("BTCUSDT");
+  const [recPrefix, setRecPrefix] = useState("");
+  const [recRotateDaily, setRecRotateDaily] = useState(true);
+  const [recCaptureL2, setRecCaptureL2] = useState(true);
+  const [recStarting, setRecStarting] = useState(false);
+  const [recBusyId, setRecBusyId] = useState<string | null>(null);
+
+  // Resample / Export / Delete / Contract Metadata editor
   const [resampleSecs, setResampleSecs] = useState<number>(300);
   const [resampling, setResampling] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingJsonl, setExportingJsonl] = useState(false);
   const [pendingDeleteName, setPendingDeleteName] = useState<string | null>(null);
 
+  const [showContractsPanel, setShowContractsPanel] = useState(false);
+  const [editMultiplier, setEditMultiplier] = useState<number>(1);
+  const [editTickSize, setEditTickSize] = useState<number>(0.01);
+  const [editLotSize, setEditLotSize] = useState<number>(1);
+  const [editInitMargin, setEditInitMargin] = useState<number>(0.25);
+  const [editMaintMargin, setEditMaintMargin] = useState<number>(0.2);
+  const [editQuoteCcy, setEditQuoteCcy] = useState<string>("USD");
+  const [editFxRate, setEditFxRate] = useState<number>(1);
+  const [editCorpActions, setEditCorpActions] = useState<CorporateAction[]>([]);
+  const [caType, setCaType] = useState<"split" | "dividend" | "funding_rate" | "futures_roll">("split");
+  const [caDate, setCaDate] = useState<string>("");
+  const [caValue, setCaValue] = useState<number>(2);
+  const [caNextContract, setCaNextContract] = useState<string>("");
+  const [savingMeta, setSavingMeta] = useState(false);
+
   const load = async () => {
-    const list = await api.listDatasets();
+    const [list, recList] = await Promise.all([
+      api.listDatasets(),
+      api.listRecorders().catch(() => [] as RecorderSessionSnapshot[]),
+    ]);
     setDatasets(list);
+    setRecorders(recList);
     if (!selected && list[0]) {
       setSelected(await api.getDatasetSummary(list[0].name));
     }
@@ -75,20 +146,109 @@ export function DataCatalogPage() {
 
   useEffect(() => {
     load().catch((e: Error) => notify(e.message, "err"));
+    api
+      .listSymbolPresets()
+      .then(setSymbolPresets)
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Poll active recorders every 1.5s while any session is running
+  const hasRunningRecorder = useMemo(() => recorders.some((r) => r.running), [recorders]);
+  useEffect(() => {
+    if (!hasRunningRecorder) return;
+    const timer = window.setInterval(() => {
+      api
+        .listRecorders()
+        .then(setRecorders)
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasRunningRecorder]);
+
+  // Subscribe to `/ws/engine` while a historical backfill is in flight so paginated fetches stream progress
+  useEffect(() => {
+    if (!dlLoading || typeof WebSocket === "undefined") return;
+    let sock: WebSocket | null = null;
+    try {
+      sock = new WebSocket(wsUrl("/ws/engine"));
+      sock.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            run_id?: string;
+            processed?: number;
+            total?: number;
+            pct?: number;
+            equity?: number;
+          };
+          if (!msg.run_id || msg.run_id !== activeBackfillRunIdRef.current) return;
+          if (msg.type === "progress") {
+            setBackfillProgress({
+              runId: msg.run_id,
+              processed: msg.processed ?? 0,
+              total: msg.total ?? 1,
+              pct: msg.pct ?? 0,
+              pages: Math.max(1, Math.round(msg.equity ?? 1)),
+            });
+          }
+        } catch {
+          // ignore malformed telemetry frames
+        }
+      };
+    } catch {
+      sock = null;
+    }
+    return () => {
+      sock?.close();
+    };
+  }, [dlLoading]);
+
+  // Synchronize Contract Specs & Corporate Actions form whenever `selected` dataset changes
+  useEffect(() => {
+    if (!selected) return;
+    const primarySym = (selected.info.symbols[0] ?? "DEFAULT").toUpperCase();
+    const override = selected.info.symbol_properties?.[primarySym];
+    const preset =
+      override ??
+      symbolPresets.find((p) => p.symbol === primarySym) ?? {
+        symbol: primarySym,
+        asset_class: selected.info.asset_class,
+        quote_currency: "USD",
+        fx_rate_to_base: 1,
+        contract_multiplier: 1,
+        tick_size: 0.01,
+        lot_size: selected.info.asset_class === "crypto" ? 0.0001 : 1,
+        min_order_qty: selected.info.asset_class === "crypto" ? 0.0001 : 1,
+        min_notional: 1,
+        initial_margin_rate: 0.25,
+        maintenance_margin_rate: 0.2,
+      };
+    setEditMultiplier(preset.contract_multiplier);
+    setEditTickSize(preset.tick_size);
+    setEditLotSize(preset.lot_size);
+    setEditInitMargin(preset.initial_margin_rate);
+    setEditMaintMargin(preset.maintenance_margin_rate);
+    setEditQuoteCcy(preset.quote_currency);
+    setEditFxRate(preset.fx_rate_to_base);
+    setEditCorpActions(selected.info.corporate_actions ?? []);
+  }, [selected, symbolPresets]);
 
   const handleUpload = async () => {
     if (!file) return;
     try {
       const form = new FormData();
       form.append("file", file);
-      form.append("name", upName.trim() || file.name.replace(/\.(csv|parquet|pq)$/i, ""));
+      form.append(
+        "name",
+        upName.trim() || file.name.replace(/\.(csv|parquet|pq|jsonl|ndjson)$/i, "")
+      );
       form.append("symbol", upSymbol.trim().toUpperCase());
       form.append("asset_class", upAsset);
-      form.append("resolution", upRes);
+      form.append("resolution", upSchema === "bars" ? upRes : "tick");
       form.append("provenance", upProv);
-      form.append("is_tick", String(upTick));
+      form.append("schema_kind", upSchema);
+      form.append("is_tick", String(upSchema !== "bars"));
       const res = await api.uploadDataset(form);
       notify(
         `Imported & compressed to Snappy Parquet: ${res.dataset.name} (${res.dataset.row_count.toLocaleString()} rows)`,
@@ -108,6 +268,9 @@ export function DataCatalogPage() {
     symbol: string;
     interval: string;
   }) => {
+    const runId = `backfill-${Date.now()}`;
+    activeBackfillRunIdRef.current = runId;
+    setBackfillProgress(null);
     setDlLoading(true);
     try {
       const provider = override?.provider ?? dlProvider;
@@ -118,6 +281,11 @@ export function DataCatalogPage() {
         setDlSymbol(symbol);
         setDlInterval(interval);
       }
+      const startTs = !override && dlStartDate.trim() ? dlStartDate.trim() : undefined;
+      const endTs = !override && dlEndDate.trim() ? dlEndDate.trim() : undefined;
+      const dsTarget = !override && dlDatasetName.trim() ? dlDatasetName.trim() : undefined;
+      const appendFlag = !override ? dlAppend : false;
+
       const info =
         provider === "ibkr"
           ? await api.fetchIbkrDataset({
@@ -125,15 +293,25 @@ export function DataCatalogPage() {
               duration_str: ibkrDuration,
               bar_size: ibkrBarSize,
               what_to_show: ibkrWhat,
+              dataset_name: dsTarget,
+              start_ts: startTs,
+              end_ts: endTs,
+              append_to_existing: appendFlag,
+              run_id: runId,
             })
           : await api.fetchPublicDataset({
               provider,
               symbol,
               interval,
               limit: dlLimit,
+              dataset_name: dsTarget,
+              start_ts: startTs,
+              end_ts: endTs,
+              append_to_existing: appendFlag,
+              run_id: runId,
             });
       notify(
-        `Fetched historical market data: ${info.name} (${info.row_count.toLocaleString()} bars)`,
+        `${appendFlag ? "Incrementally merged" : "Fetched"} historical market data: ${info.name} (${info.row_count.toLocaleString()} total bars)`,
         "ok"
       );
       await load();
@@ -142,6 +320,65 @@ export function DataCatalogPage() {
       notify((e as Error).message, "err");
     } finally {
       setDlLoading(false);
+      activeBackfillRunIdRef.current = null;
+      setBackfillProgress(null);
+    }
+  };
+
+  const handleStartRecorder = async () => {
+    setRecStarting(true);
+    try {
+      const snap = await api.startRecorder({
+        symbol: recSymbol.trim().toUpperCase(),
+        feed_source: recFeed,
+        dataset_prefix: recPrefix.trim() || undefined,
+        rotate_daily: recRotateDaily,
+        capture_l2: recCaptureL2,
+      });
+      setRecorders(await api.listRecorders());
+      notify(
+        `Started live feed recorder on ${snap.symbol} (${fmtProvenance(snap.provenance)} → ${snap.active_partition_dataset})`,
+        "ok"
+      );
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setRecStarting(false);
+    }
+  };
+
+  const handleStopRecorder = async (id: string, openInHftLab = false) => {
+    setRecBusyId(id);
+    try {
+      const snap = await api.stopRecorder(id);
+      await load();
+      if (snap.events_recorded > 0) {
+        try {
+          setSelected(await api.getDatasetSummary(snap.active_partition_dataset));
+        } catch {
+          // dataset may not exist if 0 events were captured prior to stop
+        }
+      }
+      notify(
+        `Finalized Snappy Parquet recording '${snap.active_partition_dataset}' (${snap.events_recorded.toLocaleString()} events)`,
+        "ok"
+      );
+      if (openInHftLab && snap.events_recorded > 0) {
+        navigate(`/hft?dataset=${encodeURIComponent(snap.active_partition_dataset)}`);
+      }
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setRecBusyId(null);
+    }
+  };
+
+  const handleDeleteRecorderSession = async (id: string) => {
+    try {
+      await api.deleteRecorder(id);
+      setRecorders(await api.listRecorders());
+    } catch (e) {
+      notify((e as Error).message, "err");
     }
   };
 
@@ -175,6 +412,83 @@ export function DataCatalogPage() {
       notify((e as Error).message, "err");
     } finally {
       setExportingCsv(false);
+    }
+  };
+
+  const handleExportJsonl = async (name: string) => {
+    if (exportingJsonl) return;
+    setExportingJsonl(true);
+    try {
+      const filename = await api.downloadDatasetJsonl(name);
+      notify(`Exported L2 OrderBook JSONL (${filename})`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setExportingJsonl(false);
+    }
+  };
+
+  const handleAddCorporateAction = () => {
+    if (!selected) return;
+    const sym = (selected.info.symbols[0] ?? "SPY").toUpperCase();
+    const tsMs = caDate ? Date.parse(`${caDate}T00:00:00Z`) : NaN;
+    const tsNs = Number.isFinite(tsMs)
+      ? tsMs * 1_000_000
+      : selected.info.start_ts_ns ?? Date.now() * 1_000_000;
+    let action: CorporateAction;
+    if (caType === "split") {
+      action = { symbol: sym, ts_ns: tsNs, action_type: "split", ratio: caValue };
+    } else if (caType === "dividend") {
+      action = { symbol: sym, ts_ns: tsNs, action_type: "dividend", cash_per_share: caValue };
+    } else if (caType === "funding_rate") {
+      action = { symbol: sym, ts_ns: tsNs, action_type: "funding_rate", rate_bps: caValue };
+    } else {
+      action = {
+        symbol: sym,
+        ts_ns: tsNs,
+        action_type: "futures_roll",
+        price_offset: caValue,
+        next_contract: caNextContract.trim().toUpperCase(),
+      };
+    }
+    setEditCorpActions((prev) => [...prev, action].sort((a, b) => a.ts_ns - b.ts_ns));
+  };
+
+  const handleSaveContractMetadata = async () => {
+    if (!selected || savingMeta) return;
+    setSavingMeta(true);
+    try {
+      const primarySym = (selected.info.symbols[0] ?? "DEFAULT").toUpperCase();
+      const props: SymbolProperties = {
+        symbol: primarySym,
+        asset_class: selected.info.asset_class,
+        quote_currency: editQuoteCcy.trim().toUpperCase() || "USD",
+        fx_rate_to_base: editFxRate > 0 ? editFxRate : 1,
+        contract_multiplier: editMultiplier > 0 ? editMultiplier : 1,
+        tick_size: editTickSize >= 0 ? editTickSize : 0.01,
+        lot_size: editLotSize >= 0 ? editLotSize : 1,
+        min_order_qty: editLotSize > 0 ? editLotSize : 1,
+        min_notional: 1,
+        initial_margin_rate: editInitMargin > 0 ? editInitMargin : 0.25,
+        maintenance_margin_rate: editMaintMargin > 0 ? editMaintMargin : 0.2,
+      };
+      await api.updateDatasetMetadata(selected.info.name, {
+        symbol_properties: {
+          ...(selected.info.symbol_properties ?? {}),
+          [primarySym]: props,
+        },
+        corporate_actions: editCorpActions,
+      });
+      await load();
+      setSelected(await api.getDatasetSummary(selected.info.name));
+      notify(
+        `Saved SymbolProperties (${primarySym} ×${props.contract_multiplier}) & ${editCorpActions.length} corporate action(s)`,
+        "ok"
+      );
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setSavingMeta(false);
     }
   };
 
@@ -235,28 +549,36 @@ export function DataCatalogPage() {
     }
   };
 
+  const firstBook = selected?.preview_orderbooks?.[0] ?? null;
+
   return (
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>Multi-Market Data Center (CSV / Parquet / Keyless Fetch / Resampler)</h1>
+          <h1>Multi-Market Data Center (L2 Parquet / Live Recorder / Paginated Backfill)</h1>
           <div className="muted">
-            Backed by Snappy Apache Parquet columnar storage &amp; SHA-256 content hashing — import local files, fetch global keyless historical bars, resample timeframes in Rust, or generate HFT ticks
+            Backed by Snappy Apache Parquet columnar storage &amp; SHA-256 content hashing — import OHLCV, Tick, or L2 OrderBook depth, record live Binance/IBKR streams, or run paginated historical backfills
           </div>
         </div>
       </div>
 
       <div className="auto-card-grid" style={{ marginBottom: 14 }}>
-        {/* 1. Local CSV / Parquet Upload */}
+        {/* 1. Local CSV / Parquet / JSONL Upload */}
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div className="card-title">1. Import Local CSV / Parquet</div>
+          <div className="card-title">1. Import CSV / Parquet / L2 JSONL</div>
           <div className="grid-2">
             <div className="form-row">
-              <label>File (.csv / .parquet)</label>
+              <label>File (.csv / .parquet / .jsonl)</label>
               <input
                 type="file"
-                accept=".csv,.parquet,.pq"
-                onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                accept=".csv,.parquet,.pq,.jsonl,.ndjson"
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] ?? null;
+                  setFile(picked);
+                  if (picked && /\.(jsonl|ndjson)$/i.test(picked.name)) {
+                    setUpSchema("order_book_l2");
+                  }
+                }}
               />
             </div>
             <div className="form-row">
@@ -264,7 +586,7 @@ export function DataCatalogPage() {
               <input
                 value={upName}
                 onChange={(e) => setUpName(e.target.value)}
-                placeholder="my-spy-1m"
+                placeholder="my-btcusdt-l2"
               />
             </div>
           </div>
@@ -274,15 +596,14 @@ export function DataCatalogPage() {
               <input value={upSymbol} onChange={(e) => setUpSymbol(e.target.value)} />
             </div>
             <div className="form-row">
-              <label>Resolution</label>
+              <label>Schema</label>
               <select
-                value={upRes}
-                onChange={(e) => setUpRes(e.target.value as Resolution)}
+                value={upSchema}
+                onChange={(e) => setUpSchema(e.target.value as DatasetSchemaKind)}
               >
-                <option value="tick">Tick</option>
-                <option value="minute">Minute</option>
-                <option value="hour">Hour</option>
-                <option value="daily">Daily</option>
+                <option value="bars">OHLCV Bars</option>
+                <option value="ticks">L1 / Trade Ticks</option>
+                <option value="order_book_l2">L2 OrderBook Depth</option>
               </select>
             </div>
             <div className="form-row">
@@ -292,20 +613,33 @@ export function DataCatalogPage() {
                 onChange={(e) => setUpProv(e.target.value as DataProvenance)}
               >
                 <option value="real_historical">Real Historical</option>
+                <option value="live_recorded">Live Recorded</option>
                 <option value="synthetic">Synthetic Sim</option>
               </select>
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: "auto" }}>
-            <label style={{ fontSize: 11.5 }}>
-              <input
-                type="checkbox"
-                checked={upTick}
-                onChange={(e) => setUpTick(e.target.checked)}
-                style={{ marginRight: 5 }}
-              />
-              Tick Schema
-            </label>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              marginTop: "auto",
+            }}
+          >
+            {upSchema === "bars" ? (
+              <select
+                value={upRes}
+                onChange={(e) => setUpRes(e.target.value as Resolution)}
+                title="Bar Resolution"
+              >
+                <option value="minute">Minute</option>
+                <option value="hour">Hour</option>
+                <option value="daily">Daily</option>
+              </select>
+            ) : (
+              <span className="badge badge-python">Sub-ms Arrow Parquet</span>
+            )}
             <select
               value={upAsset}
               onChange={(e) => setUpAsset(e.target.value as AssetClass)}
@@ -313,6 +647,7 @@ export function DataCatalogPage() {
               <option value="equity">Equities</option>
               <option value="crypto">Crypto</option>
               <option value="futures">Futures</option>
+              <option value="forex">Forex</option>
             </select>
             <button className="btn-primary" disabled={!file} onClick={() => void handleUpload()}>
               Import &amp; Validate
@@ -320,10 +655,10 @@ export function DataCatalogPage() {
           </div>
         </div>
 
-        {/* 2. Keyless Global & IBKR Historical Downloader */}
+        {/* 2. Keyless Global & IBKR Paginated Historical Downloader */}
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div className="card-title">
-            <span>2. Public &amp; IBKR Historical Market Data</span>
+            <span>2. Paginated Historical Backfill</span>
             <span className="badge badge-ok">Real Historical</span>
           </div>
           <div className="grid-2">
@@ -344,7 +679,7 @@ export function DataCatalogPage() {
                 }}
               >
                 <option value="binance">Binance Vision (Global Crypto)</option>
-                <option value="yahoo">Yahoo Finance (US Equities &amp; ETFs)</option>
+                <option value="yahoo">Yahoo Finance (Equities / Futures)</option>
                 <option value="coinbase">Coinbase Exchange (Spot Candles)</option>
                 <option value="ibkr">IBKR TWS / Gateway (Socket Bars)</option>
               </select>
@@ -359,7 +694,7 @@ export function DataCatalogPage() {
                     ? "BTCUSDT / ETHUSDT"
                     : dlProvider === "coinbase"
                       ? "BTC-USD / ETH-USD"
-                      : "AAPL / SPY / EURUSD"
+                      : "AAPL / SPY / ES=F"
                 }
               />
             </div>
@@ -380,7 +715,7 @@ export function DataCatalogPage() {
                 </select>
               </div>
               <div className="form-row">
-                <label>Duration</label>
+                <label>Page Window</label>
                 <select
                   value={ibkrDuration}
                   onChange={(e) => setIbkrDuration(e.target.value)}
@@ -420,13 +755,58 @@ export function DataCatalogPage() {
                 </select>
               </div>
               <div className="form-row">
-                <label>Max Bars</label>
+                <label>Page / Max Bars</label>
                 <input
                   type="number"
                   min={50}
-                  max={2000}
+                  max={1000}
                   value={dlLimit}
                   onChange={(e) => setDlLimit(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          )}
+          <div className="grid-3">
+            <div className="form-row">
+              <label>Start Date (Opt)</label>
+              <input
+                type="date"
+                value={dlStartDate}
+                onChange={(e) => setDlStartDate(e.target.value)}
+              />
+            </div>
+            <div className="form-row">
+              <label>End Date (Opt)</label>
+              <input
+                type="date"
+                value={dlEndDate}
+                onChange={(e) => setDlEndDate(e.target.value)}
+              />
+            </div>
+            <div className="form-row">
+              <label>Target Dataset (Opt)</label>
+              <input
+                value={dlDatasetName}
+                onChange={(e) => setDlDatasetName(e.target.value)}
+                placeholder="Auto name"
+              />
+            </div>
+          </div>
+          {backfillProgress && (
+            <div>
+              <div
+                className="mono muted"
+                style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
+              >
+                <span>
+                  Page {backfillProgress.pages} · {backfillProgress.processed.toLocaleString()} bars
+                </span>
+                <span>{backfillProgress.pct.toFixed(0)}%</span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{ width: `${Math.min(100, backfillProgress.pct)}%` }}
                 />
               </div>
             </div>
@@ -445,13 +825,31 @@ export function DataCatalogPage() {
               </button>
             ))}
           </div>
-          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "auto" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginTop: "auto",
+            }}
+          >
+            <label
+              style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
+              title="Deduplicate & merge newly fetched candles onto an existing dataset"
+            >
+              <input
+                type="checkbox"
+                checked={dlAppend}
+                onChange={(e) => setDlAppend(e.target.checked)}
+              />
+              Incremental Append
+            </label>
             <button
               className="btn-ok"
               disabled={dlLoading}
               onClick={() => void handleDownloadPublic()}
             >
-              {dlLoading ? "Fetching..." : "Fetch & Store Parquet"}
+              {dlLoading ? "Backfilling..." : dlAppend ? "Backfill & Append" : "Fetch & Store Parquet"}
             </button>
           </div>
         </div>
@@ -517,8 +915,221 @@ export function DataCatalogPage() {
         </div>
       </div>
 
+      {/* 4. Background Live Market Data Recorder (`LiveRecorded` L1 / L2 Snappy Parquet) */}
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+                4. Background Live Market Data Recorder (L1 / L2 OrderBook → Snappy Parquet)
+              </span>
+              <span className="badge badge-python">Live Recorded</span>
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              Captures real-time Binance L2 (@depth5 + @aggTrade) or IBKR TWS streams into daily-rotated Snappy Parquet datasets with sequence-gap tracking
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div className="form-row">
+              <label>Live Feed Source</label>
+              <select
+                value={recFeed}
+                onChange={(e) => {
+                  const next = e.target.value as MarketFeedSource;
+                  setRecFeed(next);
+                  if (next === "ibkr_tws" && recSymbol === "BTCUSDT") setRecSymbol("AAPL");
+                  if (next !== "ibkr_tws" && recSymbol === "AAPL") setRecSymbol("BTCUSDT");
+                }}
+              >
+                <option value="binance_hft_l2">Binance HFT L2 (@depth5 + @aggTrade)</option>
+                <option value="binance_ws">Binance L1 (@bookTicker)</option>
+                <option value="ibkr_tws">IBKR TWS / Gateway (Socket Stream)</option>
+                <option value="simulated_tick">Synthetic Sim Stream (Tagged Synthetic)</option>
+              </select>
+            </div>
+            <div className="form-row" style={{ width: 120 }}>
+              <label>Symbol</label>
+              <input
+                value={recSymbol}
+                onChange={(e) => setRecSymbol(e.target.value)}
+                placeholder="BTCUSDT"
+              />
+            </div>
+            <div className="form-row" style={{ width: 150 }}>
+              <label>Dataset Prefix (Opt)</label>
+              <input
+                value={recPrefix}
+                onChange={(e) => setRecPrefix(e.target.value)}
+                placeholder="live-l2-btcusdt"
+              />
+            </div>
+            <label
+              style={{
+                fontSize: 11.5,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                paddingBottom: 6,
+              }}
+              title="Rotate output Parquet partitions daily at 00:00 UTC ({prefix}-{YYYY-MM-DD})"
+            >
+              <input
+                type="checkbox"
+                checked={recRotateDaily}
+                onChange={(e) => setRecRotateDaily(e.target.checked)}
+              />
+              Daily UTC Rotation
+            </label>
+            {recFeed === "simulated_tick" && (
+              <label
+                style={{
+                  fontSize: 11.5,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingBottom: 6,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={recCaptureL2}
+                  onChange={(e) => setRecCaptureL2(e.target.checked)}
+                />
+                5-Level L2
+              </label>
+            )}
+            <button
+              className="btn-primary"
+              disabled={recStarting || !recSymbol.trim()}
+              onClick={() => void handleStartRecorder()}
+            >
+              <IconZap size={12} /> {recStarting ? "Starting..." : "Start Recording"}
+            </button>
+          </div>
+        </div>
+
+        {recorders.length > 0 && (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Active Partition</th>
+                  <th>Symbol / Feed</th>
+                  <th>Schema</th>
+                  <th>Provenance</th>
+                  <th>Events / Rate</th>
+                  <th>Parquet Size</th>
+                  <th>Seq Integrity</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recorders.map((r) => (
+                  <tr key={r.id}>
+                    <td className="mono" style={{ fontWeight: 600 }}>
+                      {r.active_partition_dataset}
+                      {r.running && (
+                        <span
+                          className="badge badge-ok"
+                          style={{ marginLeft: 6, fontSize: 9.5 }}
+                        >
+                          ● REC
+                        </span>
+                      )}
+                      {r.error && (
+                        <div style={{ color: "var(--bad)", fontSize: 10.5 }}>{r.error}</div>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {r.symbol}{" "}
+                      <span className="muted" style={{ fontSize: 10.5 }}>
+                        ({r.feed_source})
+                      </span>
+                    </td>
+                    <td className="mono">
+                      {r.schema_kind === "order_book_l2" ? "L2 DEPTH" : "TICK"}
+                    </td>
+                    <td>
+                      <span className={`badge ${provenanceBadgeClass(r.provenance)}`}>
+                        {fmtProvenance(r.provenance)}
+                      </span>
+                    </td>
+                    <td className="mono">
+                      {r.events_recorded.toLocaleString()}{" "}
+                      <span className="muted">({r.events_per_sec.toFixed(1)} Hz)</span>
+                    </td>
+                    <td className="mono">{fmtBytes(r.bytes_on_disk)}</td>
+                    <td className="mono">
+                      {r.sequence_gaps === 0 ? (
+                        <span className="num-pos">0 gaps</span>
+                      ) : (
+                        <span className="num-neg" title={`${r.missed_sequences} missed packets`}>
+                          {r.sequence_gaps} gaps ({r.missed_sequences} missed)
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {r.running ? (
+                          <>
+                            <button
+                              className="btn-sm"
+                              disabled={recBusyId === r.id}
+                              onClick={() => void handleStopRecorder(r.id, false)}
+                            >
+                              Stop
+                            </button>
+                            <button
+                              className="btn-sm btn-accent"
+                              disabled={recBusyId === r.id}
+                              onClick={() => void handleStopRecorder(r.id, true)}
+                            >
+                              Finalize &amp; Open in HFT Lab
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              className="btn-sm btn-accent"
+                              disabled={r.events_recorded === 0}
+                              onClick={() =>
+                                navigate(
+                                  `/hft?dataset=${encodeURIComponent(r.active_partition_dataset)}`
+                                )
+                              }
+                            >
+                              Open in HFT Lab
+                            </button>
+                            <button
+                              className="btn-ghost btn-sm"
+                              title="Remove stopped recorder session"
+                              onClick={() => void handleDeleteRecorderSession(r.id)}
+                            >
+                              <IconTrash size={12} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       <div className="split-workspace-balanced">
-        <div className="card table-scroll" style={{ padding: 0, overflowY: "auto", maxHeight: 560 }}>
+        <div className="card table-scroll" style={{ padding: 0, overflowY: "auto", maxHeight: 590 }}>
           <table className="data-table">
             <thead>
               <tr>
@@ -547,18 +1158,15 @@ export function DataCatalogPage() {
                 >
                   <td>
                     <div className="mono" style={{ fontWeight: 600 }}>{d.name}</div>
-                    <div className="muted" style={{ fontSize: 11 }}>{d.symbols.join(", ")}</div>
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      {d.symbols.join(", ")}
+                      {d.file_size_bytes ? ` · ${fmtBytes(d.file_size_bytes)}` : ""}
+                    </div>
                   </td>
-                  <td className="mono">
-                    {d.is_tick ? "TICK" : d.resolution.toUpperCase()}
-                  </td>
+                  <td className="mono">{schemaLabel(d)}</td>
                   <td className="mono">{d.row_count.toLocaleString()}</td>
                   <td>
-                    <span
-                      className={`badge ${
-                        d.provenance === "real_historical" ? "badge-ok" : "badge-warn"
-                      }`}
-                    >
+                    <span className={`badge ${provenanceBadgeClass(d.provenance)}`}>
                       {fmtProvenance(d.provenance)}
                     </span>
                   </td>
@@ -581,7 +1189,7 @@ export function DataCatalogPage() {
         <div className="card" style={{ minWidth: 0 }}>
           {!selected ? (
             <div className="muted" style={{ padding: 24, textAlign: "center" }}>
-              Select a dataset on the left to preview OHLCV/Tick samples or resample timeframes
+              Select a dataset on the left to preview OHLCV / Tick / L2 OrderBook samples, configure contract specs, or resample timeframes
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -595,24 +1203,34 @@ export function DataCatalogPage() {
                 }}
               >
                 <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 700, fontSize: 15 }}>{selected.info.name}</span>
-                    <span
-                      className={`badge ${
-                        selected.info.provenance === "real_historical" ? "badge-ok" : "badge-warn"
-                      }`}
-                    >
+                    <span className="badge badge-muted">{schemaLabel(selected.info)}</span>
+                    <span className={`badge ${provenanceBadgeClass(selected.info.provenance)}`}>
                       {fmtProvenance(selected.info.provenance)}
                     </span>
                   </div>
                   <div className="muted mono" style={{ fontSize: 11 }}>
                     SHA-256: {selected.info.content_hash.slice(0, 16)} ·{" "}
                     {selected.info.row_count.toLocaleString()} rows
+                    {selected.info.file_size_bytes
+                      ? ` · ${fmtBytes(selected.info.file_size_bytes)}`
+                      : ""}
                   </div>
                 </div>
 
-                {/* Native Rust Parquet Timeframe Resampler */}
+                {/* Native Rust Parquet Timeframe Resampler + Contract Specs + Exports */}
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`btn-sm ${showContractsPanel ? "btn-primary" : ""}`}
+                    onClick={() => setShowContractsPanel((v) => !v)}
+                  >
+                    Contract Specs &amp; Actions
+                    {(selected.info.corporate_actions?.length ?? 0) > 0
+                      ? ` (${selected.info.corporate_actions?.length})`
+                      : ""}
+                  </button>
                   <select
                     value={resampleSecs}
                     onChange={(e) => setResampleSecs(Number(e.target.value))}
@@ -641,8 +1259,300 @@ export function DataCatalogPage() {
                   >
                     {exportingCsv ? "Exporting..." : "Export CSV"}
                   </button>
+                  {selected.info.schema_kind === "order_book_l2" && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      disabled={exportingJsonl}
+                      onClick={() => void handleExportJsonl(selected.info.name)}
+                    >
+                      {exportingJsonl ? "Exporting..." : "Export JSONL"}
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {selected.info.warnings.length > 0 && (
+                <div
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border-strong)",
+                    background: "var(--bg-elevated)",
+                    fontSize: 11,
+                  }}
+                >
+                  <strong>Dataset Integrity Notes ({selected.info.warnings.length}):</strong>{" "}
+                  <span className="mono muted">{selected.info.warnings.slice(0, 3).join(" · ")}</span>
+                </div>
+              )}
+
+              {/* Multi-Asset SymbolProperties & Corporate Actions Editor (#15) */}
+              {showContractsPanel && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    border: "1px solid var(--border-strong)",
+                    background: "var(--bg-elevated)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                    }}
+                  >
+                    <strong style={{ fontSize: 12 }}>
+                      SymbolProperties ({selected.info.symbols[0] ?? "DEFAULT"}) &amp; Corporate Actions
+                    </strong>
+                    <button
+                      className="btn-sm btn-primary"
+                      disabled={savingMeta}
+                      onClick={() => void handleSaveContractMetadata()}
+                    >
+                      {savingMeta ? "Saving..." : "Save Metadata"}
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(105px, 1fr))",
+                      gap: 6,
+                    }}
+                  >
+                    <div className="form-row">
+                      <label>Multiplier</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0.0001}
+                        value={editMultiplier}
+                        onChange={(e) => setEditMultiplier(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>Tick Size</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={editTickSize}
+                        onChange={(e) => setEditTickSize(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>Lot Size</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={editLotSize}
+                        onChange={(e) => setEditLotSize(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>Init Margin</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0.001}
+                        max={1}
+                        value={editInitMargin}
+                        onChange={(e) => setEditInitMargin(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>Maint Margin</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0.001}
+                        max={1}
+                        value={editMaintMargin}
+                        onChange={(e) => setEditMaintMargin(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>Quote Ccy</label>
+                      <input
+                        value={editQuoteCcy}
+                        onChange={(e) => setEditQuoteCcy(e.target.value.toUpperCase())}
+                      />
+                    </div>
+                    <div className="form-row">
+                      <label>FX → Base</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0.000001}
+                        value={editFxRate}
+                        onChange={(e) => setEditFxRate(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "flex-end" }}>
+                    <div className="form-row">
+                      <label>Corporate Action</label>
+                      <select
+                        value={caType}
+                        onChange={(e) =>
+                          setCaType(
+                            e.target.value as
+                              | "split"
+                              | "dividend"
+                              | "funding_rate"
+                              | "futures_roll"
+                          )
+                        }
+                      >
+                        <option value="split">Stock / Token Split (Ratio)</option>
+                        <option value="dividend">Cash Dividend ($/Share)</option>
+                        <option value="funding_rate">Perp Funding Rate (bps)</option>
+                        <option value="futures_roll">Futures Roll (Basis Offset)</option>
+                      </select>
+                    </div>
+                    <div className="form-row">
+                      <label>Effective Date (UTC)</label>
+                      <input
+                        type="date"
+                        value={caDate}
+                        onChange={(e) => setCaDate(e.target.value)}
+                      />
+                    </div>
+                    <div className="form-row" style={{ width: 110 }}>
+                      <label>
+                        {caType === "split"
+                          ? "Ratio (e.g. 4)"
+                          : caType === "dividend"
+                            ? "Cash / Share"
+                            : caType === "funding_rate"
+                              ? "Rate (bps)"
+                              : "Price Offset"}
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={caValue}
+                        onChange={(e) => setCaValue(Number(e.target.value))}
+                      />
+                    </div>
+                    {caType === "futures_roll" && (
+                      <div className="form-row" style={{ width: 105 }}>
+                        <label>Next Contract</label>
+                        <input
+                          value={caNextContract}
+                          onChange={(e) => setCaNextContract(e.target.value)}
+                          placeholder="ESM26"
+                        />
+                      </div>
+                    )}
+                    <button type="button" className="btn-sm btn-accent" onClick={handleAddCorporateAction}>
+                      + Add Event
+                    </button>
+                  </div>
+
+                  {editCorpActions.length > 0 && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {editCorpActions.map((ca, idx) => (
+                        <span key={idx} className="badge badge-muted mono">
+                          {ca.symbol} · {fmtDateTime(ca.ts_ns).slice(0, 10)} · {ca.action_type}
+                          {ca.action_type === "split"
+                            ? ` ${ca.ratio}x`
+                            : ca.action_type === "dividend"
+                              ? ` $${ca.cash_per_share}`
+                              : ca.action_type === "funding_rate"
+                                ? ` ${ca.rate_bps}bp`
+                                : ` ${ca.price_offset >= 0 ? "+" : ""}${ca.price_offset}`}
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: "0 3px", marginLeft: 4 }}
+                            onClick={() =>
+                              setEditCorpActions((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* L2 OrderBook Depth Ladder Preview (#14) */}
+              {firstBook && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "var(--bg-elevated)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      fontSize: 11.5,
+                      marginBottom: 6,
+                    }}
+                  >
+                    <strong>
+                      L2 OrderBook Depth Ladder ({firstBook.symbol} ·{" "}
+                      {Math.max(firstBook.bids.length, firstBook.asks.length)} levels)
+                    </strong>
+                    <span className="mono muted">
+                      {fmtTimeShort(firstBook.ts_ns)}
+                      {firstBook.seq_id != null ? ` · seq #${firstBook.seq_id}` : ""}
+                    </span>
+                  </div>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Lvl</th>
+                        <th>Bid Size</th>
+                        <th>Bid Price</th>
+                        <th>Ask Price</th>
+                        <th>Ask Size</th>
+                        <th>Spread (bps)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Array.from({
+                        length: Math.min(
+                          10,
+                          Math.max(firstBook.bids.length, firstBook.asks.length)
+                        ),
+                      }).map((_, lvl) => {
+                        const b = firstBook.bids[lvl];
+                        const a = firstBook.asks[lvl];
+                        const mid = b && a ? (b.price + a.price) * 0.5 : 0;
+                        const spBps =
+                          b && a && mid > 0 ? ((a.price - b.price) / mid) * 10_000 : null;
+                        return (
+                          <tr key={lvl}>
+                            <td className="mono muted">L{lvl + 1}</td>
+                            <td className="mono">{b ? b.size.toFixed(4) : "—"}</td>
+                            <td className="mono num-pos">{b ? b.price.toFixed(2) : "—"}</td>
+                            <td className="mono num-neg">{a ? a.price.toFixed(2) : "—"}</td>
+                            <td className="mono">{a ? a.size.toFixed(4) : "—"}</td>
+                            <td className="mono muted">
+                              {spBps !== null ? spBps.toFixed(2) : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               {selected.preview_bars.length > 0 && (
                 <CandlestickTradesChart
@@ -659,9 +1569,9 @@ export function DataCatalogPage() {
                       <tr>
                         <th>Time</th>
                         <th>Symbol</th>
-                        <th>Price</th>
-                        <th>Bid</th>
-                        <th>Ask</th>
+                        <th>Mid / Trade</th>
+                        <th>Best Bid</th>
+                        <th>Best Ask</th>
                         <th>Size</th>
                       </tr>
                     </thead>

@@ -119,6 +119,35 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
   auto_reconnect: true,
 };
 
+export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2";
+export type MarketFeedSource = "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
+
+export interface SymbolProperties {
+  symbol: string;
+  asset_class: AssetClass;
+  quote_currency: string;
+  fx_rate_to_base: number;
+  contract_multiplier: number;
+  tick_size: number;
+  lot_size: number;
+  min_order_qty: number;
+  min_notional: number;
+  initial_margin_rate: number;
+  maintenance_margin_rate: number;
+}
+
+export type CorporateAction =
+  | { symbol: string; ts_ns: number; action_type: "split"; ratio: number }
+  | { symbol: string; ts_ns: number; action_type: "dividend"; cash_per_share: number }
+  | { symbol: string; ts_ns: number; action_type: "funding_rate"; rate_bps: number }
+  | {
+      symbol: string;
+      ts_ns: number;
+      action_type: "futures_roll";
+      price_offset: number;
+      next_contract?: string;
+    };
+
 export interface HealthInfo {
   status: string;
   engine: string;
@@ -132,6 +161,7 @@ export interface HealthInfo {
     datasets: number;
     backtests: number;
     active_paper_sessions: number;
+    active_recorders?: number;
     indicators?: number;
   };
   cpu_cores: number;
@@ -165,6 +195,7 @@ export interface ProjectManifest {
   default_dataset: string;
   resolution?: Resolution;
   parameters: Record<string, unknown>;
+  symbol_properties?: Record<string, SymbolProperties>;
   tags: string[];
   updated_at: string;
 }
@@ -203,14 +234,18 @@ export interface DatasetInfo {
   resolution: Resolution;
   provenance: DataProvenance;
   is_tick: boolean;
+  schema_kind?: DatasetSchemaKind;
   symbols: string[];
   row_count: number;
   start_ts_ns: number | null;
   end_ts_ns: number | null;
   content_hash: string;
   file_path: string;
+  file_size_bytes?: number;
   created_at: string;
   warnings: string[];
+  symbol_properties?: Record<string, SymbolProperties>;
+  corporate_actions?: CorporateAction[];
 }
 
 export interface Bar {
@@ -234,14 +269,21 @@ export interface Tick {
   ask_size: number;
 }
 
+export interface OrderBookLevel {
+  price: number;
+  size: number;
+}
+
 export interface DatasetSummary {
   info: DatasetInfo;
   preview_bars: Bar[];
   preview_ticks: Tick[];
+  preview_orderbooks?: OrderBookSnapshot[];
 }
 
 export interface ExecutionConfig {
   initial_cash: number;
+  base_currency?: string;
   fee_bps: number;
   maker_fee_bps?: number | null;
   taker_fee_bps?: number | null;
@@ -256,6 +298,10 @@ export interface ExecutionConfig {
   bar_fill_mode?: BarFillMode;
   simulated_latency_us?: number;
   queue_position_model?: boolean;
+  annual_margin_rate?: number;
+  annual_short_borrow_rate?: number;
+  symbol_properties?: Record<string, SymbolProperties>;
+  corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
   end_ts_ns?: number | null;
   max_events?: number | null;
@@ -334,6 +380,9 @@ export interface BacktestMetrics {
   taker_fills?: number;
   maker_ratio_pct?: number;
   order_to_trade_ratio?: number;
+  total_carry_cost?: number;
+  total_dividend_cash?: number;
+  total_funding_cash?: number;
 }
 
 export interface EquityPoint {
@@ -596,6 +645,13 @@ export interface PortfolioSnapshot {
   unrealized_pnl: number;
   realized_pnl: number;
   total_fees: number;
+  initial_margin_req?: number;
+  maintenance_margin_req?: number;
+  free_margin?: number;
+  margin_call?: boolean;
+  total_carry_cost?: number;
+  total_dividend_cash?: number;
+  total_funding_cash?: number;
   positions: Record<string, Position>;
 }
 
@@ -693,8 +749,49 @@ export interface HftLatencySweepResult {
 export interface OrderBookSnapshot {
   symbol: string;
   ts_ns: number;
-  bids: { price: number; size: number }[];
-  asks: { price: number; size: number }[];
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
+  seq_id?: number | null;
+}
+
+export interface RecorderStartRequest {
+  symbol: string;
+  feed_source?: MarketFeedSource;
+  dataset_prefix?: string;
+  asset_class?: AssetClass;
+  rotate_daily?: boolean;
+  capture_l2?: boolean;
+  flush_every_events?: number;
+  sim_interval_ms?: number;
+  sim_start_price?: number;
+  ibkr?: IbkrConfig;
+  ws_endpoint_override?: string;
+}
+
+export interface RecorderSessionSnapshot {
+  id: string;
+  symbol: string;
+  feed_source: MarketFeedSource;
+  asset_class: AssetClass;
+  schema_kind: DatasetSchemaKind;
+  provenance: DataProvenance;
+  dataset_prefix: string;
+  active_partition_dataset: string;
+  rotated_datasets: string[];
+  rotate_daily: boolean;
+  running: boolean;
+  events_recorded: number;
+  books_recorded: number;
+  ticks_recorded: number;
+  events_per_sec: number;
+  bytes_on_disk: number;
+  sequence_gaps: number;
+  missed_sequences: number;
+  last_seq_id: number | null;
+  last_event_ts_ns: number | null;
+  started_at: string;
+  stopped_at: string | null;
+  error: string | null;
 }
 
 export interface PaperSessionSnapshot {
@@ -704,7 +801,7 @@ export interface PaperSessionSnapshot {
   language: StrategyLanguage;
   symbol: string;
   execution_venue?: ExecutionVenue;
-  feed_source: "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
+  feed_source: MarketFeedSource;
   resolution?: Resolution;
   tick_interval_ms: number;
   running: boolean;
@@ -735,6 +832,7 @@ export interface ObjectStoreItem {
 
 export const DEFAULT_EXECUTION: ExecutionConfig = {
   initial_cash: 100000,
+  base_currency: "USD",
   fee_bps: 2.0,
   min_fee: 0.0,
   slippage_bps: 1.5,
@@ -747,6 +845,8 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
   bar_fill_mode: "next_bar_open",
   simulated_latency_us: 0,
   queue_position_model: false,
+  annual_margin_rate: 0,
+  annual_short_borrow_rate: 0,
   start_ts_ns: null,
   end_ts_ns: null,
   max_events: null,
@@ -823,6 +923,7 @@ export const api = {
   health: () => req<HealthInfo>("/api/health"),
   adapters: () => req<{ adapters: AdapterDescriptor[] }>("/api/adapters"),
   indicators: () => req<IndicatorDescriptor[]>("/api/indicators"),
+  listSymbolPresets: () => req<SymbolProperties[]>("/api/symbols/presets"),
   getRiskDefaults: () => req<RiskConfig>("/api/settings/risk"),
   putRiskDefaults: (cfg: RiskConfig) =>
     req<RiskConfig>("/api/settings/risk", {
@@ -909,48 +1010,29 @@ export const api = {
     req<DatasetSummary>(`/api/datasets/${encodeURIComponent(name)}`),
   deleteDataset: (name: string) =>
     req<{ deleted: string }>(`/api/datasets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  updateDatasetMetadata: (
+    name: string,
+    body: {
+      symbol_properties?: Record<string, SymbolProperties>;
+      corporate_actions?: CorporateAction[];
+    }
+  ) =>
+    req<DatasetInfo>(`/api/datasets/${encodeURIComponent(name)}/metadata`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   downloadDatasetCsv: async (name: string): Promise<string> => {
-    const headers = new Headers();
-    const token = getLocalSessionToken() || (await ensureLocalSessionToken());
-    if (token) {
-      headers.set("X-QuantLab-Token", token);
-    }
-    headers.set("X-Requested-With", "QuantLabWorkstation");
-    const res = await fetch(`/api/datasets/${encodeURIComponent(name)}/export`, {
-      method: "GET",
-      credentials: "same-origin",
-      headers,
-    });
-    if (!res.ok) {
-      let msg = `HTTP ${res.status}`;
-      try {
-        const data = (await res.json()) as { error?: string };
-        if (data.error) msg = data.error;
-      } catch {
-        const txt = await res.text();
-        if (txt) msg = txt;
-      }
-      throw new Error(msg);
-    }
-    const disp = res.headers.get("Content-Disposition") ?? "";
-    const match = disp.match(/filename="?([^";]+)"?/i);
-    const filename = match?.[1]?.trim() || `${name}.csv`;
-    const blob = await res.blob();
-    if (
-      typeof document !== "undefined" &&
-      typeof URL !== "undefined" &&
-      typeof URL.createObjectURL === "function"
-    ) {
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-    }
-    return filename;
+    return downloadAuthenticatedFile(
+      `/api/datasets/${encodeURIComponent(name)}/export`,
+      `${name}.csv`
+    );
+  },
+  downloadDatasetJsonl: async (name: string): Promise<string> => {
+    return downloadAuthenticatedFile(
+      `/api/datasets/${encodeURIComponent(name)}/export.jsonl`,
+      `${name}.jsonl`
+    );
   },
   uploadDataset: (form: FormData) =>
     req<{ dataset: DatasetInfo; validation: unknown }>("/api/datasets/upload", {
@@ -963,6 +1045,12 @@ export const api = {
     interval: string;
     limit: number;
     dataset_name?: string;
+    start_ts?: string;
+    end_ts?: string;
+    append_to_existing?: boolean;
+    run_id?: string;
+    max_pages?: number;
+    pacing_ms?: number;
   }) =>
     req<DatasetInfo>("/api/datasets/fetch", {
       method: "POST",
@@ -977,6 +1065,12 @@ export const api = {
     use_rth?: boolean;
     dataset_name?: string;
     ibkr?: IbkrConfig;
+    start_ts?: string;
+    end_ts?: string;
+    append_to_existing?: boolean;
+    run_id?: string;
+    max_pages?: number;
+    pacing_ms?: number;
   }) =>
     req<DatasetInfo>("/api/datasets/ibkr", {
       method: "POST",
@@ -1028,6 +1122,24 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+
+  listRecorders: () => req<RecorderSessionSnapshot[]>("/api/recorder"),
+  getRecorder: (id: string) =>
+    req<RecorderSessionSnapshot>(`/api/recorder/${encodeURIComponent(id)}`),
+  startRecorder: (body: RecorderStartRequest) =>
+    req<RecorderSessionSnapshot>("/api/recorder/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  stopRecorder: (id: string) =>
+    req<RecorderSessionSnapshot>(`/api/recorder/${encodeURIComponent(id)}/stop`, {
+      method: "POST",
+    }),
+  deleteRecorder: (id: string) =>
+    req<{ deleted: string }>(`/api/recorder/${encodeURIComponent(id)}`, {
+      method: "DELETE",
     }),
 
   listBacktests: () => req<BacktestSummaryItem[]>("/api/backtests"),
@@ -1123,7 +1235,7 @@ export const api = {
     project_id: string;
     symbol: string;
     execution_venue?: ExecutionVenue;
-    feed_source: "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
+    feed_source: MarketFeedSource;
     tick_interval_ms: number;
     start_price: number;
     parameters: Record<string, unknown>;
@@ -1194,6 +1306,50 @@ export const api = {
     }),
 };
 
+async function downloadAuthenticatedFile(url: string, fallbackName: string): Promise<string> {
+  const headers = new Headers();
+  const token = getLocalSessionToken() || (await ensureLocalSessionToken());
+  if (token) {
+    headers.set("X-QuantLab-Token", token);
+  }
+  headers.set("X-Requested-With", "QuantLabWorkstation");
+  const res = await fetch(url, {
+    method: "GET",
+    credentials: "same-origin",
+    headers,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      const txt = await res.text();
+      if (txt) msg = txt;
+    }
+    throw new Error(msg);
+  }
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1]?.trim() || fallbackName;
+  const blob = await res.blob();
+  if (
+    typeof document !== "undefined" &&
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  }
+  return filename;
+}
+
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}${path}`;
@@ -1215,6 +1371,13 @@ export function fmtPct(v: number, digits = 2): string {
 export function fmtLatencyUs(us: number): string {
   if (us < 1000) return `${us.toFixed(1)} μs`;
   return `${(us / 1000).toFixed(2)} ms`;
+}
+
+export function fmtBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function fmtTimeShort(tsNs: number): string {

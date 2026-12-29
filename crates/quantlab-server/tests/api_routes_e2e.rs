@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use quantlab_core::{Bar, RiskConfig};
 use quantlab_data::{io::write_bars_parquet, DataCatalog};
-use quantlab_engine::{EngineStreamEvent, PaperEngineManager};
+use quantlab_engine::{EngineStreamEvent, LiveFeedRecorderManager, PaperEngineManager};
 use quantlab_runtime::StrategyProjectStore;
 use quantlab_server::{
     db::PlatformDb,
@@ -55,9 +55,10 @@ impl TestServer {
 
         let root = repo_root();
         let projects = StrategyProjectStore::open_with_workspace(&root, &ws_root).unwrap();
-        let catalog = DataCatalog::open(&data_root).unwrap();
+        let catalog = Arc::new(DataCatalog::open(&data_root).unwrap());
         let db = Arc::new(PlatformDb::open(&data_root).unwrap());
         let paper = PaperEngineManager::new();
+        let recorder = LiveFeedRecorderManager::new();
         let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
         let state = Arc::new(AppState {
@@ -67,6 +68,7 @@ impl TestServer {
             catalog,
             db,
             paper,
+            recorder,
             stream_tx,
         });
 
@@ -734,3 +736,503 @@ async fn full_rest_and_websocket_workstation_routes_work_end_to_end() {
     let (_, remaining_paper) = srv.json_request(Method::GET, "/api/paper", None).await;
     assert!(remaining_paper.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn v26_symbol_presets_l2_jsonl_upload_export_and_metadata_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Verify /api/symbols/presets returns multi-asset CME Futures, FX, Crypto, and US Equities
+    let (st_pre, presets) = srv
+        .json_request(Method::GET, "/api/symbols/presets", None)
+        .await;
+    assert_eq!(st_pre, StatusCode::OK);
+    let arr = presets.as_array().expect("presets array");
+    assert!(arr.len() >= 30);
+    let es = arr.iter().find(|p| p["symbol"] == "ES").expect("ES preset");
+    assert_eq!(es["asset_class"], "futures");
+    assert_eq!(es["contract_multiplier"], 50.0);
+    assert_eq!(es["tick_size"], 0.25);
+    assert_eq!(es["lot_size"], 1.0);
+    let btc = arr
+        .iter()
+        .find(|p| p["symbol"] == "BTCUSDT")
+        .expect("BTCUSDT preset");
+    assert_eq!(btc["asset_class"], "crypto");
+    assert_eq!(btc["lot_size"], 0.0001);
+
+    // 2. Multipart upload a 3-level L2 OrderBook JSONL dataset
+    let jsonl_payload = concat!(
+        r#"{"ts_ns":1735689600000000000,"symbol":"BTCUSDT","bids":[[68500.0,1.25],[68499.5,2.50],[68499.0,4.0]],"asks":[[68500.5,1.10],[68501.0,2.20],[68501.5,3.5]]}"#,
+        "\n",
+        r#"{"ts_ns":1735689600100000000,"symbol":"BTCUSDT","bids":[[68501.0,1.40],[68500.5,2.10],[68500.0,3.8]],"asks":[[68501.5,0.95],[68502.0,1.80],[68502.5,3.0]]}"#,
+        "\n",
+        r#"{"ts_ns":1735689665000000000,"symbol":"BTCUSDT","bids":[[68510.0,1.60],[68509.5,2.00],[68509.0,3.2]],"asks":[[68510.5,1.05],[68511.0,2.10],[68511.5,3.1]]}"#,
+        "\n"
+    );
+    let boundary = "----QuantLabV26L2Boundary";
+    let body = build_multipart_body(
+        boundary,
+        &[
+            ("name", "e2e-btcusdt-l2"),
+            ("symbol", "BTCUSDT"),
+            ("asset_class", "crypto"),
+            ("provenance", "live_recorded"),
+            ("schema_kind", "order_book_l2"),
+        ],
+        "btcusdt_depth.jsonl",
+        jsonl_payload.as_bytes(),
+    );
+    let (st_up, _, up_bytes) = srv
+        .raw_request(
+            Method::POST,
+            "/api/datasets/upload",
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+            body,
+            true,
+        )
+        .await;
+    assert_eq!(st_up, StatusCode::OK);
+    let up_json: Value = serde_json::from_slice(&up_bytes).unwrap();
+    assert_eq!(up_json["dataset"]["schema_kind"], "order_book_l2");
+    assert_eq!(up_json["dataset"]["provenance"], "live_recorded");
+    assert_eq!(up_json["dataset"]["row_count"], 3);
+    assert!(up_json["dataset"]["file_size_bytes"].as_u64().unwrap_or(0) > 0);
+
+    // 3. Summary returns multi-level preview_orderbooks
+    let (st_sum, sum_json) = srv
+        .json_request(Method::GET, "/api/datasets/e2e-btcusdt-l2", None)
+        .await;
+    assert_eq!(st_sum, StatusCode::OK);
+    let preview_obs = sum_json["preview_orderbooks"].as_array().unwrap();
+    assert_eq!(preview_obs.len(), 3);
+    assert_eq!(preview_obs[0]["bids"].as_array().unwrap().len(), 3);
+    assert_eq!(preview_obs[0]["bids"][0]["price"], 68500.0);
+
+    // 4. Export JSONL round-trip
+    let (st_exp, exp_headers, exp_bytes) = srv
+        .raw_request(
+            Method::GET,
+            "/api/datasets/e2e-btcusdt-l2/export.jsonl",
+            None,
+            Vec::new(),
+            true,
+        )
+        .await;
+    assert_eq!(st_exp, StatusCode::OK);
+    assert!(exp_headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("e2e-btcusdt-l2.jsonl"));
+    let exported_txt = String::from_utf8(exp_bytes).unwrap();
+    assert_eq!(exported_txt.lines().count(), 3);
+
+    // 5. PUT /api/datasets/{name}/metadata persists SymbolProperties & CorporateActions
+    let (st_meta, meta_info) = srv
+        .json_request(
+            Method::PUT,
+            "/api/datasets/e2e-btcusdt-l2/metadata",
+            Some(json!({
+                "symbol_properties": {
+                    "BTCUSDT": {
+                        "symbol": "BTCUSDT",
+                        "asset_class": "crypto",
+                        "quote_currency": "USDT",
+                        "fx_rate_to_base": 1.0,
+                        "contract_multiplier": 1.0,
+                        "tick_size": 0.1,
+                        "lot_size": 0.001,
+                        "min_order_qty": 0.001,
+                        "min_notional": 5.0,
+                        "initial_margin_rate": 0.10,
+                        "maintenance_margin_rate": 0.05
+                    }
+                },
+                "corporate_actions": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "ts_ns": 1735689600100000000_i64,
+                        "action_type": "funding_rate",
+                        "rate_bps": 1.25
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st_meta, StatusCode::OK);
+    assert_eq!(meta_info["symbol_properties"]["BTCUSDT"]["tick_size"], 0.1);
+    assert_eq!(meta_info["corporate_actions"].as_array().unwrap().len(), 1);
+
+    // 6. Resample L2 OrderBook dataset into 1m OHLCV bars and verify metadata carries over
+    let (st_res, res_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/e2e-btcusdt-l2/resample",
+            Some(json!({ "period_secs": 60, "new_name": "e2e-btcusdt-l2-1m" })),
+        )
+        .await;
+    assert_eq!(st_res, StatusCode::OK);
+    assert_eq!(res_info["schema_kind"], "bars");
+    assert_eq!(res_info["provenance"], "live_recorded");
+    assert!(res_info["row_count"].as_u64().unwrap() >= 2);
+    assert_eq!(res_info["corporate_actions"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn v26_live_feed_recorder_binance_l2_loopback_ws_and_hft_analyze_e2e() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let srv = TestServer::spawn().await;
+
+    // Spawn a real loopback WebSocket server streaming Binance combined @depth5@100ms + @aggTrade
+    // with a deliberate sequence gap (`a`: 101 -> 102 -> 105 => 1 gap, 2 missed packets).
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = ws_listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                let frames = vec![
+                    json!({
+                        "stream": "btcusdt@depth5@100ms",
+                        "data": {
+                            "E": 1_735_689_600_000_i64,
+                            "lastUpdateId": 5001,
+                            "bids": [["68500.0", "1.5"], ["68499.5", "2.0"], ["68499.0", "3.5"], ["68498.5", "4.0"], ["68498.0", "5.0"]],
+                            "asks": [["68500.5", "1.2"], ["68501.0", "2.1"], ["68501.5", "3.0"], ["68502.0", "4.2"], ["68502.5", "5.5"]]
+                        }
+                    }),
+                    json!({
+                        "stream": "btcusdt@aggTrade",
+                        "data": { "E": 1_735_689_600_050_i64, "a": 101, "p": "68500.5", "q": "0.25", "m": false }
+                    }),
+                    json!({
+                        "stream": "btcusdt@depth5@100ms",
+                        "data": {
+                            "E": 1_735_689_600_100_i64,
+                            "lastUpdateId": 5008,
+                            "bids": [["68500.5", "1.8"], ["68500.0", "2.2"], ["68499.5", "3.1"], ["68499.0", "4.0"], ["68498.5", "5.0"]],
+                            "asks": [["68501.0", "1.0"], ["68501.5", "2.0"], ["68502.0", "3.2"], ["68502.5", "4.1"], ["68503.0", "5.2"]]
+                        }
+                    }),
+                    json!({
+                        "stream": "btcusdt@aggTrade",
+                        "data": { "E": 1_735_689_600_150_i64, "a": 102, "p": "68501.0", "q": "0.40", "m": false }
+                    }),
+                    // Deliberate sequence jump from 102 -> 105 (2 missed trades: 103, 104)
+                    json!({
+                        "stream": "btcusdt@aggTrade",
+                        "data": { "E": 1_735_689_600_250_i64, "a": 105, "p": "68500.5", "q": "0.15", "m": true }
+                    }),
+                    json!({
+                        "stream": "btcusdt@depth5@100ms",
+                        "data": {
+                            "E": 1_735_689_600_300_i64,
+                            "lastUpdateId": 5015,
+                            "bids": [["68501.0", "2.1"], ["68500.5", "2.5"], ["68500.0", "3.0"], ["68499.5", "4.0"], ["68499.0", "5.0"]],
+                            "asks": [["68501.5", "0.9"], ["68502.0", "1.9"], ["68502.5", "3.1"], ["68503.0", "4.0"], ["68503.5", "5.1"]]
+                        }
+                    }),
+                ];
+                for f in frames {
+                    let _ = ws.send(WsMsg::Text(f.to_string().into())).await;
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                // Keep socket open until recorder stops
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    });
+
+    // Reject non-loopback ws_endpoint_override (SSRF guard)
+    let (st_ssrf, _) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "BTCUSDT",
+                "feed_source": "binance_hft_l2",
+                "ws_endpoint_override": "ws://evil.example.com:9000/ws"
+            })),
+        )
+        .await;
+    assert_eq!(st_ssrf, StatusCode::BAD_REQUEST);
+
+    // Start live L2 recorder against loopback WS stream
+    let (st_start, start_snap) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "BTCUSDT",
+                "feed_source": "binance_hft_l2",
+                "dataset_prefix": "rec-l2-btc",
+                "rotate_daily": true,
+                "flush_every_events": 3,
+                "ws_endpoint_override": format!("ws://127.0.0.1:{ws_port}/stream")
+            })),
+        )
+        .await;
+    assert_eq!(st_start, StatusCode::OK);
+    assert_eq!(start_snap["provenance"], "live_recorded");
+    assert_eq!(start_snap["schema_kind"], "order_book_l2");
+    let rec_id = start_snap["id"].as_str().unwrap().to_string();
+
+    // Poll until all 6 events are captured
+    let mut latest = start_snap;
+    for _ in 0..40 {
+        let (st_get, s) = srv
+            .json_request(Method::GET, &format!("/api/recorder/{rec_id}"), None)
+            .await;
+        assert_eq!(st_get, StatusCode::OK);
+        latest = s;
+        if latest["events_recorded"].as_u64().unwrap_or(0) >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(latest["events_recorded"], 6);
+
+    // Stop recorder & finalize Snappy Parquet dataset
+    let (st_stop, final_snap) = srv
+        .json_request(Method::POST, &format!("/api/recorder/{rec_id}/stop"), None)
+        .await;
+    assert_eq!(st_stop, StatusCode::OK);
+    assert_eq!(final_snap["running"], false);
+    assert_eq!(final_snap["books_recorded"], 3);
+    assert_eq!(final_snap["ticks_recorded"], 3);
+    assert_eq!(final_snap["sequence_gaps"], 1);
+    assert_eq!(final_snap["missed_sequences"], 2);
+    assert!(final_snap["bytes_on_disk"].as_u64().unwrap_or(0) > 0);
+    let ds_name = final_snap["active_partition_dataset"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ds_name.starts_with("rec-l2-btc-"));
+
+    // Verify catalog metadata & sequence-gap warning on the finalized Snappy Parquet dataset
+    let (st_ds, ds_sum) = srv
+        .json_request(Method::GET, &format!("/api/datasets/{ds_name}"), None)
+        .await;
+    assert_eq!(st_ds, StatusCode::OK);
+    assert_eq!(ds_sum["info"]["provenance"], "live_recorded");
+    assert_eq!(ds_sum["info"]["schema_kind"], "order_book_l2");
+    assert_eq!(ds_sum["info"]["row_count"], 6);
+    assert!(ds_sum["info"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("Sequence gap detected")));
+
+    // Verify HFT Microstructure Profiler natively analyzes the LiveRecorded L2 dataset
+    let (st_hft, hft_rep) = srv
+        .json_request(
+            Method::POST,
+            "/api/hft/analyze",
+            Some(json!({ "dataset": ds_name })),
+        )
+        .await;
+    assert_eq!(st_hft, StatusCode::OK);
+    assert_eq!(hft_rep["symbol"], "BTCUSDT");
+    assert!(hft_rep["tick_count"].as_u64().unwrap_or(0) >= 3);
+
+    // Delete stopped recorder session
+    let (st_del, _) = srv
+        .json_request(Method::DELETE, &format!("/api/recorder/{rec_id}"), None)
+        .await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    // Verify strict provenance honesty: SimulatedTick recorder MUST remain tagged `synthetic`
+    let (st_sim, sim_snap) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "ETHUSDT",
+                "feed_source": "simulated_tick",
+                "capture_l2": true,
+                "sim_interval_ms": 10,
+                "rotate_daily": false,
+                "dataset_prefix": "sim-eth-l2"
+            })),
+        )
+        .await;
+    assert_eq!(st_sim, StatusCode::OK);
+    assert_eq!(sim_snap["provenance"], "synthetic");
+    let sim_id = sim_snap["id"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (st_sim_stop, sim_done) = srv
+        .json_request(Method::POST, &format!("/api/recorder/{sim_id}/stop"), None)
+        .await;
+    assert_eq!(st_sim_stop, StatusCode::OK);
+    assert_eq!(sim_done["provenance"], "synthetic");
+}
+
+#[tokio::test]
+async fn v26_paginated_historical_backfill_ws_progress_and_incremental_append_e2e() {
+    use axum::{extract::Query as AxumQuery, routing::get, Json as AxumJson, Router as AxumRouter};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Mock Binance klines server serving 25 1h bars (t0 + i*3600s) with pagination by startTime/endTime/limit.
+    // We also allow mutating bar #14's close price before the incremental append to verify boundary candle update!
+    let t0_ms: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
+    let hour_ms: i64 = 3_600_000;
+    let bar14_close_bits = Arc::new(AtomicU64::new((414.0_f64).to_bits()));
+    let bar14_for_srv = bar14_close_bits.clone();
+
+    let mock_app = AxumRouter::new().route(
+        "/api/v3/klines",
+        get(move |AxumQuery(q): AxumQuery<HashMap<String, String>>| {
+            let b14_bits = bar14_for_srv.clone();
+            async move {
+                let start_ms = q
+                    .get("startTime")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let end_ms = q
+                    .get("endTime")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(i64::MAX);
+                let limit = q
+                    .get("limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1000);
+                let b14_close = f64::from_bits(b14_bits.load(Ordering::Relaxed));
+
+                let mut rows = Vec::new();
+                for i in 0..25_i64 {
+                    let ts = t0_ms + i * hour_ms;
+                    if ts >= start_ms && ts <= end_ms {
+                        let px = if i == 14 {
+                            b14_close
+                        } else {
+                            400.0 + (i as f64)
+                        };
+                        rows.push(json!([
+                            ts,
+                            format!("{:.2}", px - 0.5),
+                            format!("{:.2}", px + 1.0),
+                            format!("{:.2}", px - 1.0),
+                            format!("{:.2}", px),
+                            "125.0"
+                        ]));
+                        if rows.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                AxumJson(Value::Array(rows))
+            }
+        }),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn().await;
+
+    // Connect authenticated WebSocket client to /ws/engine to capture backfill progress events
+    let mut ws_req = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Origin", format!("http://127.0.0.1:{}", srv.port).parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("X-QuantLab-Token", srv.token.parse().unwrap());
+    let (mut engine_ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+
+    // 1. Paginated backfill of bars 0..14 (15 hourly bars across 3 pages of limit=5)
+    let run_id = "e2e-backfill-page-test";
+    let (st_f1, info1) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance",
+                "symbol": "BTCUSDT",
+                "interval": "1h",
+                "limit": 5,
+                "pacing_ms": 5,
+                "dataset_name": "paginated-btc-1h",
+                "start_ts": "2025-01-01T00:00:00Z",
+                "end_ts": "2025-01-01T14:00:00Z",
+                "run_id": run_id,
+                "loopback_base_url": format!("http://127.0.0.1:{mock_port}")
+            })),
+        )
+        .await;
+    assert_eq!(st_f1, StatusCode::OK);
+    assert_eq!(info1["row_count"], 15);
+    assert_eq!(info1["provenance"], "real_historical");
+
+    // Verify `/ws/engine` received multi-page progress + completed events for `run_id`
+    let mut progress_count = 0usize;
+    let mut saw_completed = false;
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(400), engine_ws.next()).await
+    {
+        if let Ok(txt) = frame.into_text() {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v["run_id"] == run_id {
+                    if v["type"] == "progress" {
+                        progress_count += 1;
+                    } else if v["type"] == "completed" {
+                        saw_completed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        progress_count >= 3,
+        "Expected >= 3 paginated /ws/engine progress events, got {progress_count}"
+    );
+    assert!(saw_completed, "Expected /ws/engine completed event for backfill");
+
+    // 2. Update boundary bar #14's close price (414.0 -> 499.5) and run incremental append
+    //    WITHOUT specifying `start_ts` (verifying auto-resume from existing `end_ts_ns` + deduplication!)
+    bar14_close_bits.store((499.5_f64).to_bits(), Ordering::Relaxed);
+    let (st_f2, info2) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance",
+                "symbol": "BTCUSDT",
+                "interval": "1h",
+                "limit": 6,
+                "pacing_ms": 5,
+                "dataset_name": "paginated-btc-1h",
+                "end_ts": "2025-01-02T00:00:00Z",
+                "append_to_existing": true,
+                "loopback_base_url": format!("http://127.0.0.1:{mock_port}")
+            })),
+        )
+        .await;
+    assert_eq!(st_f2, StatusCode::OK);
+    assert_eq!(
+        info2["row_count"], 25,
+        "Incremental append across bars 14..24 onto 0..14 must deduplicate to exact 25 bars"
+    );
+
+    let (st_sum, sum) = srv
+        .json_request(Method::GET, "/api/datasets/paginated-btc-1h", None)
+        .await;
+    assert_eq!(st_sum, StatusCode::OK);
+    let bars = sum["preview_bars"].as_array().unwrap();
+    assert_eq!(bars.len(), 25);
+    assert!(
+        (bars[14]["close"].as_f64().unwrap() - 499.5).abs() < 1e-6,
+        "Refetched boundary candle #14 must update cleanly to finalized close 499.5"
+    );
+}
+

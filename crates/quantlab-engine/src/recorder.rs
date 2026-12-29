@@ -1,0 +1,692 @@
+use anyhow::{anyhow, Result};
+use chrono::{TimeZone, Utc};
+use dashmap::DashMap;
+use parking_lot::RwLock;
+use quantlab_core::{
+    now_ns, AssetClass, DataProvenance, DatasetSchemaKind, MarketEvent, Tick,
+};
+use quantlab_data::{sanitize_dataset_filename, DataCatalog};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use crate::adapters::{
+    normalize_binance_stream_symbol, stream_binance_book_ticker_url, stream_binance_hft_l2_url,
+    validate_loopback_ws_override, validate_market_symbol, LiveMarketPacket, MarketFeedSource,
+};
+use crate::ibkr::{stream_ibkr_recorder_packets, validate_ibkr_symbol_spec, IbkrConfig};
+use crate::paper::{run_sim_tick_feed, synthesize_l2_book};
+
+pub const DEFAULT_MAX_ACTIVE_RECORDERS: usize = 8;
+pub const DEFAULT_MAX_STOPPED_RECORDERS: usize = 24;
+
+fn default_true() -> bool {
+    true
+}
+fn default_flush_events() -> usize {
+    250
+}
+fn default_sim_interval_ms() -> u64 {
+    25
+}
+fn default_sim_start_px() -> f64 {
+    68_500.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecorderStartRequest {
+    pub symbol: String,
+    #[serde(default)]
+    pub feed_source: MarketFeedSource,
+    #[serde(default)]
+    pub dataset_prefix: Option<String>,
+    #[serde(default)]
+    pub asset_class: Option<AssetClass>,
+    /// Daily UTC Parquet partition rotation (`{prefix}-{YYYY-MM-DD}`).
+    #[serde(default = "default_true")]
+    pub rotate_daily: bool,
+    /// When true on `SimulatedTick`, also synthesizes 5-level L2 OrderBook snapshots.
+    #[serde(default)]
+    pub capture_l2: bool,
+    #[serde(default = "default_flush_events")]
+    pub flush_every_events: usize,
+    #[serde(default = "default_sim_interval_ms")]
+    pub sim_interval_ms: u64,
+    #[serde(default = "default_sim_start_px")]
+    pub sim_start_price: f64,
+    #[serde(default)]
+    pub ibkr: Option<IbkrConfig>,
+    /// Optional loopback-only (`ws://127.0.0.1:<port>...`) WebSocket endpoint override for local testing.
+    #[serde(default)]
+    pub ws_endpoint_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecorderSessionSnapshot {
+    pub id: String,
+    pub symbol: String,
+    pub feed_source: MarketFeedSource,
+    pub asset_class: AssetClass,
+    pub schema_kind: DatasetSchemaKind,
+    pub provenance: DataProvenance,
+    pub dataset_prefix: String,
+    pub active_partition_dataset: String,
+    pub rotated_datasets: Vec<String>,
+    pub rotate_daily: bool,
+    pub running: bool,
+    pub events_recorded: u64,
+    pub books_recorded: u64,
+    pub ticks_recorded: u64,
+    pub events_per_sec: f64,
+    pub bytes_on_disk: u64,
+    pub sequence_gaps: u64,
+    pub missed_sequences: u64,
+    pub last_seq_id: Option<i64>,
+    pub last_event_ts_ns: Option<i64>,
+    pub started_at: String,
+    pub stopped_at: Option<String>,
+    pub error: Option<String>,
+}
+
+struct RecorderHandle {
+    snapshot: Arc<RwLock<RecorderSessionSnapshot>>,
+    stop_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+pub struct LiveFeedRecorderManager {
+    sessions: DashMap<String, RecorderHandle>,
+    max_active: usize,
+    max_stopped: usize,
+}
+
+impl Default for LiveFeedRecorderManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn utc_date_tag(ts_ns: i64) -> String {
+    Utc.timestamp_nanos(ts_ns).format("%Y-%m-%d").to_string()
+}
+
+fn partition_name(prefix: &str, rotate_daily: bool, date_tag: &str) -> String {
+    if rotate_daily {
+        format!("{prefix}-{date_tag}")
+    } else {
+        prefix.to_string()
+    }
+}
+
+impl LiveFeedRecorderManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: DashMap::new(),
+            max_active: DEFAULT_MAX_ACTIVE_RECORDERS,
+            max_stopped: DEFAULT_MAX_STOPPED_RECORDERS,
+        }
+    }
+
+    fn prune_stopped(&self) {
+        let mut stopped: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let s = e.value().snapshot.read();
+                if !s.running {
+                    Some((e.key().clone(), s.started_at.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if stopped.len() <= self.max_stopped {
+            return;
+        }
+        stopped.sort_by(|a, b| a.1.cmp(&b.1));
+        let excess = stopped.len() - self.max_stopped;
+        for (old_id, _) in stopped.into_iter().take(excess) {
+            self.sessions.remove(&old_id);
+        }
+    }
+
+    pub fn list(&self) -> Vec<RecorderSessionSnapshot> {
+        let mut out: Vec<RecorderSessionSnapshot> = self
+            .sessions
+            .iter()
+            .map(|e| e.value().snapshot.read().clone())
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Result<RecorderSessionSnapshot> {
+        self.sessions
+            .get(id)
+            .map(|e| e.value().snapshot.read().clone())
+            .ok_or_else(|| anyhow!("Live recorder session not found: {id}"))
+    }
+
+    pub fn delete_stopped(&self, id: &str) -> Result<()> {
+        if let Some(entry) = self.sessions.get(id) {
+            if entry.value().snapshot.read().running {
+                return Err(anyhow!(
+                    "Cannot delete active recorder session {id}; stop it first"
+                ));
+            }
+        } else {
+            return Err(anyhow!("Live recorder session not found: {id}"));
+        }
+        self.sessions.remove(id);
+        Ok(())
+    }
+
+    pub async fn start(
+        &self,
+        req: RecorderStartRequest,
+        catalog: Arc<DataCatalog>,
+        default_ibkr: IbkrConfig,
+    ) -> Result<RecorderSessionSnapshot> {
+        self.prune_stopped();
+        let active = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().snapshot.read().running)
+            .count();
+        if active >= self.max_active {
+            return Err(anyhow!(
+                "Maximum concurrent active live recorders ({}) reached; stop an existing recorder first",
+                self.max_active
+            ));
+        }
+
+        let symbol = match req.feed_source {
+            MarketFeedSource::IbkrTws => validate_ibkr_symbol_spec(&req.symbol)?,
+            _ => validate_market_symbol(&req.symbol)?,
+        };
+
+        let ws_override = match req.ws_endpoint_override.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_loopback_ws_override(raw)?),
+            _ => None,
+        };
+
+        // Enforce strict data provenance honesty (AGENTS.md Principle #2):
+        // Real external WebSocket/TWS socket streams are tagged `LiveRecorded`;
+        // in-process RNG synthetic streams remain tagged `Synthetic`.
+        let provenance = match req.feed_source {
+            MarketFeedSource::BinanceWs
+            | MarketFeedSource::BinanceHftL2
+            | MarketFeedSource::IbkrTws => DataProvenance::LiveRecorded,
+            MarketFeedSource::SimulatedTick => DataProvenance::Synthetic,
+        };
+
+        let is_l2 = matches!(req.feed_source, MarketFeedSource::BinanceHftL2)
+            || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2);
+        let schema_kind = if is_l2 {
+            DatasetSchemaKind::OrderBookL2
+        } else {
+            DatasetSchemaKind::Ticks
+        };
+
+        let ibkr_cfg = req.ibkr.unwrap_or(default_ibkr);
+        let asset_class = req.asset_class.unwrap_or_else(|| match req.feed_source {
+            MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => AssetClass::Crypto,
+            MarketFeedSource::IbkrTws => match ibkr_cfg.sec_type.trim().to_uppercase().as_str() {
+                "FUT" => AssetClass::Futures,
+                "CASH" => AssetClass::Forex,
+                "CRYPTO" => AssetClass::Crypto,
+                _ => AssetClass::Equity,
+            },
+            MarketFeedSource::SimulatedTick => AssetClass::Crypto,
+        });
+
+        let feed_tag = match req.feed_source {
+            MarketFeedSource::BinanceHftL2 => "live-l2",
+            MarketFeedSource::BinanceWs => "live-l1",
+            MarketFeedSource::IbkrTws => "ibkr-live",
+            MarketFeedSource::SimulatedTick => "sim-rec",
+        };
+        let raw_prefix = req
+            .dataset_prefix
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{feed_tag}-{}", symbol.to_lowercase()));
+        let dataset_prefix = sanitize_dataset_filename(&raw_prefix);
+        let start_ns = now_ns();
+        let initial_date = utc_date_tag(start_ns);
+        let initial_dataset = partition_name(&dataset_prefix, req.rotate_daily, &initial_date);
+
+        let id = Uuid::new_v4().to_string();
+        let init_snap = RecorderSessionSnapshot {
+            id: id.clone(),
+            symbol: symbol.clone(),
+            feed_source: req.feed_source,
+            asset_class,
+            schema_kind,
+            provenance,
+            dataset_prefix: dataset_prefix.clone(),
+            active_partition_dataset: initial_dataset.clone(),
+            rotated_datasets: vec![initial_dataset],
+            rotate_daily: req.rotate_daily,
+            running: true,
+            events_recorded: 0,
+            books_recorded: 0,
+            ticks_recorded: 0,
+            events_per_sec: 0.0,
+            bytes_on_disk: 0,
+            sequence_gaps: 0,
+            missed_sequences: 0,
+            last_seq_id: None,
+            last_event_ts_ns: None,
+            started_at: Utc::now().to_rfc3339(),
+            stopped_at: None,
+            error: None,
+        };
+
+        let shared_snap = Arc::new(RwLock::new(init_snap.clone()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+
+        self.sessions.insert(
+            id.clone(),
+            RecorderHandle {
+                snapshot: shared_snap.clone(),
+                stop_tx,
+                done_rx,
+            },
+        );
+
+        let flush_every = req.flush_every_events.clamp(1, 50_000);
+        let rotate_daily = req.rotate_daily;
+        let sim_interval_ms = req.sim_interval_ms.clamp(1, 5_000);
+        let sim_start_price = req.sim_start_price.max(0.01);
+        let feed_source = req.feed_source;
+
+        tokio::spawn(async move {
+            let (pkt_tx, mut pkt_rx) = mpsc::channel::<LiveMarketPacket>(2_048);
+            let feed_stop = stop_rx.clone();
+            let feed_sym = symbol.clone();
+            let feed_err_snap = shared_snap.clone();
+
+            tokio::spawn(async move {
+                let res: Result<()> = match feed_source {
+                    MarketFeedSource::BinanceWs => {
+                        if let Some(url) = ws_override {
+                            let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
+                                .unwrap_or_else(|_| (feed_sym.clone(), feed_sym.to_lowercase()));
+                            stream_binance_book_ticker_url(upper, &url, pkt_tx, feed_stop).await
+                        } else {
+                            crate::adapters::stream_binance_book_ticker(feed_sym, pkt_tx, feed_stop)
+                                .await
+                        }
+                    }
+                    MarketFeedSource::BinanceHftL2 => {
+                        if let Some(url) = ws_override {
+                            let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
+                                .unwrap_or_else(|_| (feed_sym.clone(), feed_sym.to_lowercase()));
+                            stream_binance_hft_l2_url(upper, &url, pkt_tx, feed_stop).await
+                        } else {
+                            crate::adapters::stream_binance_hft_l2(feed_sym, pkt_tx, feed_stop)
+                                .await
+                        }
+                    }
+                    MarketFeedSource::IbkrTws => {
+                        stream_ibkr_recorder_packets(ibkr_cfg, feed_sym, pkt_tx, feed_stop).await
+                    }
+                    MarketFeedSource::SimulatedTick => {
+                        run_sim_tick_feed(
+                            feed_sym,
+                            sim_start_price,
+                            sim_interval_ms,
+                            pkt_tx,
+                            feed_stop,
+                        )
+                        .await;
+                        Ok(())
+                    }
+                };
+                if let Err(err) = res {
+                    feed_err_snap.write().error = Some(err.to_string());
+                }
+            });
+
+            let started_inst = Instant::now();
+            let mut cur_date = initial_date;
+            let mut cur_dataset = partition_name(&dataset_prefix, rotate_daily, &cur_date);
+            let mut tick_buf: Vec<Tick> = Vec::with_capacity(flush_every);
+            let mut l2_buf: Vec<MarketEvent> = Vec::with_capacity(flush_every);
+            let mut gap_warnings: Vec<String> = Vec::new();
+            let mut prev_seq_id: Option<i64> = None;
+            let mut prev_book_update_id: Option<i64> = None;
+            let mut stop_watch = stop_rx;
+            let mut flush_timer = tokio::time::interval(Duration::from_secs(5));
+            flush_timer.tick().await; // consume initial immediate tick
+
+            let flush_partition = |cat: &Arc<DataCatalog>,
+                                   ds_name: &str,
+                                   sym: &str,
+                                   feed: MarketFeedSource,
+                                   ac: AssetClass,
+                                   prov: DataProvenance,
+                                   l2_mode: bool,
+                                   t_buf: &mut Vec<Tick>,
+                                   e_buf: &mut Vec<MarketEvent>,
+                                   warns: &[String],
+                                   snap_lock: &Arc<RwLock<RecorderSessionSnapshot>>| {
+                if (l2_mode && e_buf.is_empty()) || (!l2_mode && t_buf.is_empty()) {
+                    return;
+                }
+                let desc = format!(
+                    "LiveFeedRecorder archive for {sym} ({feed:?}, schema={}, seq_gaps={})",
+                    if l2_mode { "order_book_l2" } else { "ticks" },
+                    snap_lock.read().sequence_gaps
+                );
+                let res = if l2_mode {
+                    let batch = std::mem::take(e_buf);
+                    cat.append_recorded_l2_events(ds_name, &desc, ac, prov, batch, warns.to_vec())
+                } else {
+                    let batch = std::mem::take(t_buf);
+                    cat.append_recorded_ticks(ds_name, &desc, ac, prov, batch, warns.to_vec())
+                };
+                match res {
+                    Ok(info) => {
+                        let mut w = snap_lock.write();
+                        let total_bytes: u64 = w
+                            .rotated_datasets
+                            .iter()
+                            .filter_map(|d| cat.get(d).ok().map(|i| i.file_size_bytes))
+                            .sum();
+                        w.bytes_on_disk = total_bytes.max(info.file_size_bytes);
+                    }
+                    Err(e) => {
+                        snap_lock.write().error = Some(format!("Parquet flush failed: {e}"));
+                    }
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    _ = stop_watch.changed() => {
+                        if *stop_watch.borrow() {
+                            // Drain any already-queued packets in channel before final flush
+                            while let Ok(pkt) = pkt_rx.try_recv() {
+                                Self::ingest_packet(
+                                    pkt,
+                                    is_l2,
+                                    feed_source,
+                                    &mut tick_buf,
+                                    &mut l2_buf,
+                                    &mut prev_seq_id,
+                                    &mut prev_book_update_id,
+                                    &mut gap_warnings,
+                                    &shared_snap,
+                                    &started_inst,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    _ = flush_timer.tick() => {
+                        let cat_cl = catalog.clone();
+                        let ds_cl = cur_dataset.clone();
+                        let sym_cl = symbol.clone();
+                        let warns_cl = gap_warnings.clone();
+                        let snap_cl = shared_snap.clone();
+                        let mut t_take = std::mem::take(&mut tick_buf);
+                        let mut e_take = std::mem::take(&mut l2_buf);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            flush_partition(
+                                &cat_cl,
+                                &ds_cl,
+                                &sym_cl,
+                                feed_source,
+                                asset_class,
+                                provenance,
+                                is_l2,
+                                &mut t_take,
+                                &mut e_take,
+                                &warns_cl,
+                                &snap_cl,
+                            );
+                        })
+                        .await;
+                    }
+                    maybe_pkt = pkt_rx.recv() => {
+                        let Some(pkt) = maybe_pkt else {
+                            break;
+                        };
+                        let pkt_ts = pkt.tick.ts_ns;
+                        if rotate_daily {
+                            let pkt_date = utc_date_tag(pkt_ts);
+                            if pkt_date != cur_date {
+                                // Flush completed UTC day partition before rotating to new date
+                                let cat_cl = catalog.clone();
+                                let ds_cl = cur_dataset.clone();
+                                let sym_cl = symbol.clone();
+                                let warns_cl = gap_warnings.clone();
+                                let snap_cl = shared_snap.clone();
+                                let mut t_take = std::mem::take(&mut tick_buf);
+                                let mut e_take = std::mem::take(&mut l2_buf);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    flush_partition(
+                                        &cat_cl,
+                                        &ds_cl,
+                                        &sym_cl,
+                                        feed_source,
+                                        asset_class,
+                                        provenance,
+                                        is_l2,
+                                        &mut t_take,
+                                        &mut e_take,
+                                        &warns_cl,
+                                        &snap_cl,
+                                    );
+                                })
+                                .await;
+
+                                cur_date = pkt_date;
+                                cur_dataset = partition_name(&dataset_prefix, true, &cur_date);
+                                let mut w = shared_snap.write();
+                                w.active_partition_dataset = cur_dataset.clone();
+                                if !w.rotated_datasets.contains(&cur_dataset) {
+                                    w.rotated_datasets.push(cur_dataset.clone());
+                                }
+                            }
+                        }
+
+                        Self::ingest_packet(
+                            pkt,
+                            is_l2,
+                            feed_source,
+                            &mut tick_buf,
+                            &mut l2_buf,
+                            &mut prev_seq_id,
+                            &mut prev_book_update_id,
+                            &mut gap_warnings,
+                            &shared_snap,
+                            &started_inst,
+                        );
+
+                        let buffered = if is_l2 { l2_buf.len() } else { tick_buf.len() };
+                        if buffered >= flush_every {
+                            let cat_cl = catalog.clone();
+                            let ds_cl = cur_dataset.clone();
+                            let sym_cl = symbol.clone();
+                            let warns_cl = gap_warnings.clone();
+                            let snap_cl = shared_snap.clone();
+                            let mut t_take = std::mem::take(&mut tick_buf);
+                            let mut e_take = std::mem::take(&mut l2_buf);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                flush_partition(
+                                    &cat_cl,
+                                    &ds_cl,
+                                    &sym_cl,
+                                    feed_source,
+                                    asset_class,
+                                    provenance,
+                                    is_l2,
+                                    &mut t_take,
+                                    &mut e_take,
+                                    &warns_cl,
+                                    &snap_cl,
+                                );
+                            })
+                            .await;
+                        }
+                    }
+                }
+            }
+
+            // Final flush on recorder stop / stream EOF
+            let cat_cl = catalog.clone();
+            let ds_cl = cur_dataset.clone();
+            let sym_cl = symbol.clone();
+            let warns_cl = gap_warnings.clone();
+            let snap_cl = shared_snap.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                flush_partition(
+                    &cat_cl,
+                    &ds_cl,
+                    &sym_cl,
+                    feed_source,
+                    asset_class,
+                    provenance,
+                    is_l2,
+                    &mut tick_buf,
+                    &mut l2_buf,
+                    &warns_cl,
+                    &snap_cl,
+                );
+            })
+            .await;
+
+            {
+                let mut w = shared_snap.write();
+                w.running = false;
+                w.stopped_at = Some(Utc::now().to_rfc3339());
+            }
+            let _ = done_tx.send(true);
+        });
+
+        Ok(init_snap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_packet(
+        pkt: LiveMarketPacket,
+        is_l2: bool,
+        feed_source: MarketFeedSource,
+        tick_buf: &mut Vec<Tick>,
+        l2_buf: &mut Vec<MarketEvent>,
+        prev_seq_id: &mut Option<i64>,
+        prev_book_update_id: &mut Option<i64>,
+        gap_warnings: &mut Vec<String>,
+        shared_snap: &Arc<RwLock<RecorderSessionSnapshot>>,
+        started_inst: &Instant,
+    ) {
+        let mut gaps_delta = 0_u64;
+        let mut missed_delta = 0_u64;
+
+        if let Some(seq) = pkt.seq_id {
+            if let Some(prev) = *prev_seq_id {
+                if seq > prev + 1 {
+                    gaps_delta += 1;
+                    let missed = (seq - prev - 1) as u64;
+                    missed_delta += missed;
+                    if gap_warnings.len() < 25 {
+                        gap_warnings.push(format!(
+                            "Sequence gap detected: expected seq {}, received {} ({missed} missed packets)",
+                            prev + 1,
+                            seq
+                        ));
+                    }
+                } else if seq < prev {
+                    gaps_delta += 1;
+                    if gap_warnings.len() < 25 {
+                        gap_warnings.push(format!(
+                            "Out-of-order sequence detected: prev {prev} -> {seq}"
+                        ));
+                    }
+                }
+            }
+            *prev_seq_id = Some(seq);
+        }
+
+        if let Some(upd) = pkt.book_update_id {
+            if let Some(prev_upd) = *prev_book_update_id {
+                if upd < prev_upd {
+                    gaps_delta += 1;
+                    if gap_warnings.len() < 25 {
+                        gap_warnings.push(format!(
+                            "OrderBook updateId regression detected: prev {prev_upd} -> {upd}"
+                        ));
+                    }
+                }
+            }
+            *prev_book_update_id = Some(upd);
+        }
+
+        let ts_ns = pkt.tick.ts_ns;
+        let mut book_inc = 0_u64;
+        let mut tick_inc = 0_u64;
+
+        if is_l2 {
+            if pkt.tick.size > 0.0 && feed_source == MarketFeedSource::BinanceHftL2 {
+                // Aggressor trade event interleaved in L2 stream
+                l2_buf.push(MarketEvent::Tick(pkt.tick));
+                tick_inc += 1;
+            } else if let Some(ob) = pkt.orderbook {
+                l2_buf.push(MarketEvent::OrderBook(ob));
+                book_inc += 1;
+            } else {
+                let synth_ob = synthesize_l2_book(&pkt.tick);
+                l2_buf.push(MarketEvent::OrderBook(synth_ob));
+                book_inc += 1;
+            }
+        } else {
+            tick_buf.push(pkt.tick);
+            tick_inc += 1;
+        }
+
+        let elapsed_s = started_inst.elapsed().as_secs_f64().max(0.001);
+        let mut w = shared_snap.write();
+        w.events_recorded += book_inc + tick_inc;
+        w.books_recorded += book_inc;
+        w.ticks_recorded += tick_inc;
+        w.sequence_gaps += gaps_delta;
+        w.missed_sequences += missed_delta;
+        if pkt.seq_id.is_some() {
+            w.last_seq_id = pkt.seq_id;
+        }
+        w.last_event_ts_ns = Some(ts_ns);
+        w.events_per_sec = (w.events_recorded as f64) / elapsed_s;
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<RecorderSessionSnapshot> {
+        let (stop_tx, mut done_rx, snap_arc) = {
+            let entry = self
+                .sessions
+                .get(id)
+                .ok_or_else(|| anyhow!("Live recorder session not found: {id}"))?;
+            (
+                entry.value().stop_tx.clone(),
+                entry.value().done_rx.clone(),
+                entry.value().snapshot.clone(),
+            )
+        };
+        let _ = stop_tx.send(true);
+        if !*done_rx.borrow() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                while !*done_rx.borrow() {
+                    if done_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        let snap = snap_arc.read().clone();
+        Ok(snap)
+    }
+}

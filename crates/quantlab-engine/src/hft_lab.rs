@@ -138,12 +138,12 @@ pub fn analyze_hft_microstructure(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| events[0].symbol().to_uppercase());
 
-    let mut ticks = Vec::with_capacity(events.len());
+    let mut target_events = Vec::with_capacity(events.len());
     for ev in events {
         match ev {
             MarketEvent::Tick(t) => {
                 if t.symbol.eq_ignore_ascii_case(&target_symbol) {
-                    ticks.push(t);
+                    target_events.push(MarketEvent::Tick(t));
                 }
             }
             MarketEvent::Bar(b) => {
@@ -152,7 +152,7 @@ pub fn analyze_hft_microstructure(
                     let half_s = ((b.high - b.low).max(mid * 0.0002)) * 0.15;
                     let dir = if b.close >= b.open { 1.0 } else { -1.0 };
                     let base_q = (b.volume.max(10.0)).sqrt();
-                    ticks.push(Tick {
+                    target_events.push(MarketEvent::Tick(Tick {
                         symbol: b.symbol,
                         ts_ns: b.ts_ns,
                         price: if dir > 0.0 { mid + half_s } else { mid - half_s },
@@ -161,29 +161,20 @@ pub fn analyze_hft_microstructure(
                         ask: mid + half_s,
                         bid_size: base_q * if dir > 0.0 { 1.35 } else { 0.75 },
                         ask_size: base_q * if dir < 0.0 { 1.35 } else { 0.75 },
-                    });
+                    }));
                 }
             }
             MarketEvent::OrderBook(ob) => {
-                if ob.symbol.eq_ignore_ascii_case(&target_symbol) {
-                    if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
-                        ticks.push(Tick {
-                            symbol: ob.symbol,
-                            ts_ns: ob.ts_ns,
-                            price: (b0.price + a0.price) * 0.5,
-                            size: (b0.size + a0.size) * 0.1,
-                            bid: b0.price,
-                            ask: a0.price,
-                            bid_size: b0.size,
-                            ask_size: a0.size,
-                        });
-                    }
+                if ob.symbol.eq_ignore_ascii_case(&target_symbol)
+                    && (!ob.bids.is_empty() || !ob.asks.is_empty())
+                {
+                    target_events.push(MarketEvent::OrderBook(ob));
                 }
             }
         }
     }
 
-    if ticks.len() < 5 {
+    if target_events.len() < 5 {
         bail!(
             "Dataset '{}' has fewer than 5 events for symbol '{}'",
             req.dataset,
@@ -191,7 +182,7 @@ pub fn analyze_hft_microstructure(
         );
     }
 
-    let n = ticks.len();
+    let n = target_events.len();
     let mut reg = MicrostructureRegistry::new();
 
     let mut mids = Vec::with_capacity(n);
@@ -215,8 +206,12 @@ pub fn analyze_hft_microstructure(
     let stride = (n / max_points).max(1);
     let mut series = Vec::with_capacity(max_points + 2);
 
-    for (idx, tk) in ticks.iter().enumerate() {
-        let snap = reg.update_tick(tk);
+    for (idx, ev) in target_events.iter().enumerate() {
+        let snap = match ev {
+            MarketEvent::Tick(tk) => reg.update_tick(tk),
+            MarketEvent::OrderBook(ob) => reg.update_orderbook(ob),
+            MarketEvent::Bar(_) => continue,
+        };
         mids.push(snap.mid_price);
         sig_micro_div.push(snap.microprice_div_bps);
         sig_obi.push(snap.obi_l1);
@@ -259,8 +254,8 @@ pub fn analyze_hft_microstructure(
     spreads.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p95_spread_bps = spreads[((n as f64 * 0.95) as usize).min(n - 1)];
 
-    let first_ts = ticks.first().map(|t| t.ts_ns).unwrap_or(0);
-    let last_ts = ticks.last().map(|t| t.ts_ns).unwrap_or(0);
+    let first_ts = target_events.first().map(MarketEvent::ts_ns).unwrap_or(0);
+    let last_ts = target_events.last().map(MarketEvent::ts_ns).unwrap_or(0);
     let duration_secs = ((last_ts - first_ts).max(0) as f64) / 1_000_000_000.0;
 
     let signal_alpha = vec![

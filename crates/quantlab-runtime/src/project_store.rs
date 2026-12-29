@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use quantlab_core::{Resolution, StrategyLanguage};
+use quantlab_core::{Resolution, StrategyLanguage, SymbolProperties};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,8 @@ pub struct ProjectManifest {
     pub resolution: Resolution,
     #[serde(default)]
     pub parameters: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub symbol_properties: BTreeMap<String, SymbolProperties>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -178,6 +180,7 @@ impl StrategyProjectStore {
                 default_dataset: "synth-spy-1m".into(),
                 resolution: Resolution::default(),
                 parameters: BTreeMap::new(),
+                symbol_properties: BTreeMap::new(),
                 tags: Vec::new(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
             }
@@ -240,6 +243,7 @@ impl StrategyProjectStore {
             default_dataset: "synth-spy-1m".into(),
             resolution: Resolution::default(),
             parameters: BTreeMap::from([("symbol".into(), Value::String("SPY".into()))]),
+            symbol_properties: BTreeMap::new(),
             tags: vec![language.as_str().into()],
             updated_at: chrono::Utc::now().to_rfc3339(),
         };

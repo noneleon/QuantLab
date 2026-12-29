@@ -743,6 +743,7 @@ mod tests {
             realized_pnl: 0.0,
             total_fees: 0.0,
             positions: BTreeMap::new(),
+            ..Default::default()
         }
     }
 

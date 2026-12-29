@@ -1,6 +1,7 @@
 use quantlab_core::{
-    Bar, BarFillMode, ExecutionConfig, Fill, MarketEvent, Order, OrderRequest, OrderSide,
-    OrderStatus, OrderType, Tick, TimeInForce, TimestampNs,
+    Bar, BarFillMode, CorporateAction, CorporateActionKind, ExecutionConfig, Fill, MarketEvent,
+    Order, OrderBookLevel, OrderBookSnapshot, OrderRequest, OrderSide, OrderStatus, OrderType,
+    SymbolPropertiesRegistry, Tick, TimeInForce, TimestampNs,
 };
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
@@ -10,6 +11,8 @@ use crate::risk::RiskGate;
 
 /// Deterministic low-latency HFT & Institutional OMS / Matching Engine supporting:
 /// - Market, Limit, Post-Only (GTX), IOC/FOK, Stop, StopLimit, TrailingStop, and Bracket/OCO
+/// - Multi-Asset `SymbolProperties` Lot & Tick Quantization + Multiplier-Aware Fees/Impact
+/// - Multi-Level L2 `OrderBookSnapshot` Walk-the-Book VWAP Depth Matching & L2 Queue Depletion
 /// - Causal Bar Execution (`BarFillMode::NextBarOpen` default, optional `SameBarClose`)
 /// - Maker Rebates vs. Taker Fees
 /// - Symmetric Microsecond Order-Entry & Cancel Gateway Latency (`simulated_latency_us`)
@@ -17,20 +20,33 @@ use crate::risk::RiskGate;
 /// - Atomic Two-Sided Market-Maker Quote Replace (`sync_two_sided_quotes`) preserving queue priority
 pub struct MatchingEngine {
     pub config: ExecutionConfig,
+    pub symbols: SymbolPropertiesRegistry,
     pub open_orders: Vec<Order>,
     pub all_orders: Vec<Order>,
     pub fills: Vec<Fill>,
     order_idx_by_id: HashMap<String, usize>,
+    last_books: HashMap<String, OrderBookSnapshot>,
 }
 
 impl MatchingEngine {
     pub fn new(config: ExecutionConfig) -> Self {
+        let norm = config.normalized();
+        let mut symbols = SymbolPropertiesRegistry::new(&norm.base_currency, None);
+        symbols.extend_overrides(&norm.symbol_properties);
+        Self::with_symbols(norm, symbols)
+    }
+
+    pub fn with_symbols(config: ExecutionConfig, mut symbols: SymbolPropertiesRegistry) -> Self {
+        let norm = config.normalized();
+        symbols.extend_overrides(&norm.symbol_properties);
         Self {
-            config: config.normalized(),
+            config: norm,
+            symbols,
             open_orders: Vec::new(),
             all_orders: Vec::new(),
             fills: Vec::new(),
             order_idx_by_id: HashMap::new(),
+            last_books: HashMap::new(),
         }
     }
 
@@ -60,10 +76,116 @@ impl MatchingEngine {
         (self.config.simulated_latency_us as i64).saturating_mul(1_000)
     }
 
+    /// Quantizes an `OrderRequest`'s quantity toward zero to `lot_size` and its limit/stop/bracket
+    /// prices to valid exchange `tick_size` increments (flooring buy limits and ceiling sell limits).
+    pub fn quantize_order_request(&self, mut req: OrderRequest) -> OrderRequest {
+        let sym = req.symbol.trim().to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        req.symbol = sym;
+        if req.quantity.is_finite() && req.quantity > 0.0 {
+            req.quantity = props.quantize_qty_toward_zero(req.quantity);
+        }
+        req.limit_price = req
+            .limit_price
+            .map(|p| props.quantize_passive_quote_price(p, req.side));
+        req.stop_price = req.stop_price.map(|p| props.quantize_price_nearest(p));
+        let exit_side = match req.side {
+            OrderSide::Buy => OrderSide::Sell,
+            OrderSide::Sell => OrderSide::Buy,
+        };
+        req.take_profit = req
+            .take_profit
+            .map(|p| props.quantize_passive_quote_price(p, exit_side));
+        req.stop_loss = req.stop_loss.map(|p| props.quantize_price_nearest(p));
+        req
+    }
+
+    /// Adjusts resting open orders across stock splits (`Split`) and continuous futures contract rolls (`FuturesRoll`).
+    pub fn apply_corporate_action(&mut self, action: &CorporateAction) {
+        let sym = action.symbol.trim().to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        let mut synced = Vec::new();
+
+        match &action.kind {
+            CorporateActionKind::Split { ratio } if ratio.is_finite() && *ratio > 0.0 => {
+                let r = *ratio;
+                self.open_orders.retain_mut(|ord| {
+                    if ord.symbol != sym {
+                        return true;
+                    }
+                    let new_qty = props.quantize_qty_toward_zero(ord.quantity * r);
+                    let new_filled = props.quantize_qty_toward_zero(ord.filled_qty * r);
+                    if new_qty <= new_filled + 1e-12 {
+                        ord.status = OrderStatus::Cancelled;
+                        ord.updated_ts_ns = action.ts_ns;
+                        synced.push(ord.clone());
+                        return false;
+                    }
+                    ord.quantity = new_qty;
+                    ord.filled_qty = new_filled;
+                    if ord.avg_fill_price > 0.0 {
+                        ord.avg_fill_price /= r;
+                    }
+                    ord.limit_price = ord
+                        .limit_price
+                        .map(|p| props.quantize_passive_quote_price(p / r, ord.side));
+                    ord.stop_price = ord.stop_price.map(|p| props.quantize_price_nearest(p / r));
+                    ord.trailing_amount = ord.trailing_amount.map(|a| a / r);
+                    let exit_side = match ord.side {
+                        OrderSide::Buy => OrderSide::Sell,
+                        OrderSide::Sell => OrderSide::Buy,
+                    };
+                    ord.take_profit = ord
+                        .take_profit
+                        .map(|p| props.quantize_passive_quote_price(p / r, exit_side));
+                    ord.stop_loss = ord.stop_loss.map(|p| props.quantize_price_nearest(p / r));
+                    if ord.queue_ahead_qty > 0.0 {
+                        ord.queue_ahead_qty *= r;
+                    }
+                    ord.updated_ts_ns = action.ts_ns;
+                    synced.push(ord.clone());
+                    true
+                });
+            }
+            CorporateActionKind::FuturesRoll { price_offset, .. } if price_offset.is_finite() => {
+                let off = *price_offset;
+                let min_px = props.tick_size.max(1e-8);
+                for ord in &mut self.open_orders {
+                    if ord.symbol != sym {
+                        continue;
+                    }
+                    ord.limit_price = ord.limit_price.map(|p| {
+                        props.quantize_passive_quote_price((p + off).max(min_px), ord.side)
+                    });
+                    ord.stop_price = ord
+                        .stop_price
+                        .map(|p| props.quantize_price_nearest((p + off).max(min_px)));
+                    let exit_side = match ord.side {
+                        OrderSide::Buy => OrderSide::Sell,
+                        OrderSide::Sell => OrderSide::Buy,
+                    };
+                    ord.take_profit = ord.take_profit.map(|p| {
+                        props.quantize_passive_quote_price((p + off).max(min_px), exit_side)
+                    });
+                    ord.stop_loss = ord
+                        .stop_loss
+                        .map(|p| props.quantize_price_nearest((p + off).max(min_px)));
+                    ord.updated_ts_ns = action.ts_ns;
+                    synced.push(ord.clone());
+                }
+            }
+            _ => {}
+        }
+
+        for s in &synced {
+            self.sync_recorded_order(s);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_order(
         &mut self,
-        req: OrderRequest,
+        raw_req: OrderRequest,
         ts_ns: TimestampNs,
         ref_price: f64,
         bid_ask: Option<(f64, f64)>,
@@ -71,13 +193,16 @@ impl MatchingEngine {
         risk: &RiskGate,
         portfolio: &mut PortfolioAccountant,
     ) -> (Order, Option<Fill>) {
+        let raw_qty = raw_req.quantity;
+        let req = self.quantize_order_request(raw_req);
+        let props = self.symbols.resolve(&req.symbol);
         let snap = portfolio.snapshot(ts_ns);
         let id = Uuid::new_v4().to_string();
         let client_order_id = req
             .client_order_id
             .clone()
             .unwrap_or_else(|| format!("QL-{}", &id[..8]));
-        let symbol = req.symbol.to_uppercase();
+        let symbol = req.symbol.clone();
         let lat_ns = self.latency_ns();
         let defer_to_next_bar =
             is_bar_event && self.config.bar_fill_mode == BarFillMode::NextBarOpen;
@@ -87,7 +212,21 @@ impl MatchingEngine {
             ts_ns.saturating_add(lat_ns)
         };
 
-        let decision = risk.check_order(&req, ref_price, &snap, &self.config, &self.open_orders);
+        let decision = if raw_qty.is_finite() && raw_qty > 0.0 && req.quantity <= 0.0 {
+            crate::risk::RiskDecision::reject(format!(
+                "Order qty {:.6} for {} quantized to 0 below exchange lot_size {:.6}",
+                raw_qty, symbol, props.lot_size
+            ))
+        } else {
+            risk.check_order_with_specs(
+                &req,
+                ref_price,
+                &snap,
+                &self.config,
+                &self.open_orders,
+                &self.symbols,
+            )
+        };
         if !decision.approved {
             let rejected = Order {
                 id,
@@ -95,7 +234,7 @@ impl MatchingEngine {
                 symbol,
                 side: req.side,
                 order_type: req.order_type,
-                quantity: req.quantity,
+                quantity: req.quantity.max(0.0),
                 filled_qty: 0.0,
                 avg_fill_price: 0.0,
                 limit_price: req.limit_price,
@@ -131,10 +270,11 @@ impl MatchingEngine {
                 } else {
                     ref_price * 0.02
                 };
-                Some(match req.side {
+                let raw_stp = match req.side {
                     OrderSide::Sell => (ref_price - dist).max(1e-8),
                     OrderSide::Buy => ref_price + dist,
-                })
+                };
+                Some(props.quantize_price_nearest(raw_stp))
             } else {
                 req.stop_price
             };
@@ -203,6 +343,90 @@ impl MatchingEngine {
             return (order, None);
         }
 
+        // Immediate 0us execution against active multi-level L2 OrderBook when available!
+        if !is_bar_event && matches!(order.order_type, OrderType::Market | OrderType::Limit) {
+            let sweep_opt = self.last_books.get_mut(&symbol).and_then(|book| {
+                let has_side = match order.side {
+                    OrderSide::Buy => !book.asks.is_empty(),
+                    OrderSide::Sell => !book.bids.is_empty(),
+                };
+                if has_side {
+                    Some(sweep_l2_depth(
+                        order.side,
+                        order.quantity,
+                        if order.order_type == OrderType::Limit {
+                            order.limit_price
+                        } else {
+                            None
+                        },
+                        order.time_in_force,
+                        book,
+                        props.lot_size,
+                    ))
+                } else {
+                    None
+                }
+            });
+
+            if let Some(sweep_res) = sweep_opt {
+                match sweep_res {
+                    L2SweepResult::FokInsufficient => {
+                        order.status = OrderStatus::Expired;
+                        order.reject_reason =
+                            Some("FOK order expired: insufficient L2 depth".into());
+                        self.record_order(order.clone());
+                        return (order, None);
+                    }
+                    L2SweepResult::NoFill => {
+                        if matches!(order.time_in_force, TimeInForce::Ioc | TimeInForce::Fok) {
+                            order.status = OrderStatus::Expired;
+                            self.record_order(order.clone());
+                            return (order, None);
+                        }
+                        self.open_orders.push(order.clone());
+                        self.record_order(order.clone());
+                        return (order, None);
+                    }
+                    L2SweepResult::Filled {
+                        qty,
+                        vwap_price,
+                        impact_per_unit,
+                    } => {
+                        let fill = self.execute_fill_qty_with_impact(
+                            &mut order,
+                            qty,
+                            vwap_price,
+                            false,
+                            Some(impact_per_unit),
+                            ts_ns,
+                            portfolio,
+                        );
+                        if order.status == OrderStatus::PartiallyFilled {
+                            if matches!(order.time_in_force, TimeInForce::Ioc) {
+                                order.status = OrderStatus::Cancelled;
+                            } else {
+                                self.open_orders.push(order.clone());
+                            }
+                        }
+                        self.record_order(order.clone());
+                        self.fills.push(fill.clone());
+                        if order.status == OrderStatus::Filled {
+                            self.cancel_oco_siblings(&order, ts_ns);
+                        }
+                        self.spawn_bracket_children(
+                            &order,
+                            fill.quantity,
+                            fill.price,
+                            ts_ns,
+                            risk,
+                            portfolio,
+                        );
+                        return (order, Some(fill));
+                    }
+                }
+            }
+        }
+
         if order.order_type == OrderType::Market {
             let base_px = match (order.side, bid_ask) {
                 (OrderSide::Buy, Some((_, ask))) if ask > 0.0 => ask,
@@ -269,8 +493,9 @@ impl MatchingEngine {
     }
 
     /// Atomic HFT Market-Maker two-sided quote updater:
-    /// Preserves existing resting Bid or Ask quote (and its FIFO queue position!) if its price
-    /// is within `price_tolerance_bps` of the new target price; otherwise replaces that side.
+    /// Quantizes passive bid (floor) and passive ask (ceil) to `tick_size`, quantizes quote sizes
+    /// toward zero to `lot_size`, and preserves existing resting quotes (and FIFO queue priority!)
+    /// whenever the quantized quote lies within `price_tolerance_bps`.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_two_sided_quotes(
         &mut self,
@@ -289,6 +514,16 @@ impl MatchingEngine {
         portfolio: &mut PortfolioAccountant,
     ) {
         let sym = symbol.to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        let q_bid_size = props.quantize_qty_toward_zero(bid_size.max(0.0));
+        let q_ask_size = props.quantize_qty_toward_zero(ask_size.max(0.0));
+        let q_bid_price = bid_price
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| props.quantize_passive_quote_price(p, OrderSide::Buy));
+        let q_ask_price = ask_price
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| props.quantize_passive_quote_price(p, OrderSide::Sell));
+
         let tol = price_tolerance_bps.max(0.0);
         let bid_tag = if tag_prefix.is_empty() {
             "hft-mm-bid".to_string()
@@ -319,21 +554,25 @@ impl MatchingEngine {
                 )
             });
 
-        match bid_price.filter(|p| *p > 0.0 && bid_size > 1e-12) {
+        match q_bid_price.filter(|p| *p > 0.0 && q_bid_size > 1e-12) {
             Some(target_bp) => {
                 let keep = existing_bid
                     .as_ref()
                     .map(|(_, cur_px, rem_q)| {
                         let diff_bps = ((cur_px - target_bp).abs() / target_bp) * 10_000.0;
-                        diff_bps <= tol && (*rem_q - bid_size).abs() <= bid_size * 0.25
+                        diff_bps <= tol && (*rem_q - q_bid_size).abs() <= q_bid_size * 0.25
                     })
                     .unwrap_or(false);
                 if !keep {
                     if let Some((old_id, _, _)) = existing_bid {
                         self.cancel_order(&old_id, ts_ns);
                     }
-                    let mut req =
-                        OrderRequest::simple(sym.clone(), OrderSide::Buy, OrderType::Limit, bid_size);
+                    let mut req = OrderRequest::simple(
+                        sym.clone(),
+                        OrderSide::Buy,
+                        OrderType::Limit,
+                        q_bid_size,
+                    );
                     req.limit_price = Some(target_bp);
                     req.post_only = true;
                     req.tag = bid_tag;
@@ -373,13 +612,13 @@ impl MatchingEngine {
                 )
             });
 
-        match ask_price.filter(|p| *p > 0.0 && ask_size > 1e-12) {
+        match q_ask_price.filter(|p| *p > 0.0 && q_ask_size > 1e-12) {
             Some(target_ap) => {
                 let keep = existing_ask
                     .as_ref()
                     .map(|(_, cur_px, rem_q)| {
                         let diff_bps = ((cur_px - target_ap).abs() / target_ap) * 10_000.0;
-                        diff_bps <= tol && (*rem_q - ask_size).abs() <= ask_size * 0.25
+                        diff_bps <= tol && (*rem_q - q_ask_size).abs() <= q_ask_size * 0.25
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -387,7 +626,7 @@ impl MatchingEngine {
                         self.cancel_order(&old_id, ts_ns);
                     }
                     let mut req =
-                        OrderRequest::simple(sym, OrderSide::Sell, OrderType::Limit, ask_size);
+                        OrderRequest::simple(sym, OrderSide::Sell, OrderType::Limit, q_ask_size);
                     req.limit_price = Some(target_ap);
                     req.post_only = true;
                     req.tag = ask_tag;
@@ -428,20 +667,32 @@ impl MatchingEngine {
             OrderSide::Buy => OrderSide::Sell,
             OrderSide::Sell => OrderSide::Buy,
         };
+        let props = self.symbols.resolve(&parent.symbol);
         let suffix = Uuid::new_v4().to_string();
         let oco_id = format!("oco-{}-{}", &parent.id[..8], &suffix[..4]);
         let eff_ts = ts_ns.saturating_add(self.latency_ns().max(1));
         let snap = portfolio.snapshot(ts_ns);
 
-        if let Some(tp) = take_profit {
-            let mut tp_req =
-                OrderRequest::simple(parent.symbol.clone(), exit_side, OrderType::Limit, filled_qty);
+        if let Some(raw_tp) = take_profit {
+            let tp = props.quantize_passive_quote_price(raw_tp, exit_side);
+            let mut tp_req = OrderRequest::simple(
+                parent.symbol.clone(),
+                exit_side,
+                OrderType::Limit,
+                filled_qty,
+            );
             tp_req.limit_price = Some(tp);
             tp_req.oco_group = Some(oco_id.clone());
             tp_req.tag = "bracket-tp".into();
 
-            let decision =
-                risk.check_order(&tp_req, ref_price, &snap, &self.config, &self.open_orders);
+            let decision = risk.check_order_with_specs(
+                &tp_req,
+                ref_price,
+                &snap,
+                &self.config,
+                &self.open_orders,
+                &self.symbols,
+            );
             let tp_id = Uuid::new_v4().to_string();
             let tp_ord = Order {
                 id: tp_id.clone(),
@@ -482,15 +733,26 @@ impl MatchingEngine {
             self.record_order(tp_ord);
         }
 
-        if let Some(sl) = stop_loss {
-            let mut sl_req =
-                OrderRequest::simple(parent.symbol.clone(), exit_side, OrderType::Stop, filled_qty);
+        if let Some(raw_sl) = stop_loss {
+            let sl = props.quantize_price_nearest(raw_sl);
+            let mut sl_req = OrderRequest::simple(
+                parent.symbol.clone(),
+                exit_side,
+                OrderType::Stop,
+                filled_qty,
+            );
             sl_req.stop_price = Some(sl);
             sl_req.oco_group = Some(oco_id.clone());
             sl_req.tag = "bracket-sl".into();
 
-            let decision =
-                risk.check_order(&sl_req, ref_price, &snap, &self.config, &self.open_orders);
+            let decision = risk.check_order_with_specs(
+                &sl_req,
+                ref_price,
+                &snap,
+                &self.config,
+                &self.open_orders,
+                &self.symbols,
+            );
             let sl_id = Uuid::new_v4().to_string();
             let sl_ord = Order {
                 id: sl_id.clone(),
@@ -589,6 +851,7 @@ impl MatchingEngine {
     ) -> bool {
         let lat_ns = self.latency_ns();
         let queue_model = self.config.queue_position_model;
+        let symbols_clone = self.symbols.clone();
         if let Some(ord) = self
             .open_orders
             .iter_mut()
@@ -597,13 +860,19 @@ impl MatchingEngine {
             if ord.pending_cancel_ts_ns.is_some() {
                 return false;
             }
-            if let Some(q) = quantity.filter(|v| *v > 0.0) {
+            let props = symbols_clone.resolve(&ord.symbol);
+            if let Some(raw_q) = quantity.filter(|v| *v > 0.0) {
+                let q = props.quantize_qty_toward_zero(raw_q);
+                if q <= ord.filled_qty + 1e-12 {
+                    return false;
+                }
                 if q > ord.quantity && queue_model {
                     ord.queue_ahead_qty = -1.0; // Size increase loses FIFO queue priority
                 }
                 ord.quantity = q;
             }
-            if let Some(new_lim) = limit_price {
+            if let Some(raw_lim) = limit_price {
+                let new_lim = props.quantize_passive_quote_price(raw_lim, ord.side);
                 if ord
                     .limit_price
                     .map(|old| (old - new_lim).abs() > 1e-12)
@@ -614,8 +883,8 @@ impl MatchingEngine {
                 }
                 ord.limit_price = Some(new_lim);
             }
-            if stop_price.is_some() {
-                ord.stop_price = stop_price;
+            if let Some(raw_stp) = stop_price {
+                ord.stop_price = Some(props.quantize_price_nearest(raw_stp));
             }
             ord.effective_ts_ns = ts_ns.saturating_add(lat_ns);
             ord.updated_ts_ns = ts_ns;
@@ -683,9 +952,33 @@ impl MatchingEngine {
         risk: &RiskGate,
         portfolio: &mut PortfolioAccountant,
     ) -> Vec<(Order, Fill)> {
+        let evt_sym = event.symbol().to_uppercase();
+        self.symbols
+            .update_fx_from_market_price(&evt_sym, event.last_price());
+
         if self.open_orders.is_empty() {
+            match event {
+                MarketEvent::OrderBook(ob) => {
+                    self.last_books.insert(evt_sym, ob.clone());
+                }
+                MarketEvent::Bar(_) => {
+                    self.last_books.remove(&evt_sym);
+                }
+                MarketEvent::Tick(_) => {}
+            }
             return Vec::new();
         }
+
+        let prev_book = if matches!(event, MarketEvent::OrderBook(_)) {
+            self.last_books.get(&evt_sym).cloned()
+        } else {
+            None
+        };
+        let mut working_book = match event {
+            MarketEvent::OrderBook(ob) => Some(ob.clone()),
+            _ => None,
+        };
+
         let mut executed = Vec::new();
         let mut cancelled_oco_groups: Vec<String> = Vec::new();
         let mut bracket_spawns: Vec<(Order, f64, f64)> = Vec::new();
@@ -703,6 +996,8 @@ impl MatchingEngine {
                 OrderType::Limit => 2u8,
             });
         }
+
+        let sym_props = self.symbols.resolve(&evt_sym);
 
         for mut ord in open {
             // Complete in-flight cancels whose wire latency has elapsed before matching.
@@ -723,7 +1018,7 @@ impl MatchingEngine {
                     continue;
                 }
             }
-            if ord.symbol != event.symbol() || ts_ns < ord.effective_ts_ns {
+            if ord.symbol != evt_sym || ts_ns < ord.effective_ts_ns {
                 remaining.push(ord);
                 continue;
             }
@@ -741,23 +1036,16 @@ impl MatchingEngine {
                     rem_qty,
                     self.config.queue_position_model,
                 ),
-                MarketEvent::OrderBook(ob) => {
-                    if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
-                        let synth = Tick {
-                            symbol: ob.symbol.clone(),
-                            ts_ns: ob.ts_ns,
-                            price: (b0.price + a0.price) * 0.5,
-                            size: 0.0,
-                            bid: b0.price,
-                            ask: a0.price,
-                            bid_size: b0.size,
-                            ask_size: a0.size,
-                        };
-                        check_and_ratchet_tick(
+                MarketEvent::OrderBook(_) => {
+                    if let Some(ref mut wb) = working_book {
+                        check_and_ratchet_orderbook(
                             &mut ord,
-                            &synth,
+                            wb,
+                            prev_book.as_ref(),
                             rem_qty,
                             self.config.queue_position_model,
+                            sym_props.lot_size,
+                            sym_props.tick_size,
                         )
                     } else {
                         MatchOutcome::Resting
@@ -770,9 +1058,17 @@ impl MatchingEngine {
                     price,
                     qty,
                     is_maker,
+                    l2_impact_per_unit,
                 } => {
-                    let fill =
-                        self.execute_fill_qty(&mut ord, qty, price, is_maker, ts_ns, portfolio);
+                    let fill = self.execute_fill_qty_with_impact(
+                        &mut ord,
+                        qty,
+                        price,
+                        is_maker,
+                        l2_impact_per_unit,
+                        ts_ns,
+                        portfolio,
+                    );
                     let fully_filled = ord.status == OrderStatus::Filled;
                     if fully_filled {
                         if let Some(ref gid) = ord.oco_group {
@@ -791,8 +1087,8 @@ impl MatchingEngine {
                         remaining.push(ord);
                     }
                 }
-                MatchOutcome::ExpireOrReject(reason) => {
-                    ord.status = OrderStatus::Cancelled;
+                MatchOutcome::ExpireOrReject { status, reason } => {
+                    ord.status = status;
                     ord.reject_reason = reason;
                     ord.updated_ts_ns = ts_ns;
                     self.sync_recorded_order(&ord);
@@ -812,6 +1108,12 @@ impl MatchingEngine {
                     }
                 }
             }
+        }
+
+        if let Some(wb) = working_book {
+            self.last_books.insert(evt_sym, wb);
+        } else if matches!(event, MarketEvent::Bar(_)) {
+            self.last_books.remove(&evt_sym);
         }
 
         if !cancelled_oco_groups.is_empty() {
@@ -849,17 +1151,40 @@ impl MatchingEngine {
         ts_ns: TimestampNs,
         portfolio: &mut PortfolioAccountant,
     ) -> Fill {
-        let slip_rate = if is_maker || order.order_type == OrderType::Limit {
-            0.0
+        self.execute_fill_qty_with_impact(
+            order, fill_qty, base_price, is_maker, None, ts_ns, portfolio,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_fill_qty_with_impact(
+        &self,
+        order: &mut Order,
+        fill_qty: f64,
+        base_price: f64,
+        is_maker: bool,
+        l2_impact_per_unit: Option<f64>,
+        ts_ns: TimestampNs,
+        portfolio: &mut PortfolioAccountant,
+    ) -> Fill {
+        let unit_scale = self.symbols.unit_scale(&order.symbol);
+        let (fill_price, slippage_cost) = if let Some(impact_unit) = l2_impact_per_unit {
+            // Multi-level L2 book sweep: `base_price` is already the exact swept VWAP!
+            (base_price, impact_unit.abs() * fill_qty * unit_scale)
         } else {
-            self.config.slippage_bps / 10_000.0
+            let slip_rate = if is_maker || order.order_type == OrderType::Limit {
+                0.0
+            } else {
+                self.config.slippage_bps / 10_000.0
+            };
+            let fp = match order.side {
+                OrderSide::Buy => base_price * (1.0 + slip_rate),
+                OrderSide::Sell => (base_price * (1.0 - slip_rate)).max(1e-8),
+            };
+            (fp, (fp - base_price).abs() * fill_qty * unit_scale)
         };
-        let fill_price = match order.side {
-            OrderSide::Buy => base_price * (1.0 + slip_rate),
-            OrderSide::Sell => (base_price * (1.0 - slip_rate)).max(1e-8),
-        };
-        let slippage_cost = (fill_price - base_price).abs() * fill_qty;
-        let notional = fill_price * fill_qty;
+
+        let notional = fill_price * fill_qty * unit_scale;
 
         let fee_bps = if is_maker {
             self.config.maker_fee_bps.unwrap_or(self.config.fee_bps)
@@ -916,9 +1241,16 @@ impl MatchingEngine {
     ) -> Option<OrderRequest> {
         let sym = symbol.to_uppercase();
         let px = *prices.get(&sym)?;
-        if px <= 0.0 {
+        if !px.is_finite() || px <= 0.0 {
             return None;
         }
+        let props = portfolio.symbols.resolve(&sym);
+        let unit_scale = props.contract_multiplier * props.fx_rate_to_base;
+        let unit_notional = px * unit_scale;
+        if unit_notional <= 0.0 {
+            return None;
+        }
+
         let snap = portfolio.snapshot(0);
         let target_value = snap.equity * target_weight;
         let current_qty = snap
@@ -926,20 +1258,44 @@ impl MatchingEngine {
             .get(&sym)
             .map(|p| p.quantity)
             .unwrap_or(0.0);
-        let target_qty = target_value / px;
-        let delta = target_qty - current_qty;
-        if delta.abs() * px < 1.0 {
+        let target_qty = target_value / unit_notional;
+        let raw_delta = target_qty - current_qty;
+        let is_full_exit = target_weight.abs() <= 1e-12 && current_qty.abs() > 1e-12;
+
+        let mut quantized_delta = props.quantize_qty_toward_zero(raw_delta);
+        if is_full_exit && quantized_delta.abs() <= 1e-12 {
+            // Allow closing residual sub-lot dust left over from fractional reverse splits
+            quantized_delta = -current_qty;
+        }
+        if quantized_delta.abs() <= 1e-12 {
             return None;
         }
+
+        let is_reducing = current_qty.abs() > 1e-12
+            && quantized_delta.signum() != current_qty.signum()
+            && quantized_delta.abs() <= current_qty.abs() + 1e-6;
+
+        let order_notional = quantized_delta.abs() * unit_notional;
+        if !is_reducing {
+            if props.min_order_qty > 0.0 && quantized_delta.abs() + 1e-9 < props.min_order_qty {
+                return None;
+            }
+            if order_notional + 1e-6 < props.min_notional.max(1.0) {
+                return None;
+            }
+        } else if order_notional < 1e-6 {
+            return None;
+        }
+
         let mut req = OrderRequest::simple(
             sym,
-            if delta > 0.0 {
+            if quantized_delta > 0.0 {
                 OrderSide::Buy
             } else {
                 OrderSide::Sell
             },
             OrderType::Market,
-            delta.abs(),
+            quantized_delta.abs(),
         );
         req.tag = tag;
         Some(req)
@@ -955,10 +1311,14 @@ impl MatchingEngine {
     ) -> Vec<OrderRequest> {
         let mut sells = Vec::new();
         let mut buys = Vec::new();
+        let upper_targets: BTreeMap<String, f64> = targets
+            .iter()
+            .map(|(k, &v)| (k.trim().to_uppercase(), v))
+            .collect();
 
         // Liquidate positions not present in target map
         for (sym, pos) in &portfolio.positions {
-            if !targets.contains_key(sym) && pos.quantity.abs() > 1e-12 {
+            if !upper_targets.contains_key(sym) && pos.quantity.abs() > 1e-12 {
                 if let Some(req) = Self::build_target_weight_order(
                     sym,
                     0.0,
@@ -971,7 +1331,7 @@ impl MatchingEngine {
             }
         }
 
-        for (sym, &weight) in targets {
+        for (sym, &weight) in &upper_targets {
             if let Some(req) =
                 Self::build_target_weight_order(sym, weight, tag.to_string(), portfolio, prices)
             {
@@ -987,14 +1347,492 @@ impl MatchingEngine {
     }
 }
 
+enum L2SweepResult {
+    NoFill,
+    FokInsufficient,
+    Filled {
+        qty: f64,
+        vwap_price: f64,
+        impact_per_unit: f64,
+    },
+}
+
+fn quantize_lot_floor(qty: f64, lot_size: f64) -> f64 {
+    if !qty.is_finite() || qty <= 0.0 {
+        return 0.0;
+    }
+    if !lot_size.is_finite() || lot_size <= 0.0 {
+        return qty;
+    }
+    let steps = ((qty / lot_size) + 1e-9).floor();
+    ((steps * lot_size) * 1e10).round() / 1e10
+}
+
+/// Sweeps an aggressive `Market` or marketable `Limit` order across available multi-level L2 depth,
+/// computing volume-weighted average fill price (`VWAP`), partial fills when requested size exceeds
+/// visible book liquidity, and strict `FOK` all-or-none validation without mutating book state on abort.
+fn sweep_l2_depth(
+    side: OrderSide,
+    req_qty: f64,
+    limit_price: Option<f64>,
+    tif: TimeInForce,
+    book: &mut OrderBookSnapshot,
+    lot_size: f64,
+) -> L2SweepResult {
+    let levels: &mut Vec<OrderBookLevel> = match side {
+        OrderSide::Buy => &mut book.asks,
+        OrderSide::Sell => &mut book.bids,
+    };
+    if levels.is_empty() || req_qty <= 1e-12 {
+        return L2SweepResult::NoFill;
+    }
+
+    let is_marketable = |px: f64| -> bool {
+        match (side, limit_price) {
+            (_, None) => px > 0.0,
+            (OrderSide::Buy, Some(lim)) => px > 0.0 && px <= lim + 1e-12,
+            (OrderSide::Sell, Some(lim)) => px > 0.0 && px >= lim - 1e-12,
+        }
+    };
+
+    let mut avail_total = 0.0;
+    let mut best_top_px = 0.0;
+    for lvl in levels.iter() {
+        if !is_marketable(lvl.price) {
+            break;
+        }
+        if best_top_px <= 0.0 {
+            best_top_px = lvl.price;
+        }
+        avail_total += lvl.size.max(0.0);
+        if avail_total >= req_qty {
+            break;
+        }
+    }
+
+    if avail_total <= 1e-12 {
+        return L2SweepResult::NoFill;
+    }
+    if matches!(tif, TimeInForce::Fok) && avail_total + 1e-9 < req_qty {
+        return L2SweepResult::FokInsufficient;
+    }
+
+    let target_fill = if avail_total + 1e-9 >= req_qty {
+        req_qty
+    } else {
+        quantize_lot_floor(avail_total, lot_size)
+    };
+    if target_fill <= 1e-12 {
+        return if matches!(tif, TimeInForce::Fok) {
+            L2SweepResult::FokInsufficient
+        } else {
+            L2SweepResult::NoFill
+        };
+    }
+
+    let mut filled = 0.0;
+    let mut cost = 0.0;
+    for lvl in levels.iter_mut() {
+        if !is_marketable(lvl.price) || filled + 1e-12 >= target_fill {
+            break;
+        }
+        let take = (target_fill - filled).min(lvl.size.max(0.0));
+        if take > 1e-12 {
+            cost += take * lvl.price;
+            filled += take;
+            lvl.size = (lvl.size - take).max(0.0);
+        }
+    }
+    levels.retain(|l| l.size > 1e-12);
+
+    if filled <= 1e-12 {
+        return L2SweepResult::NoFill;
+    }
+    let vwap = cost / filled;
+    let impact_per_unit = if best_top_px > 0.0 {
+        (vwap - best_top_px).abs()
+    } else {
+        0.0
+    };
+    L2SweepResult::Filled {
+        qty: filled,
+        vwap_price: vwap,
+        impact_per_unit,
+    }
+}
+
+fn find_l2_level_size(book: &OrderBookSnapshot, side: OrderSide, price: f64, tol: f64) -> Option<f64> {
+    let levels = match side {
+        OrderSide::Buy => &book.bids,
+        OrderSide::Sell => &book.asks,
+    };
+    let eps = tol.max(1e-9);
+    levels
+        .iter()
+        .find(|l| (l.price - price).abs() <= eps)
+        .map(|l| l.size.max(0.0))
+}
+
 enum MatchOutcome {
     Resting,
     Fill {
         price: f64,
         qty: f64,
         is_maker: bool,
+        l2_impact_per_unit: Option<f64>,
     },
-    ExpireOrReject(Option<String>),
+    ExpireOrReject {
+        status: OrderStatus,
+        reason: Option<String>,
+    },
+}
+
+fn check_and_ratchet_orderbook(
+    ord: &mut Order,
+    book: &mut OrderBookSnapshot,
+    prev_book: Option<&OrderBookSnapshot>,
+    rem_qty: f64,
+    queue_model: bool,
+    lot_size: f64,
+    tick_size: f64,
+) -> MatchOutcome {
+    let best_bid = book.bids.first().map(|l| l.price).unwrap_or(0.0);
+    let best_ask = book.asks.first().map(|l| l.price).unwrap_or(0.0);
+    if best_bid <= 0.0 && best_ask <= 0.0 {
+        return MatchOutcome::Resting;
+    }
+    let mid = if best_bid > 0.0 && best_ask > 0.0 {
+        (best_bid + best_ask) * 0.5
+    } else {
+        best_bid.max(best_ask)
+    };
+    let px_tol = if tick_size > 0.0 {
+        tick_size * 0.49
+    } else {
+        1e-6
+    };
+
+    match ord.order_type {
+        OrderType::Market => match sweep_l2_depth(ord.side, rem_qty, None, ord.time_in_force, book, lot_size) {
+            L2SweepResult::Filled {
+                qty,
+                vwap_price,
+                impact_per_unit,
+            } => MatchOutcome::Fill {
+                price: vwap_price,
+                qty,
+                is_maker: false,
+                l2_impact_per_unit: Some(impact_per_unit),
+            },
+            L2SweepResult::FokInsufficient => MatchOutcome::ExpireOrReject {
+                status: OrderStatus::Expired,
+                reason: Some("FOK order expired: insufficient L2 depth".into()),
+            },
+            L2SweepResult::NoFill => MatchOutcome::Resting,
+        },
+        OrderType::Limit => {
+            let Some(lim) = ord.limit_price else {
+                return MatchOutcome::Resting;
+            };
+
+            // First arrival onto L2 book after simulated_latency_us
+            if ord.queue_ahead_qty < 0.0 {
+                let crosses = match ord.side {
+                    OrderSide::Buy => best_ask > 0.0 && lim >= best_ask - 1e-12,
+                    OrderSide::Sell => best_bid > 0.0 && lim <= best_bid + 1e-12,
+                };
+                if crosses {
+                    if ord.post_only {
+                        return MatchOutcome::ExpireOrReject {
+                            status: OrderStatus::Cancelled,
+                            reason: Some(
+                                "Post-Only order cancelled on arrival: quote crossed".into(),
+                            ),
+                        };
+                    }
+                    ord.queue_ahead_qty = 0.0;
+                    return match sweep_l2_depth(
+                        ord.side,
+                        rem_qty,
+                        Some(lim),
+                        ord.time_in_force,
+                        book,
+                        lot_size,
+                    ) {
+                        L2SweepResult::Filled {
+                            qty,
+                            vwap_price,
+                            impact_per_unit,
+                        } => MatchOutcome::Fill {
+                            price: vwap_price,
+                            qty,
+                            is_maker: false,
+                            l2_impact_per_unit: Some(impact_per_unit),
+                        },
+                        L2SweepResult::FokInsufficient => MatchOutcome::ExpireOrReject {
+                            status: OrderStatus::Expired,
+                            reason: Some("FOK order expired: insufficient L2 depth".into()),
+                        },
+                        L2SweepResult::NoFill => MatchOutcome::Resting,
+                    };
+                }
+
+                ord.queue_ahead_qty = if queue_model {
+                    if let Some(lvl_sz) = find_l2_level_size(book, ord.side, lim, px_tol) {
+                        lvl_sz
+                    } else {
+                        match ord.side {
+                            OrderSide::Buy if best_bid > 0.0 && lim > best_bid => 0.0,
+                            OrderSide::Sell if best_ask > 0.0 && lim < best_ask => 0.0,
+                            OrderSide::Buy => {
+                                book.bids.last().map(|l| l.size * 0.5).unwrap_or(0.0)
+                            }
+                            OrderSide::Sell => {
+                                book.asks.last().map(|l| l.size * 0.5).unwrap_or(0.0)
+                            }
+                        }
+                    }
+                } else {
+                    0.0
+                };
+                return MatchOutcome::Resting;
+            }
+
+            // 1. Price Trade-Through (opposing best quote crossed strictly past our passive limit)
+            let trade_through = match ord.side {
+                OrderSide::Buy => best_ask > 0.0 && best_ask <= lim - 1e-12,
+                OrderSide::Sell => best_bid > 0.0 && best_bid >= lim + 1e-12,
+            };
+            if trade_through {
+                ord.queue_ahead_qty = 0.0;
+                return MatchOutcome::Fill {
+                    price: lim,
+                    qty: rem_qty,
+                    is_maker: true,
+                    l2_impact_per_unit: Some(0.0),
+                };
+            }
+
+            // 2. Resting level wiped out or shrunk in visible L2 book since `prev_book`
+            if let Some(prev) = prev_book {
+                let prev_best_bid = prev.bids.first().map(|l| l.price).unwrap_or(0.0);
+                let prev_best_ask = prev.asks.first().map(|l| l.price).unwrap_or(0.0);
+
+                // Entire resting price level was consumed by aggressive flow moving top-of-book past `lim`
+                let level_wiped = match ord.side {
+                    OrderSide::Buy => {
+                        prev_best_bid >= lim - 1e-12 && best_bid > 0.0 && best_bid < lim - 1e-12
+                    }
+                    OrderSide::Sell => {
+                        prev_best_ask <= lim + 1e-12 && best_ask > 0.0 && best_ask > lim + 1e-12
+                    }
+                };
+                if level_wiped {
+                    ord.queue_ahead_qty = 0.0;
+                    return MatchOutcome::Fill {
+                        price: lim,
+                        qty: rem_qty,
+                        is_maker: true,
+                        l2_impact_per_unit: Some(0.0),
+                    };
+                }
+
+                // Queue shrinkage at our active top-of-book level
+                let at_active_touch = match ord.side {
+                    OrderSide::Buy => best_bid > 0.0 && (best_bid - lim).abs() <= px_tol,
+                    OrderSide::Sell => best_ask > 0.0 && (best_ask - lim).abs() <= px_tol,
+                };
+                if at_active_touch && queue_model {
+                    if let (Some(prev_sz), Some(cur_sz)) = (
+                        find_l2_level_size(prev, ord.side, lim, px_tol),
+                        find_l2_level_size(book, ord.side, lim, px_tol),
+                    ) {
+                        if prev_sz > cur_sz + 1e-12 {
+                            let depleted = prev_sz - cur_sz;
+                            if depleted <= ord.queue_ahead_qty {
+                                ord.queue_ahead_qty -= depleted;
+                                return MatchOutcome::Resting;
+                            }
+                            let avail = depleted - ord.queue_ahead_qty;
+                            ord.queue_ahead_qty = 0.0;
+                            let raw_fill = avail.min(rem_qty);
+                            let fill_q = if raw_fill + 1e-9 >= rem_qty {
+                                rem_qty
+                            } else {
+                                quantize_lot_floor(raw_fill, lot_size)
+                            };
+                            if matches!(ord.time_in_force, TimeInForce::Fok)
+                                && fill_q + 1e-9 < rem_qty
+                            {
+                                return MatchOutcome::ExpireOrReject {
+                                    status: OrderStatus::Expired,
+                                    reason: Some("FOK insufficient liquidity".into()),
+                                };
+                            }
+                            if fill_q > 1e-12 {
+                                return MatchOutcome::Fill {
+                                    price: lim,
+                                    qty: fill_q,
+                                    is_maker: true,
+                                    l2_impact_per_unit: Some(0.0),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Locked/crossed touch when queue is already cleared or queue model is disabled
+            let touched = match ord.side {
+                OrderSide::Buy => best_ask > 0.0 && best_ask <= lim + 1e-12,
+                OrderSide::Sell => best_bid > 0.0 && best_bid >= lim - 1e-12,
+            };
+            if touched && (!queue_model || ord.queue_ahead_qty <= 1e-12) {
+                return MatchOutcome::Fill {
+                    price: lim,
+                    qty: rem_qty,
+                    is_maker: true,
+                    l2_impact_per_unit: Some(0.0),
+                };
+            }
+
+            MatchOutcome::Resting
+        }
+        OrderType::Stop => {
+            let Some(stp) = ord.stop_price else {
+                return MatchOutcome::Resting;
+            };
+            let triggered = match ord.side {
+                OrderSide::Buy => (best_ask > 0.0 && best_ask >= stp) || mid >= stp,
+                OrderSide::Sell => (best_bid > 0.0 && best_bid <= stp) || mid <= stp,
+            };
+            if !triggered {
+                return MatchOutcome::Resting;
+            }
+            match sweep_l2_depth(ord.side, rem_qty, None, ord.time_in_force, book, lot_size) {
+                L2SweepResult::Filled {
+                    qty,
+                    vwap_price,
+                    impact_per_unit,
+                } => MatchOutcome::Fill {
+                    price: vwap_price,
+                    qty,
+                    is_maker: false,
+                    l2_impact_per_unit: Some(impact_per_unit),
+                },
+                _ => MatchOutcome::Resting,
+            }
+        }
+        OrderType::StopLimit => {
+            let (Some(stp), Some(lim)) = (ord.stop_price, ord.limit_price) else {
+                return MatchOutcome::Resting;
+            };
+            let triggered = match ord.side {
+                OrderSide::Buy => (best_ask > 0.0 && best_ask >= stp) || mid >= stp,
+                OrderSide::Sell => (best_bid > 0.0 && best_bid <= stp) || mid <= stp,
+            };
+            if !triggered {
+                return MatchOutcome::Resting;
+            }
+            ord.order_type = OrderType::Limit;
+            ord.stop_price = None;
+            match sweep_l2_depth(
+                ord.side,
+                rem_qty,
+                Some(lim),
+                ord.time_in_force,
+                book,
+                lot_size,
+            ) {
+                L2SweepResult::Filled {
+                    qty,
+                    vwap_price,
+                    impact_per_unit,
+                } => MatchOutcome::Fill {
+                    price: vwap_price,
+                    qty,
+                    is_maker: false,
+                    l2_impact_per_unit: Some(impact_per_unit),
+                },
+                L2SweepResult::FokInsufficient => MatchOutcome::ExpireOrReject {
+                    status: OrderStatus::Expired,
+                    reason: Some("FOK order expired: insufficient L2 depth".into()),
+                },
+                L2SweepResult::NoFill => MatchOutcome::Resting,
+            }
+        }
+        OrderType::TrailingStop => {
+            let cur_stop = ord.stop_price.unwrap_or(mid);
+            match ord.side {
+                OrderSide::Sell => {
+                    let ref_bid = if best_bid > 0.0 { best_bid } else { mid };
+                    if ref_bid <= cur_stop {
+                        return match sweep_l2_depth(
+                            ord.side,
+                            rem_qty,
+                            None,
+                            ord.time_in_force,
+                            book,
+                            lot_size,
+                        ) {
+                            L2SweepResult::Filled {
+                                qty,
+                                vwap_price,
+                                impact_per_unit,
+                            } => MatchOutcome::Fill {
+                                price: vwap_price,
+                                qty,
+                                is_maker: false,
+                                l2_impact_per_unit: Some(impact_per_unit),
+                            },
+                            _ => MatchOutcome::Resting,
+                        };
+                    }
+                    let dist = ord
+                        .trailing_amount
+                        .unwrap_or_else(|| ref_bid * (ord.trailing_pct.unwrap_or(2.0) / 100.0));
+                    let candidate = ref_bid - dist.abs();
+                    if candidate > cur_stop {
+                        ord.stop_price = Some(candidate);
+                    }
+                    MatchOutcome::Resting
+                }
+                OrderSide::Buy => {
+                    let ref_ask = if best_ask > 0.0 { best_ask } else { mid };
+                    if ref_ask >= cur_stop {
+                        return match sweep_l2_depth(
+                            ord.side,
+                            rem_qty,
+                            None,
+                            ord.time_in_force,
+                            book,
+                            lot_size,
+                        ) {
+                            L2SweepResult::Filled {
+                                qty,
+                                vwap_price,
+                                impact_per_unit,
+                            } => MatchOutcome::Fill {
+                                price: vwap_price,
+                                qty,
+                                is_maker: false,
+                                l2_impact_per_unit: Some(impact_per_unit),
+                            },
+                            _ => MatchOutcome::Resting,
+                        };
+                    }
+                    let dist = ord
+                        .trailing_amount
+                        .unwrap_or_else(|| ref_ask * (ord.trailing_pct.unwrap_or(2.0) / 100.0));
+                    let candidate = ref_ask + dist.abs();
+                    if candidate < cur_stop {
+                        ord.stop_price = Some(candidate);
+                    }
+                    MatchOutcome::Resting
+                }
+            }
+        }
+    }
 }
 
 fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutcome {
@@ -1008,11 +1846,13 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                     price: lim.min(bar.open),
                     qty: rem_qty,
                     is_maker: bar.open > lim,
+                    l2_impact_per_unit: None,
                 },
                 OrderSide::Sell if bar.high >= lim => MatchOutcome::Fill {
                     price: lim.max(bar.open),
                     qty: rem_qty,
                     is_maker: bar.open < lim,
+                    l2_impact_per_unit: None,
                 },
                 _ => MatchOutcome::Resting,
             }
@@ -1026,11 +1866,13 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                     price: stp.max(bar.open),
                     qty: rem_qty,
                     is_maker: false,
+                    l2_impact_per_unit: None,
                 },
                 OrderSide::Sell if bar.low <= stp => MatchOutcome::Fill {
                     price: stp.min(bar.open),
                     qty: rem_qty,
                     is_maker: false,
+                    l2_impact_per_unit: None,
                 },
                 _ => MatchOutcome::Resting,
             }
@@ -1058,6 +1900,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: trigger_px.min(lim),
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let post_trigger_low = if bullish { bar.close } else { bar.low };
@@ -1066,6 +1909,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: lim,
                             qty: rem_qty,
                             is_maker: true,
+                            l2_impact_per_unit: None,
                         }
                     } else {
                         MatchOutcome::Resting
@@ -1083,6 +1927,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: trigger_px.max(lim),
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let post_trigger_high = if bullish { bar.high } else { bar.close };
@@ -1091,6 +1936,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: lim,
                             qty: rem_qty,
                             is_maker: true,
+                            l2_impact_per_unit: None,
                         }
                     } else {
                         MatchOutcome::Resting
@@ -1107,6 +1953,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: cur_stop.min(bar.open),
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let dist = ord
@@ -1124,6 +1971,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
                             price: cur_stop.max(bar.open),
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let dist = ord
@@ -1141,6 +1989,7 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
             price: bar.open,
             qty: rem_qty,
             is_maker: false,
+            l2_impact_per_unit: None,
         },
     }
 }
@@ -1162,6 +2011,7 @@ fn check_and_ratchet_tick(
                 price: px,
                 qty: rem_qty,
                 is_maker: false,
+                l2_impact_per_unit: None,
             }
         }
         OrderType::Limit => {
@@ -1177,9 +2027,12 @@ fn check_and_ratchet_tick(
                 };
                 if crosses {
                     if ord.post_only {
-                        return MatchOutcome::ExpireOrReject(Some(
-                            "Post-Only order cancelled on arrival: quote crossed".into(),
-                        ));
+                        return MatchOutcome::ExpireOrReject {
+                            status: OrderStatus::Cancelled,
+                            reason: Some(
+                                "Post-Only order cancelled on arrival: quote crossed".into(),
+                            ),
+                        };
                     }
                     let taker_px = match ord.side {
                         OrderSide::Buy => tick.ask.min(lim),
@@ -1190,6 +2043,7 @@ fn check_and_ratchet_tick(
                         price: taker_px,
                         qty: rem_qty,
                         is_maker: false,
+                        l2_impact_per_unit: None,
                     };
                 }
                 ord.queue_ahead_qty = if queue_model {
@@ -1229,6 +2083,7 @@ fn check_and_ratchet_tick(
                     price: lim,
                     qty: rem_qty,
                     is_maker: true,
+                    l2_impact_per_unit: None,
                 };
             }
 
@@ -1250,6 +2105,7 @@ fn check_and_ratchet_tick(
                         price: lim,
                         qty: rem_qty,
                         is_maker: true,
+                        l2_impact_per_unit: None,
                     };
                 }
                 let vol = tick.size.max(0.0);
@@ -1264,13 +2120,17 @@ fn check_and_ratchet_tick(
                 ord.queue_ahead_qty = 0.0;
                 let fill_q = avail.min(rem_qty);
                 if matches!(ord.time_in_force, TimeInForce::Fok) && fill_q + 1e-9 < rem_qty {
-                    return MatchOutcome::ExpireOrReject(Some("FOK insufficient liquidity".into()));
+                    return MatchOutcome::ExpireOrReject {
+                        status: OrderStatus::Expired,
+                        reason: Some("FOK insufficient liquidity".into()),
+                    };
                 }
                 if fill_q > 1e-12 {
                     return MatchOutcome::Fill {
                         price: lim,
                         qty: fill_q,
                         is_maker: true,
+                        l2_impact_per_unit: None,
                     };
                 }
             }
@@ -1286,11 +2146,13 @@ fn check_and_ratchet_tick(
                     price: if tick.ask > 0.0 { tick.ask } else { tick.price },
                     qty: rem_qty,
                     is_maker: false,
+                    l2_impact_per_unit: None,
                 },
                 OrderSide::Sell if tick.price <= stp => MatchOutcome::Fill {
                     price: if tick.bid > 0.0 { tick.bid } else { tick.price },
                     qty: rem_qty,
                     is_maker: false,
+                    l2_impact_per_unit: None,
                 },
                 _ => MatchOutcome::Resting,
             }
@@ -1309,6 +2171,7 @@ fn check_and_ratchet_tick(
                             price: ask,
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         }
                     } else {
                         MatchOutcome::Resting
@@ -1323,6 +2186,7 @@ fn check_and_ratchet_tick(
                             price: bid,
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         }
                     } else {
                         MatchOutcome::Resting
@@ -1340,6 +2204,7 @@ fn check_and_ratchet_tick(
                             price: tick.bid,
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let dist = ord
@@ -1357,6 +2222,7 @@ fn check_and_ratchet_tick(
                             price: tick.ask,
                             qty: rem_qty,
                             is_maker: false,
+                            l2_impact_per_unit: None,
                         };
                     }
                     let dist = ord
@@ -1618,5 +2484,243 @@ mod tests {
             "Order must be cancelled once cancel latency has elapsed"
         );
         assert!(engine.open_orders.is_empty());
+    }
+
+    #[test]
+    fn lot_and_tick_quantization_split_adjustment_and_l2_walk_the_book_vwap_work() {
+        let mut cfg = ExecutionConfig::default();
+        cfg.fee_bps = 0.0;
+        cfg.slippage_bps = 0.0;
+        cfg.queue_position_model = true;
+        let mut engine = MatchingEngine::new(cfg);
+        let mut portfolio = PortfolioAccountant::new(500_000.0);
+        let mut risk_cfg = RiskConfig::default();
+        risk_cfg.max_position_weight = 5.0;
+        let risk = RiskGate::new(risk_cfg, 500_000.0);
+
+        // 1. SetHoldings on ES (multiplier=50, lot_size=1.0) at 5800 ($290,000/contract):
+        //    Target weight 1.0 on $500k => 1.724 contracts => rounds toward zero to 1.0 contract!
+        let mut prices = HashMap::new();
+        prices.insert("ES".into(), 5_800.0);
+        let tw_req = MatchingEngine::build_target_weight_order(
+            "ES",
+            1.0,
+            "target-es".into(),
+            &portfolio,
+            &prices,
+        )
+        .expect("target weight order for ES");
+        assert!((tw_req.quantity - 1.0).abs() < 1e-9);
+
+        // 2. Passive two-sided quote quantization on ES (tick_size = 0.25):
+        //    Bid 5800.18 -> floors to 5800.00; Ask 5800.07 -> ceils to 5800.25 (never crosses!)
+        engine.sync_two_sided_quotes(
+            "ES",
+            Some(5_800.18),
+            1.9, // quantizes toward zero to 1.0 lot
+            Some(5_800.07),
+            2.4, // quantizes toward zero to 2.0 lots
+            0.25,
+            "es-mm",
+            1_000,
+            5_800.12,
+            Some((5_800.00, 5_800.25)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        assert_eq!(engine.open_orders.len(), 2);
+        let bid_o = engine
+            .open_orders
+            .iter()
+            .find(|o| o.side == OrderSide::Buy)
+            .unwrap();
+        let ask_o = engine
+            .open_orders
+            .iter()
+            .find(|o| o.side == OrderSide::Sell)
+            .unwrap();
+        assert!((bid_o.limit_price.unwrap() - 5_800.00).abs() < 1e-9);
+        assert!((bid_o.quantity - 1.0).abs() < 1e-9);
+        assert!((ask_o.limit_price.unwrap() - 5_800.25).abs() < 1e-9);
+        assert!((ask_o.quantity - 2.0).abs() < 1e-9);
+        engine.cancel_all(Some("ES"), 2_000);
+
+        // 3. Multi-level L2 OrderBook Walk-the-Book VWAP, FOK rejection, IOC partial fill & L2 queue depletion
+        let ob1 = MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 10_000,
+            bids: vec![
+                OrderBookLevel {
+                    price: 60_000.0,
+                    size: 1.5,
+                },
+                OrderBookLevel {
+                    price: 59_990.0,
+                    size: 2.0,
+                },
+            ],
+            asks: vec![
+                OrderBookLevel {
+                    price: 60_010.0,
+                    size: 1.0,
+                },
+                OrderBookLevel {
+                    price: 60_020.0,
+                    size: 2.0,
+                },
+                OrderBookLevel {
+                    price: 60_050.0,
+                    size: 1.0,
+                },
+            ],
+        });
+        engine.match_resting_orders(&ob1, &risk, &mut portfolio);
+
+        // 3a. FOK requesting 5.0 BTC (> 4.0 visible ask depth) must expire without consuming book!
+        let mut fok_req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Market, 5.0);
+        fok_req.time_in_force = TimeInForce::Fok;
+        let (fok_ord, fok_fill) = engine.submit_order(
+            fok_req,
+            10_000,
+            60_005.0,
+            Some((60_000.0, 60_010.0)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        assert_eq!(fok_ord.status, OrderStatus::Expired);
+        assert!(fok_fill.is_none());
+
+        // 3b. Marketable Buy for 2.5 BTC walks asks[0] (1.0 @ 60010) + asks[1] (1.5 @ 60020)
+        //     Exact VWAP = (1.0*60010 + 1.5*60020) / 2.5 = 60,016.0!
+        let sweep_req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Market, 2.5);
+        let (sw_ord, sw_fill) = engine.submit_order(
+            sweep_req,
+            10_000,
+            60_005.0,
+            Some((60_000.0, 60_010.0)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        let sw_fill = sw_fill.expect("VWAP L2 sweep fill");
+        assert_eq!(sw_ord.status, OrderStatus::Filled);
+        assert!((sw_fill.price - 60_016.0).abs() < 1e-6);
+        // Dollar impact vs best ask 60010 = (60016 - 60010) * 2.5 = $15.00
+        assert!((sw_fill.slippage - 15.0).abs() < 1e-6);
+
+        // 3c. IOC Limit Buy at 60_025 for 2.0 BTC only finds remaining 0.5 BTC @ 60_020 (asks[2] @ 60_050 > limit!)
+        //     -> Partially fills 0.5 BTC @ 60_020 and cancels remainder!
+        let mut ioc_req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
+        ioc_req.limit_price = Some(60_025.0);
+        ioc_req.time_in_force = TimeInForce::Ioc;
+        let (ioc_ord, ioc_fill) = engine.submit_order(
+            ioc_req,
+            10_000,
+            60_010.0,
+            Some((60_000.0, 60_020.0)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        let ioc_fill = ioc_fill.expect("IOC partial fill");
+        assert!((ioc_fill.quantity - 0.5).abs() < 1e-9);
+        assert!((ioc_fill.price - 60_020.0).abs() < 1e-6);
+        assert_eq!(ioc_ord.status, OrderStatus::Cancelled);
+
+        // 3d. Passive resting Limit Buy at 60_000.0 joins behind bids[0] = 1.5 BTC and fills via L2 queue shrinkage!
+        let mut passive_bid =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 0.8);
+        passive_bid.limit_price = Some(60_000.0);
+        passive_bid.post_only = true;
+        engine.submit_order(
+            passive_bid,
+            11_000,
+            60_025.0,
+            Some((60_000.0, 60_050.0)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        // Snapshot 2: initializes queue_ahead_qty = 1.5 BTC
+        let ob2 = MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 20_000,
+            bids: vec![OrderBookLevel {
+                price: 60_000.0,
+                size: 1.5,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 60_050.0,
+                size: 1.0,
+            }],
+        });
+        assert!(engine
+            .match_resting_orders(&ob2, &risk, &mut portfolio)
+            .is_empty());
+        assert!((engine.open_orders[0].queue_ahead_qty - 1.5).abs() < 1e-9);
+
+        // Snapshot 3: bids[0] shrinks from 1.5 -> 0.4 (1.1 depleted => stays resting with 0.4 ahead)
+        let ob3 = MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 30_000,
+            bids: vec![OrderBookLevel {
+                price: 60_000.0,
+                size: 0.4,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 60_050.0,
+                size: 1.0,
+            }],
+        });
+        assert!(engine
+            .match_resting_orders(&ob3, &risk, &mut portfolio)
+            .is_empty());
+        assert!((engine.open_orders[0].queue_ahead_qty - 0.4).abs() < 1e-9);
+
+        // Snapshot 4: bids[0] shrinks from 0.4 -> 0.0 (level wiped to 59_990 => fills all 0.8 BTC as Maker!)
+        let ob4 = MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 40_000,
+            bids: vec![OrderBookLevel {
+                price: 59_990.0,
+                size: 2.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 60_040.0,
+                size: 1.0,
+            }],
+        });
+        let maker_fills = engine.match_resting_orders(&ob4, &risk, &mut portfolio);
+        assert_eq!(maker_fills.len(), 1);
+        assert!(maker_fills[0].1.is_maker);
+        assert!((maker_fills[0].1.quantity - 0.8).abs() < 1e-9);
+        assert!((maker_fills[0].1.price - 60_000.0).abs() < 1e-6);
+
+        // 4. Stock Split adjustment on resting open order (NVDA 10-for-1 split)
+        let mut nvda_lim =
+            OrderRequest::simple("NVDA".into(), OrderSide::Buy, OrderType::Limit, 15.0);
+        nvda_lim.limit_price = Some(900.0);
+        nvda_lim.take_profit = Some(1_100.0);
+        nvda_lim.stop_loss = Some(850.0);
+        engine.submit_order(nvda_lim, 50_000, 950.0, None, false, &risk, &mut portfolio);
+        engine.apply_corporate_action(&CorporateAction {
+            symbol: "NVDA".into(),
+            ts_ns: 60_000,
+            kind: CorporateActionKind::Split { ratio: 10.0 },
+        });
+        let nvda_ord = engine
+            .open_orders
+            .iter()
+            .find(|o| o.symbol == "NVDA")
+            .unwrap();
+        assert!((nvda_ord.quantity - 150.0).abs() < 1e-9);
+        assert_eq!(nvda_ord.limit_price, Some(90.0));
+        assert_eq!(nvda_ord.take_profit, Some(110.0));
+        assert_eq!(nvda_ord.stop_loss, Some(85.0));
     }
 }
