@@ -10,8 +10,24 @@ export type BrokeragePreset =
   | "hft_maker_rebate"
   | "zero_commission";
 export type AccountType = "margin" | "cash";
+export type BarFillMode = "next_bar_open" | "same_bar_close";
 export type ExecutionVenue = "local_paper" | "ibkr_paper" | "ibkr_live";
 export type IbkrTradingMode = "paper" | "live";
+
+export interface IbkrContractOverride {
+  symbol?: string | null;
+  sec_type?: string | null;
+  exchange?: string | null;
+  primary_exchange?: string | null;
+  currency?: string | null;
+  contract_month?: string | null;
+  local_symbol?: string | null;
+  trading_class?: string | null;
+  multiplier?: string | null;
+  con_id?: number | null;
+  strike?: number | null;
+  right?: string | null;
+}
 
 export interface IbkrConfig {
   host: string;
@@ -29,6 +45,11 @@ export interface IbkrConfig {
   outside_rth: boolean;
   global_cancel_on_kill_switch: boolean;
   tick_by_tick_hft?: boolean;
+  contracts?: Record<string, IbkrContractOverride>;
+  auto_reconnect?: boolean;
+  reconnect_initial_backoff_ms?: number;
+  reconnect_max_backoff_ms?: number;
+  reconnect_max_window_secs?: number;
 }
 
 export interface IbkrOpenOrderSummary {
@@ -95,6 +116,7 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
   outside_rth: false,
   global_cancel_on_kill_switch: false,
   tick_by_tick_hft: false,
+  auto_reconnect: true,
 };
 
 export interface HealthInfo {
@@ -141,6 +163,7 @@ export interface ProjectManifest {
   language: StrategyLanguage;
   entry_file: string;
   default_dataset: string;
+  resolution?: Resolution;
   parameters: Record<string, unknown>;
   tags: string[];
   updated_at: string;
@@ -230,6 +253,7 @@ export interface ExecutionConfig {
   brokerage_preset: BrokeragePreset;
   account_type: AccountType;
   warmup_bars: number;
+  bar_fill_mode?: BarFillMode;
   simulated_latency_us?: number;
   queue_position_model?: boolean;
   start_ts_ns?: number | null;
@@ -547,6 +571,8 @@ export interface OptimizationResult {
   objective: string;
   elapsed_ms: number;
   trial_count: number;
+  total_grid_size?: number;
+  grid_truncated?: boolean;
   created_at: string;
   best_trial: OptimizationTrial | null;
   trials: OptimizationTrial[];
@@ -679,6 +705,7 @@ export interface PaperSessionSnapshot {
   symbol: string;
   execution_venue?: ExecutionVenue;
   feed_source: "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
+  resolution?: Resolution;
   tick_interval_ms: number;
   running: boolean;
   kill_switch_active: boolean;
@@ -717,6 +744,7 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
   brokerage_preset: "custom",
   account_type: "margin",
   warmup_bars: 0,
+  bar_fill_mode: "next_bar_open",
   simulated_latency_us: 0,
   queue_position_model: false,
   start_ts_ns: null,
