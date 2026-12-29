@@ -24,11 +24,134 @@ pub enum ExecutionVenue {
     LocalPaper,
     IbkrPaper,
     IbkrLive,
+    BinanceSpotTestnet,
+    BinanceSpotLive,
+    BinanceFuturesTestnet,
+    BinanceFuturesLive,
+    BybitTestnet,
+    BybitLive,
+    OkxDemo,
+    OkxLive,
+    AlpacaPaper,
+    AlpacaLive,
 }
 
 impl Default for ExecutionVenue {
     fn default() -> Self {
         Self::LocalPaper
+    }
+}
+
+impl ExecutionVenue {
+    pub fn all() -> &'static [ExecutionVenue] {
+        &[
+            Self::LocalPaper,
+            Self::IbkrPaper,
+            Self::IbkrLive,
+            Self::BinanceSpotTestnet,
+            Self::BinanceSpotLive,
+            Self::BinanceFuturesTestnet,
+            Self::BinanceFuturesLive,
+            Self::BybitTestnet,
+            Self::BybitLive,
+            Self::OkxDemo,
+            Self::OkxLive,
+            Self::AlpacaPaper,
+            Self::AlpacaLive,
+        ]
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::IbkrLive
+                | Self::BinanceSpotLive
+                | Self::BinanceFuturesLive
+                | Self::BybitLive
+                | Self::OkxLive
+                | Self::AlpacaLive
+        )
+    }
+
+    pub fn is_local_paper(self) -> bool {
+        matches!(self, Self::LocalPaper)
+    }
+
+    pub fn is_ibkr(self) -> bool {
+        matches!(self, Self::IbkrPaper | Self::IbkrLive)
+    }
+
+    pub fn requires_credentials(self) -> bool {
+        !self.is_local_paper() && !self.is_ibkr()
+    }
+
+    pub fn requires_passphrase(self) -> bool {
+        matches!(self, Self::OkxDemo | Self::OkxLive)
+    }
+
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local_paper",
+            Self::IbkrPaper | Self::IbkrLive => "ibkr",
+            Self::BinanceSpotTestnet | Self::BinanceSpotLive => "binance_spot",
+            Self::BinanceFuturesTestnet | Self::BinanceFuturesLive => "binance_futures",
+            Self::BybitTestnet | Self::BybitLive => "bybit",
+            Self::OkxDemo | Self::OkxLive => "okx",
+            Self::AlpacaPaper | Self::AlpacaLive => "alpaca",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "Local Paper",
+            Self::IbkrPaper => "IBKR Paper",
+            Self::IbkrLive => "IBKR Live",
+            Self::BinanceSpotTestnet => "Binance Spot Testnet",
+            Self::BinanceSpotLive => "Binance Spot Live",
+            Self::BinanceFuturesTestnet => "Binance Futures Testnet",
+            Self::BinanceFuturesLive => "Binance Futures Live",
+            Self::BybitTestnet => "Bybit V5 Testnet",
+            Self::BybitLive => "Bybit V5 Live",
+            Self::OkxDemo => "OKX V5 Demo",
+            Self::OkxLive => "OKX V5 Live",
+            Self::AlpacaPaper => "Alpaca Paper",
+            Self::AlpacaLive => "Alpaca Live",
+        }
+    }
+
+    pub fn default_rest_url(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local://paper",
+            Self::IbkrPaper => "tcp://127.0.0.1:7497",
+            Self::IbkrLive => "tcp://127.0.0.1:7496",
+            Self::BinanceSpotTestnet => "https://testnet.binance.vision",
+            Self::BinanceSpotLive => "https://api.binance.com",
+            Self::BinanceFuturesTestnet => "https://testnet.binancefuture.com",
+            Self::BinanceFuturesLive => "https://fapi.binance.com",
+            Self::BybitTestnet => "https://api-testnet.bybit.com",
+            Self::BybitLive => "https://api.bybit.com",
+            Self::OkxDemo | Self::OkxLive => "https://www.okx.com",
+            Self::AlpacaPaper => "https://paper-api.alpaca.markets",
+            Self::AlpacaLive => "https://api.alpaca.markets",
+        }
+    }
+
+    pub fn default_ws_url(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local://paper-ws",
+            Self::IbkrPaper => "tcp://127.0.0.1:7497",
+            Self::IbkrLive => "tcp://127.0.0.1:7496",
+            Self::BinanceSpotTestnet => "wss://stream.testnet.binance.vision/ws",
+            Self::BinanceSpotLive => "wss://stream.binance.com:9443/ws",
+            Self::BinanceFuturesTestnet => "wss://stream.binancefuture.com/ws",
+            Self::BinanceFuturesLive => "wss://fstream.binance.com/ws",
+            Self::BybitTestnet => "wss://stream-testnet.bybit.com/v5/private",
+            Self::BybitLive => "wss://stream.bybit.com/v5/private",
+            Self::OkxDemo => "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999",
+            Self::OkxLive => "wss://ws.okx.com:8443/ws/v5/private",
+            Self::AlpacaPaper => "wss://paper-api.alpaca.markets/stream",
+            Self::AlpacaLive => "wss://api.alpaca.markets/stream",
+        }
     }
 }
 

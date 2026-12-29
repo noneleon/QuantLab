@@ -16,15 +16,19 @@ edition = "2021"
 anyhow = "1"
 arrow-array = "53"
 arrow-schema = "53"
+async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "multipart"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 dashmap = "6"
 futures-util = "0.3"
 hex = "0.4"
+hmac = "0.12"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 parking_lot = "0.12"
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
 rand = "0.8"

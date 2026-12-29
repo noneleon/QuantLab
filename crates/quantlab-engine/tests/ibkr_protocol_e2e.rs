@@ -568,6 +568,9 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                     mode: IbkrTradingMode::Paper,
                     ..IbkrConfig::default()
                 },
+                credential_profile: None,
+                arm_live_trading: false,
+                broker_endpoint_override: None,
             },
             HashMap::new(),
         )
@@ -732,6 +735,9 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
                     mode: IbkrTradingMode::Paper,
                     ..IbkrConfig::default()
                 },
+                credential_profile: None,
+                arm_live_trading: false,
+                broker_endpoint_override: None,
             },
             HashMap::new(),
         )
@@ -986,6 +992,9 @@ fn on_tick(ctx, tick) {
                     reconnect_max_window_secs: 10,
                     ..IbkrConfig::default()
                 },
+                credential_profile: None,
+                arm_live_trading: false,
+                broker_endpoint_override: None,
             },
             HashMap::new(),
         )

@@ -87,7 +87,12 @@ async fn main() -> Result<()> {
             tracing::warn!("Failed persisting live ObjectStore key '{key}': {err}");
         }
     });
-    let paper = PaperEngineManager::new().with_object_store_sink(store_sink);
+    let vault: Arc<dyn quantlab_engine::brokers::SecretVault> =
+        Arc::new(quantlab_engine::brokers::OsKeyringVault::new());
+    let paper = PaperEngineManager::new()
+        .with_object_store_sink(store_sink)
+        .with_secret_vault(vault.clone())
+        .with_loopback_overrides(allow_loopback_test_overrides);
     let recorder =
         LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
     let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
@@ -102,6 +107,7 @@ async fn main() -> Result<()> {
         recorder,
         stream_tx,
         allow_loopback_test_overrides,
+        vault,
     });
 
     let cors = build_loopback_cors_layer(port);

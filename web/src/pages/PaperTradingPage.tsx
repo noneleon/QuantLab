@@ -11,6 +11,7 @@ import {
   fmtUsd,
   type ExecutionVenue,
   type BrokeragePreset,
+  type CredentialProfileMeta,
   type IbkrConfig,
   type IbkrConnectionStatus,
   type PaperSessionSnapshot,
@@ -46,6 +47,9 @@ export function PaperTradingPage() {
   const [startPx, setStartPx] = useState(68500);
   const [paperPreset, setPaperPreset] = useState<BrokeragePreset>("hft_maker_rebate");
   const [fifoQueue, setFifoQueue] = useState<boolean>(true);
+  const [credentials, setCredentials] = useState<CredentialProfileMeta[]>([]);
+  const [credentialProfile, setCredentialProfile] = useState<string>("");
+  const [apiArmLive, setApiArmLive] = useState<boolean>(false);
 
   const [ibkrCfg, setIbkrCfg] = useState<IbkrConfig>(DEFAULT_IBKR_CONFIG);
   const [ibkrProbe, setIbkrProbe] = useState<IbkrConnectionStatus | null>(null);
@@ -67,13 +71,15 @@ export function PaperTradingPage() {
   const [riskDraft, setRiskDraft] = useState<RiskConfig | null>(null);
 
   const refreshSessions = async () => {
-    const [projs, sess, savedIbkr] = await Promise.all([
+    const [projs, sess, savedIbkr, credResp] = await Promise.all([
       api.listProjects(),
       api.listPaperSessions(),
       api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
+      api.listCredentials().catch(() => ({ profiles: [] })),
     ]);
     setProjects(projs);
     setSessions(sess);
+    setCredentials(credResp.profiles);
     setIbkrCfg((prev) =>
       prev === DEFAULT_IBKR_CONFIG ? { ...savedIbkr, arm_live_trading: false } : prev
     );
@@ -147,10 +153,20 @@ export function PaperTradingPage() {
     handlePaperWsMessage
   );
 
+  const isApiBrokerVenue =
+    venue !== "local_paper" && venue !== "ibkr_paper" && venue !== "ibkr_live";
+  const isApiLiveVenue =
+    venue === "binance_spot_live" ||
+    venue === "binance_futures_live" ||
+    venue === "bybit_live" ||
+    venue === "okx_live" ||
+    venue === "alpaca_live";
+
   const handleVenueChange = (nextVenue: ExecutionVenue) => {
     setVenue(nextVenue);
     setIbkrProbe(null);
     setIbkrProbeErr("");
+    setApiArmLive(false);
     if (nextVenue === "ibkr_paper") {
       if (symbol === "BTCUSDT" && ibkrCfg.sec_type === "STK") {
         setSymbol("AAPL");
@@ -175,6 +191,11 @@ export function PaperTradingPage() {
         arm_live_trading: false,
         port: prev.port === 7497 || prev.port === 4002 ? 7496 : prev.port,
       }));
+    } else if (nextVenue === "alpaca_paper" || nextVenue === "alpaca_live") {
+      if (symbol === "BTCUSDT") {
+        setSymbol("SPY");
+        setStartPx(590);
+      }
     }
   };
 
@@ -214,6 +235,14 @@ export function PaperTradingPage() {
         return;
       }
     }
+    if (isApiBrokerVenue && !credentialProfile.trim()) {
+      notify("Select a saved OS Keyring credential profile (create one under Settings).", "err");
+      return;
+    }
+    if (isApiLiveVenue && !apiArmLive) {
+      notify("Explicitly arm the Live Trading Safety Lock before deploying to a live exchange.", "err");
+      return;
+    }
     try {
       const validation = await api.validateProject(projectId);
       if (!validation.ok) {
@@ -230,7 +259,8 @@ export function PaperTradingPage() {
         project_id: projectId,
         symbol: symbol.trim().toUpperCase(),
         execution_venue: venue,
-        feed_source: venue === "local_paper" ? feedSource : "ibkr_tws",
+        feed_source:
+          venue === "ibkr_paper" || venue === "ibkr_live" ? "ibkr_tws" : feedSource,
         tick_interval_ms: tickMs,
         start_price: startPx,
         parameters: proj?.manifest.parameters ?? {},
@@ -243,6 +273,13 @@ export function PaperTradingPage() {
             venue === "local_paper" && paperPreset === "hft_maker_rebate" ? 25 : 0,
         },
         ibkr: effectiveIbkr,
+        credential_profile: isApiBrokerVenue ? credentialProfile.trim() : null,
+        arm_live_trading:
+          venue === "ibkr_live"
+            ? ibkrCfg.arm_live_trading
+            : isApiLiveVenue
+              ? apiArmLive
+              : false,
       });
       setActiveId(snap.id);
       setLive(snap);
@@ -466,8 +503,57 @@ export function PaperTradingPage() {
               <option value="local_paper">Local Rust Paper Matcher (Sim / Binance WS)</option>
               <option value="ibkr_paper">IBKR TWS / Gateway — Paper (7497 / 4002 · DU* Safe)</option>
               <option value="ibkr_live">IBKR TWS / Gateway — LIVE Real-Money (7496 / 4001)</option>
+              <option value="binance_spot_testnet">Binance Spot — Testnet (Safe Default)</option>
+              <option value="binance_spot_live">Binance Spot — LIVE Mainnet</option>
+              <option value="binance_futures_testnet">Binance USD-M Futures — Testnet</option>
+              <option value="binance_futures_live">Binance USD-M Futures — LIVE Mainnet</option>
+              <option value="bybit_testnet">Bybit V5 — Testnet</option>
+              <option value="bybit_live">Bybit V5 — LIVE Mainnet</option>
+              <option value="okx_demo">OKX V5 — Demo Simulated</option>
+              <option value="okx_live">OKX V5 — LIVE Mainnet</option>
+              <option value="alpaca_paper">Alpaca US Equities — Paper</option>
+              <option value="alpaca_live">Alpaca US Equities — LIVE Real-Money</option>
             </select>
           </div>
+
+          {isApiBrokerVenue && (
+            <>
+              <div className="form-row" style={{ minWidth: 190 }}>
+                <label>OS Keyring Profile</label>
+                <select
+                  value={credentialProfile}
+                  onChange={(e) => setCredentialProfile(e.target.value)}
+                >
+                  <option value="">Select saved profile...</option>
+                  {credentials.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label} ({c.provider} · {c.is_testnet ? "TESTNET" : "LIVE"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {isApiLiveVenue && (
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--bad)",
+                    paddingBottom: 6,
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={apiArmLive}
+                    onChange={(e) => setApiArmLive(e.target.checked)}
+                  />
+                  Arm Live Trading
+                </label>
+              )}
+            </>
+          )}
 
           <div className="form-row" style={{ minWidth: 190 }}>
             <label>Dynamic Strategy</label>

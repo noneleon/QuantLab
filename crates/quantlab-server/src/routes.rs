@@ -54,6 +54,7 @@ pub struct AppState {
     pub recorder: LiveFeedRecorderManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
     pub allow_loopback_test_overrides: bool,
+    pub vault: Arc<dyn quantlab_engine::brokers::SecretVault>,
 }
 
 async fn run_blocking<F, T>(f: F) -> anyhow::Result<T>
@@ -115,6 +116,12 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             get(get_ibkr_defaults).put(put_ibkr_defaults),
         )
         .route("/api/ibkr/check", post(probe_ibkr_connection))
+        .route("/api/brokers/venues", get(get_broker_venues))
+        .route(
+            "/api/credentials",
+            get(list_credential_profiles).post(upsert_credential_profile),
+        )
+        .route("/api/credentials/{id}", delete(delete_credential_profile))
         // Strategy Projects (Dynamic, Zero Hardcoding)
         .route("/api/templates", get(list_templates))
         .route("/api/projects", get(list_projects).post(create_project))
@@ -246,6 +253,96 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
 async fn get_adapters() -> Json<Value> {
     Json(json!({ "adapters": list_available_adapters() }))
+}
+
+async fn get_broker_venues() -> Json<Value> {
+    Json(json!({ "venues": quantlab_engine::brokers::list_broker_venues() }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertCredentialProfileReq {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    #[serde(default = "default_true_bool")]
+    pub is_testnet: bool,
+    #[serde(default)]
+    pub account_hint: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_secret: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn list_credential_profiles(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    let profiles = run_blocking(move || st.db.list_credential_profiles()).await?;
+    Ok(Json(json!({ "profiles": profiles })))
+}
+
+async fn upsert_credential_profile(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<UpsertCredentialProfileReq>,
+) -> ApiResult<Value> {
+    let id = quantlab_engine::brokers::validate_profile_id(&req.id)?;
+    let label = req.label.trim().to_string();
+    if label.is_empty() {
+        return Err(anyhow::anyhow!("Credential profile label cannot be empty").into());
+    }
+    let provider = req.provider.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "binance_spot" | "binance_futures" | "bybit" | "okx" | "alpaca" | "alerting"
+    ) {
+        return Err(anyhow::anyhow!("Unsupported credential provider '{provider}'").into());
+    }
+
+    let creds = quantlab_engine::brokers::BrokerCredentials {
+        api_key: req.api_key.trim().to_string(),
+        api_secret: req.api_secret.trim().to_string(),
+        passphrase: req
+            .passphrase
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty()),
+    };
+    let has_api_key = !creds.api_key.is_empty() || st.vault.get_secret(&id, "api_key")?.is_some();
+    let has_api_secret =
+        !creds.api_secret.is_empty() || st.vault.get_secret(&id, "api_secret")?.is_some();
+    let has_passphrase =
+        creds.passphrase.is_some() || st.vault.get_secret(&id, "passphrase")?.is_some();
+
+    st.vault.store_broker_credentials(&id, &creds)?;
+
+    let meta = quantlab_engine::brokers::CredentialProfileMeta {
+        id,
+        label,
+        provider,
+        is_testnet: req.is_testnet,
+        account_hint: req.account_hint.trim().chars().take(32).collect(),
+        has_api_key,
+        has_api_secret,
+        has_passphrase,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let meta_save = meta.clone();
+    run_blocking(move || st.db.upsert_credential_profile(&meta_save)).await?;
+    Ok(Json(json!(meta)))
+}
+
+async fn delete_credential_profile(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let clean_id = quantlab_engine::brokers::validate_profile_id(&id)?;
+    st.vault.delete_profile_secrets(&clean_id)?;
+    let id_db = clean_id.clone();
+    run_blocking(move || st.db.delete_credential_profile(&id_db)).await?;
+    Ok(Json(json!({ "deleted": clean_id })))
 }
 
 async fn get_indicators() -> Json<Value> {

@@ -1,7 +1,9 @@
 pub mod adapters;
 pub mod analytics;
 pub mod backtest;
+pub mod brokers;
 pub mod hft_lab;
+pub mod http;
 pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;

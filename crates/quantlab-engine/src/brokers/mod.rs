@@ -1,0 +1,282 @@
+pub mod alpaca;
+pub mod binance;
+pub mod bybit;
+pub mod ibkr_adapter;
+pub mod local_paper;
+pub mod okx;
+pub mod vault;
+
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use quantlab_core::{Fill, Order, OrderBookSnapshot, OrderRequest, Position, Tick};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::http::validate_loopback_http_override;
+use crate::ibkr::{ExecutionVenue, IbkrConfig};
+
+pub use alpaca::AlpacaAdapter;
+pub use binance::{BinanceSpotAdapter, BinanceUsdmFuturesAdapter};
+pub use bybit::BybitAdapter;
+pub use ibkr_adapter::IbkrTwsAdapter;
+pub use local_paper::LocalPaperAdapter;
+pub use okx::OkxAdapter;
+pub use vault::{
+    validate_profile_id, BrokerCredentials, CredentialProfileMeta, InMemoryVault, OsKeyringVault,
+    SecretVault,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerCapabilities {
+    pub supports_l2_orderbook: bool,
+    pub supports_post_only: bool,
+    pub supports_ioc_fok: bool,
+    pub supports_stop_orders: bool,
+    pub supports_trailing_stop: bool,
+    pub supports_bracket: bool,
+    pub supports_atomic_quote_replace: bool,
+    pub supports_user_data_stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerVenueDescriptor {
+    pub venue: ExecutionVenue,
+    pub label: String,
+    pub provider_id: String,
+    pub is_live: bool,
+    pub requires_credentials: bool,
+    pub requires_passphrase: bool,
+    pub default_rest_url: String,
+    pub default_ws_url: String,
+    pub capabilities: BrokerCapabilities,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrokerAccountSnapshot {
+    pub account_id: String,
+    pub currency: String,
+    pub cash: f64,
+    pub equity: f64,
+    pub buying_power: Option<f64>,
+    pub positions: BTreeMap<String, Position>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrokerReconciliation {
+    pub account: BrokerAccountSnapshot,
+    pub open_orders: Vec<Order>,
+    pub recent_fills: Vec<Fill>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    Tick(Tick),
+    OrderBook(OrderBookSnapshot),
+    OrderUpdate(Order),
+    Fill(Fill),
+    Account(BrokerAccountSnapshot),
+    Warning(String),
+    Disconnected(String),
+}
+
+/// Uniform safety guard enforced across EVERY live/testnet execution adapter:
+/// 1. Live real-money venues (`*_live`) strictly require explicit per-session `arm_live_trading = true`.
+/// 2. Endpoint overrides (`endpoint_override`) are rejected unless `allow_loopback_overrides == true`
+///    and strict `http://127.0.0.1:<port>` / `http://localhost:<port>` validation passes.
+pub fn validate_venue_arming(
+    venue: ExecutionVenue,
+    arm_live_trading: bool,
+    endpoint_override: Option<&str>,
+    allow_loopback_overrides: bool,
+) -> Result<Option<String>> {
+    if venue.is_live() && !arm_live_trading {
+        bail!(
+            "Live real-money trading on {} is locked. Explicitly arm this session (`arm_live_trading = true`) after verifying risk limits and account.",
+            venue.label()
+        );
+    }
+    let validated_override = match endpoint_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !allow_loopback_overrides {
+                bail!(
+                    "Broker endpoint_override is disabled unless QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES=1"
+                );
+            }
+            Some(validate_loopback_http_override(raw)?)
+        }
+        None => None,
+    };
+    Ok(validated_override)
+}
+
+/// Resolves the active REST base URL, guaranteeing strict Testnet/Demo/Paper vs. Live isolation.
+pub fn resolve_venue_base_url(
+    venue: ExecutionVenue,
+    validated_loopback_override: Option<&str>,
+) -> String {
+    validated_loopback_override
+        .map(ToString::to_string)
+        .unwrap_or_else(|| venue.default_rest_url().to_string())
+}
+
+/// Unified asynchronous execution & market-data adapter contract shared across
+/// Local Paper, IBKR TWS/Gateway, Binance Spot/USD-M Futures, Bybit V5, OKX V5, and Alpaca.
+#[async_trait]
+pub trait BrokerAdapter: Send + Sync {
+    fn venue(&self) -> ExecutionVenue;
+    fn capabilities(&self) -> BrokerCapabilities;
+    fn account_id(&self) -> Option<String>;
+    fn endpoint(&self) -> String;
+    fn is_connected(&self) -> bool;
+
+    async fn connect(&mut self) -> Result<BrokerAccountSnapshot>;
+    async fn disconnect(&mut self) -> Result<()>;
+
+    async fn subscribe_market_data(&mut self, symbols: &[String], depth_l2: bool) -> Result<()>;
+    async fn submit_order(&mut self, req: &OrderRequest, ref_price: f64) -> Result<Order>;
+    async fn replace_quotes(
+        &mut self,
+        symbol: &str,
+        bid_price: Option<f64>,
+        bid_size: f64,
+        ask_price: Option<f64>,
+        ask_size: f64,
+        tag: &str,
+    ) -> Result<Vec<Order>>;
+    async fn cancel_order(&mut self, order_id: &str) -> Result<()>;
+    async fn cancel_all(&mut self, symbol: Option<&str>) -> Result<usize>;
+    async fn flatten_all(&mut self, symbol: Option<&str>) -> Result<Vec<Order>>;
+    async fn reconcile(&mut self) -> Result<BrokerReconciliation>;
+    async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>>;
+}
+
+/// Returns capability descriptors for every registered execution venue (for `/api/brokers/venues`).
+pub fn list_broker_venues() -> Vec<BrokerVenueDescriptor> {
+    ExecutionVenue::all()
+        .iter()
+        .copied()
+        .map(|v| {
+            let capabilities = match v {
+                ExecutionVenue::LocalPaper => local_paper::capabilities(),
+                ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                    ibkr_adapter::capabilities()
+                }
+                ExecutionVenue::BinanceSpotTestnet | ExecutionVenue::BinanceSpotLive => {
+                    binance::spot_capabilities()
+                }
+                ExecutionVenue::BinanceFuturesTestnet | ExecutionVenue::BinanceFuturesLive => {
+                    binance::futures_capabilities()
+                }
+                ExecutionVenue::BybitTestnet | ExecutionVenue::BybitLive => bybit::capabilities(),
+                ExecutionVenue::OkxDemo | ExecutionVenue::OkxLive => okx::capabilities(),
+                ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => alpaca::capabilities(),
+            };
+            BrokerVenueDescriptor {
+                venue: v,
+                label: v.label().to_string(),
+                provider_id: v.provider_id().to_string(),
+                is_live: v.is_live(),
+                requires_credentials: v.requires_credentials(),
+                requires_passphrase: v.requires_passphrase(),
+                default_rest_url: v.default_rest_url().to_string(),
+                default_ws_url: v.default_ws_url().to_string(),
+                capabilities,
+            }
+        })
+        .collect()
+}
+
+/// Factory constructing a concrete credential-backed `BrokerAdapter` for Crypto & Alpaca venues.
+pub fn build_api_broker_adapter(
+    venue: ExecutionVenue,
+    credential_profile: Option<&str>,
+    arm_live_trading: bool,
+    endpoint_override: Option<&str>,
+    allow_loopback_overrides: bool,
+    vault: &Arc<dyn SecretVault>,
+) -> Result<Box<dyn BrokerAdapter>> {
+    let validated_override = validate_venue_arming(
+        venue,
+        arm_live_trading,
+        endpoint_override,
+        allow_loopback_overrides,
+    )?;
+    let profile_id = credential_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{} requires a saved credential_profile", venue.label()))?;
+    let creds = vault.load_broker_credentials(profile_id)?;
+    let base_url = resolve_venue_base_url(venue, validated_override.as_deref());
+
+    match venue {
+        ExecutionVenue::BinanceSpotTestnet | ExecutionVenue::BinanceSpotLive => Ok(Box::new(
+            BinanceSpotAdapter::new(venue, creds, base_url, arm_live_trading),
+        )),
+        ExecutionVenue::BinanceFuturesTestnet | ExecutionVenue::BinanceFuturesLive => Ok(Box::new(
+            BinanceUsdmFuturesAdapter::new(venue, creds, base_url, arm_live_trading),
+        )),
+        ExecutionVenue::BybitTestnet | ExecutionVenue::BybitLive => Ok(Box::new(
+            BybitAdapter::new(venue, creds, base_url, arm_live_trading),
+        )),
+        ExecutionVenue::OkxDemo | ExecutionVenue::OkxLive => Ok(Box::new(OkxAdapter::new(
+            venue,
+            creds,
+            base_url,
+            arm_live_trading,
+        )?)),
+        ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => Ok(Box::new(
+            AlpacaAdapter::new(venue, creds, base_url, arm_live_trading),
+        )),
+        ExecutionVenue::LocalPaper | ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+            bail!(
+                "{} is initialized via its dedicated local/TWS constructor",
+                venue.label()
+            )
+        }
+    }
+}
+
+/// Convenience helper for wrapping an `IbkrConfig` in `IbkrTwsAdapter`.
+pub fn build_ibkr_adapter(venue: ExecutionVenue, cfg: IbkrConfig) -> IbkrTwsAdapter {
+    IbkrTwsAdapter::new(venue, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_arming_and_loopback_override_locks_apply_to_all_venues() {
+        for v in ExecutionVenue::all().iter().copied() {
+            if v.is_live() {
+                assert!(
+                    validate_venue_arming(v, false, None, false).is_err(),
+                    "Expected {} to reject disarmed live trading",
+                    v.label()
+                );
+                assert!(validate_venue_arming(v, true, None, false).is_ok());
+            } else {
+                assert!(validate_venue_arming(v, false, None, false).is_ok());
+            }
+            assert!(
+                validate_venue_arming(v, true, Some("http://127.0.0.1:9000"), false).is_err(),
+                "Expected endpoint_override to fail when allow_loopback_overrides=false"
+            );
+            assert!(
+                validate_venue_arming(
+                    v,
+                    true,
+                    Some("http://127.0.0.1:pass@evil.example:9000"),
+                    true
+                )
+                .is_err(),
+                "Expected userinfo bypass to be rejected"
+            );
+            assert!(validate_venue_arming(v, true, Some("http://127.0.0.1:9000"), true).is_ok());
+        }
+        assert_eq!(list_broker_venues().len(), ExecutionVenue::all().len());
+    }
+}

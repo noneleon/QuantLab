@@ -90,6 +90,17 @@ impl PlatformDb {
              CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS credential_profiles (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                is_testnet INTEGER NOT NULL DEFAULT 1,
+                account_hint TEXT NOT NULL DEFAULT '',
+                has_api_key INTEGER NOT NULL DEFAULT 0,
+                has_api_secret INTEGER NOT NULL DEFAULT 0,
+                has_passphrase INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
              );",
         )?;
 
@@ -375,6 +386,75 @@ impl PlatformDb {
             params![json],
         )?;
         Ok(sanitized)
+    }
+
+    pub fn upsert_credential_profile(
+        &self,
+        meta: &quantlab_engine::brokers::CredentialProfileMeta,
+    ) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT INTO credential_profiles (
+                id, label, provider, is_testnet, account_hint,
+                has_api_key, has_api_secret, has_passphrase, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET
+                label=excluded.label,
+                provider=excluded.provider,
+                is_testnet=excluded.is_testnet,
+                account_hint=excluded.account_hint,
+                has_api_key=excluded.has_api_key,
+                has_api_secret=excluded.has_api_secret,
+                has_passphrase=excluded.has_passphrase,
+                updated_at=excluded.updated_at",
+            params![
+                meta.id,
+                meta.label,
+                meta.provider,
+                if meta.is_testnet { 1i64 } else { 0i64 },
+                meta.account_hint,
+                if meta.has_api_key { 1i64 } else { 0i64 },
+                if meta.has_api_secret { 1i64 } else { 0i64 },
+                if meta.has_passphrase { 1i64 } else { 0i64 },
+                meta.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_credential_profiles(
+        &self,
+    ) -> Result<Vec<quantlab_engine::brokers::CredentialProfileMeta>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, label, provider, is_testnet, account_hint,
+                    has_api_key, has_api_secret, has_passphrase, updated_at
+             FROM credential_profiles ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(quantlab_engine::brokers::CredentialProfileMeta {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                provider: r.get(2)?,
+                is_testnet: r.get::<_, i64>(3)? != 0,
+                account_hint: r.get(4)?,
+                has_api_key: r.get::<_, i64>(5)? != 0,
+                has_api_secret: r.get::<_, i64>(6)? != 0,
+                has_passphrase: r.get::<_, i64>(7)? != 0,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_credential_profile(&self, id: &str) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute("DELETE FROM credential_profiles WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 

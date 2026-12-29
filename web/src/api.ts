@@ -11,8 +11,44 @@ export type BrokeragePreset =
   | "zero_commission";
 export type AccountType = "margin" | "cash";
 export type BarFillMode = "next_bar_open" | "same_bar_close";
-export type ExecutionVenue = "local_paper" | "ibkr_paper" | "ibkr_live";
+export type ExecutionVenue =
+  | "local_paper"
+  | "ibkr_paper"
+  | "ibkr_live"
+  | "binance_spot_testnet"
+  | "binance_spot_live"
+  | "binance_futures_testnet"
+  | "binance_futures_live"
+  | "bybit_testnet"
+  | "bybit_live"
+  | "okx_demo"
+  | "okx_live"
+  | "alpaca_paper"
+  | "alpaca_live";
 export type IbkrTradingMode = "paper" | "live";
+
+export interface BrokerVenueDescriptor {
+  venue: ExecutionVenue;
+  label: string;
+  provider_id: string;
+  is_live: boolean;
+  requires_credentials: boolean;
+  requires_passphrase: boolean;
+  default_rest_url: string;
+  default_ws_url: string;
+}
+
+export interface CredentialProfileMeta {
+  id: string;
+  label: string;
+  provider: string;
+  is_testnet: boolean;
+  account_hint: string;
+  has_api_key: boolean;
+  has_api_secret: boolean;
+  has_passphrase: boolean;
+  updated_at: string;
+}
 
 export interface IbkrContractOverride {
   symbol?: string | null;
@@ -1000,6 +1036,27 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: cfg ? JSON.stringify(cfg) : undefined,
     }),
+  listBrokerVenues: () => req<{ venues: BrokerVenueDescriptor[] }>("/api/brokers/venues"),
+  listCredentials: () => req<{ profiles: CredentialProfileMeta[] }>("/api/credentials"),
+  upsertCredential: (body: {
+    id: string;
+    label: string;
+    provider: string;
+    is_testnet: boolean;
+    account_hint?: string;
+    api_key?: string;
+    api_secret?: string;
+    passphrase?: string;
+  }) =>
+    req<CredentialProfileMeta>("/api/credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCredential: (id: string) =>
+    req<{ deleted: string }>(`/api/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   listTemplates: () => req<StrategyProject[]>("/api/templates"),
   listProjects: () => req<StrategyProject[]>("/api/projects"),
@@ -1298,6 +1355,8 @@ export const api = {
     execution: ExecutionConfig;
     risk?: RiskConfig | null;
     ibkr?: IbkrConfig;
+    credential_profile?: string | null;
+    arm_live_trading?: boolean;
   }) =>
     req<PaperSessionSnapshot>("/api/paper", {
       method: "POST",
@@ -1485,6 +1544,26 @@ export function fmtExecutionVenue(venue?: ExecutionVenue): {
       return { label: "IBKR LIVE", badgeClass: "badge-bad" };
     case "ibkr_paper":
       return { label: "IBKR PAPER", badgeClass: "badge-python" };
+    case "binance_spot_testnet":
+      return { label: "BINANCE SPOT TESTNET", badgeClass: "badge-rhai" };
+    case "binance_spot_live":
+      return { label: "BINANCE SPOT LIVE", badgeClass: "badge-bad" };
+    case "binance_futures_testnet":
+      return { label: "BINANCE FUT TESTNET", badgeClass: "badge-rhai" };
+    case "binance_futures_live":
+      return { label: "BINANCE FUT LIVE", badgeClass: "badge-bad" };
+    case "bybit_testnet":
+      return { label: "BYBIT TESTNET", badgeClass: "badge-rhai" };
+    case "bybit_live":
+      return { label: "BYBIT LIVE", badgeClass: "badge-bad" };
+    case "okx_demo":
+      return { label: "OKX DEMO", badgeClass: "badge-rhai" };
+    case "okx_live":
+      return { label: "OKX LIVE", badgeClass: "badge-bad" };
+    case "alpaca_paper":
+      return { label: "ALPACA PAPER", badgeClass: "badge-python" };
+    case "alpaca_live":
+      return { label: "ALPACA LIVE", badgeClass: "badge-bad" };
     default:
       return { label: "LOCAL PAPER", badgeClass: "badge-ok" };
   }

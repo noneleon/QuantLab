@@ -6,6 +6,7 @@ import {
   fmtAdapterStatus,
   fmtUsd,
   type AdapterDescriptor,
+  type CredentialProfileMeta,
   type HealthInfo,
   type IbkrConfig,
   type IbkrConnectionStatus,
@@ -24,6 +25,15 @@ export function SettingsPage() {
   const [probeErr, setProbeErr] = useState("");
   const [probing, setProbing] = useState(false);
   const [notice, setNotice] = useState("");
+  const [credentials, setCredentials] = useState<CredentialProfileMeta[]>([]);
+  const [credId, setCredId] = useState("");
+  const [credLabel, setCredLabel] = useState("");
+  const [credProvider, setCredProvider] = useState("binance_spot");
+  const [credTestnet, setCredTestnet] = useState(true);
+  const [credHint, setCredHint] = useState("");
+  const [credKey, setCredKey] = useState("");
+  const [credSecret, setCredSecret] = useState("");
+  const [credPassphrase, setCredPassphrase] = useState("");
 
   useEffect(() => {
     Promise.all([
@@ -31,15 +41,57 @@ export function SettingsPage() {
       api.adapters(),
       api.getRiskDefaults(),
       api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
+      api.listCredentials().catch(() => ({ profiles: [] })),
     ])
-      .then(([h, a, r, ib]) => {
+      .then(([h, a, r, ib, creds]) => {
         setHealth(h);
         setAdapters(a.adapters);
         setRisk(r);
         setIbkr(ib);
+        setCredentials(creds.profiles);
       })
       .catch((e: Error) => notify(e.message, "err"));
   }, [notify]);
+
+  const saveCredentialProfile = async () => {
+    if (!credId.trim() || !credLabel.trim()) {
+      notify("Profile ID and label are required.", "err");
+      return;
+    }
+    try {
+      await api.upsertCredential({
+        id: credId.trim(),
+        label: credLabel.trim(),
+        provider: credProvider,
+        is_testnet: credTestnet,
+        account_hint: credHint.trim(),
+        api_key: credKey,
+        api_secret: credSecret,
+        passphrase: credPassphrase || undefined,
+      });
+      setCredKey("");
+      setCredSecret("");
+      setCredPassphrase("");
+      setCredId("");
+      setCredLabel("");
+      setCredHint("");
+      const updated = await api.listCredentials();
+      setCredentials(updated.profiles);
+      notify("Credentials stored securely in OS Keyring (never persisted in SQLite).", "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const removeCredentialProfile = async (id: string) => {
+    try {
+      await api.deleteCredential(id);
+      setCredentials((prev) => prev.filter((c) => c.id !== id));
+      notify(`Deleted credential profile '${id}' from OS Keyring.`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
 
   const saveRisk = async () => {
     if (!risk) return;
@@ -467,6 +519,141 @@ export function SettingsPage() {
             </>
           )}
         </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="card-title">
+          <span>OS Keyring Broker &amp; Alert Credential Vault</span>
+          <span className="badge badge-ok">ZERO PLAINTEXT SQLITE</span>
+        </div>
+        <div className="muted" style={{ fontSize: 12 }}>
+          API keys, HMAC secrets, and passphrases are written directly to your OS Keyring (Windows Credential Manager, macOS Keychain, or Linux Kernel Keyring) and referenced strictly by opaque profile ID. Secrets are never stored in SQLite or returned by any GET endpoint.
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+            gap: 8,
+          }}
+        >
+          <div className="form-row">
+            <label>Profile ID</label>
+            <input
+              value={credId}
+              onChange={(e) => setCredId(e.target.value)}
+              placeholder="bn-testnet-1"
+            />
+          </div>
+          <div className="form-row">
+            <label>Label</label>
+            <input
+              value={credLabel}
+              onChange={(e) => setCredLabel(e.target.value)}
+              placeholder="Binance Testnet"
+            />
+          </div>
+          <div className="form-row">
+            <label>Provider</label>
+            <select value={credProvider} onChange={(e) => setCredProvider(e.target.value)}>
+              <option value="binance_spot">Binance Spot</option>
+              <option value="binance_futures">Binance USD-M Futures</option>
+              <option value="bybit">Bybit V5</option>
+              <option value="okx">OKX V5</option>
+              <option value="alpaca">Alpaca Equities</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Environment</label>
+            <select
+              value={credTestnet ? "testnet" : "live"}
+              onChange={(e) => setCredTestnet(e.target.value === "testnet")}
+            >
+              <option value="testnet">Testnet / Demo / Paper</option>
+              <option value="live">Live Mainnet</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Account Hint</label>
+            <input
+              value={credHint}
+              onChange={(e) => setCredHint(e.target.value)}
+              placeholder="Optional label"
+            />
+          </div>
+          <div className="form-row">
+            <label>API Key</label>
+            <input
+              type="password"
+              value={credKey}
+              onChange={(e) => setCredKey(e.target.value)}
+              placeholder="Stored in Keyring"
+            />
+          </div>
+          <div className="form-row">
+            <label>API Secret</label>
+            <input
+              type="password"
+              value={credSecret}
+              onChange={(e) => setCredSecret(e.target.value)}
+              placeholder="Stored in Keyring"
+            />
+          </div>
+          <div className="form-row">
+            <label>Passphrase (OKX)</label>
+            <input
+              type="password"
+              value={credPassphrase}
+              onChange={(e) => setCredPassphrase(e.target.value)}
+              placeholder="Optional"
+            />
+          </div>
+        </div>
+        <div>
+          <button type="button" className="btn-primary" onClick={() => void saveCredentialProfile()}>
+            Save Credential Profile to OS Keyring
+          </button>
+        </div>
+        {credentials.length > 0 && (
+          <table className="table" style={{ fontSize: 12 }}>
+            <thead>
+              <tr>
+                <th>Profile ID</th>
+                <th>Label</th>
+                <th>Provider</th>
+                <th>Mode</th>
+                <th>Vault Status</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {credentials.map((c) => (
+                <tr key={c.id}>
+                  <td className="mono">{c.id}</td>
+                  <td>{c.label}</td>
+                  <td className="mono">{c.provider}</td>
+                  <td>
+                    <span className={`badge ${c.is_testnet ? "badge-ok" : "badge-bad"}`}>
+                      {c.is_testnet ? "TESTNET/PAPER" : "LIVE"}
+                    </span>
+                  </td>
+                  <td className="muted mono">
+                    key:{c.has_api_key ? "yes" : "no"} · secret:{c.has_api_secret ? "yes" : "no"}
+                    {c.has_passphrase ? " · pass:yes" : ""}
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={() => void removeCredentialProfile(c.id)}
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </div>
   );

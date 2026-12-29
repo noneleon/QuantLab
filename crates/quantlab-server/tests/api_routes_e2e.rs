@@ -68,7 +68,11 @@ impl TestServer {
         let projects = StrategyProjectStore::open_with_workspace(&root, &ws_root).unwrap();
         let catalog = Arc::new(DataCatalog::open(&data_root).unwrap());
         let db = Arc::new(PlatformDb::open(&data_root).unwrap());
-        let paper = PaperEngineManager::new();
+        let vault: Arc<dyn quantlab_engine::brokers::SecretVault> =
+            Arc::new(quantlab_engine::brokers::InMemoryVault::new());
+        let paper = PaperEngineManager::new()
+            .with_secret_vault(vault.clone())
+            .with_loopback_overrides(allow_loopback_test_overrides);
         let recorder =
             LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
         let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
@@ -83,6 +87,7 @@ impl TestServer {
             recorder,
             stream_tx,
             allow_loopback_test_overrides,
+            vault,
         });
 
         let sec_for_spa = sec_cfg.clone();
@@ -1453,4 +1458,135 @@ async fn issue_22_static_root_gating_bootstrap_ticket_and_override_locks() {
         .await;
     assert_eq!(st_userinfo, StatusCode::BAD_REQUEST);
     assert!(!body_userinfo["error"].as_str().unwrap_or("").is_empty());
+}
+
+#[tokio::test]
+async fn issue_16_broker_venues_keyring_redaction_and_live_arming_e2e() {
+    let srv = TestServer::spawn_with_options(true).await;
+
+    // 1. Enumerate all unified BrokerAdapter venues
+    let (st_v, body_v) = srv
+        .json_request(Method::GET, "/api/brokers/venues", None)
+        .await;
+    assert_eq!(st_v, StatusCode::OK);
+    let venues = body_v["venues"].as_array().expect("venues array");
+    assert!(venues.len() >= 13);
+
+    // 2. Save a Binance Spot Testnet credential profile
+    let secret_key = "BN_SUPER_SECRET_KEY_NEVER_LEAK";
+    let secret_val = "BN_SUPER_SECRET_HMAC_NEVER_LEAK";
+    let (st_save, meta) = srv
+        .json_request(
+            Method::POST,
+            "/api/credentials",
+            Some(json!({
+                "id": "bn-e2e-prof",
+                "label": "Binance E2E Testnet",
+                "provider": "binance_spot",
+                "is_testnet": true,
+                "account_hint": "testnet-01",
+                "api_key": secret_key,
+                "api_secret": secret_val
+            })),
+        )
+        .await;
+    assert_eq!(st_save, StatusCode::OK);
+    let meta_str = meta.to_string();
+    assert!(!meta_str.contains(secret_key) && !meta_str.contains(secret_val));
+    assert_eq!(meta["has_api_key"], true);
+    assert_eq!(meta["has_api_secret"], true);
+
+    // 3. GET /api/credentials must never echo secrets
+    let (st_list, list_body) = srv
+        .json_request(Method::GET, "/api/credentials", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_str = list_body.to_string();
+    assert!(!list_str.contains(secret_key) && !list_str.contains(secret_val));
+
+    // 4. SQLite file must never persist plaintext secrets
+    let db_bytes = std::fs::read(srv.tmp_dir.join("data").join("quantlab.sqlite")).unwrap();
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    assert!(!db_lossy.contains(secret_key));
+    assert!(!db_lossy.contains(secret_val));
+
+    // 5. Disarmed live venue must be rejected at deploy time
+    let (_, projs) = srv.json_request(Method::GET, "/api/projects", None).await;
+    let proj_id = projs[0]["id"].as_str().unwrap().to_string();
+    let (st_disarmed, disarmed_body) = srv
+        .json_request(
+            Method::POST,
+            "/api/paper",
+            Some(json!({
+                "project_id": proj_id,
+                "symbol": "BTCUSDT",
+                "execution_venue": "binance_spot_live",
+                "credential_profile": "bn-e2e-prof",
+                "arm_live_trading": false
+            })),
+        )
+        .await;
+    assert_eq!(st_disarmed, StatusCode::BAD_REQUEST);
+    assert!(disarmed_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("arm_live_trading"));
+
+    // 6. Testnet deploy against local loopback mock Binance REST succeeds end-to-end
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = mock_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_txt.contains("/api/v3/userDataStream") {
+                    r#"{"listenKey":"e2e-lk"}"#
+                } else if req_txt.contains("/api/v3/account") {
+                    r#"{"balances":[{"asset":"USDT","free":"42000","locked":"0"}]}"#
+                } else {
+                    r#"[]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (st_dep, dep_snap) = srv
+        .json_request(
+            Method::POST,
+            "/api/paper",
+            Some(json!({
+                "project_id": proj_id,
+                "symbol": "BTCUSDT",
+                "execution_venue": "binance_spot_testnet",
+                "credential_profile": "bn-e2e-prof",
+                "broker_endpoint_override": format!("http://127.0.0.1:{mock_port}")
+            })),
+        )
+        .await;
+    assert_eq!(st_dep, StatusCode::OK, "deploy failed: {dep_snap}");
+    assert_eq!(dep_snap["broker_connected"], true);
+    assert_eq!(dep_snap["broker_account"], "BINANCE-SPOT-TESTNET");
+    let sid = dep_snap["id"].as_str().unwrap().to_string();
+    let (st_stop, _) = srv
+        .json_request(Method::POST, &format!("/api/paper/{sid}/stop"), None)
+        .await;
+    assert_eq!(st_stop, StatusCode::OK);
+
+    // 7. Delete credential profile wipes both SQLite metadata and vault secret
+    let (st_del, _) = srv
+        .json_request(Method::DELETE, "/api/credentials/bn-e2e-prof", None)
+        .await;
+    assert_eq!(st_del, StatusCode::OK);
+    let (_, after_del) = srv
+        .json_request(Method::GET, "/api/credentials", None)
+        .await;
+    assert!(after_del["profiles"].as_array().unwrap().is_empty());
 }
