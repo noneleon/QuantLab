@@ -13,8 +13,9 @@ pub use continuous::{
     ContinuousContractInput, ContinuousFuturesRequest, ContinuousRollEvent, RollRule,
 };
 pub use io::{
-    merge_event_streams_kway, KWayStreamingEventIter, StreamingParquetEventIter,
-    DEFAULT_STREAMING_BATCH_SIZE,
+    merge_event_streams_kway, parse_dataset_spec, qualify_dataset_events_and_meta,
+    qualify_dataset_meta, qualify_event, qualify_symbol_with_alias, KWayStreamingEventIter,
+    StreamingParquetEventIter, DEFAULT_STREAMING_BATCH_SIZE,
 };
 pub use synthetic::{
     generate_synthetic_option_chains, SyntheticBarSpec, SyntheticOptionChainSpec,

@@ -420,6 +420,7 @@ fn on_tick(ctx, tick) {{
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )

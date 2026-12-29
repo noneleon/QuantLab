@@ -10,6 +10,7 @@ pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;
 pub mod optimizer;
+pub mod option_chain_feed;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;

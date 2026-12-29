@@ -575,6 +575,7 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -748,6 +749,7 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -1007,6 +1009,7 @@ fn on_tick(ctx, tick) {
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )

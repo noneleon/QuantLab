@@ -13,7 +13,7 @@ use quantlab_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -517,8 +517,171 @@ where
         None
     };
 
-    for (idx, event_res) in std::iter::once(Ok(first_event)).chain(iter).enumerate() {
-        let event_cow = event_res?;
+    const IPC_BATCH_SIZE: usize = 32;
+    let mut source_iter = std::iter::once(Ok(first_event)).chain(iter);
+    let mut lookahead: VecDeque<std::borrow::Cow<'a, MarketEvent>> = VecDeque::new();
+    let mut next_idx: usize = 0;
+    let mut pending_batch_commit_count: usize = 0;
+    let mut batch_flushed_actions: Option<(usize, Vec<StrategyAction>)> = None;
+
+    loop {
+        let event_cow = if let Some(ev) = lookahead.pop_front() {
+            ev
+        } else if let Some(res) = source_iter.next() {
+            res?
+        } else {
+            break;
+        };
+        let idx = next_idx;
+        next_idx += 1;
+
+        let (event_cow, from_batch) = if pending_batch_commit_count > 0 {
+            pending_batch_commit_count -= 1;
+            (event_cow, true)
+        } else if runtime.supports_batch_events()
+            && !exec_cfg.disable_ipc_batching
+            && matcher.open_orders.is_empty()
+            && !algo_scheduler.has_active()
+            && schedules.is_empty()
+            && primitives.schedule_rules.is_empty()
+            && consolidators.is_empty()
+            && primitives.universe_cfg.is_none()
+            && primitives.onnx_bindings.is_empty()
+            && !exec_cfg.enforce_reg_t_eod
+            && portfolio.positions.keys().all(|s| {
+                portfolio.symbols.resolve(s).asset_class
+                    != quantlab_core::AssetClass::OptionContract
+            })
+        {
+            let first_ts = event_cow.ts_ns();
+            let first_day = first_ts.div_euclid(86_400_000_000_000);
+            let first_sym = event_cow.symbol().to_uppercase();
+            let first_eligible = matches!(
+                event_cow.as_ref(),
+                MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
+            ) && (ca_idx >= corporate_actions.len()
+                || corporate_actions[ca_idx].ts_ns > first_ts)
+                && !matcher.is_session_close_bar(first_ts)
+                && primitives.is_in_universe(&first_sym)
+                && prev_utc_day.map(|d| d == first_day).unwrap_or(true);
+
+            if first_eligible {
+                let mut batch: Vec<std::borrow::Cow<'a, MarketEvent>> =
+                    Vec::with_capacity(IPC_BATCH_SIZE);
+                batch.push(event_cow);
+                while batch.len() < IPC_BATCH_SIZE {
+                    let cand_opt = if let Some(ev) = lookahead.pop_front() {
+                        Some(ev)
+                    } else if let Some(res) = source_iter.next() {
+                        Some(res?)
+                    } else {
+                        None
+                    };
+                    let Some(cand) = cand_opt else {
+                        break;
+                    };
+                    let c_ts = cand.ts_ns();
+                    let c_day = c_ts.div_euclid(86_400_000_000_000);
+                    let c_sym = cand.symbol().to_uppercase();
+                    let eligible = matches!(
+                        cand.as_ref(),
+                        MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
+                    ) && c_day == first_day
+                        && (ca_idx >= corporate_actions.len()
+                            || corporate_actions[ca_idx].ts_ns > c_ts)
+                        && !matcher.is_session_close_bar(c_ts)
+                        && primitives.is_in_universe(&c_sym);
+                    if eligible {
+                        batch.push(cand);
+                    } else {
+                        lookahead.push_front(cand);
+                        break;
+                    }
+                }
+
+                let mut batched_flag = false;
+                if batch.len() >= 2 {
+                    let mut scratch_ind = indicators.clone();
+                    let mut scratch_micro = microstructure.clone();
+                    let mut scratch_lp = last_prices.clone();
+                    let scratch_hist: SharedHistory = std::sync::Arc::new(
+                        parking_lot::RwLock::new(primitives.shared_history.read().clone()),
+                    );
+                    let mut scratch_port = portfolio.clone();
+                    let mut frames = Vec::with_capacity(batch.len());
+                    let mut build_ok = true;
+                    for (j, b_cow) in batch.iter().enumerate() {
+                        let ev = b_cow.as_ref();
+                        let b_ts = ev.ts_ns();
+                        let b_sym = ev.symbol().to_uppercase();
+                        let b_px = ev.last_price();
+                        scratch_port.settle_due_cash(b_ts);
+                        scratch_lp.insert(b_sym, b_px);
+                        scratch_hist.write().push_event(ev);
+                        match ev {
+                            MarketEvent::Bar(bar) => {
+                                scratch_ind.update_bar(bar);
+                                scratch_micro.update_event(ev);
+                            }
+                            MarketEvent::Tick(tick) => {
+                                scratch_ind.update_price(&tick.symbol, tick.price, tick.size);
+                                scratch_micro.update_tick(tick);
+                            }
+                            MarketEvent::OrderBook(ob) => {
+                                scratch_ind.update_price(&ob.symbol, b_px, 0.0);
+                                scratch_micro.update_orderbook(ob);
+                            }
+                            _ => {
+                                build_ok = false;
+                                break;
+                            }
+                        }
+                        scratch_port.mark_to_market(&scratch_lp);
+                        let scratch_snap = scratch_port.snapshot(b_ts);
+                        let view = RuntimeContextView {
+                            ts_ns: b_ts,
+                            is_warming_up: (idx + j) < warmup_bars,
+                            portfolio: &scratch_snap,
+                            indicators: &scratch_ind,
+                            microstructure: &scratch_micro,
+                            last_prices: &scratch_lp,
+                            object_store,
+                            history: Some(&scratch_hist),
+                        };
+                        match runtime.build_event_frame(ev, &view)? {
+                            Some(val) => frames.push(val),
+                            None => {
+                                build_ok = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if build_ok && frames.len() == batch.len() {
+                        let (actions, flushed_at) = runtime.send_batch_event_frames(&frames)?;
+                        if let Some(k) = flushed_at {
+                            batch_flushed_actions = Some((idx + k, actions));
+                            pending_batch_commit_count = k;
+                        } else {
+                            pending_batch_commit_count = batch.len() - 1;
+                        }
+                        batched_flag = true;
+                    }
+                }
+                let mut it = batch.into_iter();
+                let first = it.next().expect("batch has at least one event");
+                let rest: Vec<_> = it.collect();
+                for item in rest.into_iter().rev() {
+                    lookahead.push_front(item);
+                }
+                (first, batched_flag)
+            } else {
+                (event_cow, false)
+            }
+        } else {
+            (event_cow, false)
+        };
+
         let event: &MarketEvent = event_cow.as_ref();
         total_events += 1;
         let t0 = Instant::now();
@@ -895,7 +1058,17 @@ where
 
         let hist_arc = primitives.shared_history.clone();
         let mut actions = Vec::new();
-        {
+        if from_batch {
+            if batch_flushed_actions
+                .as_ref()
+                .map(|(fi, _)| *fi == idx)
+                .unwrap_or(false)
+            {
+                if let Some((_, flushed)) = batch_flushed_actions.take() {
+                    actions = flushed;
+                }
+            }
+        } else {
             let view = RuntimeContextView {
                 ts_ns,
                 is_warming_up,
@@ -931,7 +1104,7 @@ where
 
             // Dispatch bar-count scheduled interval callbacks
             for (every_n, sched_name) in &schedules {
-                if *every_n > 0 && (idx + 1) % *every_n == 0 {
+                if *every_n > 0 && (idx + 1).is_multiple_of(*every_n) {
                     actions.extend(runtime.on_schedule(sched_name, &view)?);
                 }
             }
@@ -1029,7 +1202,7 @@ where
         tracker.record_ns(t0.elapsed().as_nanos() as u64);
 
         if let Some(tx) = stream_tx {
-            if idx % progress_stride == 0 || idx + 1 == est_total {
+            if idx.is_multiple_of(progress_stride) || idx + 1 == est_total {
                 let rep = tracker.report();
                 let _ = tx.send(EngineStreamEvent::Progress {
                     run_id: id.clone(),
@@ -1729,6 +1902,22 @@ fn submit_and_notify(
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
 ) -> Result<Option<String>> {
+    let mut order_req = order_req;
+    if !order_req.symbol.contains('@') {
+        if let Some(ref v) = order_req.venue {
+            let trimmed_v = v.trim();
+            if !trimmed_v.is_empty() {
+                let qual = format!(
+                    "{}@{}",
+                    order_req.symbol.trim().to_uppercase(),
+                    trimmed_v.to_uppercase()
+                );
+                if last_prices.contains_key(&qual) {
+                    order_req.symbol = qual;
+                }
+            }
+        }
+    }
     let ref_px = last_prices
         .get(&order_req.symbol.to_uppercase())
         .copied()

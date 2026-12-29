@@ -2064,6 +2064,13 @@ impl MatchingEngine {
                     MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
                     MarketEvent::OrderBook(_) => {
                         if let Some(ref mut wb) = working_book {
+                            let ref_px = wb
+                                .bids
+                                .first()
+                                .map(|l| l.price)
+                                .or_else(|| wb.asks.first().map(|l| l.price))
+                                .or(ord.limit_price)
+                                .unwrap_or(0.0);
                             check_and_ratchet_orderbook(
                                 &mut ord,
                                 wb,
@@ -2071,7 +2078,7 @@ impl MatchingEngine {
                                 rem_qty,
                                 self.config.queue_position_model,
                                 sym_props.effective_lot_size(),
-                                sym_props.tick_size,
+                                sym_props.effective_tick_size(ref_px),
                             )
                         } else {
                             MatchOutcome::Resting
@@ -4227,5 +4234,99 @@ mod tests {
         // Notional = 30,500 HKD => stamp ceil(30.5) = 31.0 HKD, levies = 30500 * 0.000085 = 2.5925
         let hk_fee = hk_engine.compute_fill_fee("0700.HK", OrderSide::Buy, 100.0, 30_500.0, false);
         assert!((hk_fee - (31.0 + 30_500.0 * 0.000_085)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v340_hkex_dynamic_tick_size_applies_to_l2_orderbook() {
+        use quantlab_core::{AccountType, AssetClass, ExchangeCalendar, SymbolProperties};
+        let mut hk_syms = SymbolPropertiesRegistry::new("HKD", Some(AssetClass::Equity));
+        hk_syms.upsert(SymbolProperties::preset_for("0700.HK"));
+        hk_syms.set_fx_rate_to_base("HKD", 1.0);
+        let hk_cfg = ExecutionConfig {
+            base_currency: "HKD".into(),
+            exchange_calendar: Some(ExchangeCalendar::Hkex),
+            queue_position_model: true,
+            fee_bps: 0.0,
+            min_fee: 0.0,
+            slippage_bps: 0.0,
+            spread_bps: 0.0,
+            ..ExecutionConfig::default()
+        };
+        let mut engine = MatchingEngine::with_symbols(hk_cfg, hk_syms);
+        let mut pf =
+            PortfolioAccountant::with_config(500_000.0, AccountType::Cash, engine.symbols.clone());
+        let risk = RiskGate::new(RiskConfig::default(), 500_000.0);
+
+        // At HKD 15.00, HKEX Part A tick size is 0.02 (NOT default 0.01!).
+        let t0 = 1_735_781_400_000_000_000_i64; // 01:30 UTC = 09:30 HKT
+        let ob_init = OrderBookSnapshot {
+            symbol: "0700.HK".into(),
+            ts_ns: t0,
+            bids: vec![OrderBookLevel {
+                price: 14.98,
+                size: 100.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 15.00,
+                size: 100.0,
+            }],
+        };
+        let _ = engine.match_resting_orders(&MarketEvent::OrderBook(ob_init), &risk, &mut pf);
+
+        let mut req =
+            OrderRequest::simple("0700.HK".into(), OrderSide::Buy, OrderType::Limit, 100.0);
+        req.limit_price = Some(14.98);
+        let (ord, fill) =
+            engine.submit_order(req, t0 + 1_000_000, 15.00, None, false, &risk, &mut pf);
+        assert!(fill.is_none());
+        assert_eq!(ord.status, OrderStatus::Accepted);
+        let open = engine.open_orders.iter().find(|o| o.id == ord.id).unwrap();
+        assert!((open.queue_ahead_qty - (-1.0)).abs() < 1e-6);
+
+        // First post-submit L2 snapshot initializes queue_ahead_qty from the 14.98 bid level.
+        let ob_cap = OrderBookSnapshot {
+            symbol: "0700.HK".into(),
+            ts_ns: t0 + 1_500_000,
+            bids: vec![OrderBookLevel {
+                price: 14.98,
+                size: 100.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 15.00,
+                size: 100.0,
+            }],
+        };
+        let cap_fills =
+            engine.match_resting_orders(&MarketEvent::OrderBook(ob_cap), &risk, &mut pf);
+        assert!(cap_fills.is_empty());
+        let open_cap = engine.open_orders.iter().find(|o| o.id == ord.id).unwrap();
+        assert!((open_cap.queue_ahead_qty - 100.0).abs() < 1e-6);
+
+        // Moving ask to 14.98 crosses the resting buy at 14.98 on the HKEX 0.02 dynamic tick grid.
+        let ob_down_half = OrderBookSnapshot {
+            symbol: "0700.HK".into(),
+            ts_ns: t0 + 2_000_000,
+            bids: vec![OrderBookLevel {
+                price: 14.96,
+                size: 100.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 14.98,
+                size: 50.0,
+            }],
+        };
+        let fills =
+            engine.match_resting_orders(&MarketEvent::OrderBook(ob_down_half), &risk, &mut pf);
+        assert!(
+            !fills.is_empty(),
+            "HKEX ask hitting 14.98 must fill resting buy"
+        );
+        assert!((fills[0].1.price - 14.98).abs() < 1e-6);
+
+        // Confirm effective_tick_size scales from 0.02 at 15.00 to 0.05 at 55.00 and 0.20 at 350.00.
+        let props = engine.symbols.resolve("0700.HK");
+        assert!((props.effective_tick_size(15.00) - 0.02).abs() < 1e-9);
+        assert!((props.effective_tick_size(55.00) - 0.05).abs() < 1e-9);
+        assert!((props.effective_tick_size(350.00) - 0.20).abs() < 1e-9);
     }
 }

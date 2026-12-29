@@ -526,6 +526,73 @@ impl PythonStrategyRuntime {
         }
     }
 
+    fn build_event_value<P: Serialize>(
+        &mut self,
+        op: &'static str,
+        payload: P,
+        view: &RuntimeContextView<'_>,
+        focus_symbol: Option<&str>,
+    ) -> Result<(Value, Option<u64>)> {
+        let ind_map = if let Some(sym) = focus_symbol.filter(|_| self.full_sync_done) {
+            view.indicators.snapshot_for_symbol(sym)
+        } else {
+            view.indicators.snapshot_all()
+        };
+        let ind_delta = if ind_map.is_empty() {
+            None
+        } else {
+            Some(ind_map)
+        };
+
+        let micro_map = if let Some(sym) = focus_symbol.filter(|_| self.full_sync_done) {
+            let mut m = HashMap::new();
+            let up = sym.to_uppercase();
+            if let Some(snap) = view.microstructure.get(&up) {
+                m.insert(up, snap.clone());
+            }
+            m
+        } else {
+            view.microstructure.snapshot_all()
+        };
+        let micro_delta = if micro_map.is_empty() {
+            None
+        } else {
+            Some(micro_map)
+        };
+
+        let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
+        let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
+        let (hist_delta, history_reset) = self.compute_history_delta(view.history, focus_symbol);
+        let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
+        self.full_sync_done = true;
+
+        let req = EventRequest {
+            op,
+            ts_ns: view.ts_ns,
+            is_warming_up: view.is_warming_up,
+            payload,
+            portfolio: view.portfolio,
+            indicators_delta: ind_delta.as_ref(),
+            microstructure_delta: micro_delta.as_ref(),
+            last_prices_delta: lp_delta.as_ref(),
+            object_store_delta: os_delta.as_ref(),
+            object_store_removed: os_removed.as_deref(),
+            history_delta: if hist_delta.is_empty() {
+                None
+            } else {
+                Some(&hist_delta)
+            },
+            history_reset,
+            pit_fundamentals: pit_funds.as_deref(),
+            pit_earnings: pit_earns.as_deref(),
+        };
+        let val = serde_json::to_value(&req).context("serialize python event frame")?;
+        if let Some(rev) = new_pit_rev {
+            self.synced_pit_revision = rev;
+        }
+        Ok((val, new_pit_rev))
+    }
+
     fn send_event<P: Serialize>(
         &mut self,
         op: &'static str,
@@ -953,6 +1020,50 @@ impl StrategyRuntime for PythonStrategyRuntime {
         }
     }
 
+    fn supports_batch_events(&self) -> bool {
+        true
+    }
+
+    fn build_event_frame(
+        &mut self,
+        event: &quantlab_core::MarketEvent,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Option<Value>> {
+        let (val, _) = match event {
+            quantlab_core::MarketEvent::Bar(bar) => {
+                self.build_event_value("on_bar", BarPayload { bar }, view, Some(&bar.symbol))?
+            }
+            quantlab_core::MarketEvent::Tick(tick) => {
+                self.build_event_value("on_tick", TickPayload { tick }, view, Some(&tick.symbol))?
+            }
+            quantlab_core::MarketEvent::OrderBook(book) => self.build_event_value(
+                "on_orderbook",
+                OrderBookPayload { orderbook: book },
+                view,
+                Some(&book.symbol),
+            )?,
+            _ => return Ok(None),
+        };
+        Ok(Some(val))
+    }
+
+    fn send_batch_event_frames(
+        &mut self,
+        events: &[Value],
+    ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
+        let (actions, flushed_at) = self.send_batch_events_inner(events)?;
+        if flushed_at.is_some() {
+            // Reset mutable per-event delta caches so the next callback resynchronizes exactly
+            // from committed engine state. Keep `synced_object_store` intact so any `StoreRemove`
+            // emitted on the flushing event still produces an `object_store_removed` delta.
+            self.full_sync_done = false;
+            self.synced_last_prices.clear();
+            self.synced_history_ts.clear();
+            self.synced_history_epoch = u64::MAX;
+        }
+        Ok((actions, flushed_at))
+    }
+
     fn shutdown(&mut self) -> Result<()> {
         let _ = self.rpc_with_timeout(
             &ShutdownRequest { op: "shutdown" },
@@ -1006,13 +1117,9 @@ impl PythonStrategyRuntime {
         Ok(resp.actions)
     }
 
-    /// Sends a micro-batch of serialized event frames in a single NDJSON round-trip.
-    /// Returns `(actions, flushed_at)` where `flushed_at` is the 0-based index of the event
-    /// that triggered an early flush (or `None` when every event completed with no actions).
-    pub fn send_batch_events(
+    fn send_batch_events_inner(
         &mut self,
         events: &[Value],
-        indicators: &mut IndicatorRegistry,
     ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
         if events.is_empty() {
             return Ok((Vec::new(), None));
@@ -1023,8 +1130,7 @@ impl PythonStrategyRuntime {
         };
         let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
         if !resp.indicators.is_empty() {
-            Self::apply_indicators(indicators, resp.indicators);
-            self.full_sync_done = false;
+            self.pending_dynamic_indicators.extend(resp.indicators);
         }
         for act in &resp.actions {
             match &act.kind {
@@ -1038,6 +1144,19 @@ impl PythonStrategyRuntime {
             }
         }
         Ok((resp.actions, resp.flushed_at))
+    }
+
+    /// Sends a micro-batch of serialized event frames in a single NDJSON round-trip.
+    /// Returns `(actions, flushed_at)` where `flushed_at` is the 0-based index of the event
+    /// that triggered an early flush (or `None` when every event completed with no actions).
+    pub fn send_batch_events(
+        &mut self,
+        events: &[Value],
+        indicators: &mut IndicatorRegistry,
+    ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
+        let (actions, flushed_at) = self.send_batch_events_inner(events)?;
+        self.flush_dynamic_indicators(indicators);
+        Ok((actions, flushed_at))
     }
 
     /// Returns the OS process ID of the resident Python worker (useful for pool reuse verification).

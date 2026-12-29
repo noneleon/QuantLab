@@ -1298,6 +1298,7 @@ async fn v302_broker_ws_fill_dispatches_on_order_event_and_routes_followup_e2e()
                 broker_endpoint_override: Some(format!("http://127.0.0.1:{http_port}")),
                 ws_endpoint_override: Some(format!("ws://127.0.0.1:{ws_port}")),
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -1524,6 +1525,7 @@ async fn v302_alpaca_dedup_binance_reconcile_trades_and_no_double_apply_e2e() {
                 broker_endpoint_override: Some(format!("http://127.0.0.1:{sport}")),
                 ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -2237,7 +2239,7 @@ async fn v340_multi_venue_router_routes_reconciles_and_flattens_across_venues() 
     );
     let spot_ord = router.submit_order(&spot_req, 60_000.0).await.unwrap();
     assert!(spot_ord.id.starts_with("spot::"));
-    assert_eq!(spot_ord.symbol, "BTCUSDT");
+    assert_eq!(spot_ord.symbol, "BTCUSDT@SPOT");
 
     let mut perp_req = OrderRequest::simple(
         "BTCUSDT".to_string(),
@@ -2248,38 +2250,423 @@ async fn v340_multi_venue_router_routes_reconciles_and_flattens_across_venues() 
     perp_req.venue = Some("perp".into());
     let perp_ord = router.submit_order(&perp_req, 60_100.0).await.unwrap();
     assert!(perp_ord.id.starts_with("perp::"));
-    assert_eq!(perp_ord.symbol, "BTCUSDT");
+    assert_eq!(perp_ord.symbol, "BTCUSDT@PERP");
 
-    // Reconcile aggregates positions (+0.25 spot - 0.25 perp = 0.0 net delta-neutral BTC) and fills.
+    // Reconcile keeps venue-scoped positions (+0.25 @SPOT and -0.25 @PERP) segregated without netting to 0.
     let rec = router.reconcile().await.unwrap();
-    let net_qty = rec
+    let spot_qty = rec
         .account
         .positions
-        .get("BTCUSDT")
+        .get("BTCUSDT@SPOT")
+        .map(|p| p.quantity)
+        .unwrap_or(0.0);
+    let perp_qty = rec
+        .account
+        .positions
+        .get("BTCUSDT@PERP")
         .map(|p| p.quantity)
         .unwrap_or(0.0);
     assert!(
-        net_qty.abs() < 1e-9,
-        "expected delta-neutral BTC net qty 0, got {net_qty}"
+        (spot_qty - 0.25).abs() < 1e-9,
+        "expected +0.25 BTCUSDT@SPOT, got {spot_qty}"
+    );
+    assert!(
+        (perp_qty + 0.25).abs() < 1e-9,
+        "expected -0.25 BTCUSDT@PERP, got {perp_qty}"
     );
     assert!(rec
         .recent_fills
         .iter()
-        .any(|f| f.fill_id.starts_with("spot::")));
+        .any(|f| f.fill_id.starts_with("spot::") && f.symbol == "BTCUSDT@SPOT"));
     assert!(rec
         .recent_fills
         .iter()
-        .any(|f| f.fill_id.starts_with("perp::")));
+        .any(|f| f.fill_id.starts_with("perp::") && f.symbol == "BTCUSDT@PERP"));
 
-    // Kill-switch flatten_all flattens BOTH legs atomically across venues.
+    // Venue-scoped flatten closes only the spot leg while keeping perp short intact.
+    let spot_flat = router.flatten_all(Some("BTCUSDT@SPOT")).await.unwrap();
+    assert_eq!(spot_flat.len(), 1);
+    assert_eq!(spot_flat[0].symbol, "BTCUSDT@SPOT");
+    let rec_mid = router.reconcile().await.unwrap();
+    assert!(rec_mid
+        .account
+        .positions
+        .get("BTCUSDT@SPOT")
+        .is_none_or(|p| p.quantity.abs() < 1e-9));
+    assert!(
+        (rec_mid
+            .account
+            .positions
+            .get("BTCUSDT@PERP")
+            .map(|p| p.quantity)
+            .unwrap_or(0.0)
+            + 0.25)
+            .abs()
+            < 1e-9
+    );
+
+    // Kill-switch flatten_all flattens the remaining perp leg across venues.
     let flat = router.flatten_all(None).await.unwrap();
-    assert_eq!(flat.len(), 2);
-    assert!(flat
-        .iter()
-        .any(|o| o.id.starts_with("spot::") && o.side == OrderSide::Sell));
-    assert!(flat
-        .iter()
-        .any(|o| o.id.starts_with("perp::") && o.side == OrderSide::Buy));
+    assert_eq!(flat.len(), 1);
+    assert!(flat[0].id.starts_with("perp::") && flat[0].side == OrderSide::Buy);
+    assert_eq!(flat[0].symbol, "BTCUSDT@PERP");
 
     router.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
+    use quantlab_core::{AccountType, Resolution, StrategyLanguage, SymbolPropertiesRegistry};
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::exec_algos::ExecAlgoScheduler;
+    use quantlab_engine::paper::{
+        checkpoint_session_with_dedup, InMemorySessionJournal, LiveSessionJournal,
+        LiveSessionStatus, PaperDeployRequest, PaperEngineManager, PersistedSessionConfig,
+    };
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::portfolio_lab::{
+        AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,
+    };
+    use quantlab_engine::risk::RiskGate;
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::PathBuf;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v340_crash_dedup_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+    let proj = store
+        .create_project(
+            "Crash Dedup Strategy",
+            "v3.4.0 crash recovery dedup E2E",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let script = r#"
+        fn initialize(ctx) {}
+        fn on_order_event(ctx, ord) {
+            ctx.log("REC_ORDER_EVT id=" + ord.id + " status=" + ord.status);
+        }
+    "#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let session_start_ms = now_ms - 60_000; // started 60s ago before crash
+    let pre_session_ms = now_ms - 3_600_000; // 1h before session start
+    let pre_crash_ms = session_start_ms + 5_000; // happened before crash (already seen)
+    let downtime_ms = session_start_ms + 25_000; // happened during downtime (unseen)
+
+    let (sport, _) = spawn_mock_http_server(move |_m, path, _, _| {
+        if path.starts_with("/api/v3/account") {
+            return (
+                200,
+                r#"{"balances":[{"asset":"USDT","free":"90000.0","locked":"0.0"},{"asset":"BTC","free":"2.0","locked":"0.0"}]}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v3/userDataStream") {
+            return (200, r#"{"listenKey":"lk-crash-dedup"}"#.into());
+        }
+        if path.starts_with("/api/v3/openOrders") {
+            return (200, "[]".into());
+        }
+        if path.starts_with("/api/v3/myTrades") {
+            return (
+                200,
+                format!(
+                    r#"[
+                        {{"id":101,"orderId":9001,"symbol":"BTCUSDT","isBuyer":true,"qty":"0.5","price":"5000.0","commission":"0.0","isMaker":true,"time":{pre_session_ms}}},
+                        {{"id":102,"orderId":9002,"symbol":"BTCUSDT","isBuyer":true,"qty":"1.0","price":"5000.0","commission":"0.0","isMaker":true,"time":{pre_crash_ms}}},
+                        {{"id":103,"orderId":9003,"symbol":"BTCUSDT","isBuyer":true,"qty":"1.0","price":"5000.0","commission":"0.0","isMaker":true,"time":{downtime_ms}}}
+                    ]"#
+                ),
+            );
+        }
+        (200, "{}".into())
+    })
+    .await;
+
+    let journal = Arc::new(InMemorySessionJournal::new());
+    let exec_cfg = ExecutionConfig::default();
+    let risk_cfg = RiskConfig::default();
+    let risk = RiskGate::new(risk_cfg.clone(), 100_000.0);
+    let portfolio = PortfolioAccountant::with_config(
+        100_000.0,
+        AccountType::Margin,
+        SymbolPropertiesRegistry::new("USD", None),
+    );
+    let deploy_req = PaperDeployRequest {
+        project_id: proj.id.clone(),
+        symbol: "BTCUSDT".into(),
+        execution_venue: ExecutionVenue::BinanceSpotTestnet,
+        feed_source: MarketFeedSource::SimulatedTick,
+        resolution: Some(Resolution::Tick),
+        tick_interval_ms: 40,
+        start_price: 5_000.0,
+        parameters: HashMap::new(),
+        execution: exec_cfg.clone(),
+        risk: Some(risk_cfg.clone()),
+        credential_profile: Some("bn-crash-dedup".into()),
+        broker_endpoint_override: Some(format!("http://127.0.0.1:{sport}")),
+        ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
+        ..Default::default()
+    };
+    let cfg_json = serde_json::to_string(&PersistedSessionConfig {
+        deploy: deploy_req,
+        effective_execution: exec_cfg,
+        effective_risk: risk_cfg,
+        effective_parameters: HashMap::new(),
+        venue: ExecutionVenue::BinanceSpotTestnet,
+        project_name: proj.manifest.name.clone(),
+        language: "rhai".into(),
+    })
+    .unwrap();
+
+    let sess_id = "sess-v340-dedup".to_string();
+    let seen_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::from(["bn-t-102".to_string()]);
+    let seen_fb = std::collections::HashSet::new();
+    checkpoint_session_with_dedup(
+        journal.as_ref(),
+        &sess_id,
+        &cfg_json,
+        "2026-12-29T00:00:00Z",
+        LiveSessionStatus::Running,
+        &portfolio,
+        &risk,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &ExecAlgoScheduler::new(),
+        session_start_ms * 1_000_000,
+        &seen_ids,
+        &seen_fb,
+        now_ms * 1_000_000,
+    );
+
+    let svault = make_vault("bn-crash-dedup", None);
+    let mgr = PaperEngineManager::new()
+        .with_secret_vault(svault)
+        .with_loopback_overrides(true)
+        .with_reconcile_interval(Duration::from_millis(60))
+        .with_session_journal(journal.clone());
+
+    let crashed = mgr.recover_on_startup();
+    assert_eq!(crashed.len(), 1);
+    assert_eq!(crashed[0].session_id, sess_id);
+    assert_eq!(crashed[0].status, LiveSessionStatus::Crashed);
+
+    let snap = mgr
+        .resume_session(
+            &sess_id,
+            proj.clone(),
+            proj_dir.clone(),
+            repo_root.join("runtime"),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut matched = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(cur) = mgr.get(&snap.id) {
+            if !cur.recent_fills.is_empty()
+                && cur.logs.iter().any(|l| l.message.contains("REC_ORDER_EVT"))
+            {
+                assert_eq!(
+                    cur.recent_fills.len(),
+                    1,
+                    "expected ONLY downtime fill bn-t-103, got: {:?}",
+                    cur.recent_fills
+                );
+                assert_eq!(cur.recent_fills[0].fill_id, "bn-t-103");
+                let cb_count = cur
+                    .logs
+                    .iter()
+                    .filter(|l| l.message.contains("REC_ORDER_EVT"))
+                    .count();
+                assert_eq!(
+                    cb_count, 1,
+                    "expected exactly 1 on_order_event callback (for downtime fill bn-t-103)"
+                );
+                assert!(
+                    (cur.portfolio.cash - 90_000.0).abs() < 1e-6,
+                    "cash must match authoritative rec.account without double-application, got {}",
+                    cur.portfolio.cash
+                );
+                matched = true;
+                break;
+            }
+        }
+    }
+    let _ = mgr.stop(&snap.id).await;
+    assert!(
+        matched,
+        "resumed session did not reconcile downtime fill bn-t-103 while skipping bn-t-101/bn-t-102"
+    );
+
+    // Also verify deploy_meta_portfolio persists a live_sessions WAL checkpoint.
+    let meta_spec = MetaPortfolioSpec {
+        id: "meta-v340-cp".into(),
+        name: "Meta Checkpoint Test".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 50_000.0,
+        rebalance_every_steps: 0,
+        rebalance_cost_bps: 0.0,
+        components: vec![MetaPortfolioComponent {
+            project_id: proj.id.clone(),
+            project_name: proj.manifest.name.clone(),
+            symbol: "BTCUSDT".into(),
+            weight: 1.0,
+            parameters: HashMap::new(),
+        }],
+        execution: ExecutionConfig::default(),
+        risk: Some(RiskConfig::default()),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: MarketFeedSource::SimulatedTick,
+        credential_profile: None,
+        arm_live_trading: false,
+        broker_endpoint_override: None,
+        ws_endpoint_override: None,
+        ibkr: Default::default(),
+        created_at: "2026-12-29T00:00:00Z".into(),
+    };
+    let meta_snap = mgr
+        .deploy_meta_portfolio(
+            meta_spec,
+            vec![(proj, proj_dir)],
+            repo_root.join("runtime"),
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = mgr.stop(&meta_snap.id).await;
+    let persisted = journal.get_session(&meta_snap.id).unwrap();
+    assert!(
+        persisted.is_some(),
+        "expected deploy_meta_portfolio to persist a live_sessions WAL checkpoint"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn v340_recorder_polls_real_option_chain_and_never_fabricates_on_error() {
+    use quantlab_core::{DataProvenance, DatasetSchemaKind};
+    use quantlab_data::DataCatalog;
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::recorder::{LiveFeedRecorderManager, RecorderStartRequest};
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v340_opt_rec_{}", uuid::Uuid::new_v4()));
+    let catalog = Arc::new(DataCatalog::open(&tmp_dir).unwrap());
+    let (ok_port, _) = spawn_mock_http_server(|_m, _path, _, _| {
+        (
+            200,
+            r#"{"retCode":0,"result":{"list":[
+                {"symbol":"BTC-26DEC26-95000-C","underlyingPrice":"94000.0","bid1Price":"1200.0","ask1Price":"1250.0","bid1Size":"5","ask1Size":"5","volume24h":"12","openInterest":"88","markIv":"0.55","delta":"0.48","gamma":"0.0001","vega":"55.0","theta":"-18.0"}
+            ]}}"#.into(),
+        )
+    })
+    .await;
+    let (err_port, _) = spawn_mock_http_server(|_m, _path, _, _| {
+        (500, r#"{"retCode":500,"retMsg":"down"}"#.into())
+    })
+    .await;
+
+    let mgr = LiveFeedRecorderManager::new().with_loopback_overrides(true);
+    let ok_snap = mgr
+        .start(
+            RecorderStartRequest {
+                symbol: "BTC".into(),
+                feed_source: MarketFeedSource::BybitWs,
+                dataset_prefix: Some("v340-bybit-opt-ok".into()),
+                asset_class: None,
+                rotate_daily: false,
+                capture_l2: false,
+                capture_option_chain: true,
+                option_chain_interval_secs: 1,
+                flush_every_events: 1,
+                sim_interval_ms: 25,
+                sim_start_price: 94_000.0,
+                ibkr: None,
+                credential_profile: None,
+                ws_endpoint_override: None,
+                option_chain_provider: Some("bybit_options".into()),
+                option_chain_endpoint_override: Some(format!("http://127.0.0.1:{ok_port}")),
+            },
+            catalog.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut recorded_ok = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(cur) = mgr.get(&ok_snap.id) {
+            if cur.option_chains_recorded >= 1 {
+                assert_eq!(cur.provenance, DataProvenance::LiveRecorded);
+                assert_eq!(cur.schema_kind, DatasetSchemaKind::OptionChain);
+                recorded_ok = true;
+                break;
+            }
+        }
+    }
+    let final_ok = mgr.stop(&ok_snap.id).await.unwrap();
+    assert!(
+        recorded_ok && final_ok.option_chains_recorded >= 1,
+        "expected real mocked option chain to be recorded, got: {final_ok:?}"
+    );
+    let ds = catalog.get("v340-bybit-opt-ok").unwrap();
+    assert_eq!(ds.provenance, DataProvenance::LiveRecorded);
+    assert_eq!(ds.schema_kind, DatasetSchemaKind::OptionChain);
+
+    // Real feed HTTP 500 error MUST NOT fabricate synthetic option chain snapshots.
+    let err_snap = mgr
+        .start(
+            RecorderStartRequest {
+                symbol: "BTC".into(),
+                feed_source: MarketFeedSource::BybitWs,
+                dataset_prefix: Some("v340-bybit-opt-err".into()),
+                asset_class: None,
+                rotate_daily: false,
+                capture_l2: false,
+                capture_option_chain: true,
+                option_chain_interval_secs: 1,
+                flush_every_events: 1,
+                sim_interval_ms: 25,
+                sim_start_price: 94_000.0,
+                ibkr: None,
+                credential_profile: None,
+                ws_endpoint_override: None,
+                option_chain_provider: Some("bybit_options".into()),
+                option_chain_endpoint_override: Some(format!("http://127.0.0.1:{err_port}")),
+            },
+            catalog.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let final_err = mgr.stop(&err_snap.id).await.unwrap();
+    assert_eq!(
+        final_err.option_chains_recorded, 0,
+        "must never fabricate synthetic option chain snapshots on real feed failure"
+    );
+    assert!(
+        final_err.error.is_some(),
+        "expected poll error to be surfaced on recorder snapshot"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

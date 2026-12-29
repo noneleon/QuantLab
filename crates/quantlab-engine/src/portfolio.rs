@@ -296,7 +296,7 @@ impl PortfolioAccountant {
                     .copied()
                     .unwrap_or(cost_base);
         }
-        if self.tax_lot_method != TaxLotMethod::AverageCost {
+        if self.tax_lot_method != TaxLotMethod::AverageCost || self.enable_wash_sale_tracking {
             let lot_id = self.next_lot_id;
             self.next_lot_id += 1;
             self.tax_lots
@@ -682,7 +682,8 @@ impl PortfolioAccountant {
         let old_qty = pos.quantity;
         let new_qty = old_qty + signed_qty;
         let mut trade_realized = 0.0;
-        let use_tax_lots = self.tax_lot_method != TaxLotMethod::AverageCost;
+        let use_tax_lots =
+            self.tax_lot_method != TaxLotMethod::AverageCost || self.enable_wash_sale_tracking;
 
         // Helper: allocate any recent 30-day realized loss into an incoming replacement lot.
         let mut ws_adj_total = 0.0_f64;
@@ -784,16 +785,26 @@ impl PortfolioAccountant {
             while rem_close > 1e-12 && !lots.is_empty() {
                 let pick_idx = match self.tax_lot_method {
                     TaxLotMethod::Lifo => lots.len() - 1,
-                    TaxLotMethod::Hifo => lots
-                        .iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| {
+                    TaxLotMethod::Hifo => {
+                        let cmp = |a: &TaxLot, b: &TaxLot| {
                             let ca = a.unit_cost_base + a.wash_sale_basis_adj;
                             let cb = b.unit_cost_base + b.wash_sale_basis_adj;
                             ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(0),
+                        };
+                        if old_qty > 0.0 {
+                            lots.iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| cmp(a, b))
+                                .map(|(i, _)| i)
+                                .unwrap_or(0)
+                        } else {
+                            lots.iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| cmp(a, b))
+                                .map(|(i, _)| i)
+                                .unwrap_or(0)
+                        }
+                    }
                     _ => 0, // Fifo
                 };
                 let (take, lot_cost_base, lot_fee_share, lot_ws_adj, hold_start, remove_lot) = {
@@ -2520,5 +2531,130 @@ mod tests {
         assert!(snap_pay.dividend_receivable.abs() < 1e-9);
         assert!((snap_pay.positions["AAPL"].quantity - 101.7).abs() < 1e-6);
         assert!((snap_pay.equity - 100_170.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v340_wash_sale_under_average_cost_and_hifo_short_cover() {
+        let day = 86_400_000_000_000_i64;
+        let t0 = 1_735_689_600_000_000_000_i64;
+
+        // 1. Wash-sale tracking under default TaxLotMethod::AverageCost (uses FIFO lot depletion).
+        let mut ws_acct = PortfolioAccountant::with_config(
+            100_000.0,
+            AccountType::Margin,
+            SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+        )
+        .with_tax_and_dividend_options(TaxLotMethod::AverageCost, true, false, 0.0);
+
+        let mut f_buy1 = Fill {
+            fill_id: "b1".into(),
+            order_id: "ob1".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0,
+        };
+        ws_acct.apply_fill(&mut f_buy1);
+        let mut f_sell_loss = Fill {
+            fill_id: "s1".into(),
+            order_id: "os1".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 80.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 2 * day,
+        };
+        ws_acct.apply_fill(&mut f_sell_loss);
+        // Repurchase within 30 days triggers wash-sale loss disallowance & basis carryforward.
+        let mut f_repurchase = Fill {
+            fill_id: "b2".into(),
+            order_id: "ob2".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 85.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 5 * day,
+        };
+        ws_acct.apply_fill(&mut f_repurchase);
+        assert!(
+            (ws_acct.disallowed_wash_sale_loss - 200.0).abs() < 1e-6,
+            "expected $200 wash-sale disallowance under AverageCost, got {}",
+            ws_acct.disallowed_wash_sale_loss
+        );
+        let repl_lot = ws_acct.tax_lots["AMD"].front().unwrap();
+        assert!((repl_lot.unit_cost_base + repl_lot.wash_sale_basis_adj - 105.0).abs() < 1e-6);
+
+        // 2. TaxLotMethod::Hifo short cover closes lowest-cost short lot first to minimize taxable gain.
+        let mut hifo_acct = PortfolioAccountant::with_config(
+            100_000.0,
+            AccountType::Margin,
+            SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+        )
+        .with_tax_and_dividend_options(TaxLotMethod::Hifo, false, false, 0.0);
+
+        let mut s_high = Fill {
+            fill_id: "sh".into(),
+            order_id: "osh".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 120.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0,
+        };
+        hifo_acct.apply_fill(&mut s_high);
+        let mut s_low = Fill {
+            fill_id: "sl".into(),
+            order_id: "osl".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 90.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + day,
+        };
+        hifo_acct.apply_fill(&mut s_low);
+        // Cover 10 shares at $80: covering the $90 short lot yields +$100 taxable gain
+        // instead of +$400 (from covering the $120 short lot).
+        let mut cover = Fill {
+            fill_id: "cv".into(),
+            order_id: "ocv".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 80.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 2 * day,
+        };
+        hifo_acct.apply_fill(&mut cover);
+        assert!(
+            (hifo_acct.short_term_realized_gains - 100.0).abs() < 1e-6,
+            "expected HIFO short cover to realize +$100 (lowest-entry lot), got {}",
+            hifo_acct.short_term_realized_gains
+        );
+        let rem = hifo_acct.tax_lots["NVDA"].front().unwrap();
+        assert!((rem.unit_cost_base - 120.0).abs() < 1e-6);
     }
 }

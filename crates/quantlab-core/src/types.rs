@@ -701,6 +701,9 @@ pub struct ExecutionConfig {
     /// Auto-enable out-of-core Parquet streaming replay when dataset rows exceed this threshold.
     #[serde(default = "default_streaming_threshold_rows")]
     pub streaming_threshold_rows: usize,
+    /// Disables causal micro-batched Python IPC (`batch_events`) and forces single-event dispatch.
+    #[serde(default)]
+    pub disable_ipc_batching: bool,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -803,6 +806,7 @@ impl Default for ExecutionConfig {
             enable_drip: false,
             dividend_withholding_tax_rate: 0.0,
             streaming_threshold_rows: default_streaming_threshold_rows(),
+            disable_ipc_batching: false,
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             start_ts_ns: None,

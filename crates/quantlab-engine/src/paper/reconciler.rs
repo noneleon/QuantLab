@@ -206,18 +206,29 @@ pub fn funding_bucket_8h(ts_ns: i64) -> i64 {
 }
 
 pub fn is_perp_venue_or_symbol(venue: ExecutionVenue, symbol: &str) -> bool {
-    let su = symbol.trim().to_uppercase();
-    matches!(
-        venue,
-        ExecutionVenue::BinanceFuturesTestnet
-            | ExecutionVenue::BinanceFuturesLive
-            | ExecutionVenue::BybitTestnet
-            | ExecutionVenue::BybitLive
-            | ExecutionVenue::OkxDemo
-            | ExecutionVenue::OkxLive
-    ) || su.ends_with("-SWAP")
-        || su.ends_with("-PERP")
-        || su.ends_with("PERP")
+    let (base, alias_opt) = quantlab_core::parse_qualified_symbol(symbol);
+    let alias_is_perp = alias_opt
+        .as_deref()
+        .is_some_and(|a| a.contains("futures") || a.contains("perp") || a.contains("swap"));
+    let alias_is_spot = alias_opt
+        .as_deref()
+        .is_some_and(|a| a.contains("spot") && !alias_is_perp);
+    if alias_is_spot {
+        return false;
+    }
+    alias_is_perp
+        || matches!(
+            venue,
+            ExecutionVenue::BinanceFuturesTestnet
+                | ExecutionVenue::BinanceFuturesLive
+                | ExecutionVenue::BybitTestnet
+                | ExecutionVenue::BybitLive
+                | ExecutionVenue::OkxDemo
+                | ExecutionVenue::OkxLive
+        )
+        || base.ends_with("-SWAP")
+        || base.ends_with("-PERP")
+        || base.ends_with("PERP")
 }
 
 #[derive(Debug, Default)]

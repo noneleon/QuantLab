@@ -2795,11 +2795,20 @@ async fn execute_backtest(
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
         let primary_meta = st_bg.catalog.get(&req.dataset)?;
+        let mut aux_specs: Vec<(String, Option<String>)> =
+            Vec::with_capacity(req.auxiliary_datasets.len());
         let mut aux_metas = Vec::with_capacity(req.auxiliary_datasets.len());
         let mut total_rows = primary_meta.row_count;
-        for aux_name in &req.auxiliary_datasets {
+        for aux_raw in &req.auxiliary_datasets {
+            let (aux_name, alias_opt) = quantlab_data::parse_dataset_spec(aux_raw);
             let m = st_bg.catalog.get(aux_name)?;
             total_rows = total_rows.saturating_add(m.row_count);
+            let m = if let Some(alias) = alias_opt {
+                quantlab_data::qualify_dataset_meta(m, alias)
+            } else {
+                m
+            };
+            aux_specs.push((aux_name.to_string(), alias_opt.map(|s| s.to_string())));
             aux_metas.push(m);
         }
         let mut object_store = st_bg.db.load_object_store_map()?;
@@ -2808,7 +2817,7 @@ async fn execute_backtest(
 
         let rec = if use_streaming {
             let (p_info, p_stream) = st_bg.catalog.open_event_stream(&req.dataset)?;
-            if req.auxiliary_datasets.is_empty() {
+            if aux_specs.is_empty() {
                 quantlab_engine::run_backtest_stream(
                     req.run_id.clone(),
                     &project,
@@ -2822,14 +2831,18 @@ async fn execute_backtest(
                     Some(&tx),
                 )?
             } else {
-                let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
+                let mut streams = Vec::with_capacity(aux_specs.len() + 1);
+                let mut aliases = Vec::with_capacity(aux_specs.len() + 1);
                 streams.push(p_stream);
-                for aux_name in &req.auxiliary_datasets {
+                aliases.push(None);
+                for (aux_name, alias_opt) in &aux_specs {
                     let (_, s) = st_bg.catalog.open_event_stream(aux_name)?;
                     streams.push(s);
+                    aliases.push(alias_opt.clone());
                 }
                 let merged_info = quantlab_data::merge_dataset_metadata(&p_info, &aux_metas);
-                let merged_stream = quantlab_data::KWayStreamingEventIter::new(streams);
+                let merged_stream =
+                    quantlab_data::KWayStreamingEventIter::new_with_aliases(streams, aliases);
                 quantlab_engine::run_backtest_stream(
                     req.run_id.clone(),
                     &project,
@@ -2845,14 +2858,19 @@ async fn execute_backtest(
             }
         } else {
             let (primary_info, primary_events) = st_bg.catalog.load_events(&req.dataset)?;
-            let (dataset_info, events) = if req.auxiliary_datasets.is_empty() {
+            let (dataset_info, events) = if aux_specs.is_empty() {
                 (primary_info, primary_events)
             } else {
-                let mut aux_infos = Vec::with_capacity(req.auxiliary_datasets.len());
-                let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
+                let mut aux_infos = Vec::with_capacity(aux_specs.len());
+                let mut streams = Vec::with_capacity(aux_specs.len() + 1);
                 streams.push(primary_events);
-                for aux_name in &req.auxiliary_datasets {
+                for (aux_name, alias_opt) in &aux_specs {
                     let (a_info, a_events) = st_bg.catalog.load_events(aux_name)?;
+                    let (a_info, a_events) = if let Some(alias) = alias_opt {
+                        quantlab_data::qualify_dataset_events_and_meta(a_info, a_events, alias)
+                    } else {
+                        (a_info, a_events)
+                    };
                     aux_infos.push(a_info);
                     streams.push(a_events);
                 }
@@ -3251,16 +3269,36 @@ async fn deploy_paper(
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let proj_id = req.project_id.clone();
-    let (project, project_dir, store_map, default_risk) = run_blocking(move || {
+    let (project, project_dir, store_map, default_risk, ds_pit) = run_blocking(move || {
         let project = st_bg.projects.get_project(&proj_id)?;
         let project_dir = st_bg.projects.project_dir(&proj_id)?;
         let store_map = st_bg.db.load_object_store_map()?;
         let default_risk = st_bg.db.get_default_risk();
-        Ok((project, project_dir, store_map, default_risk))
+        let ds_pit = if !project.manifest.default_dataset.trim().is_empty() {
+            st_bg
+                .catalog
+                .get(&project.manifest.default_dataset)
+                .ok()
+                .map(|m| (m.fundamentals, m.earnings_events, m.constituent_windows))
+        } else {
+            None
+        };
+        Ok((project, project_dir, store_map, default_risk, ds_pit))
     })
     .await?;
     if req.risk.is_none() {
         req.risk = Some(default_risk);
+    }
+    if let Some((funds, earns, wins)) = ds_pit {
+        if req.pit_fundamentals.is_empty() {
+            req.pit_fundamentals = funds;
+        }
+        if req.pit_earnings.is_empty() {
+            req.pit_earnings = earns;
+        }
+        if req.pit_constituent_windows.is_empty() {
+            req.pit_constituent_windows = wins;
+        }
     }
     let snap = st
         .paper

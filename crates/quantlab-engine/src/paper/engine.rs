@@ -26,7 +26,7 @@ use crate::paper::dispatcher::{
     dispatch_live_order_event, evaluate_strategy_on_option_chain, evaluate_strategy_on_tick,
     execute_broker_action_queue, route_broker_order,
 };
-use crate::paper::journal::{checkpoint_session, LiveSessionJournal, LiveSessionStatus};
+use crate::paper::journal::{checkpoint_session_with_dedup, LiveSessionJournal, LiveSessionStatus};
 use crate::paper::reconciler::{
     check_fill_slippage_guard, emit_throttle_alert, is_new_broker_fill, push_archived_tick,
     push_broker_order_ring, synthesize_or_update_order_from_fill, trim_logs, FallbackFillKey,
@@ -36,6 +36,84 @@ use crate::paper::{ObjectStorePersistFn, PaperSessionSnapshot, PaperWsEvent, Ses
 use crate::portfolio::PortfolioAccountant;
 use crate::primitives::SessionPrimitives;
 use crate::risk::{RiskGate, RiskGateState};
+
+/// Extra bound venue feed descriptor used by multi-venue sessions so every bound leg
+/// streams tagged `SYMBOL@ALIAS` quotes into the unified strategy loop.
+#[derive(Clone)]
+pub struct ExtraVenueFeedSpec {
+    pub alias: String,
+    pub venue: ExecutionVenue,
+    pub feed_source: MarketFeedSource,
+    pub symbol: String,
+    pub start_price: f64,
+    pub alpaca_creds: Option<BrokerCredentials>,
+}
+
+fn qualify_live_packet(mut pkt: LiveMarketPacket, alias: &str) -> LiveMarketPacket {
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        return pkt;
+    }
+    let (base_t, _) = quantlab_core::parse_qualified_symbol(&pkt.tick.symbol);
+    pkt.tick.symbol = format!("{base_t}@{a}");
+    if let Some(ref mut ob) = pkt.orderbook {
+        let (base_b, _) = quantlab_core::parse_qualified_symbol(&ob.symbol);
+        ob.symbol = format!("{base_b}@{a}");
+    }
+    if let Some(ref ch) = pkt.option_chain {
+        let mut cloned = (**ch).clone();
+        let (base_u, _) = quantlab_core::parse_qualified_symbol(&cloned.underlying);
+        cloned.underlying = format!("{base_u}@{a}");
+        pkt.option_chain = Some(Arc::new(cloned));
+    }
+    pkt
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_public_market_feed_tagged(
+    feed_source: MarketFeedSource,
+    venue: ExecutionVenue,
+    symbol: String,
+    alias: Option<String>,
+    start_price: f64,
+    tick_interval_ms: u64,
+    alpaca_creds: Option<BrokerCredentials>,
+    pkt_tx: mpsc::Sender<LiveMarketPacket>,
+    feed_stop: watch::Receiver<bool>,
+) {
+    if let Some(tag) = alias.filter(|s| !s.trim().is_empty()) {
+        let (inner_tx, mut inner_rx) = mpsc::channel::<LiveMarketPacket>(256);
+        let fwd_tx = pkt_tx;
+        tokio::spawn(async move {
+            while let Some(pkt) = inner_rx.recv().await {
+                if fwd_tx.send(qualify_live_packet(pkt, &tag)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        spawn_public_market_feed(
+            feed_source,
+            venue,
+            symbol,
+            start_price,
+            tick_interval_ms,
+            alpaca_creds,
+            inner_tx,
+            feed_stop,
+        );
+    } else {
+        spawn_public_market_feed(
+            feed_source,
+            venue,
+            symbol,
+            start_price,
+            tick_interval_ms,
+            alpaca_creds,
+            pkt_tx,
+            feed_stop,
+        );
+    }
+}
 
 pub fn resolve_effective_feed(
     venue: ExecutionVenue,
@@ -337,6 +415,8 @@ pub(crate) fn synthesize_l2_book(tick: &Tick) -> OrderBookSnapshot {
 pub struct UnifiedSessionInputs {
     pub session_id: String,
     pub symbol: String,
+    pub primary_alias: Option<String>,
+    pub extra_feed_specs: Vec<ExtraVenueFeedSpec>,
     pub feed_source: MarketFeedSource,
     pub resolution: Resolution,
     pub schedules: Vec<(usize, String)>,
@@ -344,6 +424,11 @@ pub struct UnifiedSessionInputs {
     pub start_price: f64,
     pub adapter: Box<dyn BrokerAdapter>,
     pub alpaca_creds: Option<BrokerCredentials>,
+    pub capture_option_chain: bool,
+    pub option_chain_provider: Option<String>,
+    pub option_chain_interval_secs: u64,
+    pub option_chain_endpoint_override: Option<String>,
+    pub allow_loopback_overrides: bool,
     pub runtime: Box<dyn StrategyRuntime>,
     pub indicators: IndicatorRegistry,
     pub consolidators: ConsolidatorRegistry,
@@ -355,6 +440,9 @@ pub struct UnifiedSessionInputs {
     pub risk_cfg: RiskConfig,
     pub initial_risk_state: Option<RiskGateState>,
     pub initial_open_orders: Vec<Order>,
+    pub initial_session_start_ts_ns: Option<i64>,
+    pub initial_seen_fill_ids: HashSet<String>,
+    pub initial_seen_fallback_keys: HashSet<FallbackFillKey>,
     pub algo_scheduler: ExecAlgoScheduler,
     pub logs: Vec<LogEntry>,
     pub shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
@@ -424,14 +512,15 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         }
     }
     let mut recent_fills: Vec<Fill> = Vec::new();
-    let mut seen_fill_ids: HashSet<String> = HashSet::new();
-    let mut seen_fallback_keys: HashSet<FallbackFillKey> = HashSet::new();
-    let mut seen_all_fill_keys: HashSet<FallbackFillKey> = HashSet::new();
-    let session_start_ts_ns = if input.run_startup_reconcile {
-        0 // On crash recovery, allow downtime fills to be reconciled into session state.
-    } else {
-        now_ns().saturating_sub(SESSION_CLOCK_SKEW_NS)
-    };
+    let mut seen_fill_ids: HashSet<String> = input.initial_seen_fill_ids;
+    let mut seen_fallback_keys: HashSet<FallbackFillKey> = input.initial_seen_fallback_keys;
+    let mut seen_all_fill_keys: HashSet<FallbackFillKey> = seen_fallback_keys.clone();
+    let session_start_ts_ns = input
+        .initial_session_start_ts_ns
+        .filter(|&ts| ts > 0)
+        .unwrap_or_else(|| now_ns().saturating_sub(SESSION_CLOCK_SKEW_NS));
+    let mut prev_rth_date: Option<chrono::NaiveDate> = None;
+    let mut last_reg_t_date: Option<chrono::NaiveDate> = None;
     let mut last_tick: Option<Tick> = None;
     let mut last_book: Option<OrderBookSnapshot> = None;
     let mut last_broadcast = Instant::now();
@@ -451,20 +540,124 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     if let Some(ext_rx) = input.extra_pkt_rx.take() {
         pkt_rx = ext_rx;
     } else {
-        spawn_public_market_feed(
+        let primary_tag = if !input.extra_feed_specs.is_empty() {
+            input.primary_alias.clone()
+        } else {
+            None
+        };
+        let (base_primary, _) = quantlab_core::parse_qualified_symbol(&symbol);
+        spawn_public_market_feed_tagged(
             input.feed_source,
             adapter.venue(),
-            symbol.clone(),
+            base_primary.clone(),
+            primary_tag,
             start_price,
             input.tick_interval_ms,
-            input.alpaca_creds,
-            pkt_tx,
+            input.alpaca_creds.clone(),
+            pkt_tx.clone(),
             stop_rx.clone(),
         );
+        for extra in input.extra_feed_specs {
+            let (base_ext, _) = quantlab_core::parse_qualified_symbol(&extra.symbol);
+            spawn_public_market_feed_tagged(
+                extra.feed_source,
+                extra.venue,
+                base_ext,
+                Some(extra.alias),
+                extra.start_price.max(0.01),
+                input.tick_interval_ms,
+                extra.alpaca_creds,
+                pkt_tx.clone(),
+                stop_rx.clone(),
+            );
+        }
+        if input.capture_option_chain {
+            let opt_prov = input
+                .option_chain_provider
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| match input.feed_source {
+                    MarketFeedSource::BybitWs => Some("bybit_options".into()),
+                    MarketFeedSource::OkxWs => Some("okx_options".into()),
+                    MarketFeedSource::AlpacaWs => Some("alpaca_options".into()),
+                    MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => {
+                        Some("deribit_options".into())
+                    }
+                    _ => None,
+                });
+            if let Some(prov) = opt_prov {
+                let p_tx = pkt_tx.clone();
+                let mut p_stop = stop_rx.clone();
+                let p_sym = base_primary;
+                let p_creds = input
+                    .alpaca_creds
+                    .clone()
+                    .map(|c| (c.api_key, c.api_secret));
+                let p_ep = input.option_chain_endpoint_override.clone();
+                let allow_lb = input.allow_loopback_overrides;
+                let p_int = Duration::from_secs(input.option_chain_interval_secs.clamp(1, 300));
+                tokio::spawn(async move {
+                    let mut poll_tick = tokio::time::interval(p_int);
+                    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        let cred_ref = p_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
+                        match crate::option_chain_feed::poll_venue_option_chain(
+                            &prov,
+                            &p_sym,
+                            cred_ref,
+                            p_ep.as_deref(),
+                            allow_lb,
+                        )
+                        .await
+                        {
+                            Ok(chain) => {
+                                let ts_ns = chain.ts_ns;
+                                let und_px = chain.underlying_price.max(0.01);
+                                let pkt = LiveMarketPacket {
+                                    tick: Tick {
+                                        symbol: p_sym.clone(),
+                                        ts_ns,
+                                        price: und_px,
+                                        size: 0.0,
+                                        bid: und_px,
+                                        ask: und_px,
+                                        bid_size: 0.0,
+                                        ask_size: 0.0,
+                                    },
+                                    orderbook: None,
+                                    seq_id: None,
+                                    book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
+                                    option_chain: Some(Arc::new(chain)),
+                                };
+                                if p_tx.send(pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Live option-chain poll failed for {p_sym} on provider {prov}: {err}"
+                                );
+                            }
+                        }
+                        tokio::select! {
+                            _ = poll_tick.tick() => {}
+                            _ = p_stop.changed() => {
+                                if *p_stop.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        drop(pkt_tx);
     }
 
     if let Some(ref j) = journal {
-        checkpoint_session(
+        checkpoint_session_with_dedup(
             j.as_ref(),
             &session_id,
             &journal_config_json,
@@ -475,6 +668,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             &open_orders,
             &adapter.export_deferred_brackets(),
             &algo_scheduler,
+            session_start_ts_ns,
+            &seen_fill_ids,
+            &seen_fallback_keys,
             now_ns(),
         );
     }
@@ -803,6 +999,42 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 last_book = Some(book.clone());
             }
             ticks_processed += 1;
+            portfolio.settle_due_cash(tick.ts_ns);
+            if exec_cfg.enforce_reg_t_eod {
+                let cal = primitives.active_calendar;
+                let s_date = cal.session_date(tick.ts_ns);
+                let s_kind = cal.classify_session(tick.ts_ns);
+                if let Some(prev_dt) = prev_rth_date {
+                    if s_date > prev_dt && last_reg_t_date != Some(prev_dt) {
+                        if let Some(msg) = portfolio.check_reg_t_eod(tick.ts_ns) {
+                            logs.push(LogEntry {
+                                ts_ns: tick.ts_ns,
+                                level: "RISK".into(),
+                                message: msg,
+                            });
+                        }
+                        last_reg_t_date = Some(prev_dt);
+                    }
+                }
+                if matches!(
+                    s_kind,
+                    quantlab_core::TradingSessionKind::PostMarket
+                        | quantlab_core::TradingSessionKind::Closed
+                ) && last_reg_t_date != Some(s_date)
+                {
+                    if let Some(msg) = portfolio.check_reg_t_eod(tick.ts_ns) {
+                        logs.push(LogEntry {
+                            ts_ns: tick.ts_ns,
+                            level: "RISK".into(),
+                            message: msg,
+                        });
+                    }
+                    last_reg_t_date = Some(s_date);
+                }
+                if s_kind == quantlab_core::TradingSessionKind::Regular {
+                    prev_rth_date = Some(s_date);
+                }
+            }
             push_archived_tick(&archived_ticks, &tick);
             primitives.push_event(&MarketEvent::Tick(tick.clone()));
             last_prices.insert(tick.symbol.clone(), tick.price);
@@ -1485,7 +1717,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         if force_checkpoint || last_checkpoint.elapsed() >= Duration::from_secs(2) {
             if let Some(ref j) = journal {
                 last_checkpoint = Instant::now();
-                checkpoint_session(
+                checkpoint_session_with_dedup(
                     j.as_ref(),
                     &session_id,
                     &journal_config_json,
@@ -1496,6 +1728,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     &open_orders,
                     &adapter.export_deferred_brackets(),
                     &algo_scheduler,
+                    session_start_ts_ns,
+                    &seen_fill_ids,
+                    &seen_fallback_keys,
                     now_ns(),
                 );
             }
@@ -1503,7 +1738,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
 
         if stop_now || *stop_rx.borrow() {
             if let Some(ref j) = journal {
-                checkpoint_session(
+                checkpoint_session_with_dedup(
                     j.as_ref(),
                     &session_id,
                     &journal_config_json,
@@ -1514,6 +1749,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     &open_orders,
                     &adapter.export_deferred_brackets(),
                     &algo_scheduler,
+                    session_start_ts_ns,
+                    &seen_fill_ids,
+                    &seen_fallback_keys,
                     now_ns(),
                 );
             }

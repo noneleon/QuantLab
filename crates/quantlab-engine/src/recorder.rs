@@ -69,6 +69,12 @@ pub struct RecorderStartRequest {
     /// Optional loopback-only (`ws://127.0.0.1:<port>...`) WebSocket endpoint override for local testing.
     #[serde(default)]
     pub ws_endpoint_override: Option<String>,
+    /// Optional explicit option-chain REST provider (`bybit_options`, `okx_options`, `deribit_options`, `alpaca_options`).
+    #[serde(default)]
+    pub option_chain_provider: Option<String>,
+    /// Optional loopback-only (`http://127.0.0.1:<port>...`) option-chain REST override for local testing.
+    #[serde(default)]
+    pub option_chain_endpoint_override: Option<String>,
 }
 
 fn default_option_chain_interval_secs() -> u64 {
@@ -373,6 +379,37 @@ impl LiveFeedRecorderManager {
             None
         };
 
+        let opt_chain_provider = req
+            .option_chain_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| match req.feed_source {
+                MarketFeedSource::BybitWs => Some("bybit_options".to_string()),
+                MarketFeedSource::OkxWs => Some("okx_options".to_string()),
+                MarketFeedSource::AlpacaWs => Some("alpaca_options".to_string()),
+                MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => {
+                    Some("deribit_options".to_string())
+                }
+                _ => None,
+            });
+        let opt_chain_endpoint = match req.option_chain_endpoint_override.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                if !self.allow_loopback_overrides {
+                    return Err(anyhow!(
+                        "option_chain_endpoint_override is disabled; set QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES=1 for local test overrides"
+                    ));
+                }
+                Some(crate::http::validate_loopback_http_override(raw)?)
+            }
+            _ => None,
+        };
+        let allow_loopback_opt = self.allow_loopback_overrides;
+        let opt_interval = Duration::from_secs(req.option_chain_interval_secs.clamp(1, 3_600));
+        let has_opt_endpoint_only =
+            is_opt_chain && opt_chain_endpoint.is_some() && ws_override.is_none();
+
         let shared_snap = Arc::new(RwLock::new(init_snap.clone()));
         let (stop_tx, stop_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
@@ -398,93 +435,171 @@ impl LiveFeedRecorderManager {
             let feed_sym = symbol.clone();
             let feed_err_snap = shared_snap.clone();
 
-            tokio::spawn(async move {
-                let res: Result<()> = match feed_source {
-                    MarketFeedSource::BinanceWs => {
-                        if let Some(url) = ws_override {
-                            let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
-                                .unwrap_or_else(|_| (feed_sym.clone(), feed_sym.to_lowercase()));
-                            stream_binance_book_ticker_url(upper, &url, pkt_tx, feed_stop).await
-                        } else {
-                            crate::adapters::stream_binance_book_ticker(feed_sym, pkt_tx, feed_stop)
+            if is_opt_chain && feed_source != MarketFeedSource::SimulatedTick {
+                if let Some(prov) = opt_chain_provider.clone() {
+                    let p_tx = pkt_tx.clone();
+                    let mut p_stop = stop_rx.clone();
+                    let p_sym = symbol.clone();
+                    let p_creds = alpaca_creds.clone();
+                    let p_ep = opt_chain_endpoint.clone();
+                    let p_snap = shared_snap.clone();
+                    let p_interval = opt_interval.max(Duration::from_millis(50));
+                    tokio::spawn(async move {
+                        let mut poll_tick = tokio::time::interval(p_interval);
+                        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            let cred_pair = p_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
+                            match crate::option_chain_feed::poll_venue_option_chain(
+                                &prov,
+                                &p_sym,
+                                cred_pair,
+                                p_ep.as_deref(),
+                                allow_loopback_opt,
+                            )
+                            .await
+                            {
+                                Ok(chain) => {
+                                    let ts_ns = chain.ts_ns;
+                                    let und_px = chain.underlying_price.max(0.01);
+                                    let pkt = LiveMarketPacket {
+                                        tick: Tick {
+                                            symbol: p_sym.clone(),
+                                            ts_ns,
+                                            price: und_px,
+                                            size: 0.0,
+                                            bid: und_px,
+                                            ask: und_px,
+                                            bid_size: 0.0,
+                                            ask_size: 0.0,
+                                        },
+                                        orderbook: None,
+                                        seq_id: None,
+                                        book_update_id: None,
+                                        funding_rate_bps: None,
+                                        next_funding_ts_ns: None,
+                                        option_chain: Some(std::sync::Arc::new(chain)),
+                                    };
+                                    if p_tx.send(pkt).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    p_snap.write().error = Some(format!(
+                                        "Real option-chain poll failed ({prov}): {err}"
+                                    ));
+                                }
+                            }
+                            tokio::select! {
+                                _ = poll_tick.tick() => {}
+                                _ = p_stop.changed() => {
+                                    if *p_stop.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
+            if !has_opt_endpoint_only {
+                tokio::spawn(async move {
+                    let res: Result<()> = match feed_source {
+                        MarketFeedSource::BinanceWs => {
+                            if let Some(url) = ws_override {
+                                let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
+                                    .unwrap_or_else(|_| {
+                                        (feed_sym.clone(), feed_sym.to_lowercase())
+                                    });
+                                stream_binance_book_ticker_url(upper, &url, pkt_tx, feed_stop).await
+                            } else {
+                                crate::adapters::stream_binance_book_ticker(
+                                    feed_sym, pkt_tx, feed_stop,
+                                )
+                                .await
+                            }
+                        }
+                        MarketFeedSource::BinanceHftL2 => {
+                            if let Some(url) = ws_override {
+                                let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
+                                    .unwrap_or_else(|_| {
+                                        (feed_sym.clone(), feed_sym.to_lowercase())
+                                    });
+                                stream_binance_hft_l2_url(upper, &url, pkt_tx, feed_stop).await
+                            } else {
+                                crate::adapters::stream_binance_hft_l2(feed_sym, pkt_tx, feed_stop)
+                                    .await
+                            }
+                        }
+                        MarketFeedSource::BybitWs => {
+                            if let Some(url) = ws_override {
+                                let clean = feed_sym.replace(['-', '/'], "");
+                                crate::adapters::stream_bybit_public_ws_url(
+                                    clean, &url, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            } else {
+                                crate::adapters::stream_bybit_public_ws(
+                                    feed_sym, false, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            }
+                        }
+                        MarketFeedSource::OkxWs => {
+                            if let Some(url) = ws_override {
+                                crate::adapters::stream_okx_public_ws_url(
+                                    feed_sym, &url, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            } else {
+                                crate::adapters::stream_okx_public_ws(
+                                    feed_sym, false, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            }
+                        }
+                        MarketFeedSource::AlpacaWs => {
+                            let (api_key, api_secret) = alpaca_creds.unwrap_or_default();
+                            if let Some(url) = ws_override {
+                                crate::adapters::stream_alpaca_public_ws_url(
+                                    feed_sym,
+                                    &url,
+                                    &api_key,
+                                    &api_secret,
+                                    pkt_tx,
+                                    feed_stop,
+                                )
+                                .await
+                            } else {
+                                crate::adapters::stream_alpaca_public_ws(
+                                    feed_sym, api_key, api_secret, false, pkt_tx, feed_stop,
+                                )
+                                .await
+                            }
+                        }
+                        MarketFeedSource::IbkrTws => {
+                            stream_ibkr_recorder_packets(ibkr_cfg, feed_sym, pkt_tx, feed_stop)
                                 .await
                         }
-                    }
-                    MarketFeedSource::BinanceHftL2 => {
-                        if let Some(url) = ws_override {
-                            let (upper, _) = normalize_binance_stream_symbol(&feed_sym)
-                                .unwrap_or_else(|_| (feed_sym.clone(), feed_sym.to_lowercase()));
-                            stream_binance_hft_l2_url(upper, &url, pkt_tx, feed_stop).await
-                        } else {
-                            crate::adapters::stream_binance_hft_l2(feed_sym, pkt_tx, feed_stop)
-                                .await
-                        }
-                    }
-                    MarketFeedSource::BybitWs => {
-                        if let Some(url) = ws_override {
-                            let clean = feed_sym.replace(['-', '/'], "");
-                            crate::adapters::stream_bybit_public_ws_url(
-                                clean, &url, true, pkt_tx, feed_stop,
-                            )
-                            .await
-                        } else {
-                            crate::adapters::stream_bybit_public_ws(
-                                feed_sym, false, true, pkt_tx, feed_stop,
-                            )
-                            .await
-                        }
-                    }
-                    MarketFeedSource::OkxWs => {
-                        if let Some(url) = ws_override {
-                            crate::adapters::stream_okx_public_ws_url(
-                                feed_sym, &url, true, pkt_tx, feed_stop,
-                            )
-                            .await
-                        } else {
-                            crate::adapters::stream_okx_public_ws(
-                                feed_sym, false, true, pkt_tx, feed_stop,
-                            )
-                            .await
-                        }
-                    }
-                    MarketFeedSource::AlpacaWs => {
-                        let (api_key, api_secret) = alpaca_creds.unwrap_or_default();
-                        if let Some(url) = ws_override {
-                            crate::adapters::stream_alpaca_public_ws_url(
+                        MarketFeedSource::SimulatedTick => {
+                            run_sim_tick_feed(
                                 feed_sym,
-                                &url,
-                                &api_key,
-                                &api_secret,
+                                sim_start_price,
+                                sim_interval_ms,
                                 pkt_tx,
                                 feed_stop,
                             )
-                            .await
-                        } else {
-                            crate::adapters::stream_alpaca_public_ws(
-                                feed_sym, api_key, api_secret, false, pkt_tx, feed_stop,
-                            )
-                            .await
+                            .await;
+                            Ok(())
                         }
+                    };
+                    if let Err(err) = res {
+                        feed_err_snap.write().error = Some(err.to_string());
                     }
-                    MarketFeedSource::IbkrTws => {
-                        stream_ibkr_recorder_packets(ibkr_cfg, feed_sym, pkt_tx, feed_stop).await
-                    }
-                    MarketFeedSource::SimulatedTick => {
-                        run_sim_tick_feed(
-                            feed_sym,
-                            sim_start_price,
-                            sim_interval_ms,
-                            pkt_tx,
-                            feed_stop,
-                        )
-                        .await;
-                        Ok(())
-                    }
-                };
-                if let Err(err) = res {
-                    feed_err_snap.write().error = Some(err.to_string());
-                }
-            });
+                });
+            } else {
+                drop(pkt_tx);
+            }
 
             let started_inst = Instant::now();
             let mut cur_date = initial_date;
@@ -833,7 +948,7 @@ impl LiveFeedRecorderManager {
                 chain_buf.push((*ch).clone());
                 chain_inc += 1;
                 *last_opt_snap_at = Some(Instant::now());
-            } else {
+            } else if feed_source == MarketFeedSource::SimulatedTick {
                 let due = last_opt_snap_at
                     .map(|t| t.elapsed() >= opt_interval)
                     .unwrap_or(true);

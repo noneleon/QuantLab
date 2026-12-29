@@ -42,13 +42,14 @@ pub use dispatcher::{
     execute_broker_action_queue, route_broker_order,
 };
 pub use engine::{
-    resolve_effective_feed, run_unified_session, spawn_public_market_feed, UnifiedSessionInputs,
+    resolve_effective_feed, run_unified_session, spawn_public_market_feed,
+    spawn_public_market_feed_tagged, ExtraVenueFeedSpec, UnifiedSessionInputs,
 };
 pub(crate) use engine::{run_sim_tick_feed, synthesize_l2_book};
 pub use journal::{
-    checkpoint_session, load_recovered_state, AlgoParentSnapshotEntry, InMemorySessionJournal,
-    LiveSessionJournal, LiveSessionRecord, LiveSessionStatus, OmsOrderJournalEntry,
-    PersistedSessionConfig,
+    checkpoint_session, checkpoint_session_with_dedup, load_recovered_state,
+    AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
+    LiveSessionStatus, OmsOrderJournalEntry, PersistedSessionConfig,
 };
 pub use reconciler::{
     check_fill_slippage_guard, emit_throttle_alert, funding_bucket_8h, is_new_broker_fill,
@@ -95,6 +96,61 @@ pub struct PaperDeployRequest {
     /// Optional extra bound venues for Spot+Perp or Cross-Exchange multi-venue execution routing.
     #[serde(default)]
     pub extra_venues: Vec<VenueBinding>,
+    /// Enable periodic live option-chain snapshot polling for `on_option_chain`.
+    #[serde(default)]
+    pub capture_option_chain: bool,
+    /// Optional option-chain provider (`bybit_options`, `okx_options`, `deribit_options`, `alpaca_options`).
+    #[serde(default)]
+    pub option_chain_provider: Option<String>,
+    /// Polling cadence in seconds for live option-chain ladders.
+    #[serde(default = "default_opt_poll_secs")]
+    pub option_chain_interval_secs: u64,
+    /// Optional loopback-only HTTP override for option-chain polling tests.
+    #[serde(default)]
+    pub option_chain_endpoint_override: Option<String>,
+    /// Optional point-in-time equity fundamentals attached to `SessionPrimitives`.
+    #[serde(default)]
+    pub pit_fundamentals: Vec<quantlab_core::EquityFundamentalRecord>,
+    /// Optional point-in-time earnings calendar events attached to `SessionPrimitives`.
+    #[serde(default)]
+    pub pit_earnings: Vec<quantlab_core::EarningsEvent>,
+    /// Optional historical index constituent membership windows attached to `SessionPrimitives`.
+    #[serde(default)]
+    pub pit_constituent_windows: BTreeMap<String, quantlab_core::ConstituentWindow>,
+}
+
+fn default_opt_poll_secs() -> u64 {
+    15
+}
+
+impl Default for PaperDeployRequest {
+    fn default() -> Self {
+        Self {
+            project_id: String::new(),
+            symbol: String::new(),
+            execution_venue: ExecutionVenue::LocalPaper,
+            feed_source: MarketFeedSource::SimulatedTick,
+            resolution: None,
+            tick_interval_ms: default_tick_ms(),
+            start_price: default_start_px(),
+            parameters: HashMap::new(),
+            execution: ExecutionConfig::default(),
+            risk: None,
+            ibkr: IbkrConfig::default(),
+            credential_profile: None,
+            arm_live_trading: false,
+            broker_endpoint_override: None,
+            ws_endpoint_override: None,
+            extra_venues: Vec::new(),
+            capture_option_chain: false,
+            option_chain_provider: None,
+            option_chain_interval_secs: default_opt_poll_secs(),
+            option_chain_endpoint_override: None,
+            pit_fundamentals: Vec::new(),
+            pit_earnings: Vec::new(),
+            pit_constituent_windows: BTreeMap::new(),
+        }
+    }
 }
 
 fn default_tick_ms() -> u64 {
@@ -953,6 +1009,7 @@ impl PaperEngineManager {
             }
         };
 
+        let mut extra_feed_specs: Vec<ExtraVenueFeedSpec> = Vec::new();
         let (adapter, broker_connected, broker_account, broker_endpoint, broker_server_version): ConnectedAdapterInit = if !req.extra_venues.is_empty() {
             let mut mv = MultiVenueAdapter::new(venue.provider_id(), adapter);
             let mut extra_connected = broker_connected;
@@ -961,6 +1018,7 @@ impl PaperEngineManager {
                 if b_alias.is_empty() {
                     return Err(anyhow!("VenueBinding alias cannot be empty"));
                 }
+                let mut b_alpaca_creds = None;
                 let extra_adapter: Box<dyn BrokerAdapter> = match b.venue {
                     ExecutionVenue::LocalPaper => Box::new(LocalPaperAdapter::with_symbol_properties(
                         exec_cfg.clone(),
@@ -985,6 +1043,19 @@ impl PaperEngineManager {
                         Box::new(ib)
                     }
                     other if other.requires_credentials() => {
+                        if matches!(
+                            other,
+                            ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive
+                        ) {
+                            if let Some(pid) = b
+                                .credential_profile
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                b_alpaca_creds = self.vault.load_broker_credentials(pid).ok();
+                            }
+                        }
                         let mut api = build_api_broker_adapter_with_ws(
                             other,
                             b.credential_profile.as_deref(),
@@ -1004,6 +1075,20 @@ impl PaperEngineManager {
                         symbol_specs.clone(),
                     )),
                 };
+                if let Ok(b_feed) =
+                    resolve_effective_feed(b.venue, MarketFeedSource::SimulatedTick, false)
+                {
+                    if !b.venue.is_ibkr() {
+                        extra_feed_specs.push(ExtraVenueFeedSpec {
+                            alias: b_alias.clone(),
+                            venue: b.venue,
+                            feed_source: b_feed,
+                            symbol: primary_symbol.clone(),
+                            start_price: req.start_price.max(0.01),
+                            alpaca_creds: b_alpaca_creds,
+                        });
+                    }
+                }
                 mv.add_venue(b_alias, extra_adapter);
             }
             let merged_ep = mv.endpoint();
@@ -1035,6 +1120,17 @@ impl PaperEngineManager {
             )
         };
 
+        if !req.pit_fundamentals.is_empty()
+            || !req.pit_earnings.is_empty()
+            || !req.pit_constituent_windows.is_empty()
+        {
+            primitives.attach_pit_metadata(
+                req.pit_fundamentals.clone(),
+                req.pit_earnings.clone(),
+                req.pit_constituent_windows.clone(),
+            );
+        }
+
         let mut portfolio = PortfolioAccountant::with_config(
             exec_cfg.initial_cash,
             exec_cfg.account_type,
@@ -1050,11 +1146,21 @@ impl PaperEngineManager {
             exec_cfg.enable_wash_sale_tracking,
             exec_cfg.enable_drip,
             exec_cfg.dividend_withholding_tax_rate,
+        )
+        .with_equity_rules(
+            primitives.active_calendar,
+            exec_cfg.enforce_t1_settlement,
+            exec_cfg.allow_unsettled_buys,
+            exec_cfg.enforce_gfv_block,
+            exec_cfg.enforce_pdt,
         );
 
         let mut algo_scheduler = ExecAlgoScheduler::new();
         let mut initial_risk_state = None;
         let mut initial_open_orders = Vec::new();
+        let mut initial_session_start_ts_ns: Option<i64> = None;
+        let mut initial_seen_fill_ids: HashSet<String> = HashSet::new();
+        let mut initial_seen_fallback_keys: HashSet<FallbackFillKey> = HashSet::new();
         if let Some(rec_st) = recovered_state {
             if let Some(ref acct) = rec_st.account_snapshot {
                 if !acct.cash_balances.is_empty() {
@@ -1066,14 +1172,26 @@ impl PaperEngineManager {
             }
             initial_risk_state = rec_st.risk_state;
             initial_open_orders = rec_st.open_orders;
+            initial_session_start_ts_ns = Some(if rec_st.session_start_ts_ns > 0 {
+                rec_st.session_start_ts_ns
+            } else {
+                chrono::DateTime::parse_from_rfc3339(&started_at)
+                    .ok()
+                    .and_then(|dt| dt.timestamp_nanos_opt())
+                    .map(|ns| ns.saturating_sub(SESSION_CLOCK_SKEW_NS))
+                    .unwrap_or_else(|| now_ns().saturating_sub(SESSION_CLOCK_SKEW_NS))
+            });
+            initial_seen_fill_ids = rec_st.seen_fill_ids;
+            initial_seen_fallback_keys = rec_st.seen_fallback_keys;
             algo_scheduler.restore_state(rec_st.algo_state);
             logs.push(LogEntry {
                 ts_ns: now_ns(),
                 level: "INFO".into(),
                 message: format!(
-                    "Recovered session {id} from WAL ({} open order(s), {} algo schedule(s)).",
+                    "Recovered session {id} from WAL ({} open order(s), {} algo schedule(s), {} seen fill(s)).",
                     initial_open_orders.len(),
-                    algo_scheduler.snapshot().len()
+                    algo_scheduler.snapshot().len(),
+                    initial_seen_fill_ids.len()
                 ),
             });
         }
@@ -1146,10 +1264,15 @@ impl PaperEngineManager {
         let alerts = self.alert_dispatcher.clone();
         let journal = self.journal.clone();
         let reconcile_interval = self.reconcile_interval;
+        let allow_loopback_overrides = self.allow_loopback_overrides;
+        let primary_alias_opt =
+            (!extra_feed_specs.is_empty()).then(|| venue.provider_id().to_string());
 
         tokio::spawn(run_unified_session(UnifiedSessionInputs {
             session_id: id,
             symbol: primary_symbol,
+            primary_alias: primary_alias_opt,
+            extra_feed_specs,
             feed_source: effective_feed,
             resolution,
             schedules,
@@ -1157,6 +1280,11 @@ impl PaperEngineManager {
             start_price: req.start_price.max(0.01),
             adapter,
             alpaca_creds,
+            capture_option_chain: req.capture_option_chain,
+            option_chain_provider: req.option_chain_provider.clone(),
+            option_chain_interval_secs: req.option_chain_interval_secs,
+            option_chain_endpoint_override: req.option_chain_endpoint_override.clone(),
+            allow_loopback_overrides,
             runtime,
             indicators,
             consolidators,
@@ -1168,6 +1296,9 @@ impl PaperEngineManager {
             risk_cfg,
             initial_risk_state,
             initial_open_orders,
+            initial_session_start_ts_ns,
+            initial_seen_fill_ids,
+            initial_seen_fallback_keys,
             algo_scheduler,
             logs,
             shared_snap,
@@ -1471,8 +1602,11 @@ impl PaperEngineManager {
 
         let persist_store = self.persist_store.clone();
         let alerts = self.alert_dispatcher.clone();
+        let journal = self.journal.clone();
         let reconcile_interval = self.reconcile_interval;
         let sid = id.clone();
+        let meta_started_at = init_snap.created_at.clone();
+        let meta_cfg_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
 
         tokio::spawn(async move {
             let (pkt_tx, mut pkt_rx) = mpsc::channel::<LiveMarketPacket>(512);
@@ -1506,6 +1640,13 @@ impl PaperEngineManager {
                 exec_cfg.auto_fx_sweep,
                 exec_cfg.fx_spread_bps,
                 exec_cfg.fx_borrow_apr_bps,
+            )
+            .with_equity_rules(
+                ExchangeCalendar::Nyse,
+                exec_cfg.enforce_t1_settlement,
+                exec_cfg.allow_unsettled_buys,
+                exec_cfg.enforce_gfv_block,
+                exec_cfg.enforce_pdt,
             );
             if let Some((_, ref acct)) = connected_broker {
                 if !acct.cash_balances.is_empty() {
@@ -1535,7 +1676,28 @@ impl PaperEngineManager {
             let mut tracker = LatencyTracker::new(50_000);
             let mut ticks_done = 0u64;
             let mut last_broadcast = Instant::now();
+            let mut last_checkpoint = Instant::now();
             let mut stop_rx = stop_rx;
+
+            if let Some(ref j) = journal {
+                let empty_b = BTreeMap::new();
+                checkpoint_session_with_dedup(
+                    j.as_ref(),
+                    &sid,
+                    &meta_cfg_json,
+                    &meta_started_at,
+                    LiveSessionStatus::Running,
+                    &portfolio,
+                    &risk,
+                    &broker_open_orders,
+                    &empty_b,
+                    &algo_scheduler,
+                    session_start_ts_ns,
+                    &seen_fill_ids,
+                    &seen_fallback_keys,
+                    now_ns(),
+                );
+            }
 
             let mut event_poll_timer = tokio::time::interval(Duration::from_millis(25));
             event_poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2255,6 +2417,7 @@ impl PaperEngineManager {
                 if force_broadcast || last_broadcast.elapsed() >= Duration::from_millis(150) {
                     last_broadcast = Instant::now();
                     let ts_ns = now_ns();
+                    portfolio.settle_due_cash(ts_ns);
                     portfolio.mark_to_market(&last_prices);
                     let end_snap = portfolio.snapshot(ts_ns);
                     let snapshot_copy = {
@@ -2300,6 +2463,71 @@ impl PaperEngineManager {
                         snapshot: snapshot_copy,
                     });
                 }
+                if last_checkpoint.elapsed() >= Duration::from_secs(2) {
+                    if let Some(ref j) = journal {
+                        last_checkpoint = Instant::now();
+                        let deferred = broker_opt
+                            .as_ref()
+                            .map(|a| a.export_deferred_brackets())
+                            .unwrap_or_default();
+                        let open_map: BTreeMap<String, Order> = if broker_opt.is_some() {
+                            broker_open_orders.clone()
+                        } else {
+                            matcher
+                                .open_orders
+                                .iter()
+                                .map(|o| (o.id.clone(), o.clone()))
+                                .collect()
+                        };
+                        checkpoint_session_with_dedup(
+                            j.as_ref(),
+                            &sid,
+                            &meta_cfg_json,
+                            &meta_started_at,
+                            LiveSessionStatus::Running,
+                            &portfolio,
+                            &risk,
+                            &open_map,
+                            &deferred,
+                            &algo_scheduler,
+                            session_start_ts_ns,
+                            &seen_fill_ids,
+                            &seen_fallback_keys,
+                            now_ns(),
+                        );
+                    }
+                }
+            }
+            if let Some(ref j) = journal {
+                let deferred = broker_opt
+                    .as_ref()
+                    .map(|a| a.export_deferred_brackets())
+                    .unwrap_or_default();
+                let open_map: BTreeMap<String, Order> = if broker_opt.is_some() {
+                    broker_open_orders.clone()
+                } else {
+                    matcher
+                        .open_orders
+                        .iter()
+                        .map(|o| (o.id.clone(), o.clone()))
+                        .collect()
+                };
+                checkpoint_session_with_dedup(
+                    j.as_ref(),
+                    &sid,
+                    &meta_cfg_json,
+                    &meta_started_at,
+                    LiveSessionStatus::Stopped,
+                    &portfolio,
+                    &risk,
+                    &open_map,
+                    &deferred,
+                    &algo_scheduler,
+                    session_start_ts_ns,
+                    &seen_fill_ids,
+                    &seen_fallback_keys,
+                    now_ns(),
+                );
             }
             if let Some(ref mut adapter) = broker_opt {
                 let _ = adapter.disconnect().await;
@@ -2848,6 +3076,7 @@ mod tests {
             broker_endpoint_override: None,
             ws_endpoint_override: None,
             extra_venues: Vec::new(),
+            ..Default::default()
         };
 
         let s1 = mgr
@@ -3535,6 +3764,7 @@ mod tests {
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             effective_execution: ExecutionConfig::default(),
             effective_risk: risk.config.clone(),

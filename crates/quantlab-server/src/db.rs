@@ -116,7 +116,10 @@ impl PlatformDb {
                 portfolio_snapshot_json TEXT NOT NULL,
                 risk_state_json TEXT NOT NULL,
                 started_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                session_start_ts_ns INTEGER NOT NULL DEFAULT 0,
+                seen_fill_ids_json TEXT NOT NULL DEFAULT '[]',
+                seen_fallback_keys_json TEXT NOT NULL DEFAULT '[]'
              );
              CREATE INDEX IF NOT EXISTS idx_live_sessions_status ON live_sessions(status, updated_at DESC);
              CREATE TABLE IF NOT EXISTS oms_order_journal (
@@ -137,6 +140,14 @@ impl PlatformDb {
                 PRIMARY KEY (session_id, parent_id)
              );",
         )?;
+        // Seamless idempotent migration for pre-v3.4.0.1 SQLite WAL databases.
+        for ddl in [
+            "ALTER TABLE live_sessions ADD COLUMN session_start_ts_ns INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE live_sessions ADD COLUMN seen_fill_ids_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE live_sessions ADD COLUMN seen_fallback_keys_json TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
 
         let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
         for _ in 0..READ_POOL_SIZE {
@@ -564,8 +575,9 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
         conn.execute(
             "INSERT OR REPLACE INTO live_sessions (
                 session_id, config_json, status, portfolio_snapshot_json,
-                risk_state_json, started_at, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                risk_state_json, started_at, updated_at,
+                session_start_ts_ns, seen_fill_ids_json, seen_fallback_keys_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 rec.session_id,
                 rec.config_json,
@@ -574,6 +586,9 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
                 rec.risk_state_json,
                 rec.started_at,
                 rec.updated_at,
+                rec.session_start_ts_ns,
+                rec.seen_fill_ids_json,
+                rec.seen_fallback_keys_json,
             ],
         )?;
         Ok(())
@@ -583,7 +598,8 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, config_json, status, portfolio_snapshot_json,
-                    risk_state_json, started_at, updated_at
+                    risk_state_json, started_at, updated_at,
+                    session_start_ts_ns, seen_fill_ids_json, seen_fallback_keys_json
              FROM live_sessions WHERE session_id = ?1",
         )?;
         let mut rows = stmt.query_map(params![session_id], |r| {
@@ -596,6 +612,9 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
                 risk_state_json: r.get(4)?,
                 started_at: r.get(5)?,
                 updated_at: r.get(6)?,
+                session_start_ts_ns: r.get(7)?,
+                seen_fill_ids_json: r.get(8)?,
+                seen_fallback_keys_json: r.get(9)?,
             })
         })?;
         match rows.next() {
@@ -608,7 +627,8 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, config_json, status, portfolio_snapshot_json,
-                    risk_state_json, started_at, updated_at
+                    risk_state_json, started_at, updated_at,
+                    session_start_ts_ns, seen_fill_ids_json, seen_fallback_keys_json
              FROM live_sessions ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -621,6 +641,9 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
                 risk_state_json: r.get(4)?,
                 started_at: r.get(5)?,
                 updated_at: r.get(6)?,
+                session_start_ts_ns: r.get(7)?,
+                seen_fill_ids_json: r.get(8)?,
+                seen_fallback_keys_json: r.get(9)?,
             })
         })?;
         let mut out = Vec::new();

@@ -18,6 +18,8 @@ use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::DatasetInfo;
+
 fn market_event_priority(ev: &MarketEvent) -> u8 {
     match ev {
         MarketEvent::TradingHalt { .. } => 0,
@@ -1976,6 +1978,7 @@ impl Drop for StreamingParquetEventIter {
 /// while keeping at most one head event per stream in memory.
 pub struct KWayStreamingEventIter {
     streams: Vec<StreamingParquetEventIter>,
+    aliases: Vec<Option<String>>,
     heads: Vec<Option<MarketEvent>>,
     seqs: Vec<usize>,
     heap: BinaryHeap<Reverse<(i64, u8, usize, usize)>>,
@@ -1986,8 +1989,18 @@ pub struct KWayStreamingEventIter {
 impl KWayStreamingEventIter {
     pub fn new(streams: Vec<StreamingParquetEventIter>) -> Self {
         let n = streams.len();
+        Self::new_with_aliases(streams, vec![None; n])
+    }
+
+    pub fn new_with_aliases(
+        streams: Vec<StreamingParquetEventIter>,
+        mut aliases: Vec<Option<String>>,
+    ) -> Self {
+        let n = streams.len();
+        aliases.resize(n, None);
         Self {
             streams,
+            aliases,
             heads: vec![None; n],
             seqs: vec![0; n],
             heap: BinaryHeap::with_capacity(n),
@@ -2004,6 +2017,10 @@ impl KWayStreamingEventIter {
         for rank in 0..self.streams.len() {
             match self.streams[rank].next() {
                 Some(Ok(ev)) => {
+                    let ev = match self.aliases[rank].as_deref() {
+                        Some(a) => qualify_event(ev, a),
+                        None => ev,
+                    };
                     self.heap
                         .push(Reverse((ev.ts_ns(), market_event_priority(&ev), rank, 0)));
                     self.heads[rank] = Some(ev);
@@ -2032,6 +2049,10 @@ impl Iterator for KWayStreamingEventIter {
         let ev = self.heads[rank].take()?;
         match self.streams[rank].next() {
             Some(Ok(next_ev)) => {
+                let next_ev = match self.aliases[rank].as_deref() {
+                    Some(a) => qualify_event(next_ev, a),
+                    None => next_ev,
+                };
                 self.seqs[rank] += 1;
                 self.heap.push(Reverse((
                     next_ev.ts_ns(),
@@ -2048,6 +2069,120 @@ impl Iterator for KWayStreamingEventIter {
         }
         Some(Ok(ev))
     }
+}
+
+/// Parses `"dataset_name@ALIAS"` into `("dataset_name", Some("ALIAS"))` (or `("dataset_name", None)`).
+pub fn parse_dataset_spec(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some((name, alias)) = trimmed.split_once('@') {
+        let n = name.trim();
+        let a = alias.trim();
+        if !n.is_empty() && !a.is_empty() {
+            return (n, Some(a));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Qualifies `symbol` as uppercase `BASE@ALIAS`, stripping any pre-existing `@` suffix first.
+pub fn qualify_symbol_with_alias(symbol: &str, alias: &str) -> String {
+    let (base, _) = quantlab_core::parse_qualified_symbol(symbol);
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        base
+    } else {
+        format!("{base}@{a}")
+    }
+}
+
+/// Tags a single `MarketEvent`'s symbol/underlying with `@ALIAS` for collision-free multi-dataset replay.
+pub fn qualify_event(ev: MarketEvent, alias: &str) -> MarketEvent {
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        return ev;
+    }
+    match ev {
+        MarketEvent::Bar(mut b) => {
+            b.symbol = qualify_symbol_with_alias(&b.symbol, &a);
+            MarketEvent::Bar(b)
+        }
+        MarketEvent::Tick(mut t) => {
+            t.symbol = qualify_symbol_with_alias(&t.symbol, &a);
+            MarketEvent::Tick(t)
+        }
+        MarketEvent::OrderBook(mut ob) => {
+            ob.symbol = qualify_symbol_with_alias(&ob.symbol, &a);
+            MarketEvent::OrderBook(ob)
+        }
+        MarketEvent::OptionChain(ch) => {
+            let mut cloned = (*ch).clone();
+            cloned.underlying = qualify_symbol_with_alias(&cloned.underlying, &a);
+            MarketEvent::OptionChain(std::sync::Arc::new(cloned))
+        }
+        MarketEvent::TradingHalt {
+            symbol,
+            ts_ns,
+            halted,
+            reason,
+        } => MarketEvent::TradingHalt {
+            symbol: qualify_symbol_with_alias(&symbol, &a),
+            ts_ns,
+            halted,
+            reason,
+        },
+    }
+}
+
+/// Qualifies a `DatasetInfo`'s symbols, `symbol_properties`, `corporate_actions`, `fundamentals`,
+/// `earnings_events`, and `constituent_windows` with `@ALIAS`.
+pub fn qualify_dataset_meta(mut info: DatasetInfo, alias: &str) -> DatasetInfo {
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        return info;
+    }
+    info.symbols = info
+        .symbols
+        .into_iter()
+        .map(|s| qualify_symbol_with_alias(&s, &a))
+        .collect();
+    info.symbol_properties = info
+        .symbol_properties
+        .into_iter()
+        .map(|(k, mut p)| {
+            let qk = qualify_symbol_with_alias(&k, &a);
+            p.symbol = qk.clone();
+            (qk, p)
+        })
+        .collect();
+    for ca in &mut info.corporate_actions {
+        ca.symbol = qualify_symbol_with_alias(&ca.symbol, &a);
+    }
+    for f in &mut info.fundamentals {
+        f.symbol = qualify_symbol_with_alias(&f.symbol, &a);
+    }
+    for e in &mut info.earnings_events {
+        e.symbol = qualify_symbol_with_alias(&e.symbol, &a);
+    }
+    info.constituent_windows = info
+        .constituent_windows
+        .into_iter()
+        .map(|(k, w)| (qualify_symbol_with_alias(&k, &a), w))
+        .collect();
+    info
+}
+
+/// Qualifies both metadata and in-memory events of a dataset with `@ALIAS`.
+pub fn qualify_dataset_events_and_meta(
+    info: DatasetInfo,
+    events: Vec<MarketEvent>,
+    alias: &str,
+) -> (DatasetInfo, Vec<MarketEvent>) {
+    let q_info = qualify_dataset_meta(info, alias);
+    let q_events = events
+        .into_iter()
+        .map(|ev| qualify_event(ev, alias))
+        .collect();
+    (q_info, q_events)
 }
 
 #[cfg(test)]

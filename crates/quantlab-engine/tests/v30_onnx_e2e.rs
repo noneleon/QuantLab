@@ -320,6 +320,7 @@ class LivePyOnnx(QCAlgorithm):
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
                 extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )

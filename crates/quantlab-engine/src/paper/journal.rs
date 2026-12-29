@@ -3,14 +3,19 @@ use parking_lot::Mutex;
 use quantlab_core::{now_ns, ExecutionConfig, Order, PortfolioSnapshot, RiskConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::brokers::BrokerAccountSnapshot;
 use crate::exec_algos::{ExecAlgoScheduler, ExecAlgoSchedulerState, ManagedAlgoSnapshot};
 use crate::ibkr::ExecutionVenue;
+use crate::paper::reconciler::FallbackFillKey;
 use crate::paper::PaperDeployRequest;
 use crate::portfolio::PortfolioAccountant;
 use crate::risk::{RiskGate, RiskGateState};
+
+fn default_empty_json_array() -> String {
+    "[]".into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +73,12 @@ pub struct LiveSessionRecord {
     pub risk_state_json: String,
     pub started_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub session_start_ts_ns: i64,
+    #[serde(default = "default_empty_json_array")]
+    pub seen_fill_ids_json: String,
+    #[serde(default = "default_empty_json_array")]
+    pub seen_fallback_keys_json: String,
 }
 
 /// Durable OMS order row matching SQLite WAL `oms_order_journal`.
@@ -212,8 +223,50 @@ pub fn checkpoint_session(
     algo_scheduler: &ExecAlgoScheduler,
     ts_ns: i64,
 ) {
+    let empty_ids = HashSet::new();
+    let empty_fb = HashSet::new();
+    checkpoint_session_with_dedup(
+        journal,
+        session_id,
+        config_json,
+        started_at,
+        status,
+        portfolio,
+        risk,
+        open_orders,
+        deferred_brackets,
+        algo_scheduler,
+        0,
+        &empty_ids,
+        &empty_fb,
+        ts_ns,
+    );
+}
+
+/// Persists a full live-session checkpoint including `session_start_ts_ns` and reconciled fill
+/// deduplication sets so crash recovery never replays pre-session or pre-crash fills.
+#[allow(clippy::too_many_arguments)]
+pub fn checkpoint_session_with_dedup(
+    journal: &dyn LiveSessionJournal,
+    session_id: &str,
+    config_json: &str,
+    started_at: &str,
+    status: LiveSessionStatus,
+    portfolio: &PortfolioAccountant,
+    risk: &RiskGate,
+    open_orders: &BTreeMap<String, Order>,
+    deferred_brackets: &BTreeMap<String, Value>,
+    algo_scheduler: &ExecAlgoScheduler,
+    session_start_ts_ns: i64,
+    seen_fill_ids: &HashSet<String>,
+    seen_fallback_keys: &HashSet<FallbackFillKey>,
+    ts_ns: i64,
+) {
     let snap = portfolio.snapshot(ts_ns);
     let risk_state = risk.export_state();
+    // Bound persisted dedup sets to keep SQLite rows compact while retaining recent IDs.
+    let fill_ids_vec: Vec<&String> = seen_fill_ids.iter().take(2_000).collect();
+    let fb_keys_vec: Vec<&FallbackFillKey> = seen_fallback_keys.iter().take(2_000).collect();
     let rec = LiveSessionRecord {
         session_id: session_id.to_string(),
         config_json: config_json.to_string(),
@@ -222,6 +275,10 @@ pub fn checkpoint_session(
         risk_state_json: serde_json::to_string(&risk_state).unwrap_or_else(|_| "{}".into()),
         started_at: started_at.to_string(),
         updated_at: chrono::Utc::now().to_rfc3339(),
+        session_start_ts_ns,
+        seen_fill_ids_json: serde_json::to_string(&fill_ids_vec).unwrap_or_else(|_| "[]".into()),
+        seen_fallback_keys_json: serde_json::to_string(&fb_keys_vec)
+            .unwrap_or_else(|_| "[]".into()),
     };
     let _ = journal.save_session(&rec);
 
@@ -273,7 +330,7 @@ pub fn checkpoint_session(
 }
 
 /// Reconstructs persisted `PortfolioSnapshot`, `RiskGateState`, open `Order`s,
-/// deferred brackets, and `ExecAlgoSchedulerState` from journal rows.
+/// deferred brackets, `ExecAlgoSchedulerState`, and fill-deduplication state from journal rows.
 pub struct RecoveredSessionState {
     pub portfolio_snapshot: Option<PortfolioSnapshot>,
     pub risk_state: Option<RiskGateState>,
@@ -281,6 +338,9 @@ pub struct RecoveredSessionState {
     pub deferred_brackets: BTreeMap<String, Value>,
     pub algo_state: ExecAlgoSchedulerState,
     pub account_snapshot: Option<BrokerAccountSnapshot>,
+    pub session_start_ts_ns: i64,
+    pub seen_fill_ids: HashSet<String>,
+    pub seen_fallback_keys: HashSet<FallbackFillKey>,
 }
 
 pub fn load_recovered_state(
@@ -290,6 +350,10 @@ pub fn load_recovered_state(
     let portfolio_snapshot: Option<PortfolioSnapshot> =
         serde_json::from_str(&rec.portfolio_snapshot_json).ok();
     let risk_state: Option<RiskGateState> = serde_json::from_str(&rec.risk_state_json).ok();
+    let seen_fill_ids: HashSet<String> =
+        serde_json::from_str(&rec.seen_fill_ids_json).unwrap_or_default();
+    let seen_fallback_keys: HashSet<FallbackFillKey> =
+        serde_json::from_str(&rec.seen_fallback_keys_json).unwrap_or_default();
 
     let mut open_orders = Vec::new();
     let mut deferred_brackets = BTreeMap::new();
@@ -339,5 +403,8 @@ pub fn load_recovered_state(
         deferred_brackets,
         algo_state,
         account_snapshot,
+        session_start_ts_ns: rec.session_start_ts_ns,
+        seen_fill_ids,
+        seen_fallback_keys,
     }
 }

@@ -789,7 +789,16 @@ impl SymbolPropertiesRegistry {
             p.fx_rate_to_base = self.fx_rate_for(&p);
             return p;
         }
-        if let Some(spec) = crate::options::parse_option_symbol(&key) {
+        let (base_key, _) = crate::parse_qualified_symbol(&key);
+        if base_key != key {
+            if let Some(ov) = self.overrides.get(&base_key) {
+                let mut p = ov.clone();
+                p.symbol = key;
+                p.fx_rate_to_base = self.fx_rate_for(&p);
+                return p;
+            }
+        }
+        if let Some(spec) = crate::options::parse_option_symbol(&base_key) {
             let mut opt_props = SymbolProperties {
                 symbol: key,
                 asset_class: AssetClass::OptionContract,
@@ -808,7 +817,8 @@ impl SymbolPropertiesRegistry {
             return opt_props;
         }
         let mut preset =
-            SymbolProperties::preset_for_with_asset_hint(&key, self.default_asset_class);
+            SymbolProperties::preset_for_with_asset_hint(&base_key, self.default_asset_class);
+        preset.symbol = key;
         preset.fx_rate_to_base = self.fx_rate_for(&preset);
         preset
     }

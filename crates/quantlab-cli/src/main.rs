@@ -743,18 +743,27 @@ async fn run() -> Result<()> {
                     };
                 }
                 let primary_meta = catalog.get(&dataset)?;
+                let mut aux_specs: Vec<(String, Option<String>)> =
+                    Vec::with_capacity(auxiliary_datasets.len());
                 let mut aux_metas = Vec::with_capacity(auxiliary_datasets.len());
                 let mut total_rows = primary_meta.row_count;
                 for aux in &auxiliary_datasets {
-                    let m = catalog.get(aux)?;
+                    let (aux_name, alias_opt) = quantlab_data::parse_dataset_spec(aux);
+                    let m = catalog.get(aux_name)?;
                     total_rows = total_rows.saturating_add(m.row_count);
+                    let m = if let Some(alias) = alias_opt {
+                        quantlab_data::qualify_dataset_meta(m, alias)
+                    } else {
+                        m
+                    };
+                    aux_specs.push((aux_name.to_string(), alias_opt.map(|s| s.to_string())));
                     aux_metas.push(m);
                 }
                 let use_streaming = streaming || total_rows > execution.streaming_threshold_rows;
                 let mut object_store = HashMap::new();
                 let rec = if use_streaming {
                     let (p_info, p_stream) = catalog.open_event_stream(&dataset)?;
-                    let info = if auxiliary_datasets.is_empty() {
+                    let info = if aux_specs.is_empty() {
                         p_info
                     } else {
                         quantlab_data::merge_dataset_metadata(&p_info, &aux_metas)
@@ -769,7 +778,7 @@ async fn run() -> Result<()> {
                         risk: None,
                         benchmark_symbol: None,
                     };
-                    if auxiliary_datasets.is_empty() {
+                    if aux_specs.is_empty() {
                         quantlab_engine::run_backtest_stream(
                             None,
                             &proj,
@@ -783,13 +792,18 @@ async fn run() -> Result<()> {
                             None,
                         )?
                     } else {
-                        let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
+                        let mut streams = Vec::with_capacity(aux_specs.len() + 1);
+                        let mut aliases = Vec::with_capacity(aux_specs.len() + 1);
                         streams.push(p_stream);
-                        for aux in &auxiliary_datasets {
-                            let (_, s) = catalog.open_event_stream(aux)?;
+                        aliases.push(None);
+                        for (aux_name, alias_opt) in &aux_specs {
+                            let (_, s) = catalog.open_event_stream(aux_name)?;
                             streams.push(s);
+                            aliases.push(alias_opt.clone());
                         }
-                        let merged = quantlab_data::KWayStreamingEventIter::new(streams);
+                        let merged = quantlab_data::KWayStreamingEventIter::new_with_aliases(
+                            streams, aliases,
+                        );
                         quantlab_engine::run_backtest_stream(
                             None,
                             &proj,
@@ -805,14 +819,21 @@ async fn run() -> Result<()> {
                     }
                 } else {
                     let (primary_info, primary_events) = catalog.load_events(&dataset)?;
-                    let (info, events) = if auxiliary_datasets.is_empty() {
+                    let (info, events) = if aux_specs.is_empty() {
                         (primary_info, primary_events)
                     } else {
-                        let mut aux_infos = Vec::with_capacity(auxiliary_datasets.len());
-                        let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
+                        let mut aux_infos = Vec::with_capacity(aux_specs.len());
+                        let mut streams = Vec::with_capacity(aux_specs.len() + 1);
                         streams.push(primary_events);
-                        for aux in &auxiliary_datasets {
-                            let (a_info, a_events) = catalog.load_events(aux)?;
+                        for (aux_name, alias_opt) in &aux_specs {
+                            let (a_info, a_events) = catalog.load_events(aux_name)?;
+                            let (a_info, a_events) = if let Some(alias) = alias_opt {
+                                quantlab_data::qualify_dataset_events_and_meta(
+                                    a_info, a_events, alias,
+                                )
+                            } else {
+                                (a_info, a_events)
+                            };
                             aux_infos.push(a_info);
                             streams.push(a_events);
                         }
