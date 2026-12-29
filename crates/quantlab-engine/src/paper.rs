@@ -2,11 +2,12 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use quantlab_core::{
-    now_ns, BarConsolidator, ConsolidatorRegistry, ExecutionConfig, Fill, IndicatorRegistry,
-    LatencyReport, LatencyTracker, LogEntry, MarketEvent, MicrostructureRegistry,
-    MicrostructureSnapshot, Order, OrderBookLevel, OrderBookSnapshot, OrderRequest, OrderSide,
-    OrderStatus, OrderType, PortfolioSnapshot, Position, Resolution, RiskConfig, StrategyAction,
-    StrategyActionKind, StrategyLanguage, Tick, TimeInForce,
+    now_ns, AssetClass, BarConsolidator, ConsolidatorRegistry, ExecutionConfig, Fill,
+    IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
+    MicrostructureRegistry, MicrostructureSnapshot, Order, OrderBookLevel, OrderBookSnapshot,
+    OrderRequest, OrderSide, OrderStatus, OrderType, PortfolioSnapshot, Position, Resolution,
+    RiskConfig, StrategyAction, StrategyActionKind, StrategyLanguage, SymbolPropertiesRegistry,
+    Tick, TimeInForce,
 };
 use quantlab_runtime::{
     build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
@@ -453,7 +454,25 @@ impl PaperEngineManager {
         let effective_tick_ms = req.tick_interval_ms.clamp(min_tick_ms, 5_000);
         let risk_cfg = req.risk.unwrap_or_default();
         let exec_cfg = req.execution.normalized();
-        let portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
+        let asset_hint = match venue {
+            ExecutionVenue::LocalPaper => None,
+            ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                match ibkr_cfg.sec_type.trim().to_uppercase().as_str() {
+                    "FUT" => Some(AssetClass::Futures),
+                    "CASH" => Some(AssetClass::Forex),
+                    "CRYPTO" => Some(AssetClass::Crypto),
+                    _ => Some(AssetClass::Equity),
+                }
+            }
+        };
+        let mut symbol_specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, asset_hint);
+        symbol_specs.extend_overrides(&project.manifest.symbol_properties);
+        symbol_specs.extend_overrides(&exec_cfg.symbol_properties);
+        let portfolio = PortfolioAccountant::with_config(
+            exec_cfg.initial_cash,
+            exec_cfg.account_type,
+            symbol_specs,
+        );
         let init_snap = PaperSessionSnapshot {
             id: id.clone(),
             project_id: project.id.clone(),
@@ -705,7 +724,7 @@ async fn run_local_paper_session(
     });
 
     let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
-    let mut matcher = MatchingEngine::new(exec_cfg);
+    let mut matcher = MatchingEngine::with_symbols(exec_cfg, portfolio.symbols.clone());
     let mut microstructure = MicrostructureRegistry::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(20_000);
@@ -1262,6 +1281,7 @@ impl IbkrAccountLedger {
             realized_pnl: shadow_snap.realized_pnl,
             total_fees: shadow_snap.total_fees,
             positions,
+            ..shadow_snap
         }
     }
 
@@ -1273,7 +1293,11 @@ impl IbkrAccountLedger {
         prices: &HashMap<String, f64>,
     ) -> Option<OrderRequest> {
         let snap = self.snapshot(0);
-        let mut temp = PortfolioAccountant::new(snap.cash);
+        let mut temp = PortfolioAccountant::with_config(
+            snap.cash,
+            self.shadow_portfolio.account_type,
+            self.shadow_portfolio.symbols.clone(),
+        );
         temp.cash = snap.cash;
         temp.positions = snap.positions;
         // Adjust temp cash so temp.snapshot(0).equity == snap.equity
@@ -1289,7 +1313,11 @@ impl IbkrAccountLedger {
         prices: &HashMap<String, f64>,
     ) -> Vec<OrderRequest> {
         let snap = self.snapshot(0);
-        let mut temp = PortfolioAccountant::new(snap.cash);
+        let mut temp = PortfolioAccountant::with_config(
+            snap.cash,
+            self.shadow_portfolio.account_type,
+            self.shadow_portfolio.symbols.clone(),
+        );
         temp.positions = snap.positions;
         let holdings: f64 = temp.positions.values().map(|p| p.market_value).sum();
         temp.cash = snap.equity - holdings;
@@ -1299,7 +1327,7 @@ impl IbkrAccountLedger {
 
 #[allow(clippy::too_many_arguments)]
 async fn route_order_via_ibkr(
-    req: OrderRequest,
+    mut req: OrderRequest,
     ref_price: f64,
     bypass_risk_for_flatten: bool,
     ibkr_cfg: &IbkrConfig,
@@ -1312,10 +1340,51 @@ async fn route_order_via_ibkr(
 ) {
     let ts_ns = now_ns();
     let sym = req.symbol.trim().to_uppercase();
+    req.symbol = sym.clone();
+    let contract = IbkrContractSpec::from_config(&sym, ibkr_cfg);
+    let asset_hint = match contract.sec_type.as_str() {
+        "FUT" => Some(AssetClass::Futures),
+        "CASH" => Some(AssetClass::Forex),
+        "CRYPTO" => Some(AssetClass::Crypto),
+        _ => Some(AssetClass::Equity),
+    };
+    let mut specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, asset_hint);
+    specs.extend_overrides(&exec_cfg.symbol_properties);
+    let mut props = specs.resolve(&sym);
+    if let Ok(m) = contract.multiplier.trim().parse::<f64>() {
+        if m.is_finite() && m > 0.0 {
+            props.contract_multiplier = m;
+            specs.upsert(props.clone());
+        }
+    }
+
+    let raw_qty = req.quantity;
+    if !bypass_risk_for_flatten && req.quantity.is_finite() && req.quantity > 0.0 {
+        req.quantity = props.quantize_qty_toward_zero(req.quantity);
+    }
+    req.limit_price = req
+        .limit_price
+        .map(|p| props.quantize_passive_quote_price(p, req.side));
+    req.stop_price = req.stop_price.map(|p| props.quantize_price_nearest(p));
+    let exit_side = match req.side {
+        OrderSide::Buy => OrderSide::Sell,
+        OrderSide::Sell => OrderSide::Buy,
+    };
+    req.take_profit = req
+        .take_profit
+        .map(|p| props.quantize_passive_quote_price(p, exit_side));
+    req.stop_loss = req.stop_loss.map(|p| props.quantize_price_nearest(p));
 
     if !bypass_risk_for_flatten {
         let open_orders = oms.open_orders_vec();
-        let decision = risk.check_order(&req, ref_price, snap, exec_cfg, &open_orders);
+        let decision = if raw_qty.is_finite() && raw_qty > 0.0 && req.quantity <= 0.0 {
+            crate::risk::RiskDecision::reject(format!(
+                "Order qty {:.6} for {sym} quantized to 0 below exchange lot_size {:.6}",
+                raw_qty, props.lot_size
+            ))
+        } else {
+            risk.check_order_with_specs(&req, ref_price, snap, exec_cfg, &open_orders, &specs)
+        };
         if !decision.approved {
             oms.order_seq += 1;
             let rej_id = format!("ql-rej-{}", oms.order_seq);
@@ -1333,7 +1402,7 @@ async fn route_order_via_ibkr(
                 symbol: sym,
                 side: req.side,
                 order_type: req.order_type,
-                quantity: req.quantity,
+                quantity: req.quantity.max(0.0),
                 filled_qty: 0.0,
                 avg_fill_price: 0.0,
                 limit_price: req.limit_price,
@@ -1364,7 +1433,6 @@ async fn route_order_via_ibkr(
     let seq = oms.order_seq;
     let order_ref_base = format!("ql:{}:{}", oms.session_short, seq);
     let acct = sock.verified_account.clone();
-    let contract = IbkrContractSpec::from_config(&sym, ibkr_cfg);
     let wire_orders = build_ibkr_wire_orders(
         &mut sock.next_valid_id,
         req.side,
@@ -3165,7 +3233,7 @@ fn trim_logs(logs: &mut Vec<LogEntry>) {
     }
 }
 
-async fn run_sim_tick_feed(
+pub(crate) async fn run_sim_tick_feed(
     symbol: String,
     start_price: f64,
     interval_ms: u64,
@@ -3181,6 +3249,7 @@ async fn run_sim_tick_feed(
     let mut toxic_dir = 1.0_f64;
     let mut base_bid_q = 9.0_f64;
     let mut base_ask_q = 9.0_f64;
+    let mut seq_counter = 0_i64;
     let half_spread_frac = 0.000075; // ~1.50 bps full top-of-book spread
     let dt_scale = ((interval_ms.max(1) as f64) / 25.0).sqrt().clamp(0.35, 2.2);
     let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(1)));
@@ -3238,6 +3307,7 @@ async fn run_sim_tick_feed(
 
                 let buy_hit = rng.gen_bool((0.5 + 0.36 * latent_pressure).clamp(0.07, 0.93));
                 let size_base = if in_toxic { rng.gen_range(0.9..3.6) } else { rng.gen_range(0.12..2.4) };
+                seq_counter += 1;
                 let tick = Tick {
                     symbol: symbol.clone(),
                     ts_ns: now_ns(),
@@ -3248,7 +3318,16 @@ async fn run_sim_tick_feed(
                     bid_size: base_bid_q,
                     ask_size: base_ask_q,
                 };
-                if tx.send(LiveMarketPacket { tick, orderbook: None }).await.is_err() {
+                if tx
+                    .send(LiveMarketPacket {
+                        tick,
+                        orderbook: None,
+                        seq_id: Some(seq_counter),
+                        book_update_id: None,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -3256,7 +3335,7 @@ async fn run_sim_tick_feed(
     }
 }
 
-fn synthesize_l2_book(tick: &Tick) -> OrderBookSnapshot {
+pub(crate) fn synthesize_l2_book(tick: &Tick) -> OrderBookSnapshot {
     let step = (tick.ask - tick.bid).max(tick.price * 0.00005);
     let mut bids = Vec::with_capacity(5);
     let mut asks = Vec::with_capacity(5);

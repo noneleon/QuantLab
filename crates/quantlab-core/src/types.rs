@@ -393,7 +393,8 @@ pub struct Position {
     pub market_value: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PortfolioSnapshot {
     pub ts_ns: TimestampNs,
     pub cash: f64,
@@ -403,6 +404,20 @@ pub struct PortfolioSnapshot {
     pub realized_pnl: f64,
     pub total_fees: f64,
     pub positions: BTreeMap<String, Position>,
+    #[serde(default)]
+    pub initial_margin_req: f64,
+    #[serde(default)]
+    pub maintenance_margin_req: f64,
+    #[serde(default)]
+    pub free_margin: f64,
+    #[serde(default)]
+    pub margin_call: bool,
+    #[serde(default)]
+    pub total_carry_cost: f64,
+    #[serde(default)]
+    pub total_dividend_cash: f64,
+    #[serde(default)]
+    pub total_funding_cash: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +470,8 @@ impl Default for BarFillMode {
 #[serde(default)]
 pub struct ExecutionConfig {
     pub initial_cash: f64,
+    #[serde(default = "default_base_currency")]
+    pub base_currency: String,
     pub fee_bps: f64,
     pub maker_fee_bps: Option<f64>,
     pub taker_fee_bps: Option<f64>,
@@ -471,6 +488,18 @@ pub struct ExecutionConfig {
     pub simulated_latency_us: u64,
     /// When true, passive limit orders track FIFO queue volume ahead at best bid/ask on touch.
     pub queue_position_model: bool,
+    /// Annualized debit interest rate accrued daily on borrowed margin cash (e.g., `0.06` = 6%/yr).
+    #[serde(default)]
+    pub annual_margin_rate: f64,
+    /// Annualized stock-loan fee rate accrued daily on open short notional (e.g., `0.015` = 1.5%/yr).
+    #[serde(default)]
+    pub annual_short_borrow_rate: f64,
+    /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
+    #[serde(default)]
+    pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
+    /// Per-run corporate action & carry events layered with dataset corporate actions.
+    #[serde(default)]
+    pub corporate_actions: Vec<crate::contracts::CorporateAction>,
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
@@ -478,6 +507,9 @@ pub struct ExecutionConfig {
 
 fn default_initial_cash() -> f64 {
     100_000.0
+}
+fn default_base_currency() -> String {
+    "USD".to_string()
 }
 fn default_fee_bps() -> f64 {
     2.0
@@ -502,6 +534,7 @@ impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
             initial_cash: default_initial_cash(),
+            base_currency: default_base_currency(),
             fee_bps: default_fee_bps(),
             maker_fee_bps: None,
             taker_fee_bps: None,
@@ -516,6 +549,10 @@ impl Default for ExecutionConfig {
             warmup_bars: 0,
             simulated_latency_us: 0,
             queue_position_model: false,
+            annual_margin_rate: 0.0,
+            annual_short_borrow_rate: 0.0,
+            symbol_properties: BTreeMap::new(),
+            corporate_actions: Vec::new(),
             start_ts_ns: None,
             end_ts_ns: None,
             max_events: None,
@@ -757,6 +794,12 @@ pub struct BacktestMetrics {
     pub maker_ratio_pct: f64,
     #[serde(default)]
     pub order_to_trade_ratio: f64,
+    #[serde(default)]
+    pub total_carry_cost: f64,
+    #[serde(default)]
+    pub total_dividend_cash: f64,
+    #[serde(default)]
+    pub total_funding_cash: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

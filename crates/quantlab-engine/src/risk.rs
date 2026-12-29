@@ -1,6 +1,6 @@
 use quantlab_core::{
     AccountType, ExecutionConfig, Order, OrderRequest, OrderSide, OrderType, PortfolioSnapshot,
-    RiskConfig,
+    RiskConfig, SymbolPropertiesRegistry,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -100,6 +100,26 @@ impl RiskGate {
         exec_cfg: &ExecutionConfig,
         open_orders: &[Order],
     ) -> RiskDecision {
+        let default_specs = SymbolPropertiesRegistry::default();
+        self.check_order_with_specs(
+            req,
+            ref_price,
+            portfolio,
+            exec_cfg,
+            open_orders,
+            &default_specs,
+        )
+    }
+
+    pub fn check_order_with_specs(
+        &self,
+        req: &OrderRequest,
+        ref_price: f64,
+        portfolio: &PortfolioSnapshot,
+        exec_cfg: &ExecutionConfig,
+        open_orders: &[Order],
+        symbol_specs: &SymbolPropertiesRegistry,
+    ) -> RiskDecision {
         if self.config.kill_switch_active {
             return RiskDecision::reject("KILL SWITCH ACTIVE — all new orders blocked");
         }
@@ -118,7 +138,35 @@ impl RiskGate {
             return RiskDecision::reject("Reference/order price unavailable or invalid");
         }
 
-        let notional = req.quantity * price;
+        let sym = req.symbol.to_uppercase();
+        let props = symbol_specs.resolve(&sym);
+        let unit_scale = props.contract_multiplier * props.fx_rate_to_base;
+        let current_qty = portfolio
+            .positions
+            .get(&sym)
+            .map(|p| p.quantity)
+            .unwrap_or(0.0);
+        let is_reducing = match req.side {
+            OrderSide::Buy => current_qty < -1e-9 && req.quantity <= current_qty.abs() + 1e-6,
+            OrderSide::Sell => current_qty > 1e-9 && req.quantity <= current_qty + 1e-6,
+        };
+
+        let notional = req.quantity * price * unit_scale;
+        if !is_reducing {
+            if props.min_order_qty > 0.0 && req.quantity + 1e-9 < props.min_order_qty {
+                return RiskDecision::reject(format!(
+                    "Order qty {:.6} for {sym} is below exchange min_order_qty {:.6}",
+                    req.quantity, props.min_order_qty
+                ));
+            }
+            if props.min_notional > 0.0 && notional + 1e-6 < props.min_notional {
+                return RiskDecision::reject(format!(
+                    "Order notional ${notional:.2} for {sym} is below exchange min_notional ${:.2}",
+                    props.min_notional
+                ));
+            }
+        }
+
         if notional > self.config.max_order_notional {
             return RiskDecision::reject(format!(
                 "Order notional ${notional:.2} exceeds max_order_notional ${:.2}",
@@ -139,26 +187,13 @@ impl RiskGate {
         }
 
         let cfg = exec_cfg.normalized();
-        let sym = req.symbol.to_uppercase();
-        let current_qty = portfolio
-            .positions
-            .get(&sym)
-            .map(|p| p.quantity)
-            .unwrap_or(0.0);
 
         let dd = self.current_drawdown_pct(portfolio.equity);
-        if dd >= self.config.max_drawdown_pct {
-            // Allow risk-reducing liquidation orders even when drawdown limit is breached.
-            let is_reducing = match req.side {
-                OrderSide::Buy => current_qty < 0.0 && req.quantity <= current_qty.abs() + 1e-6,
-                OrderSide::Sell => current_qty > 0.0 && req.quantity <= current_qty + 1e-6,
-            };
-            if !is_reducing {
-                return RiskDecision::reject(format!(
-                    "Max drawdown circuit breaker triggered ({dd:.2}% >= {:.2}%)",
-                    self.config.max_drawdown_pct
-                ));
-            }
+        if dd >= self.config.max_drawdown_pct && !is_reducing {
+            return RiskDecision::reject(format!(
+                "Max drawdown circuit breaker triggered ({dd:.2}% >= {:.2}%)",
+                self.config.max_drawdown_pct
+            ));
         }
 
         // Aggregate open orders per symbol (with OCO-group deduplication so TP/SL pairs
@@ -205,6 +240,7 @@ impl RiskGate {
             if ord_px > 0.0 {
                 fallback_prices.entry(osym.clone()).or_insert(ord_px);
             }
+            let osym_scale = symbol_specs.unit_scale(&osym);
 
             match ord.side {
                 OrderSide::Buy => {
@@ -212,7 +248,7 @@ impl RiskGate {
                         .entry(osym)
                         .or_default()
                         .add(rem, ord.oco_group.as_deref());
-                    let ord_notional = rem * ord_px;
+                    let ord_notional = rem * ord_px * osym_scale;
                     let ord_fee = estimate_order_fee(
                         ord_notional,
                         &cfg,
@@ -281,16 +317,17 @@ impl RiskGate {
                 req.order_type == OrderType::Limit && req.post_only,
             );
             let new_cost = notional + new_fee;
-            let total_required_cash = if let Some(gid) = req.oco_group.as_deref().filter(|g| !g.is_empty()) {
-                let mut oco_after = oco_buy_cash.clone();
-                let entry = oco_after.entry(gid.to_string()).or_insert(0.0);
-                if new_cost > *entry {
-                    *entry = new_cost;
-                }
-                non_oco_buy_cash + oco_after.values().sum::<f64>()
-            } else {
-                non_oco_buy_cash + oco_buy_cash.values().sum::<f64>() + new_cost
-            };
+            let total_required_cash =
+                if let Some(gid) = req.oco_group.as_deref().filter(|g| !g.is_empty()) {
+                    let mut oco_after = oco_buy_cash.clone();
+                    let entry = oco_after.entry(gid.to_string()).or_insert(0.0);
+                    if new_cost > *entry {
+                        *entry = new_cost;
+                    }
+                    non_oco_buy_cash + oco_after.values().sum::<f64>()
+                } else {
+                    non_oco_buy_cash + oco_buy_cash.values().sum::<f64>() + new_cost
+                };
             let frozen_before = non_oco_buy_cash + oco_buy_cash.values().sum::<f64>();
             if total_required_cash > portfolio.cash + 1e-6 {
                 return RiskDecision::reject(format!(
@@ -322,7 +359,8 @@ impl RiskGate {
             .max((current_qty - sym_open_sell_after).abs());
 
         // Strictly risk-reducing check (exempt from position-weight & gross-leverage ceilings).
-        let increases_sym_worst = worst_sym_qty_after > worst_sym_qty_before.max(current_qty.abs()) + 1e-6;
+        let increases_sym_worst =
+            worst_sym_qty_after > worst_sym_qty_before.max(current_qty.abs()) + 1e-6;
 
         if increases_sym_worst {
             if portfolio.equity <= 0.0 {
@@ -332,7 +370,7 @@ impl RiskGate {
                 ));
             }
             let px = symbol_price(&sym);
-            let projected_weight = (worst_sym_qty_after * px) / portfolio.equity;
+            let projected_weight = (worst_sym_qty_after * px * unit_scale) / portfolio.equity;
             if projected_weight > self.config.max_position_weight + 1e-6 {
                 return RiskDecision::reject(format!(
                     "Projected position weight {projected_weight:.2}x (including open orders) exceeds max_position_weight {:.2}x",
@@ -341,9 +379,13 @@ impl RiskGate {
             }
         }
 
-        // Cross-symbol worst-case gross exposure & max_leverage enforcement.
+        // Cross-symbol worst-case gross exposure, initial/maintenance margin & max_leverage enforcement.
         let mut gross_before = 0.0;
         let mut gross_after = 0.0;
+        let mut init_margin_before = 0.0;
+        let mut init_margin_after = 0.0;
+        let mut maint_margin_cur = 0.0;
+
         for s in &symbols {
             let pos_q = portfolio
                 .positions
@@ -351,10 +393,17 @@ impl RiskGate {
                 .map(|p| p.quantity)
                 .unwrap_or(0.0);
             let px = symbol_price(s);
+            let s_props = symbol_specs.resolve(s);
+            let s_scale = s_props.contract_multiplier * s_props.fx_rate_to_base;
+
+            maint_margin_cur += pos_q.abs() * px * s_scale * s_props.maintenance_margin_rate;
+
             let ob_b = open_buy_before.get(s).map(OpenSideAgg::total).unwrap_or(0.0);
             let os_b = open_sell_before.get(s).map(OpenSideAgg::total).unwrap_or(0.0);
             let worst_b = (pos_q + ob_b).abs().max((pos_q - os_b).abs());
-            gross_before += worst_b * px;
+            let exp_b = worst_b * px * s_scale;
+            gross_before += exp_b;
+            init_margin_before += exp_b * s_props.initial_margin_rate;
 
             let (ob_a, os_a) = if s == &sym {
                 (sym_open_buy_after, sym_open_sell_after)
@@ -362,7 +411,9 @@ impl RiskGate {
                 (ob_b, os_b)
             };
             let worst_a = (pos_q + ob_a).abs().max((pos_q - os_a).abs());
-            gross_after += worst_a * px;
+            let exp_a = worst_a * px * s_scale;
+            gross_after += exp_a;
+            init_margin_after += exp_a * s_props.initial_margin_rate;
         }
 
         if gross_after > gross_before + 1e-6 {
@@ -371,6 +422,22 @@ impl RiskGate {
                     "Insufficient equity (${:.2}) to increase gross portfolio exposure",
                     portfolio.equity
                 ));
+            }
+            if cfg.account_type == AccountType::Margin {
+                if maint_margin_cur > 0.0 && portfolio.equity + 1e-6 < maint_margin_cur {
+                    return RiskDecision::reject(format!(
+                        "Maintenance margin deficit (margin call): equity ${:.2} < maintenance margin ${maint_margin_cur:.2}",
+                        portfolio.equity
+                    ));
+                }
+                if init_margin_after > init_margin_before + 1e-6
+                    && init_margin_after > portfolio.equity + 1e-6
+                {
+                    return RiskDecision::reject(format!(
+                        "Initial margin requirement exceeded: projected initial margin ${init_margin_after:.2} > equity ${:.2}",
+                        portfolio.equity
+                    ));
+                }
             }
             let max_lev = cfg.max_leverage;
             if max_lev > 0.0 {
@@ -422,6 +489,7 @@ mod tests {
             realized_pnl: 0.0,
             total_fees: 0.0,
             positions: map,
+            ..Default::default()
         }
     }
 
@@ -537,5 +605,43 @@ mod tests {
         let dec_sl = risk.check_order(&sl_req, 100.0, &snap_long, &cash_cfg, &tp_open);
         assert!(dec_sl.approved, "OCO sibling exit leg should not double-count against long position");
     }
-}
 
+    #[test]
+    fn enforces_futures_contract_multiplier_initial_margin_and_min_lot_notional() {
+        let mut risk_cfg = RiskConfig::default();
+        risk_cfg.max_position_weight = 30.0;
+        let risk = RiskGate::new(risk_cfg, 100_000.0);
+        let mut exec_cfg = ExecutionConfig::default();
+        exec_cfg.max_leverage = 30.0;
+        let specs = SymbolPropertiesRegistry::default();
+        let snap = snap_with(100_000.0, vec![]);
+
+        // ES multiplier = 50, initial_margin_rate = 0.05 => 1 ES @ 5800 = $290,000 notional, $14,500 margin
+        // 6 contracts => $1,740,000 notional, $87,000 initial margin <= $100,000 => allowed!
+        let buy_6_es = OrderRequest::simple("ES".into(), OrderSide::Buy, OrderType::Market, 6.0);
+        assert!(
+            risk.check_order_with_specs(&buy_6_es, 5_800.0, &snap, &exec_cfg, &[], &specs)
+                .approved
+        );
+
+        // 8 contracts => $2,320,000 notional, $116,000 initial margin > $100,000 => rejected!
+        let buy_8_es = OrderRequest::simple("ES".into(), OrderSide::Buy, OrderType::Market, 8.0);
+        let dec_8 = risk.check_order_with_specs(&buy_8_es, 5_800.0, &snap, &exec_cfg, &[], &specs);
+        assert!(!dec_8.approved);
+        assert!(dec_8
+            .reason
+            .unwrap_or_default()
+            .contains("Initial margin requirement exceeded"));
+
+        // Sub-minimum order notional on BTCUSDT ($5.00 min_notional)
+        let dust_btc =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Market, 0.0001);
+        let dec_dust =
+            risk.check_order_with_specs(&dust_btc, 10_000.0, &snap, &exec_cfg, &[], &specs);
+        assert!(!dec_dust.approved);
+        assert!(dec_dust
+            .reason
+            .unwrap_or_default()
+            .contains("min_notional"));
+    }
+}

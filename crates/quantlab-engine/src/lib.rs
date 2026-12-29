@@ -9,6 +9,7 @@ pub mod optimizer;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;
+pub mod recorder;
 pub mod report;
 pub mod research;
 pub mod risk;
@@ -23,8 +24,9 @@ pub use hft_lab::{
     HftSignalAlphaRow,
 };
 pub use ibkr::{
-    check_ibkr_connection, fetch_ibkr_historical_bars, ExecutionVenue, IbkrConfig,
-    IbkrConnectionStatus, IbkrContractOverride, IbkrHistoricalRequest, IbkrTradingMode,
+    check_ibkr_connection, fetch_ibkr_historical_bars, fetch_ibkr_historical_bars_paginated,
+    ExecutionVenue, IbkrConfig, IbkrConnectionStatus, IbkrContractOverride, IbkrHistoricalRequest,
+    IbkrTradingMode,
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
@@ -38,5 +40,7 @@ pub use paper::{
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, PortfolioCombineRequest, PortfolioCombineResult,
 };
+pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
 pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};
+

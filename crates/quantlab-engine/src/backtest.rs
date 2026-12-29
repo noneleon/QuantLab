@@ -1,9 +1,10 @@
 use anyhow::Result;
 use quantlab_core::{
-    BacktestMetrics, Bar, ConsolidatorRegistry, DataProvenance, EquityPoint, ExecutionConfig,
-    Fill, IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
-    MicrostructureRegistry, MonthlyReturnCell, Order, PlotPoint, RiskConfig, RollingMetricPoint,
-    RoundTripTrade, StrategyAction, StrategyActionKind, StrategyLanguage, TimestampNs,
+    BacktestMetrics, Bar, ConsolidatorRegistry, CorporateAction, CorporateActionKind,
+    DataProvenance, EquityPoint, ExecutionConfig, Fill, IndicatorRegistry, LatencyReport,
+    LatencyTracker, LogEntry, MarketEvent, MicrostructureRegistry, MonthlyReturnCell, Order,
+    PlotPoint, RiskConfig, RollingMetricPoint, RoundTripTrade, StrategyAction, StrategyActionKind,
+    StrategyLanguage, SymbolPropertiesRegistry, TimestampNs,
 };
 use quantlab_data::DatasetInfo;
 use quantlab_runtime::{
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 use crate::analytics::{
     compute_metrics, compute_monthly_returns, compute_rolling_metrics, downsample_slice,
-    extract_round_trips,
+    extract_round_trips_with_specs,
 };
 use crate::matching::MatchingEngine;
 use crate::portfolio::PortfolioAccountant;
@@ -165,15 +166,25 @@ pub fn run_backtest(
         merged_params.insert(k.clone(), v.clone());
     }
 
+    let mut symbol_specs =
+        SymbolPropertiesRegistry::new(&exec_cfg.base_currency, Some(dataset_info.asset_class));
+    symbol_specs.extend_overrides(&dataset_info.symbol_properties);
+    symbol_specs.extend_overrides(&project.manifest.symbol_properties);
+    symbol_specs.extend_overrides(&exec_cfg.symbol_properties);
+
     let mut runtime = build_runtime(project, project_dir, runtime_dir, merged_params.clone())?;
     let mut indicators = IndicatorRegistry::new();
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
-    let mut portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
+    let mut portfolio = PortfolioAccountant::with_config(
+        exec_cfg.initial_cash,
+        exec_cfg.account_type,
+        symbol_specs.clone(),
+    );
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
-    let mut matcher = MatchingEngine::new(exec_cfg.clone());
+    let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
@@ -203,6 +214,19 @@ pub fn run_backtest(
     };
     let mut dirty_store_keys: BTreeSet<String> = BTreeSet::new();
     let start_ts = active_events.first().map(|e| e.ts_ns()).unwrap_or(0);
+    let end_ts = active_events.last().map(|e| e.ts_ns()).unwrap_or(i64::MAX);
+
+    let mut corporate_actions: Vec<CorporateAction> = dataset_info
+        .corporate_actions
+        .iter()
+        .chain(exec_cfg.corporate_actions.iter())
+        .filter(|ca| ca.ts_ns >= start_ts && ca.ts_ns <= end_ts)
+        .cloned()
+        .collect();
+    corporate_actions.sort_by_key(|ca| ca.ts_ns);
+    let mut ca_idx = 0usize;
+    let mut prev_utc_day: Option<i64> = None;
+
     for act in init_actions {
         handle_non_order_action(
             &act,
@@ -229,6 +253,57 @@ pub fn run_backtest(
         let sym = event.symbol().to_uppercase();
         let px = event.last_price();
         let is_warming_up = idx < warmup_bars;
+
+        // 1. Accrue daily margin-loan & short-borrow financing carry across UTC day boundaries
+        let cur_utc_day = ts_ns.div_euclid(86_400_000_000_000);
+        if let Some(prev_day) = prev_utc_day {
+            if cur_utc_day > prev_day {
+                let days_elapsed = (cur_utc_day - prev_day) as u64;
+                portfolio.accrue_daily_carry(
+                    days_elapsed,
+                    exec_cfg.annual_margin_rate,
+                    exec_cfg.annual_short_borrow_rate,
+                );
+            }
+        }
+        prev_utc_day = Some(cur_utc_day);
+
+        // 2. Apply scheduled corporate actions (Splits, Dividends, FundingRates, FuturesRolls) <= ts_ns
+        while ca_idx < corporate_actions.len() && corporate_actions[ca_idx].ts_ns <= ts_ns {
+            let ca = &corporate_actions[ca_idx];
+            ca_idx += 1;
+            let ca_sym = ca.symbol.trim().to_uppercase();
+            matcher.apply_corporate_action(ca);
+            if let Some(msg) = portfolio.apply_corporate_action(ca) {
+                push_log(&mut logs, ca.ts_ns, "INFO", msg, stream_tx, &id);
+            }
+            match &ca.kind {
+                CorporateActionKind::Split { ratio } if ratio.is_finite() && *ratio > 0.0 => {
+                    if let Some(lp) = last_prices.get_mut(&ca_sym) {
+                        *lp /= *ratio;
+                    }
+                    if ca_sym == primary_symbol {
+                        if let Some(ref mut b0) = benchmark_initial_price {
+                            *b0 /= *ratio;
+                        }
+                    }
+                }
+                CorporateActionKind::FuturesRoll { price_offset, .. }
+                    if price_offset.is_finite() =>
+                {
+                    if let Some(lp) = last_prices.get_mut(&ca_sym) {
+                        *lp += *price_offset;
+                    }
+                    if ca_sym == primary_symbol {
+                        if let Some(ref mut b0) = benchmark_initial_price {
+                            *b0 += *price_offset;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         last_prices.insert(sym.clone(), px);
 
         let bid_ask = match event {
@@ -507,7 +582,11 @@ pub fn run_backtest(
 
     let _ = runtime.shutdown();
     let latency = tracker.report();
-    let round_trips = extract_round_trips(&matcher.fills);
+    let round_trips = extract_round_trips_with_specs(
+        &matcher.fills,
+        &portfolio.symbols,
+        &corporate_actions,
+    );
     let monthly_returns = compute_monthly_returns(&raw_equity);
     let rolling_metrics = compute_rolling_metrics(&raw_equity, 40);
 
@@ -525,6 +604,9 @@ pub fn run_backtest(
     if !matcher.fills.is_empty() {
         metrics.order_to_trade_ratio = matcher.all_orders.len() as f64 / matcher.fills.len() as f64;
     }
+    metrics.total_carry_cost = portfolio.total_carry_cost;
+    metrics.total_dividend_cash = portfolio.total_dividend_cash;
+    metrics.total_funding_cash = portfolio.total_funding_cash;
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)
@@ -1017,36 +1099,48 @@ fn push_log(
 }
 
 fn aggregate_ticks_to_bars(events: &[MarketEvent], symbol: &str, target_bars: usize) -> Vec<Bar> {
-    let ticks: Vec<&quantlab_core::Tick> = events
+    let samples: Vec<(TimestampNs, f64, f64)> = events
         .iter()
         .filter_map(|e| match e {
-            MarketEvent::Tick(t) if t.symbol == symbol => Some(t),
+            MarketEvent::Tick(t) if t.symbol.eq_ignore_ascii_case(symbol) => {
+                Some((t.ts_ns, t.price, t.size))
+            }
+            MarketEvent::OrderBook(ob) if ob.symbol.eq_ignore_ascii_case(symbol) => {
+                let px = e.last_price();
+                if px > 0.0 {
+                    let top_sz = ob.bids.first().map(|l| l.size).unwrap_or(0.0)
+                        + ob.asks.first().map(|l| l.size).unwrap_or(0.0);
+                    Some((ob.ts_ns, px, top_sz * 0.5))
+                } else {
+                    None
+                }
+            }
             _ => None,
         })
         .collect();
-    if ticks.is_empty() {
+    if samples.is_empty() {
         return Vec::new();
     }
-    let chunk_size = (ticks.len() / target_bars.max(1)).max(1);
+    let chunk_size = (samples.len() / target_bars.max(1)).max(1);
     let mut bars = Vec::new();
-    for chunk in ticks.chunks(chunk_size) {
-        let open = chunk[0].price;
-        let close = chunk[chunk.len() - 1].price;
+    for chunk in samples.chunks(chunk_size) {
+        let open = chunk[0].1;
+        let close = chunk[chunk.len() - 1].1;
         let mut high = open;
         let mut low = open;
         let mut volume = 0.0;
-        for t in chunk {
-            if t.price > high {
-                high = t.price;
+        for &(_, px, sz) in chunk {
+            if px > high {
+                high = px;
             }
-            if t.price < low {
-                low = t.price;
+            if px < low {
+                low = px;
             }
-            volume += t.size;
+            volume += sz;
         }
         bars.push(Bar {
             symbol: symbol.to_string(),
-            ts_ns: chunk[0].ts_ns,
+            ts_ns: chunk[0].0,
             open,
             high,
             low,

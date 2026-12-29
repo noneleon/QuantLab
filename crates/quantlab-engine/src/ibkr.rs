@@ -1051,12 +1051,35 @@ impl IbkrSocket {
         what_to_show: &str,
         use_rth: bool,
     ) -> Result<()> {
+        self.req_historical_data_at(
+            req_id,
+            contract,
+            "",
+            duration_str,
+            bar_size,
+            what_to_show,
+            use_rth,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn req_historical_data_at(
+        &mut self,
+        req_id: i32,
+        contract: &IbkrContractSpec,
+        end_date_time: &str,
+        duration_str: &str,
+        bar_size: &str,
+        what_to_show: &str,
+        use_rth: bool,
+    ) -> Result<()> {
         let mut f = Vec::with_capacity(26);
         f.push("20".into()); // REQ_HISTORICAL_DATA
         f.push(req_id.to_string());
         contract.push_wire_fields(&mut f);
         f.push("0".into()); // includeExpired
-        f.push(String::new()); // endDateTime ("" = now)
+        f.push(end_date_time.to_string()); // "" = now, or "YYYYMMDD-HH:mm:ss" UTC
         f.push(bar_size.to_string());
         f.push(duration_str.to_string());
         f.push(if use_rth { "1".into() } else { "0".into() });
@@ -1476,15 +1499,30 @@ pub async fn fetch_ibkr_historical_bars(
     cfg: &IbkrConfig,
     req: &IbkrHistoricalRequest,
 ) -> Result<Vec<Bar>> {
+    fetch_ibkr_historical_bars_paginated(cfg, req, None, None, 1, 0, |_, _, _| {}).await
+}
+
+/// Paginated multi-window IBKR historical backfill stepping backward from `end_ts_ns` down to
+/// `start_ts_ns` with automatic TWS request pacing and progress callbacks.
+pub async fn fetch_ibkr_historical_bars_paginated<F>(
+    cfg: &IbkrConfig,
+    req: &IbkrHistoricalRequest,
+    start_ts_ns: Option<i64>,
+    end_ts_ns: Option<i64>,
+    max_pages: usize,
+    pacing_ms: u64,
+    mut on_progress: F,
+) -> Result<Vec<Bar>>
+where
+    F: FnMut(usize, usize, usize),
+{
     validate_ibkr_symbol_spec(&req.symbol)?;
-    // Allow historical data pull from a Paper TWS socket safely; still enforce pre-connect checks.
     let mut hist_cfg = cfg.clone();
     if hist_cfg.client_id < 1000 {
         hist_cfg.client_id += 500; // Avoid colliding with an active live execution client_id
     }
     let mut sock = IbkrSocket::connect_and_handshake(&hist_cfg, Duration::from_secs(5)).await?;
     let contract = IbkrContractSpec::from_config(&req.symbol, &hist_cfg);
-    let req_id = 9001;
     let what = if req.what_to_show.trim().is_empty() {
         if contract.sec_type == "CASH" {
             "MIDPOINT"
@@ -1495,63 +1533,280 @@ pub async fn fetch_ibkr_historical_bars(
         req.what_to_show.trim()
     };
 
-    sock.req_historical_data(
-        req_id,
-        &contract,
-        req.duration_str.trim(),
-        req.bar_size.trim(),
-        what,
-        req.use_rth,
-    )
-    .await?;
+    let paginated = start_ts_ns.is_some() || end_ts_ns.is_some();
+    let end_bound = end_ts_ns.unwrap_or_else(quantlab_core::now_ns);
+    let start_bound = start_ts_ns.unwrap_or(i64::MIN);
+    if paginated && start_bound > end_bound {
+        bail!("IBKR historical start_ts cannot be after end_ts");
+    }
+    let page_cap = if paginated {
+        max_pages.clamp(1, 120)
+    } else {
+        1
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            bail!("Timed out waiting for IBKR historical data response for {}", req.symbol);
-        }
-        let evt = timeout(rem, sock.recv_event())
-            .await
-            .map_err(|_| anyhow!("Timed out reading IBKR historical data stream"))??;
-        match evt {
-            IbkrInboundEvent::HistoricalBars {
-                req_id: rid,
-                bars: raw_bars,
-            } if rid == req_id => {
-                let sym_clean = req.symbol.trim().to_uppercase();
-                let mut bars = Vec::with_capacity(raw_bars.len());
-                for (date_str, open, high, low, close, volume) in raw_bars {
-                    if let Some(ts_ns) = parse_ibkr_bar_timestamp_ns(&date_str) {
-                        bars.push(Bar {
-                            symbol: sym_clean.clone(),
-                            ts_ns,
-                            open,
-                            high,
-                            low,
-                            close,
-                            volume: volume.max(0.0),
-                        });
+    let sym_clean = req.symbol.trim().to_uppercase();
+    let mut cursor_end_ns = end_bound;
+    let mut all_bars: Vec<Bar> = Vec::new();
+
+    for page_idx in 0..page_cap {
+        let req_id = 9001 + (page_idx as i32);
+        let end_dt_str = if paginated {
+            chrono::TimeZone::timestamp_nanos(&chrono::Utc, cursor_end_ns)
+                .format("%Y%m%d-%H:%M:%S")
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        sock.req_historical_data_at(
+            req_id,
+            &contract,
+            &end_dt_str,
+            req.duration_str.trim(),
+            req.bar_size.trim(),
+            what,
+            req.use_rth,
+        )
+        .await?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let page_bars: Vec<Bar> = loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!(
+                    "Timed out waiting for IBKR historical data response for {}",
+                    req.symbol
+                );
+            }
+            let evt = timeout(rem, sock.recv_event())
+                .await
+                .map_err(|_| anyhow!("Timed out reading IBKR historical data stream"))??;
+            match evt {
+                IbkrInboundEvent::HistoricalBars {
+                    req_id: rid,
+                    bars: raw_bars,
+                } if rid == req_id => {
+                    let mut parsed = Vec::with_capacity(raw_bars.len());
+                    for (date_str, open, high, low, close, volume) in raw_bars {
+                        if let Some(ts_ns) = parse_ibkr_bar_timestamp_ns(&date_str) {
+                            parsed.push(Bar {
+                                symbol: sym_clean.clone(),
+                                ts_ns,
+                                open,
+                                high,
+                                low,
+                                close,
+                                volume: volume.max(0.0),
+                            });
+                        }
+                    }
+                    parsed.sort_by_key(|b| b.ts_ns);
+                    break parsed;
+                }
+                IbkrInboundEvent::Error {
+                    req_id: erid,
+                    code,
+                    message,
+                } => {
+                    if !is_informational_ibkr_code(code) && (erid == req_id as i64 || erid == -1) {
+                        bail!("IBKR Historical Data error [{code}]: {message}");
                     }
                 }
-                bars.sort_by_key(|b| b.ts_ns);
-                if bars.is_empty() {
-                    bail!("IBKR returned 0 parseable historical bars for {}", req.symbol);
-                }
-                return Ok(bars);
+                _ => {}
             }
-            IbkrInboundEvent::Error {
-                req_id: erid,
-                code,
-                message,
-            } => {
-                if !is_informational_ibkr_code(code) && (erid == req_id as i64 || erid == -1) {
-                    bail!("IBKR Historical Data error [{code}]: {message}");
-                }
-            }
-            _ => {}
+        };
+
+        if page_bars.is_empty() {
+            break;
+        }
+        let earliest_ts = page_bars.first().map(|b| b.ts_ns).unwrap_or(i64::MIN);
+        all_bars.extend(page_bars);
+        on_progress(page_idx + 1, page_cap, all_bars.len());
+
+        if !paginated || earliest_ts <= start_bound || earliest_ts >= cursor_end_ns {
+            break;
+        }
+        cursor_end_ns = earliest_ts.saturating_sub(1_000_000_000);
+        if pacing_ms > 0 && page_idx + 1 < page_cap {
+            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
         }
     }
+
+    if paginated {
+        all_bars.retain(|b| b.ts_ns >= start_bound && b.ts_ns <= end_bound);
+    }
+    all_bars.sort_by_key(|b| b.ts_ns);
+    all_bars.dedup_by_key(|b| b.ts_ns);
+    if all_bars.is_empty() {
+        bail!("IBKR returned 0 parseable historical bars for {}", req.symbol);
+    }
+    Ok(all_bars)
+}
+
+/// Streams real-time IBKR L1 & Tick-by-Tick BidAsk packets for `LiveFeedRecorder`.
+pub async fn stream_ibkr_recorder_packets(
+    cfg: IbkrConfig,
+    symbol: String,
+    tx: tokio::sync::mpsc::Sender<crate::adapters::LiveMarketPacket>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    validate_ibkr_symbol_spec(&symbol)?;
+    let mut rec_cfg = cfg.clone();
+    if rec_cfg.client_id < 2000 {
+        rec_cfg.client_id += 700;
+    }
+    let mut sock = IbkrSocket::connect_and_handshake(&rec_cfg, Duration::from_secs(5)).await?;
+    let _ = sock.req_market_data_type(rec_cfg.market_data_type).await;
+    let contract = IbkrContractSpec::from_config(&symbol, &rec_cfg);
+    let sym_clean = symbol.trim().to_uppercase();
+    let mkt_req_id = 7101;
+    let tbt_req_id = 7201;
+    sock.req_mkt_data(mkt_req_id, &contract, false).await?;
+    if rec_cfg.tick_by_tick_hft {
+        let _ = sock
+            .req_tick_by_tick_data(tbt_req_id, &contract, "BidAsk")
+            .await;
+    }
+
+    let mut bid = 0.0_f64;
+    let mut ask = 0.0_f64;
+    let mut last = 0.0_f64;
+    let mut bid_sz = 1.0_f64;
+    let mut ask_sz = 1.0_f64;
+    let mut seq = 0_i64;
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    let _ = sock.cancel_mkt_data(mkt_req_id).await;
+                    if rec_cfg.tick_by_tick_hft {
+                        let _ = sock.cancel_tick_by_tick_data(tbt_req_id).await;
+                    }
+                    break;
+                }
+            }
+            evt_res = sock.recv_event() => {
+                let evt = evt_res?;
+                match evt {
+                    IbkrInboundEvent::TickByTickBidAsk {
+                        req_id,
+                        time_epoch,
+                        bid_price,
+                        ask_price,
+                        bid_size,
+                        ask_size,
+                    } if req_id == tbt_req_id => {
+                        if bid_price > 0.0 && ask_price > 0.0 {
+                            bid = bid_price;
+                            ask = ask_price;
+                            bid_sz = bid_size.max(0.0);
+                            ask_sz = ask_size.max(0.0);
+                            seq += 1;
+                            let ts_ns = if time_epoch > 0 {
+                                quantlab_core::now_ns().max(time_epoch.saturating_mul(1_000_000_000))
+                            } else {
+                                quantlab_core::now_ns()
+                            };
+                            let tk = quantlab_core::Tick {
+                                symbol: sym_clean.clone(),
+                                ts_ns,
+                                price: if last > 0.0 { last } else { (bid + ask) * 0.5 },
+                                size: 0.0,
+                                bid,
+                                ask,
+                                bid_size: bid_sz,
+                                ask_size: ask_sz,
+                            };
+                            if tx
+                                .send(crate::adapters::LiveMarketPacket {
+                                    tick: tk,
+                                    orderbook: None,
+                                    seq_id: Some(seq),
+                                    book_update_id: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    IbkrInboundEvent::TickPrice {
+                        req_id,
+                        tick_type,
+                        price,
+                        size,
+                    } if req_id == mkt_req_id && price > 0.0 => {
+                        match tick_type {
+                            1 | 66 => {
+                                bid = price;
+                                if size > 0.0 {
+                                    bid_sz = size;
+                                }
+                            }
+                            2 | 67 => {
+                                ask = price;
+                                if size > 0.0 {
+                                    ask_sz = size;
+                                }
+                            }
+                            4 | 68 | 9 => {
+                                last = price;
+                            }
+                            _ => continue,
+                        }
+                        let eff_px = if last > 0.0 {
+                            last
+                        } else if bid > 0.0 && ask > 0.0 {
+                            (bid + ask) * 0.5
+                        } else {
+                            price
+                        };
+                        let eff_bid = if bid > 0.0 { bid } else { eff_px * 0.9999 };
+                        let eff_ask = if ask > 0.0 { ask.max(eff_bid) } else { eff_px * 1.0001 };
+                        seq += 1;
+                        let tk = quantlab_core::Tick {
+                            symbol: sym_clean.clone(),
+                            ts_ns: quantlab_core::now_ns(),
+                            price: eff_px,
+                            size: size.max(0.0),
+                            bid: eff_bid,
+                            ask: eff_ask,
+                            bid_size: bid_sz,
+                            ask_size: ask_sz,
+                        };
+                        if tx
+                            .send(crate::adapters::LiveMarketPacket {
+                                tick: tk,
+                                orderbook: None,
+                                seq_id: Some(seq),
+                                book_update_id: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    IbkrInboundEvent::TickSize {
+                        req_id,
+                        tick_type,
+                        size,
+                    } if req_id == mkt_req_id && size >= 0.0 => {
+                        match tick_type {
+                            0 | 69 => bid_sz = size,
+                            3 | 70 => ask_sz = size,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn map_ibkr_status_to_quantlab(status: &str) -> OrderStatus {

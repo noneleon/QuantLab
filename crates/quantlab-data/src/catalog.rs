@@ -1,24 +1,33 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use quantlab_core::{AssetClass, Bar, DataProvenance, MarketEvent, Resolution, Tick};
+use quantlab_core::{
+    AssetClass, Bar, CorporateAction, DataProvenance, DatasetSchemaKind, MarketEvent,
+    OrderBookSnapshot, Resolution, SymbolProperties, Tick,
+};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::io::{
-    bars_to_csv, parse_bars_csv, parse_bars_csv_file, parse_ticks_csv, parse_ticks_csv_file,
-    read_bars_parquet, read_ticks_parquet, sanitize_csv_cell, write_bars_parquet,
-    write_ticks_parquet,
+    bars_to_csv, orderbooks_to_csv, orderbooks_to_jsonl, parse_bars_csv, parse_bars_csv_file,
+    parse_orderbooks_csv, parse_orderbooks_csv_file, parse_orderbooks_jsonl,
+    parse_orderbooks_jsonl_file, parse_ticks_csv, parse_ticks_csv_file, read_bars_parquet,
+    read_l2_events_parquet, read_orderbooks_parquet, read_ticks_parquet, sanitize_csv_cell,
+    write_bars_parquet, write_l2_events_parquet, write_orderbooks_parquet, write_ticks_parquet,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
 };
-use crate::validation::{validate_and_sort_bars, validate_and_sort_ticks, ValidationReport};
+use crate::validation::{
+    validate_and_sort_bars, validate_and_sort_l2_events, validate_and_sort_orderbooks,
+    validate_and_sort_ticks, ValidationReport,
+};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DatasetInfo {
     pub id: String,
     pub name: String,
@@ -27,14 +36,22 @@ pub struct DatasetInfo {
     pub resolution: Resolution,
     pub provenance: DataProvenance,
     pub is_tick: bool,
+    #[serde(default)]
+    pub schema_kind: DatasetSchemaKind,
     pub symbols: Vec<String>,
     pub row_count: usize,
     pub start_ts_ns: Option<i64>,
     pub end_ts_ns: Option<i64>,
     pub content_hash: String,
     pub file_path: String,
+    #[serde(default)]
+    pub file_size_bytes: u64,
     pub created_at: String,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub symbol_properties: BTreeMap<String, SymbolProperties>,
+    #[serde(default)]
+    pub corporate_actions: Vec<CorporateAction>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +59,8 @@ pub struct DatasetSummary {
     pub info: DatasetInfo,
     pub preview_bars: Vec<Bar>,
     pub preview_ticks: Vec<Tick>,
+    #[serde(default)]
+    pub preview_orderbooks: Vec<OrderBookSnapshot>,
 }
 
 const READ_POOL_SIZE: usize = 4;
@@ -78,9 +97,26 @@ impl DataCatalog {
                 content_hash TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                warnings_json TEXT NOT NULL
+                warnings_json TEXT NOT NULL,
+                schema_kind TEXT NOT NULL DEFAULT '',
+                symbol_props_json TEXT NOT NULL DEFAULT '{}',
+                corporate_actions_json TEXT NOT NULL DEFAULT '[]'
              );",
         )?;
+        // Seamless in-place schema migration for pre-v2.6 catalog.sqlite files
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN schema_kind TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN symbol_props_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN corporate_actions_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+
         let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
         for _ in 0..READ_POOL_SIZE {
             let rconn = Connection::open_with_flags(
@@ -162,15 +198,37 @@ impl DataCatalog {
         let mut stmt = conn.prepare(
             "SELECT id, name, description, asset_class, resolution, provenance, is_tick,
                     symbols_json, row_count, start_ts_ns, end_ts_ns, content_hash,
-                    file_path, created_at, warnings_json
+                    file_path, created_at, warnings_json, schema_kind,
+                    symbol_props_json, corporate_actions_json
              FROM datasets ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             let asset_s: String = r.get(3)?;
             let res_s: String = r.get(4)?;
             let prov_s: String = r.get(5)?;
+            let is_tick = r.get::<_, i64>(6)? != 0;
             let syms_s: String = r.get(7)?;
+            let file_path: String = r.get(12)?;
             let warns_s: String = r.get(14)?;
+            let schema_s: String = r.get::<_, String>(15).unwrap_or_default();
+            let props_s: String = r.get::<_, String>(16).unwrap_or_default();
+            let ca_s: String = r.get::<_, String>(17).unwrap_or_default();
+
+            let schema_kind = if schema_s.trim().is_empty() {
+                if is_tick {
+                    DatasetSchemaKind::Ticks
+                } else {
+                    DatasetSchemaKind::Bars
+                }
+            } else {
+                serde_json::from_str(&format!("\"{schema_s}\"")).unwrap_or(if is_tick {
+                    DatasetSchemaKind::Ticks
+                } else {
+                    DatasetSchemaKind::Bars
+                })
+            };
+            let file_size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+
             Ok(DatasetInfo {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -181,15 +239,19 @@ impl DataCatalog {
                     .unwrap_or(Resolution::Minute),
                 provenance: serde_json::from_str(&format!("\"{prov_s}\""))
                     .unwrap_or(DataProvenance::Synthetic),
-                is_tick: r.get::<_, i64>(6)? != 0,
+                is_tick,
+                schema_kind,
                 symbols: serde_json::from_str(&syms_s).unwrap_or_default(),
                 row_count: r.get::<_, i64>(8)? as usize,
                 start_ts_ns: r.get(9)?,
                 end_ts_ns: r.get(10)?,
                 content_hash: r.get(11)?,
-                file_path: r.get(12)?,
+                file_path,
+                file_size_bytes,
                 created_at: r.get(13)?,
                 warnings: serde_json::from_str(&warns_s).unwrap_or_default(),
+                symbol_properties: serde_json::from_str(&props_s).unwrap_or_default(),
+                corporate_actions: serde_json::from_str(&ca_s).unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();
@@ -215,6 +277,35 @@ impl DataCatalog {
         let conn = self.write_conn.lock();
         conn.execute("DELETE FROM datasets WHERE id = ?1", params![info.id])?;
         Ok(())
+    }
+
+    /// Updates per-dataset `SymbolProperties` contract overrides and `CorporateAction` events.
+    pub fn update_contract_metadata(
+        &self,
+        id_or_name: &str,
+        symbol_properties: BTreeMap<String, SymbolProperties>,
+        mut corporate_actions: Vec<CorporateAction>,
+    ) -> Result<DatasetInfo> {
+        let mut info = self.get(id_or_name)?;
+        let mut normalized_props = BTreeMap::new();
+        for (k, mut v) in symbol_properties {
+            if v.symbol.trim().is_empty() || v.symbol == "DEFAULT" {
+                v.symbol = k.clone();
+            }
+            let norm = v.normalized();
+            if !norm.symbol.is_empty() {
+                normalized_props.insert(norm.symbol.clone(), norm);
+            }
+        }
+        for ca in &mut corporate_actions {
+            ca.symbol = ca.symbol.trim().to_uppercase();
+        }
+        corporate_actions.sort_by_key(|a| a.ts_ns);
+
+        info.symbol_properties = normalized_props;
+        info.corporate_actions = corporate_actions;
+        self.upsert_metadata(&info)?;
+        Ok(info)
     }
 
     pub fn create_synthetic_bars(
@@ -258,7 +349,7 @@ impl DataCatalog {
         &self.root_dir
     }
 
-    /// Imports a CSV or Parquet dataset directly from an on-disk file path without buffering
+    /// Imports a CSV, JSONL, or Parquet dataset directly from an on-disk file path without buffering
     /// the uploaded file payload into a duplicate in-memory byte vector.
     #[allow(clippy::too_many_arguments)]
     pub fn import_file(
@@ -273,47 +364,196 @@ impl DataCatalog {
         is_tick: bool,
         src_path: &Path,
     ) -> Result<(DatasetInfo, ValidationReport)> {
+        self.import_file_with_schema(
+            name,
+            description,
+            filename,
+            default_symbol,
+            asset_class,
+            resolution,
+            provenance,
+            if is_tick {
+                Some(DatasetSchemaKind::Ticks)
+            } else {
+                None
+            },
+            src_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_file_with_schema(
+        &self,
+        name: &str,
+        description: &str,
+        filename: &str,
+        default_symbol: &str,
+        asset_class: AssetClass,
+        resolution: Resolution,
+        provenance: DataProvenance,
+        explicit_schema: Option<DatasetSchemaKind>,
+        src_path: &Path,
+    ) -> Result<(DatasetInfo, ValidationReport)> {
         let lower = filename.to_ascii_lowercase();
         let is_parquet = lower.ends_with(".parquet") || lower.ends_with(".pq");
-        if is_tick {
-            let raw = if is_parquet {
-                read_ticks_parquet(src_path)?
-            } else {
-                parse_ticks_csv_file(src_path, default_symbol)?
-            };
-            let (cleaned, report) = validate_and_sort_ticks(raw);
-            if cleaned.is_empty() {
-                return Err(anyhow!("No valid tick rows found in uploaded file"));
-            }
-            let info = self.persist_ticks_internal(
-                name,
-                description,
-                asset_class,
-                provenance,
-                &cleaned,
-                &report,
-            )?;
-            Ok((info, report))
+        let is_jsonl = lower.ends_with(".jsonl") || lower.ends_with(".ndjson");
+
+        let effective_schema = if let Some(kind) = explicit_schema {
+            kind
+        } else if is_jsonl {
+            DatasetSchemaKind::OrderBookL2
         } else {
-            let raw = if is_parquet {
-                read_bars_parquet(src_path)?
-            } else {
-                parse_bars_csv_file(src_path, default_symbol)?
-            };
-            let (cleaned, report) = validate_and_sort_bars(raw);
-            if cleaned.is_empty() {
-                return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
+            DatasetSchemaKind::Bars
+        };
+
+        match effective_schema {
+            DatasetSchemaKind::OrderBookL2 => {
+                let raw_events: Vec<MarketEvent> = if is_parquet {
+                    read_l2_events_parquet(src_path)?
+                } else if is_jsonl {
+                    parse_orderbooks_jsonl_file(src_path, default_symbol)?
+                } else {
+                    parse_orderbooks_csv_file(src_path, default_symbol)?
+                        .into_iter()
+                        .map(MarketEvent::OrderBook)
+                        .collect()
+                };
+                let (cleaned, report) = validate_and_sort_l2_events(raw_events);
+                if cleaned.is_empty() {
+                    return Err(anyhow!(
+                        "No valid L2 order book / trade rows found in uploaded file"
+                    ));
+                }
+                let info = self.persist_l2_events_internal(
+                    name,
+                    description,
+                    asset_class,
+                    provenance,
+                    &cleaned,
+                    None,
+                    &report,
+                )?;
+                Ok((info, report))
             }
-            let info = self.persist_bars_internal(
-                name,
-                description,
-                asset_class,
-                resolution,
-                provenance,
-                &cleaned,
-                &report,
-            )?;
-            Ok((info, report))
+            DatasetSchemaKind::Ticks => {
+                if is_jsonl {
+                    let raw_events = parse_orderbooks_jsonl_file(src_path, default_symbol)?;
+                    let (cleaned, report) = validate_and_sort_l2_events(raw_events);
+                    if cleaned.is_empty() {
+                        return Err(anyhow!("No valid L2 rows found in uploaded JSONL file"));
+                    }
+                    let info = self.persist_l2_events_internal(
+                        name,
+                        description,
+                        asset_class,
+                        provenance,
+                        &cleaned,
+                        None,
+                        &report,
+                    )?;
+                    return Ok((info, report));
+                }
+                // Auto-detect L2 Parquet if `read_ticks_parquet` fails because `bid_prices` is present
+                if is_parquet {
+                    match read_ticks_parquet(src_path) {
+                        Ok(raw) => {
+                            let (cleaned, report) = validate_and_sort_ticks(raw);
+                            if cleaned.is_empty() {
+                                return Err(anyhow!("No valid tick rows found in uploaded file"));
+                            }
+                            let info = self.persist_ticks_internal(
+                                name,
+                                description,
+                                asset_class,
+                                provenance,
+                                &cleaned,
+                                &report,
+                            )?;
+                            return Ok((info, report));
+                        }
+                        Err(_) => {
+                            if let Ok(raw_l2) = read_l2_events_parquet(src_path) {
+                                let (cleaned, report) = validate_and_sort_l2_events(raw_l2);
+                                if !cleaned.is_empty() {
+                                    let info = self.persist_l2_events_internal(
+                                        name,
+                                        description,
+                                        asset_class,
+                                        provenance,
+                                        &cleaned,
+                                        None,
+                                        &report,
+                                    )?;
+                                    return Ok((info, report));
+                                }
+                            }
+                        }
+                    }
+                }
+                let raw = if is_parquet {
+                    read_ticks_parquet(src_path)?
+                } else {
+                    match parse_ticks_csv_file(src_path, default_symbol) {
+                        Ok(t) => t,
+                        Err(tick_err) => {
+                            if let Ok(obs) = parse_orderbooks_csv_file(src_path, default_symbol) {
+                                let events: Vec<MarketEvent> =
+                                    obs.into_iter().map(MarketEvent::OrderBook).collect();
+                                let (cleaned, report) = validate_and_sort_l2_events(events);
+                                if !cleaned.is_empty() {
+                                    let info = self.persist_l2_events_internal(
+                                        name,
+                                        description,
+                                        asset_class,
+                                        provenance,
+                                        &cleaned,
+                                        None,
+                                        &report,
+                                    )?;
+                                    return Ok((info, report));
+                                }
+                            }
+                            return Err(tick_err);
+                        }
+                    }
+                };
+                let (cleaned, report) = validate_and_sort_ticks(raw);
+                if cleaned.is_empty() {
+                    return Err(anyhow!("No valid tick rows found in uploaded file"));
+                }
+                let info = self.persist_ticks_internal(
+                    name,
+                    description,
+                    asset_class,
+                    provenance,
+                    &cleaned,
+                    &report,
+                )?;
+                Ok((info, report))
+            }
+            DatasetSchemaKind::Bars => {
+                let raw = if is_parquet {
+                    read_bars_parquet(src_path)?
+                } else {
+                    parse_bars_csv_file(src_path, default_symbol)?
+                };
+                let (cleaned, report) = validate_and_sort_bars(raw);
+                if cleaned.is_empty() {
+                    return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
+                }
+                let info = self.persist_bars_internal(
+                    name,
+                    description,
+                    asset_class,
+                    resolution,
+                    provenance,
+                    &cleaned,
+                    &report,
+                    None,
+                    None,
+                )?;
+                Ok((info, report))
+            }
         }
     }
 
@@ -330,15 +570,46 @@ impl DataCatalog {
         is_tick: bool,
         bytes: &[u8],
     ) -> Result<(DatasetInfo, ValidationReport)> {
+        self.import_bytes_with_schema(
+            name,
+            description,
+            filename,
+            default_symbol,
+            asset_class,
+            resolution,
+            provenance,
+            if is_tick {
+                Some(DatasetSchemaKind::Ticks)
+            } else {
+                None
+            },
+            bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_bytes_with_schema(
+        &self,
+        name: &str,
+        description: &str,
+        filename: &str,
+        default_symbol: &str,
+        asset_class: AssetClass,
+        resolution: Resolution,
+        provenance: DataProvenance,
+        explicit_schema: Option<DatasetSchemaKind>,
+        bytes: &[u8],
+    ) -> Result<(DatasetInfo, ValidationReport)> {
         let lower = filename.to_ascii_lowercase();
         let is_parquet = lower.ends_with(".parquet") || lower.ends_with(".pq");
+        let is_jsonl = lower.ends_with(".jsonl") || lower.ends_with(".ndjson");
         if is_parquet {
             let tmp_guard = TempFileGuard::new(
                 self.root_dir
                     .join(format!("tmp_{}.parquet", uuid::Uuid::new_v4())),
             );
             fs::write(tmp_guard.path(), bytes)?;
-            return self.import_file(
+            return self.import_file_with_schema(
                 name,
                 description,
                 filename,
@@ -346,41 +617,79 @@ impl DataCatalog {
                 asset_class,
                 resolution,
                 provenance,
-                is_tick,
+                explicit_schema,
                 tmp_guard.path(),
             );
         }
-        if is_tick {
-            let raw = parse_ticks_csv(bytes, default_symbol)?;
-            let (cleaned, report) = validate_and_sort_ticks(raw);
-            if cleaned.is_empty() {
-                return Err(anyhow!("No valid tick rows found in uploaded file"));
-            }
-            let info = self.persist_ticks_internal(
-                name,
-                description,
-                asset_class,
-                provenance,
-                &cleaned,
-                &report,
-            )?;
-            Ok((info, report))
+
+        let effective_schema = explicit_schema.unwrap_or(if is_jsonl {
+            DatasetSchemaKind::OrderBookL2
         } else {
-            let raw = parse_bars_csv(bytes, default_symbol)?;
-            let (cleaned, report) = validate_and_sort_bars(raw);
-            if cleaned.is_empty() {
-                return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
+            DatasetSchemaKind::Bars
+        });
+
+        match effective_schema {
+            DatasetSchemaKind::OrderBookL2 => {
+                let raw_events: Vec<MarketEvent> = if is_jsonl {
+                    parse_orderbooks_jsonl(bytes, default_symbol)?
+                } else {
+                    parse_orderbooks_csv(bytes, default_symbol)?
+                        .into_iter()
+                        .map(MarketEvent::OrderBook)
+                        .collect()
+                };
+                let (cleaned, report) = validate_and_sort_l2_events(raw_events);
+                if cleaned.is_empty() {
+                    return Err(anyhow!(
+                        "No valid L2 order book / trade rows found in uploaded file"
+                    ));
+                }
+                let info = self.persist_l2_events_internal(
+                    name,
+                    description,
+                    asset_class,
+                    provenance,
+                    &cleaned,
+                    None,
+                    &report,
+                )?;
+                Ok((info, report))
             }
-            let info = self.persist_bars_internal(
-                name,
-                description,
-                asset_class,
-                resolution,
-                provenance,
-                &cleaned,
-                &report,
-            )?;
-            Ok((info, report))
+            DatasetSchemaKind::Ticks => {
+                let raw = parse_ticks_csv(bytes, default_symbol)?;
+                let (cleaned, report) = validate_and_sort_ticks(raw);
+                if cleaned.is_empty() {
+                    return Err(anyhow!("No valid tick rows found in uploaded file"));
+                }
+                let info = self.persist_ticks_internal(
+                    name,
+                    description,
+                    asset_class,
+                    provenance,
+                    &cleaned,
+                    &report,
+                )?;
+                Ok((info, report))
+            }
+            DatasetSchemaKind::Bars => {
+                let raw = parse_bars_csv(bytes, default_symbol)?;
+                let (cleaned, report) = validate_and_sort_bars(raw);
+                if cleaned.is_empty() {
+                    return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
+                }
+                let info = self.persist_bars_internal(
+                    name,
+                    description,
+                    asset_class,
+                    resolution,
+                    provenance,
+                    &cleaned,
+                    &report,
+                    None,
+                    None,
+                )?;
+                Ok((info, report))
+            }
         }
     }
 
@@ -393,18 +702,81 @@ impl DataCatalog {
         provenance: DataProvenance,
         raw: Vec<Bar>,
     ) -> Result<DatasetInfo> {
-        let (cleaned, report) = validate_and_sort_bars(raw);
+        self.store_or_append_bars(
+            name,
+            description,
+            asset_class,
+            resolution,
+            provenance,
+            raw,
+            false,
+        )
+    }
+
+    /// Stores OHLCV bars or performs a deduplicated incremental append onto an existing
+    /// bar dataset while enforcing strict data provenance isolation (`synthetic` vs `real_historical`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_or_append_bars(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        resolution: Resolution,
+        provenance: DataProvenance,
+        new_bars: Vec<Bar>,
+        append_to_existing: bool,
+    ) -> Result<DatasetInfo> {
+        let safe_name = sanitize_name(name);
+        let mut preserved_props = None;
+        let mut preserved_ca = None;
+
+        let combined = if append_to_existing {
+            if let Ok(existing) = self.get(&safe_name) {
+                if existing.schema_kind != DatasetSchemaKind::Bars || existing.is_tick {
+                    return Err(anyhow!(
+                        "Cannot append OHLCV bars onto non-bar dataset '{}'",
+                        existing.name
+                    ));
+                }
+                if (existing.provenance == DataProvenance::Synthetic)
+                    != (provenance == DataProvenance::Synthetic)
+                {
+                    return Err(anyhow!(
+                        "Provenance mismatch: cannot merge {:?} bars into {:?} dataset '{}'",
+                        provenance,
+                        existing.provenance,
+                        existing.name
+                    ));
+                }
+                preserved_props = Some(existing.symbol_properties.clone());
+                preserved_ca = Some(existing.corporate_actions.clone());
+                let old_bars = read_bars_parquet(Path::new(&existing.file_path))?;
+                // Place `new_bars` first before stable sort+dedup so refetched boundary candles update cleanly
+                let mut merged = Vec::with_capacity(new_bars.len() + old_bars.len());
+                merged.extend(new_bars);
+                merged.extend(old_bars);
+                merged
+            } else {
+                new_bars
+            }
+        } else {
+            new_bars
+        };
+
+        let (cleaned, report) = validate_and_sort_bars(combined);
         if cleaned.is_empty() {
             return Err(anyhow!("Cannot create empty bar dataset"));
         }
         self.persist_bars_internal(
-            name,
+            &safe_name,
             description,
             asset_class,
             resolution,
             provenance,
             &cleaned,
             &report,
+            preserved_props,
+            preserved_ca,
         )
     }
 
@@ -430,6 +802,168 @@ impl DataCatalog {
         )
     }
 
+    pub fn store_orderbooks(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        provenance: DataProvenance,
+        raw: Vec<OrderBookSnapshot>,
+        extra_warnings: Vec<String>,
+    ) -> Result<DatasetInfo> {
+        let (cleaned, mut report) = validate_and_sort_orderbooks(raw);
+        if cleaned.is_empty() {
+            return Err(anyhow!("Cannot create empty L2 order book dataset"));
+        }
+        report.warnings.extend(extra_warnings);
+        let id = uuid::Uuid::new_v4().to_string();
+        let safe_name = sanitize_name(name);
+        let final_path = self
+            .root_dir
+            .join("datasets")
+            .join(format!("{safe_name}.parquet"));
+        let tmp_guard = TempFileGuard::new(
+            self.root_dir
+                .join("datasets")
+                .join(format!(".{safe_name}.{}.tmp.parquet", uuid::Uuid::new_v4())),
+        );
+        write_orderbooks_parquet(tmp_guard.path(), &cleaned)?;
+        fs::rename(tmp_guard.path(), &final_path)?;
+        let content_hash = sha256_file_hex(&final_path)?;
+        let file_size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let info = DatasetInfo {
+            id,
+            name: safe_name,
+            description: description.to_string(),
+            asset_class,
+            resolution: Resolution::Tick,
+            provenance,
+            is_tick: true,
+            schema_kind: DatasetSchemaKind::OrderBookL2,
+            symbols: report.symbols,
+            row_count: cleaned.len(),
+            start_ts_ns: report.start_ts_ns,
+            end_ts_ns: report.end_ts_ns,
+            content_hash,
+            file_path: final_path.to_string_lossy().to_string(),
+            file_size_bytes,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            warnings: report.warnings,
+            symbol_properties: BTreeMap::new(),
+            corporate_actions: Vec::new(),
+        };
+        self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
+    pub fn store_l2_events(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        provenance: DataProvenance,
+        raw: Vec<MarketEvent>,
+        seq_ids: Option<&[Option<i64>]>,
+        extra_warnings: Vec<String>,
+    ) -> Result<DatasetInfo> {
+        let (cleaned, mut report) = validate_and_sort_l2_events(raw);
+        if cleaned.is_empty() {
+            return Err(anyhow!("Cannot create empty L2 event dataset"));
+        }
+        report.warnings.extend(extra_warnings);
+        self.persist_l2_events_internal(
+            name,
+            description,
+            asset_class,
+            provenance,
+            &cleaned,
+            seq_ids,
+            &report,
+        )
+    }
+
+    /// Atomically appends buffered live ticks onto a daily-rotated recorder partition dataset.
+    pub fn append_recorded_ticks(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        provenance: DataProvenance,
+        new_ticks: Vec<Tick>,
+        extra_warnings: Vec<String>,
+    ) -> Result<DatasetInfo> {
+        let safe_name = sanitize_name(name);
+        let mut combined = if let Ok(existing) = self.get(&safe_name) {
+            if (existing.provenance == DataProvenance::Synthetic)
+                != (provenance == DataProvenance::Synthetic)
+            {
+                return Err(anyhow!(
+                    "Provenance mismatch when appending recorded ticks to '{}'",
+                    existing.name
+                ));
+            }
+            read_ticks_parquet(Path::new(&existing.file_path)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        combined.extend(new_ticks);
+        let (cleaned, mut report) = validate_and_sort_ticks(combined);
+        if cleaned.is_empty() {
+            return Err(anyhow!("No valid ticks to persist"));
+        }
+        report.warnings.extend(extra_warnings);
+        self.persist_ticks_internal(
+            &safe_name,
+            description,
+            asset_class,
+            provenance,
+            &cleaned,
+            &report,
+        )
+    }
+
+    /// Atomically appends buffered live L2 snapshots + trades onto a daily-rotated recorder partition dataset.
+    pub fn append_recorded_l2_events(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        provenance: DataProvenance,
+        new_events: Vec<MarketEvent>,
+        extra_warnings: Vec<String>,
+    ) -> Result<DatasetInfo> {
+        let safe_name = sanitize_name(name);
+        let mut combined = if let Ok(existing) = self.get(&safe_name) {
+            if (existing.provenance == DataProvenance::Synthetic)
+                != (provenance == DataProvenance::Synthetic)
+            {
+                return Err(anyhow!(
+                    "Provenance mismatch when appending recorded L2 events to '{}'",
+                    existing.name
+                ));
+            }
+            read_l2_events_parquet(Path::new(&existing.file_path)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        combined.extend(new_events);
+        let (cleaned, mut report) = validate_and_sort_l2_events(combined);
+        if cleaned.is_empty() {
+            return Err(anyhow!("No valid L2 events to persist"));
+        }
+        report.warnings.extend(extra_warnings);
+        self.persist_l2_events_internal(
+            &safe_name,
+            description,
+            asset_class,
+            provenance,
+            &cleaned,
+            None,
+            &report,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn persist_bars_internal(
         &self,
         name: &str,
@@ -439,12 +973,24 @@ impl DataCatalog {
         provenance: DataProvenance,
         bars: &[Bar],
         report: &ValidationReport,
+        symbol_properties: Option<BTreeMap<String, SymbolProperties>>,
+        corporate_actions: Option<Vec<CorporateAction>>,
     ) -> Result<DatasetInfo> {
         let id = uuid::Uuid::new_v4().to_string();
         let safe_name = sanitize_name(name);
-        let file_path = self.root_dir.join("datasets").join(format!("{safe_name}.parquet"));
-        write_bars_parquet(&file_path, bars)?;
+        let file_path = self
+            .root_dir
+            .join("datasets")
+            .join(format!("{safe_name}.parquet"));
+        let tmp_guard = TempFileGuard::new(
+            self.root_dir
+                .join("datasets")
+                .join(format!(".{safe_name}.{}.tmp.parquet", uuid::Uuid::new_v4())),
+        );
+        write_bars_parquet(tmp_guard.path(), bars)?;
+        fs::rename(tmp_guard.path(), &file_path)?;
         let content_hash = sha256_file_hex(&file_path)?;
+        let file_size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
         let info = DatasetInfo {
             id,
             name: safe_name,
@@ -453,14 +999,18 @@ impl DataCatalog {
             resolution,
             provenance,
             is_tick: false,
+            schema_kind: DatasetSchemaKind::Bars,
             symbols: report.symbols.clone(),
             row_count: bars.len(),
             start_ts_ns: report.start_ts_ns,
             end_ts_ns: report.end_ts_ns,
             content_hash,
             file_path: file_path.to_string_lossy().to_string(),
+            file_size_bytes,
             created_at: chrono::Utc::now().to_rfc3339(),
             warnings: report.warnings.clone(),
+            symbol_properties: symbol_properties.unwrap_or_default(),
+            corporate_actions: corporate_actions.unwrap_or_default(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -477,9 +1027,19 @@ impl DataCatalog {
     ) -> Result<DatasetInfo> {
         let id = uuid::Uuid::new_v4().to_string();
         let safe_name = sanitize_name(name);
-        let file_path = self.root_dir.join("datasets").join(format!("{safe_name}.parquet"));
-        write_ticks_parquet(&file_path, ticks)?;
+        let file_path = self
+            .root_dir
+            .join("datasets")
+            .join(format!("{safe_name}.parquet"));
+        let tmp_guard = TempFileGuard::new(
+            self.root_dir
+                .join("datasets")
+                .join(format!(".{safe_name}.{}.tmp.parquet", uuid::Uuid::new_v4())),
+        );
+        write_ticks_parquet(tmp_guard.path(), ticks)?;
+        fs::rename(tmp_guard.path(), &file_path)?;
         let content_hash = sha256_file_hex(&file_path)?;
+        let file_size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
         let info = DatasetInfo {
             id,
             name: safe_name,
@@ -488,14 +1048,69 @@ impl DataCatalog {
             resolution: Resolution::Tick,
             provenance,
             is_tick: true,
+            schema_kind: DatasetSchemaKind::Ticks,
             symbols: report.symbols.clone(),
             row_count: ticks.len(),
             start_ts_ns: report.start_ts_ns,
             end_ts_ns: report.end_ts_ns,
             content_hash,
             file_path: file_path.to_string_lossy().to_string(),
+            file_size_bytes,
             created_at: chrono::Utc::now().to_rfc3339(),
             warnings: report.warnings.clone(),
+            symbol_properties: BTreeMap::new(),
+            corporate_actions: Vec::new(),
+        };
+        self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_l2_events_internal(
+        &self,
+        name: &str,
+        description: &str,
+        asset_class: AssetClass,
+        provenance: DataProvenance,
+        events: &[MarketEvent],
+        seq_ids: Option<&[Option<i64>]>,
+        report: &ValidationReport,
+    ) -> Result<DatasetInfo> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let safe_name = sanitize_name(name);
+        let file_path = self
+            .root_dir
+            .join("datasets")
+            .join(format!("{safe_name}.parquet"));
+        let tmp_guard = TempFileGuard::new(
+            self.root_dir
+                .join("datasets")
+                .join(format!(".{safe_name}.{}.tmp.parquet", uuid::Uuid::new_v4())),
+        );
+        write_l2_events_parquet(tmp_guard.path(), events, seq_ids)?;
+        fs::rename(tmp_guard.path(), &file_path)?;
+        let content_hash = sha256_file_hex(&file_path)?;
+        let file_size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let info = DatasetInfo {
+            id,
+            name: safe_name,
+            description: description.to_string(),
+            asset_class,
+            resolution: Resolution::Tick,
+            provenance,
+            is_tick: true,
+            schema_kind: DatasetSchemaKind::OrderBookL2,
+            symbols: report.symbols.clone(),
+            row_count: events.len(),
+            start_ts_ns: report.start_ts_ns,
+            end_ts_ns: report.end_ts_ns,
+            content_hash,
+            file_path: file_path.to_string_lossy().to_string(),
+            file_size_bytes,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            warnings: report.warnings.clone(),
+            symbol_properties: BTreeMap::new(),
+            corporate_actions: Vec::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -503,17 +1118,29 @@ impl DataCatalog {
 
     fn upsert_metadata(&self, info: &DatasetInfo) -> Result<()> {
         let conn = self.write_conn.lock();
-        let asset_s = serde_json::to_string(&info.asset_class)?.trim_matches('"').to_string();
-        let res_s = serde_json::to_string(&info.resolution)?.trim_matches('"').to_string();
-        let prov_s = serde_json::to_string(&info.provenance)?.trim_matches('"').to_string();
+        let asset_s = serde_json::to_string(&info.asset_class)?
+            .trim_matches('"')
+            .to_string();
+        let res_s = serde_json::to_string(&info.resolution)?
+            .trim_matches('"')
+            .to_string();
+        let prov_s = serde_json::to_string(&info.provenance)?
+            .trim_matches('"')
+            .to_string();
+        let schema_s = serde_json::to_string(&info.schema_kind)?
+            .trim_matches('"')
+            .to_string();
         let syms_json = serde_json::to_string(&info.symbols)?;
         let warns_json = serde_json::to_string(&info.warnings)?;
+        let props_json = serde_json::to_string(&info.symbol_properties)?;
+        let ca_json = serde_json::to_string(&info.corporate_actions)?;
         conn.execute(
             "INSERT INTO datasets (
                 id, name, description, asset_class, resolution, provenance, is_tick,
                 symbols_json, row_count, start_ts_ns, end_ts_ns, content_hash,
-                file_path, created_at, warnings_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                file_path, created_at, warnings_json, schema_kind,
+                symbol_props_json, corporate_actions_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
              ON CONFLICT(name) DO UPDATE SET
                 description=excluded.description,
                 asset_class=excluded.asset_class,
@@ -527,7 +1154,10 @@ impl DataCatalog {
                 content_hash=excluded.content_hash,
                 file_path=excluded.file_path,
                 created_at=excluded.created_at,
-                warnings_json=excluded.warnings_json",
+                warnings_json=excluded.warnings_json,
+                schema_kind=excluded.schema_kind,
+                symbol_props_json=excluded.symbol_props_json,
+                corporate_actions_json=excluded.corporate_actions_json",
             params![
                 info.id,
                 info.name,
@@ -544,6 +1174,9 @@ impl DataCatalog {
                 info.file_path,
                 info.created_at,
                 warns_json,
+                schema_s,
+                props_json,
+                ca_json,
             ],
         )?;
         Ok(())
@@ -552,23 +1185,23 @@ impl DataCatalog {
     pub fn load_events(&self, id_or_name: &str) -> Result<(DatasetInfo, Vec<MarketEvent>)> {
         let info = self.get(id_or_name)?;
         let path = PathBuf::from(&info.file_path);
-        let events = if info.is_tick {
-            read_ticks_parquet(&path)?
+        let events = match info.schema_kind {
+            DatasetSchemaKind::OrderBookL2 => read_l2_events_parquet(&path)?,
+            DatasetSchemaKind::Ticks => read_ticks_parquet(&path)?
                 .into_iter()
                 .map(MarketEvent::Tick)
-                .collect()
-        } else {
-            read_bars_parquet(&path)?
+                .collect(),
+            DatasetSchemaKind::Bars => read_bars_parquet(&path)?
                 .into_iter()
                 .map(MarketEvent::Bar)
-                .collect()
+                .collect(),
         };
         Ok((info, events))
     }
 
     pub fn load_bars(&self, id_or_name: &str, limit: Option<usize>) -> Result<Vec<Bar>> {
         let info = self.get(id_or_name)?;
-        if info.is_tick {
+        if info.is_tick || info.schema_kind != DatasetSchemaKind::Bars {
             return Ok(Vec::new());
         }
         let mut bars = read_bars_parquet(Path::new(&info.file_path))?;
@@ -581,48 +1214,126 @@ impl DataCatalog {
     pub fn summary(&self, id_or_name: &str, preview_limit: usize) -> Result<DatasetSummary> {
         let info = self.get(id_or_name)?;
         let path = PathBuf::from(&info.file_path);
-        if info.is_tick {
-            let mut ticks = read_ticks_parquet(&path)?;
-            ticks.truncate(preview_limit);
-            Ok(DatasetSummary {
-                info,
-                preview_bars: Vec::new(),
-                preview_ticks: ticks,
-            })
-        } else {
-            let mut bars = read_bars_parquet(&path)?;
-            bars.truncate(preview_limit);
-            Ok(DatasetSummary {
-                info,
-                preview_bars: bars,
-                preview_ticks: Vec::new(),
-            })
+        match info.schema_kind {
+            DatasetSchemaKind::OrderBookL2 => {
+                let events = read_l2_events_parquet(&path)?;
+                let mut preview_orderbooks = Vec::new();
+                let mut preview_ticks = Vec::new();
+                for ev in events {
+                    match ev {
+                        MarketEvent::OrderBook(ob) => {
+                            if preview_ticks.len() < preview_limit {
+                                if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
+                                    preview_ticks.push(Tick {
+                                        symbol: ob.symbol.clone(),
+                                        ts_ns: ob.ts_ns,
+                                        price: (b0.price + a0.price) * 0.5,
+                                        size: 0.0,
+                                        bid: b0.price,
+                                        ask: a0.price,
+                                        bid_size: b0.size,
+                                        ask_size: a0.size,
+                                    });
+                                }
+                            }
+                            if preview_orderbooks.len() < preview_limit {
+                                preview_orderbooks.push(ob);
+                            }
+                        }
+                        MarketEvent::Tick(t) => {
+                            if preview_ticks.len() < preview_limit {
+                                preview_ticks.push(t);
+                            }
+                        }
+                        MarketEvent::Bar(_) => {}
+                    }
+                    if preview_orderbooks.len() >= preview_limit
+                        && preview_ticks.len() >= preview_limit
+                    {
+                        break;
+                    }
+                }
+                Ok(DatasetSummary {
+                    info,
+                    preview_bars: Vec::new(),
+                    preview_ticks,
+                    preview_orderbooks,
+                })
+            }
+            DatasetSchemaKind::Ticks => {
+                let mut ticks = read_ticks_parquet(&path)?;
+                ticks.truncate(preview_limit);
+                Ok(DatasetSummary {
+                    info,
+                    preview_bars: Vec::new(),
+                    preview_ticks: ticks,
+                    preview_orderbooks: Vec::new(),
+                })
+            }
+            DatasetSchemaKind::Bars => {
+                let mut bars = read_bars_parquet(&path)?;
+                bars.truncate(preview_limit);
+                Ok(DatasetSummary {
+                    info,
+                    preview_bars: bars,
+                    preview_ticks: Vec::new(),
+                    preview_orderbooks: Vec::new(),
+                })
+            }
         }
     }
 
     pub fn export_csv(&self, id_or_name: &str) -> Result<String> {
         let info = self.get(id_or_name)?;
-        if info.is_tick {
-            let ticks = read_ticks_parquet(Path::new(&info.file_path))?;
-            let mut wtr = csv::Writer::from_writer(Vec::new());
-            wtr.write_record(["timestamp", "symbol", "price", "size", "bid", "ask", "bid_size", "ask_size"])?;
-            for t in ticks {
-                wtr.write_record([
-                    t.ts_ns.to_string(),
-                    sanitize_csv_cell(&t.symbol),
-                    format!("{:.6}", t.price),
-                    format!("{:.6}", t.size),
-                    format!("{:.6}", t.bid),
-                    format!("{:.6}", t.ask),
-                    format!("{:.6}", t.bid_size),
-                    format!("{:.6}", t.ask_size),
-                ])?;
+        match info.schema_kind {
+            DatasetSchemaKind::OrderBookL2 => {
+                let books = read_orderbooks_parquet(Path::new(&info.file_path))?;
+                orderbooks_to_csv(&books)
             }
-            Ok(String::from_utf8(wtr.into_inner()?)?)
-        } else {
-            let bars = read_bars_parquet(Path::new(&info.file_path))?;
-            bars_to_csv(&bars)
+            DatasetSchemaKind::Ticks => {
+                let ticks = read_ticks_parquet(Path::new(&info.file_path))?;
+                let mut wtr = csv::Writer::from_writer(Vec::new());
+                wtr.write_record([
+                    "timestamp",
+                    "symbol",
+                    "price",
+                    "size",
+                    "bid",
+                    "ask",
+                    "bid_size",
+                    "ask_size",
+                ])?;
+                for t in ticks {
+                    wtr.write_record([
+                        t.ts_ns.to_string(),
+                        sanitize_csv_cell(&t.symbol),
+                        format!("{:.6}", t.price),
+                        format!("{:.6}", t.size),
+                        format!("{:.6}", t.bid),
+                        format!("{:.6}", t.ask),
+                        format!("{:.6}", t.bid_size),
+                        format!("{:.6}", t.ask_size),
+                    ])?;
+                }
+                Ok(String::from_utf8(wtr.into_inner()?)?)
+            }
+            DatasetSchemaKind::Bars => {
+                let bars = read_bars_parquet(Path::new(&info.file_path))?;
+                bars_to_csv(&bars)
+            }
         }
+    }
+
+    pub fn export_jsonl(&self, id_or_name: &str) -> Result<String> {
+        let info = self.get(id_or_name)?;
+        if info.schema_kind != DatasetSchemaKind::OrderBookL2 {
+            return Err(anyhow!(
+                "JSONL export is supported for L2 OrderBook datasets (found {:?})",
+                info.schema_kind
+            ));
+        }
+        let books = read_orderbooks_parquet(Path::new(&info.file_path))?;
+        orderbooks_to_jsonl(&books)
     }
 }
 
@@ -692,6 +1403,7 @@ fn sanitize_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quantlab_core::{CorporateActionKind, OrderBookLevel};
 
     #[test]
     fn roundtrip_csv_and_parquet() {
@@ -719,8 +1431,164 @@ mod tests {
     }
 
     #[test]
+    fn l2_orderbook_catalog_storage_incremental_append_provenance_and_contract_metadata_work() {
+        let tmp = std::env::temp_dir().join(format!("quantlab_v26_cat_{}", uuid::Uuid::new_v4()));
+        let catalog = DataCatalog::open(&tmp).unwrap();
+
+        // 1. L2 OrderBook store, summary, CSV/JSONL export, and event replay
+        let ob = OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 1_700_000_000_000_000_000,
+            bids: vec![
+                OrderBookLevel {
+                    price: 68_500.0,
+                    size: 1.5,
+                },
+                OrderBookLevel {
+                    price: 68_499.0,
+                    size: 3.0,
+                },
+            ],
+            asks: vec![
+                OrderBookLevel {
+                    price: 68_501.0,
+                    size: 0.8,
+                },
+                OrderBookLevel {
+                    price: 68_502.0,
+                    size: 2.2,
+                },
+            ],
+        };
+        let l2_info = catalog
+            .store_orderbooks(
+                "live-btcusdt-l2",
+                "Recorded L2 depth",
+                AssetClass::Crypto,
+                DataProvenance::LiveRecorded,
+                vec![ob],
+                vec!["seq_gaps=0".into()],
+            )
+            .unwrap();
+        assert_eq!(l2_info.schema_kind, DatasetSchemaKind::OrderBookL2);
+        assert_eq!(l2_info.provenance, DataProvenance::LiveRecorded);
+        let summary = catalog.summary("live-btcusdt-l2", 10).unwrap();
+        assert_eq!(summary.preview_orderbooks.len(), 1);
+        assert_eq!(summary.preview_orderbooks[0].bids.len(), 2);
+        assert!(catalog.export_csv("live-btcusdt-l2").unwrap().contains("bid_px_2"));
+        assert!(catalog.export_jsonl("live-btcusdt-l2").unwrap().contains("68500.0"));
+
+        // 2. Deduplicated incremental append + strict provenance isolation
+        let b1 = Bar {
+            symbol: "SPY".into(),
+            ts_ns: 1_000,
+            open: 500.0,
+            high: 501.0,
+            low: 499.0,
+            close: 500.5,
+            volume: 100.0,
+        };
+        let b2_partial = Bar {
+            symbol: "SPY".into(),
+            ts_ns: 2_000,
+            open: 500.5,
+            high: 501.0,
+            low: 500.0,
+            close: 500.8,
+            volume: 50.0,
+        };
+        catalog
+            .store_or_append_bars(
+                "spy-inc",
+                "SPY bars",
+                AssetClass::Equity,
+                Resolution::Minute,
+                DataProvenance::RealHistorical,
+                vec![b1, b2_partial],
+                false,
+            )
+            .unwrap();
+
+        // Persist contract specs + split corporate action and verify append preserves them
+        let mut props = BTreeMap::new();
+        props.insert("SPY".into(), SymbolProperties::preset_for("SPY"));
+        catalog
+            .update_contract_metadata(
+                "spy-inc",
+                props,
+                vec![CorporateAction {
+                    symbol: "SPY".into(),
+                    ts_ns: 2_500,
+                    kind: CorporateActionKind::Dividend {
+                        cash_per_share: 1.50,
+                    },
+                }],
+            )
+            .unwrap();
+
+        // Refuse mixing Synthetic into RealHistorical
+        assert!(catalog
+            .store_or_append_bars(
+                "spy-inc",
+                "bad synth merge",
+                AssetClass::Equity,
+                Resolution::Minute,
+                DataProvenance::Synthetic,
+                vec![Bar {
+                    symbol: "SPY".into(),
+                    ts_ns: 3_000,
+                    open: 501.0,
+                    high: 502.0,
+                    low: 500.0,
+                    close: 501.5,
+                    volume: 100.0,
+                }],
+                true,
+            )
+            .is_err());
+
+        // Valid RealHistorical append overlapping ts=2_000 (updated close=502.0) + new ts=3_000
+        let updated = catalog
+            .store_or_append_bars(
+                "spy-inc",
+                "SPY bars updated",
+                AssetClass::Equity,
+                Resolution::Minute,
+                DataProvenance::RealHistorical,
+                vec![
+                    Bar {
+                        symbol: "SPY".into(),
+                        ts_ns: 2_000,
+                        open: 500.5,
+                        high: 503.0,
+                        low: 500.0,
+                        close: 502.0,
+                        volume: 250.0,
+                    },
+                    Bar {
+                        symbol: "SPY".into(),
+                        ts_ns: 3_000,
+                        open: 502.0,
+                        high: 504.0,
+                        low: 501.5,
+                        close: 503.5,
+                        volume: 300.0,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated.row_count, 3);
+        assert_eq!(updated.corporate_actions.len(), 1);
+        assert!(updated.symbol_properties.contains_key("SPY"));
+        let bars = catalog.load_bars("spy-inc", None).unwrap();
+        assert!((bars[1].close - 502.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn enforces_synthetic_bounds_and_tempfile_raii_cleanup() {
-        // 1. Overflow & row-cap protection on SyntheticBarSpec
         let mut bad_bars = SyntheticBarSpec {
             symbols: vec!["SPY".into()],
             resolution: Resolution::Minute,
@@ -744,7 +1612,6 @@ mod tests {
         bad_bars.start_price = f64::NAN;
         assert!(bad_bars.validate().is_err());
 
-        // 2. Tick count & finite parameter validation on SyntheticTickSpec
         let mut bad_ticks = SyntheticTickSpec {
             symbol: "BTCUSDT".into(),
             count: 2_500_000,
@@ -758,7 +1625,6 @@ mod tests {
         bad_ticks.start_price = -10.0;
         assert!(bad_ticks.validate().is_err());
 
-        // 3. TempFileGuard deletes staging file automatically on drop and import_file works from disk
         let tmp = std::env::temp_dir().join(format!("quantlab_raii_test_{}", uuid::Uuid::new_v4()));
         let catalog = DataCatalog::open(&tmp).unwrap();
         let stage_path = tmp.join("staged_upload.csv");
