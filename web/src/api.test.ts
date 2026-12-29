@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   api,
   fmtAdapterStatus,
+  fmtBytes,
   fmtExecutionVenue,
   fmtLatencyUs,
   fmtPct,
@@ -20,14 +21,19 @@ describe("formatters & diagnostics", () => {
     expect(fmtLatencyUs(1450)).toBe("1.45 ms");
   });
 
-  it("formats signed percentages and USD", () => {
+  it("formats signed percentages, byte sizes, and USD", () => {
     expect(fmtPct(12.345)).toBe("+12.35%");
     expect(fmtPct(-4.2)).toBe("-4.20%");
     expect(fmtUsd(105420.5)).toContain("105,420.50");
+    expect(fmtBytes(0)).toBe("0 B");
+    expect(fmtBytes(512)).toBe("512 B");
+    expect(fmtBytes(15_360)).toBe("15.0 KB");
+    expect(fmtBytes(2_621_440)).toBe("2.50 MB");
   });
 
-  it("formats provenance and adapter status into human-readable English labels", () => {
+  it("formats provenance (including Live Recorded) and adapter status into human-readable English labels", () => {
     expect(fmtProvenance("real_historical")).toBe("Real Historical");
+    expect(fmtProvenance("live_recorded")).toBe("Live Recorded");
     expect(fmtProvenance("synthetic")).toBe("Synthetic Sim");
     expect(fmtAdapterStatus("pluggable_ready").label).toBe("Ready");
     expect(fmtAdapterStatus("pluggable_scaffold").label).toBe("Scaffold");
@@ -45,7 +51,7 @@ describe("formatters & diagnostics", () => {
   });
 });
 
-describe("API security headers, CSRF meta token & CSV export", () => {
+describe("API security headers, CSRF meta token & CSV/JSONL/v2.6 endpoints", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -94,7 +100,7 @@ describe("API security headers, CSRF meta token & CSV export", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("parses dynamic Content-Disposition filename in downloadDatasetCsv", async () => {
+  it("parses dynamic Content-Disposition filename in downloadDatasetCsv and downloadDatasetJsonl", async () => {
     const meta = document.createElement("meta");
     meta.setAttribute("name", "quantlab-csrf-token");
     meta.setAttribute("content", "csv-export-tok");
@@ -104,7 +110,17 @@ describe("API security headers, CSRF meta token & CSV export", () => {
       .spyOn(HTMLAnchorElement.prototype, "click")
       .mockImplementation(() => {});
 
-    const fetchMock = vi.fn(async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/export.jsonl")) {
+        return new Response('{"ts_ns":1,"symbol":"BTCUSDT","bids":[],"asks":[]}\n', {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="live-l2-btcusdt.jsonl"',
+          },
+        });
+      }
       return new Response("timestamp,symbol,open,high,low,close,volume\n", {
         status: 200,
         headers: {
@@ -115,9 +131,64 @@ describe("API security headers, CSRF meta token & CSV export", () => {
     });
     globalThis.fetch = fetchMock as typeof fetch;
 
-    const filename = await api.downloadDatasetCsv("synth-spy-5m");
-    expect(filename).toBe("synth-spy-5m.csv");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(clickSpy).toHaveBeenCalledTimes(1);
+    const csvFile = await api.downloadDatasetCsv("synth-spy-5m");
+    expect(csvFile).toBe("synth-spy-5m.csv");
+
+    const jsonlFile = await api.downloadDatasetJsonl("live-l2-btcusdt");
+    expect(jsonlFile).toBe("live-l2-btcusdt.jsonl");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(clickSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends v2.6 LiveFeedRecorder, SymbolProperties metadata, and paginated backfill payloads", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "v26-tok");
+    document.head.appendChild(meta);
+
+    const seenCalls: { url: string; method: string; body: unknown }[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenCalls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(JSON.stringify({ id: "rec-1", name: "ds-1", ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await api.startRecorder({
+      symbol: "BTCUSDT",
+      feed_source: "binance_hft_l2",
+      rotate_daily: true,
+    });
+    await api.fetchPublicDataset({
+      provider: "binance",
+      symbol: "BTCUSDT",
+      interval: "1h",
+      limit: 500,
+      start_ts: "2025-01-01",
+      end_ts: "2025-01-15",
+      append_to_existing: true,
+    });
+    await api.updateDatasetMetadata("es-1m", {
+      corporate_actions: [
+        {
+          symbol: "ES",
+          ts_ns: 1_735_689_600_000_000_000,
+          action_type: "futures_roll",
+          price_offset: 12.5,
+          next_contract: "ESM25",
+        },
+      ],
+    });
+
+    expect(seenCalls[0]?.url).toBe("/api/recorder/start");
+    expect(seenCalls[1]?.url).toBe("/api/datasets/fetch");
+    expect((seenCalls[1]?.body as { append_to_existing?: boolean }).append_to_existing).toBe(true);
+    expect(seenCalls[2]?.url).toBe("/api/datasets/es-1m/metadata");
   });
 });
+

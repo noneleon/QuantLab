@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import {
   api,
@@ -136,6 +136,7 @@ function HftSignalSvgChart({
 
 export function HftLabPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { notify } = useToast();
 
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
@@ -167,12 +168,19 @@ export function HftLabPage() {
     setProjects(projList);
     setTemplates(tmplList);
 
+    const requestedDs = searchParams.get("dataset")?.trim() ?? "";
+    const matchedRequested = requestedDs
+      ? dsList.find((d) => d.name === requestedDs)?.name
+      : undefined;
+
     const bestDs =
+      matchedRequested ??
+      dsList.find((d) => d.schema_kind === "order_book_l2")?.name ??
       dsList.find((d) => d.is_tick && d.row_count >= 10000)?.name ??
       dsList.find((d) => d.is_tick)?.name ??
       dsList[0]?.name ??
       "";
-    if (!dataset && bestDs) {
+    if ((!dataset || matchedRequested) && bestDs) {
       setDataset(bestDs);
     }
 
@@ -201,7 +209,7 @@ export function HftLabPage() {
       })
       .catch((e: Error) => notify(e.message, "err"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [searchParams]);
 
   const missingHftTemplates = useMemo(() => {
     const hftTmpls = templates.filter(
@@ -378,12 +386,17 @@ export function HftLabPage() {
           }}
         >
           <div className="form-row" style={{ minWidth: 270 }}>
-            <label>Tick / Order-Flow Dataset</label>
+            <label>Tick / L2 Order-Book Dataset</label>
             <select value={dataset} onChange={(e) => setDataset(e.target.value)}>
               {datasets.map((d) => (
                 <option key={d.name} value={d.name}>
-                  {d.name} ({d.is_tick ? "TICK" : d.resolution.toUpperCase()} ·{" "}
-                  {d.row_count.toLocaleString()} rows · {d.symbols.join(",")})
+                  {d.name} (
+                  {d.schema_kind === "order_book_l2"
+                    ? "L2 DEPTH"
+                    : d.is_tick
+                      ? "TICK"
+                      : d.resolution.toUpperCase()}{" "}
+                  · {d.row_count.toLocaleString()} rows · {d.symbols.join(",")})
                 </option>
               ))}
             </select>

@@ -268,3 +268,134 @@ describe("dirtyGuard & useReconnectingWebSocket", () => {
     }
   });
 });
+
+describe("DataCatalogPage v2.6 L2 Depth Ladder & LiveFeedRecorder UI", () => {
+  it("renders multi-level L2 OrderBook depth ladder, LiveRecorded badge, and 1-click Finalize & Open in HFT Lab", async () => {
+    const { DataCatalogPage } = await import("../pages/DataCatalogPage");
+    const { ToastProvider } = await import("./Toast");
+    const { Route, Routes, useLocation } = await import("react-router-dom");
+
+    const l2Info = {
+      id: "l2-rec-id",
+      name: "live-l2-btcusdt-2026-12-29",
+      description: "Live recorded L2 depth",
+      asset_class: "crypto" as const,
+      resolution: "tick" as const,
+      provenance: "live_recorded" as const,
+      is_tick: true,
+      schema_kind: "order_book_l2" as const,
+      symbols: ["BTCUSDT"],
+      row_count: 120,
+      start_ts_ns: 1_735_689_600_000_000_000,
+      end_ts_ns: 1_735_689_612_000_000_000,
+      content_hash: "deadbeef12345678deadbeef",
+      file_path: "/tmp/live-l2-btcusdt-2026-12-29.parquet",
+      file_size_bytes: 24_576,
+      created_at: "2026-12-29T00:00:00Z",
+      warnings: [],
+    };
+
+    vi.spyOn(api, "listDatasets").mockResolvedValue([l2Info]);
+    vi.spyOn(api, "listSymbolPresets").mockResolvedValue([]);
+    vi.spyOn(api, "getDatasetSummary").mockResolvedValue({
+      info: l2Info,
+      preview_bars: [],
+      preview_ticks: [
+        {
+          symbol: "BTCUSDT",
+          ts_ns: 1_735_689_600_000_000_000,
+          price: 68500.25,
+          size: 0.5,
+          bid: 68500.0,
+          ask: 68500.5,
+          bid_size: 1.5,
+          ask_size: 1.2,
+        },
+      ],
+      preview_orderbooks: [
+        {
+          symbol: "BTCUSDT",
+          ts_ns: 1_735_689_600_000_000_000,
+          bids: [
+            { price: 68500.0, size: 1.5 },
+            { price: 68499.5, size: 2.25 },
+          ],
+          asks: [
+            { price: 68500.5, size: 1.2 },
+            { price: 68501.0, size: 2.4 },
+          ],
+        },
+      ],
+    });
+
+    const activeRec = {
+      id: "rec-live-1",
+      symbol: "BTCUSDT",
+      feed_source: "binance_hft_l2" as const,
+      asset_class: "crypto" as const,
+      schema_kind: "order_book_l2" as const,
+      provenance: "live_recorded" as const,
+      dataset_prefix: "live-l2-btcusdt",
+      active_partition_dataset: "live-l2-btcusdt-2026-12-29",
+      rotated_datasets: ["live-l2-btcusdt-2026-12-29"],
+      rotate_daily: true,
+      running: true,
+      events_recorded: 120,
+      books_recorded: 60,
+      ticks_recorded: 60,
+      events_per_sec: 18.4,
+      bytes_on_disk: 24_576,
+      sequence_gaps: 0,
+      missed_sequences: 0,
+      last_seq_id: 99,
+      last_event_ts_ns: 1_735_689_612_000_000_000,
+      started_at: "2026-12-29T00:00:00Z",
+      stopped_at: null,
+      error: null,
+    };
+    vi.spyOn(api, "listRecorders").mockResolvedValue([activeRec]);
+    const stopSpy = vi.spyOn(api, "stopRecorder").mockResolvedValue({
+      ...activeRec,
+      running: false,
+      stopped_at: "2026-12-29T00:01:00Z",
+    });
+
+    function LocationDisplay() {
+      const loc = useLocation();
+      return <div data-testid="hft-route">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    render(
+      <ThemeProvider>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/data"]}>
+            <Routes>
+              <Route path="/data" element={<DataCatalogPage />} />
+              <Route path="/hft" element={<LocationDisplay />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/L2 OrderBook Depth Ladder/i)).toBeTruthy();
+    });
+    expect(screen.getAllByText("68500.00").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("68499.50")).toBeTruthy();
+    expect(screen.getAllByText("Live Recorded").length).toBeGreaterThanOrEqual(2);
+
+    const finalizeBtn = screen.getByRole("button", {
+      name: /Finalize & Open in HFT Lab/i,
+    });
+    fireEvent.click(finalizeBtn);
+
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith("rec-live-1");
+      expect(screen.getByTestId("hft-route").textContent).toBe(
+        "/hft?dataset=live-l2-btcusdt-2026-12-29"
+      );
+    });
+  });
+});
+

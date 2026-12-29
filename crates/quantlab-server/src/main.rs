@@ -5,7 +5,9 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use quantlab_data::DataCatalog;
-use quantlab_engine::{EngineStreamEvent, ObjectStorePersistFn, PaperEngineManager};
+use quantlab_engine::{
+    EngineStreamEvent, LiveFeedRecorderManager, ObjectStorePersistFn, PaperEngineManager,
+};
 use quantlab_runtime::StrategyProjectStore;
 use quantlab_server::{
     db::PlatformDb,
@@ -43,7 +45,7 @@ async fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8765);
 
-    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v2.5 starting...");
+    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v2.6 starting...");
     tracing::info!("  Repo root  : {}", repo_root.display());
     tracing::info!("  Data root  : {}", data_root.display());
     tracing::info!("  Web dist   : {}", web_dist.display());
@@ -55,7 +57,7 @@ async fn main() -> Result<()> {
     );
 
     let projects = StrategyProjectStore::open(&repo_root)?;
-    let catalog = DataCatalog::open(&data_root)?;
+    let catalog = Arc::new(DataCatalog::open(&data_root)?);
     let db = Arc::new(PlatformDb::open(&data_root)?);
     let db_for_paper = db.clone();
     let store_sink: ObjectStorePersistFn = Arc::new(move |k: &str, v: &str| {
@@ -73,6 +75,7 @@ async fn main() -> Result<()> {
         }
     });
     let paper = PaperEngineManager::new().with_object_store_sink(store_sink);
+    let recorder = LiveFeedRecorderManager::new();
     let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
     let state = Arc::new(AppState {
@@ -82,6 +85,7 @@ async fn main() -> Result<()> {
         catalog,
         db,
         paper,
+        recorder,
         stream_tx,
     });
 

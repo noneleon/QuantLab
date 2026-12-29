@@ -10,28 +10,31 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use quantlab_core::{
-    list_supported_indicators, AssetClass, Bar, BarConsolidator, DataProvenance, MarketEvent,
-    Resolution, RiskConfig, StrategyLanguage,
+    list_supported_indicators, parse_timestamp_ns, AssetClass, Bar, BarConsolidator,
+    CorporateAction, DataProvenance, DatasetSchemaKind, MarketEvent, Resolution, RiskConfig,
+    StrategyLanguage, SymbolProperties, Tick,
 };
 use quantlab_data::{
     sanitize_dataset_filename, DataCatalog, SyntheticBarSpec, SyntheticTickSpec, TempFileGuard,
 };
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
-    combine_backtest_portfolios, fetch_ibkr_historical_bars, render_backtest_html_report,
+    combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
     run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization,
-    run_quantbook_research, BacktestRequest, EngineStreamEvent, HftAnalyzeRequest,
+    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent, HftAnalyzeRequest,
     HftLatencySweepRequest, IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest,
-    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
-    PortfolioCombineRequest, ResearchRequest,
+    LiveFeedRecorderManager, ManualOrderRequest, OptimizationRequest, PaperDeployRequest,
+    PaperEngineManager, PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
@@ -45,9 +48,10 @@ pub struct AppState {
     pub repo_root: PathBuf,
     pub runtime_dir: PathBuf,
     pub projects: StrategyProjectStore,
-    pub catalog: DataCatalog,
+    pub catalog: Arc<DataCatalog>,
     pub db: Arc<PlatformDb>,
     pub paper: PaperEngineManager,
+    pub recorder: LiveFeedRecorderManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
 }
 
@@ -100,6 +104,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/adapters", get(get_adapters))
         .route("/api/indicators", get(get_indicators))
+        .route("/api/symbols/presets", get(get_symbol_presets))
         .route("/api/settings/risk", get(get_risk_defaults).put(put_risk_defaults))
         .route("/api/settings/ibkr", get(get_ibkr_defaults).put(put_ibkr_defaults))
         .route("/api/ibkr/check", post(probe_ibkr_connection))
@@ -118,7 +123,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
                 .delete(delete_project_file),
         )
         .route("/api/projects/{id}/files/rename", post(rename_project_file))
-        // Datasets (CSV + Parquet + Synthetic + Public Historical Fetcher)
+        // Datasets (CSV + Parquet + L2 OrderBook + Synthetic + Paginated Historical Fetcher)
         .route("/api/datasets", get(list_datasets))
         .route(
             "/api/datasets/upload",
@@ -129,8 +134,15 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/datasets/synthetic/bars", post(generate_synth_bars))
         .route("/api/datasets/synthetic/ticks", post(generate_synth_ticks))
         .route("/api/datasets/{name}", get(get_dataset_summary).delete(delete_dataset))
+        .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
         .route("/api/datasets/{name}/export", get(export_dataset_csv))
+        .route("/api/datasets/{name}/export.jsonl", get(export_dataset_jsonl))
         .route("/api/datasets/{name}/resample", post(resample_dataset))
+        // Background Live Market Data Recorder (LiveRecorded Snappy Parquet L1/L2)
+        .route("/api/recorder", get(list_recorders))
+        .route("/api/recorder/start", post(start_recorder))
+        .route("/api/recorder/{id}", get(get_recorder).delete(delete_recorder))
+        .route("/api/recorder/{id}/stop", post(stop_recorder))
         // Backtesting, Monte Carlo & Standalone HTML Tearsheet
         .route("/api/backtests", get(list_backtests).post(execute_backtest))
         .route("/api/backtests/{id}", get(get_backtest).delete(delete_backtest))
@@ -174,14 +186,15 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     .await
     .unwrap_or((None, 0, 0, 0));
     let active_paper = st.paper.list().into_iter().filter(|s| s.running).count();
+    let active_recorders = st.recorder.list().into_iter().filter(|r| r.running).count();
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v2.5 (QuantConnect Parity + IBKR Live + HFT Lab)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v2.6 (L2 Depth + Multi-Asset Contracts + Live Recorder)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
-            "hft_microstructure": { "available": true, "features": ["microprice", "obi_l1_l5", "ofi_zscore", "vpin", "kyle_lambda", "fifo_queue_position", "maker_rebate"] },
+            "hft_microstructure": { "available": true, "features": ["microprice", "obi_l1_l5", "ofi_zscore", "vpin", "kyle_lambda", "l2_walk_the_book_vwap", "fifo_queue_position", "maker_rebate"] },
             "ibkr_tws_socket": { "available": true, "protocol": "v157..176 native Rust TCP (L1 + TickByTick HFT)" }
         },
         "counts": {
@@ -189,6 +202,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
             "datasets": datasets_count,
             "backtests": backtests_count,
             "active_paper_sessions": active_paper,
+            "active_recorders": active_recorders,
             "indicators": list_supported_indicators().len()
         },
         "cpu_cores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
@@ -201,6 +215,10 @@ async fn get_adapters() -> Json<Value> {
 
 async fn get_indicators() -> Json<Value> {
     Json(json!(list_supported_indicators()))
+}
+
+async fn get_symbol_presets() -> Json<Value> {
+    Json(json!(SymbolProperties::list_builtin_presets()))
 }
 
 async fn get_risk_defaults(State(st): State<Arc<AppState>>) -> Json<RiskConfig> {
@@ -442,6 +460,93 @@ async fn export_dataset_csv(
     ))
 }
 
+async fn export_dataset_jsonl(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let safe_name = sanitize_dataset_filename(&name);
+    let jsonl = run_blocking(move || st.catalog.export_jsonl(&name)).await?;
+    let disposition = format!("attachment; filename=\"{safe_name}.jsonl\"");
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/x-ndjson; charset=utf-8".to_string(),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        jsonl,
+    ))
+}
+
+#[derive(Deserialize)]
+struct PutDatasetMetadataReq {
+    #[serde(default)]
+    pub symbol_properties: BTreeMap<String, SymbolProperties>,
+    #[serde(default)]
+    pub corporate_actions: Vec<CorporateAction>,
+}
+
+async fn put_dataset_metadata(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<PutDatasetMetadataReq>,
+) -> ApiResult<Value> {
+    let info = run_blocking(move || {
+        st.catalog.update_contract_metadata(
+            &name,
+            req.symbol_properties,
+            req.corporate_actions,
+        )
+    })
+    .await?;
+    Ok(Json(json!(info)))
+}
+
+// --- Background Live Market Data Recorder (`LiveRecorded` L1 / L2 Snappy Parquet) ---
+
+async fn list_recorders(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(st.recorder.list()))
+}
+
+async fn get_recorder(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    Ok(Json(json!(st.recorder.get(&id)?)))
+}
+
+async fn start_recorder(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<RecorderStartRequest>,
+) -> ApiResult<Value> {
+    let db = st.db.clone();
+    let default_ibkr = tokio::task::spawn_blocking(move || db.get_default_ibkr())
+        .await
+        .unwrap_or_default();
+    let snap = st
+        .recorder
+        .start(req, st.catalog.clone(), default_ibkr)
+        .await?;
+    Ok(Json(json!(snap)))
+}
+
+async fn stop_recorder(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.recorder.stop(&id).await?;
+    Ok(Json(json!(snap)))
+}
+
+async fn delete_recorder(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    st.recorder.delete_stopped(&id)?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
 #[derive(Deserialize)]
 struct ResampleDatasetReq {
     pub period_secs: i64,
@@ -488,7 +593,30 @@ async fn resample_dataset(
                         out_bars.push(done);
                     }
                 }
-                MarketEvent::OrderBook(_) => {}
+                MarketEvent::OrderBook(ob) => {
+                    if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
+                        let mid = (b0.price + a0.price) * 0.5;
+                        if mid > 0.0 {
+                            let sym = ob.symbol.to_uppercase();
+                            let synth_tick = Tick {
+                                symbol: sym.clone(),
+                                ts_ns: ob.ts_ns,
+                                price: mid,
+                                size: 0.0,
+                                bid: b0.price,
+                                ask: a0.price,
+                                bid_size: b0.size,
+                                ask_size: a0.size,
+                            };
+                            let c = consolidators
+                                .entry(sym.clone())
+                                .or_insert_with(|| BarConsolidator::new(&sym, secs));
+                            if let Some(done) = c.update_tick(&synth_tick) {
+                                out_bars.push(done);
+                            }
+                        }
+                    }
+                }
             }
         }
         for (_, mut c) in consolidators {
@@ -516,14 +644,22 @@ async fn resample_dataset(
             src_info.symbols.len()
         );
 
-        st.catalog.store_bars(
+        let mut info = st.catalog.store_bars(
             &target_name,
             &desc,
             src_info.asset_class,
             resolution,
             src_info.provenance,
             out_bars,
-        )
+        )?;
+        if !src_info.symbol_properties.is_empty() || !src_info.corporate_actions.is_empty() {
+            info = st.catalog.update_contract_metadata(
+                &info.name,
+                src_info.symbol_properties,
+                src_info.corporate_actions,
+            )?;
+        }
+        Ok(info)
     })
     .await?;
     Ok(Json(json!(new_info)))
@@ -534,11 +670,26 @@ struct FetchPublicDatasetReq {
     pub provider: String, // "binance" | "yahoo" | "coinbase" | "stooq"
     pub symbol: String,
     #[serde(default = "default_interval")]
-    pub interval: String, // "1m" | "5m" | "15m" | "1h" | "4h" | "1d"
+    pub interval: String, // "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d"
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default)]
     pub dataset_name: Option<String>,
+    #[serde(default)]
+    pub start_ts: Option<String>,
+    #[serde(default)]
+    pub end_ts: Option<String>,
+    #[serde(default)]
+    pub append_to_existing: bool,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub max_pages: Option<usize>,
+    #[serde(default)]
+    pub pacing_ms: Option<u64>,
+    /// Optional loopback-only (`http://127.0.0.1:<port>`) base URL override for deterministic local/CI pagination tests.
+    #[serde(default)]
+    pub loopback_base_url: Option<String>,
 }
 
 fn default_interval() -> String {
@@ -548,11 +699,185 @@ fn default_limit() -> usize {
     1000
 }
 
+fn validate_loopback_http_override(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or_else(|| anyhow::anyhow!("loopback_base_url must start with http://127.0.0.1:<port>"))?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        anyhow::bail!("loopback_base_url must contain only http://127.0.0.1:<port> without path or credentials");
+    }
+    let port: u16 = rest
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid loopback port in loopback_base_url"))?;
+    if port == 0 {
+        anyhow::bail!("Invalid port 0 in loopback_base_url");
+    }
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+fn parse_backfill_bound_ns(raw: &str, inclusive_day_end: bool) -> anyhow::Result<i64> {
+    let trimmed = raw.trim();
+    let ts_ns = parse_timestamp_ns(trimmed)
+        .ok_or_else(|| anyhow::anyhow!("Invalid timestamp or date '{trimmed}'"))?;
+    // When an operator enters a calendar date `YYYY-MM-DD` as `end_ts`, include the full UTC day
+    if inclusive_day_end && trimmed.len() == 10 && trimmed.chars().nth(4) == Some('-') {
+        Ok(ts_ns.saturating_add(86_399_999_999_999))
+    } else {
+        Ok(ts_ns)
+    }
+}
+
+fn parse_optional_bounds_ns(
+    start_ts: Option<&str>,
+    end_ts: Option<&str>,
+) -> anyhow::Result<(Option<i64>, Option<i64>)> {
+    let s = match start_ts.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => Some(parse_backfill_bound_ns(raw, false)?),
+        None => None,
+    };
+    let e = match end_ts.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => Some(parse_backfill_bound_ns(raw, true)?),
+        None => None,
+    };
+    if let (Some(sv), Some(ev)) = (s, e) {
+        if sv > ev {
+            anyhow::bail!("Backfill start_ts cannot be after end_ts");
+        }
+    }
+    Ok((s, e))
+}
+
+fn parse_binance_kline_rows(sym: &str, body: &[u8]) -> anyhow::Result<Vec<Bar>> {
+    let val: Value = serde_json::from_slice(body).map_err(|_| {
+        let preview: String = String::from_utf8_lossy(body).chars().take(160).collect();
+        anyhow::anyhow!("Non-JSON response from Binance Vision: {preview}")
+    })?;
+    if let Some(err_msg) = val.get("msg").and_then(|m| m.as_str()) {
+        anyhow::bail!("Binance Vision error ({sym}): {err_msg}");
+    }
+    let rows = val
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Unexpected Binance Vision klines payload"))?;
+    let mut bars = Vec::with_capacity(rows.len());
+    let parse_v = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| v.as_f64())
+            .unwrap_or(0.0)
+    };
+    for row in rows {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() < 6 {
+            continue;
+        }
+        let ts_ms = arr[0].as_i64().unwrap_or(0);
+        bars.push(Bar {
+            symbol: sym.to_string(),
+            ts_ns: ts_ms * 1_000_000,
+            open: parse_v(&arr[1]),
+            high: parse_v(&arr[2]),
+            low: parse_v(&arr[3]),
+            close: parse_v(&arr[4]),
+            volume: parse_v(&arr[5]),
+        });
+    }
+    Ok(bars)
+}
+
+fn parse_yahoo_chart_bars(yh_sym: &str, body: &[u8]) -> anyhow::Result<Vec<Bar>> {
+    let val: Value = serde_json::from_slice(body).map_err(|_| {
+        let preview: String = String::from_utf8_lossy(body).chars().take(160).collect();
+        anyhow::anyhow!("Non-JSON response from Yahoo Finance: {preview}")
+    })?;
+    if let Some(desc) = val
+        .pointer("/chart/error/description")
+        .and_then(|d| d.as_str())
+    {
+        anyhow::bail!("Yahoo Finance error ({yh_sym}): {desc}");
+    }
+    let res0 = val
+        .pointer("/chart/result/0")
+        .ok_or_else(|| anyhow::anyhow!("No chart data found for symbol {yh_sym}"))?;
+    let Some(timestamps) = res0.get("timestamp").and_then(|t| t.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let quote0 = res0
+        .pointer("/indicators/quote/0")
+        .ok_or_else(|| anyhow::anyhow!("Missing OHLCV quote payload for {yh_sym}"))?;
+    let opens = quote0.get("open").and_then(|v| v.as_array());
+    let highs = quote0.get("high").and_then(|v| v.as_array());
+    let lows = quote0.get("low").and_then(|v| v.as_array());
+    let closes = quote0.get("close").and_then(|v| v.as_array());
+    let volumes = quote0.get("volume").and_then(|v| v.as_array());
+
+    let mut bars = Vec::with_capacity(timestamps.len());
+    for (i, ts_v) in timestamps.iter().enumerate() {
+        let Some(ts_sec) = ts_v.as_i64() else { continue };
+        let o = opens.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
+        let h = highs.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
+        let l = lows.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
+        let c = closes.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
+        let vol = volumes
+            .and_then(|a| a.get(i))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if let (Some(open), Some(high), Some(low), Some(close)) = (o, h, l, c) {
+            if close > 0.0 {
+                bars.push(Bar {
+                    symbol: yh_sym.to_string(),
+                    ts_ns: ts_sec * 1_000_000_000,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: vol,
+                });
+            }
+        }
+    }
+    Ok(bars)
+}
+
+async fn resolve_incremental_resume_start(
+    catalog: Arc<DataCatalog>,
+    ds_name: &str,
+    append_to_existing: bool,
+    explicit_start: Option<i64>,
+) -> Option<i64> {
+    if explicit_start.is_some() || !append_to_existing {
+        return explicit_start;
+    }
+    let name_lookup = ds_name.to_string();
+    tokio::task::spawn_blocking(move || {
+        catalog
+            .get(&name_lookup)
+            .ok()
+            .and_then(|d| d.end_ts_ns)
+            .filter(|ts| *ts > 0)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn fetch_public_dataset(
     State(st): State<Arc<AppState>>,
     Json(req): Json<FetchPublicDatasetReq>,
 ) -> ApiResult<Value> {
     let raw_sym = validate_public_symbol(&req.symbol)?;
+    let (mut start_ns, end_ns) =
+        parse_optional_bounds_ns(req.start_ts.as_deref(), req.end_ts.as_deref())?;
+    let loopback_base = match req.loopback_base_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_loopback_http_override(raw)?),
+        _ => None,
+    };
+    let progress_run_id = req
+        .run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("backfill-{}", uuid::Uuid::new_v4()));
+    let append_to_existing = req.append_to_existing;
 
     match req.provider.to_ascii_lowercase().as_str() {
         "binance" | "binance_vision" => {
@@ -560,73 +885,131 @@ async fn fetch_public_dataset(
             if sym.len() <= 4 && !sym.ends_with("USDT") && !sym.ends_with("BTC") {
                 sym.push_str("USDT");
             }
-            let limit = req.limit.clamp(50, 1000);
-            let interval = match req.interval.as_str() {
-                "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d" => req.interval.as_str(),
-                _ => "1h",
+            let (interval, resolution, interval_ms) = match req.interval.as_str() {
+                "1m" => ("1m", Resolution::Minute, 60_000_i64),
+                "5m" => ("5m", Resolution::Minute, 300_000_i64),
+                "15m" => ("15m", Resolution::Minute, 900_000_i64),
+                "30m" => ("30m", Resolution::Minute, 1_800_000_i64),
+                "4h" => ("4h", Resolution::Hour, 14_400_000_i64),
+                "1d" => ("1d", Resolution::Daily, 86_400_000_i64),
+                _ => ("1h", Resolution::Hour, 3_600_000_i64),
             };
-            let resolution = match interval {
-                "1d" => Resolution::Daily,
-                "1h" | "4h" => Resolution::Hour,
-                _ => Resolution::Minute,
-            };
+            let ds_name = req
+                .dataset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("binance-{}-{interval}", sym.to_lowercase()));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+
+            let base_url = loopback_base
+                .unwrap_or_else(|| "https://data-api.binance.vision".to_string());
             let sym_enc = percent_encode_component(&sym);
-            let url = format!(
-                "https://data-api.binance.vision/api/v3/klines?symbol={sym_enc}&interval={interval}&limit={limit}"
-            );
-            let body = http_get_bytes(&url).await?;
-            let val: Value = serde_json::from_slice(&body).map_err(|_| {
-                let preview: String = String::from_utf8_lossy(&body).chars().take(160).collect();
-                anyhow::anyhow!("Non-JSON response from Binance Vision: {preview}")
-            })?;
-            if let Some(err_msg) = val.get("msg").and_then(|m| m.as_str()) {
-                return Err(anyhow::anyhow!("Binance Vision error ({sym}): {err_msg}").into());
-            }
-            let rows = val
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected Binance Vision klines payload"))?;
-            let mut bars = Vec::with_capacity(rows.len());
-            for row in rows {
-                let Some(arr) = row.as_array() else { continue };
-                if arr.len() < 6 {
-                    continue;
-                }
-                let ts_ms = arr[0].as_i64().unwrap_or(0);
-                let parse_v = |v: &Value| {
-                    v.as_str()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .or_else(|| v.as_f64())
-                        .unwrap_or(0.0)
-                };
-                bars.push(Bar {
-                    symbol: sym.clone(),
-                    ts_ns: ts_ms * 1_000_000,
-                    open: parse_v(&arr[1]),
-                    high: parse_v(&arr[2]),
-                    low: parse_v(&arr[3]),
-                    close: parse_v(&arr[4]),
-                    volume: parse_v(&arr[5]),
+            let paginated = start_ns.is_some() || end_ns.is_some();
+
+            let bars = if !paginated {
+                let limit = req.limit.clamp(50, 1000);
+                let url = format!(
+                    "{base_url}/api/v3/klines?symbol={sym_enc}&interval={interval}&limit={limit}"
+                );
+                let body = http_get_bytes(&url).await?;
+                let fetched = parse_binance_kline_rows(&sym, &body)?;
+                let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                    run_id: progress_run_id.clone(),
+                    processed: fetched.len(),
+                    total: fetched.len().max(1),
+                    pct: 100.0,
+                    p99_us: 0.0,
+                    equity: 1.0,
                 });
-            }
+                fetched
+            } else {
+                let page_limit = req.limit.clamp(1, 1000);
+                let max_pages = req.max_pages.unwrap_or(60).clamp(1, 500);
+                let pacing = Duration::from_millis(req.pacing_ms.unwrap_or(120).min(5_000));
+                let end_ms = (end_ns.unwrap_or_else(quantlab_core::now_ns) / 1_000_000).max(0);
+                let mut cursor_start_ms = start_ns
+                    .map(|ns| (ns / 1_000_000).max(0))
+                    .unwrap_or_else(|| {
+                        (end_ms - (page_limit as i64) * interval_ms * 3).max(0)
+                    });
+                if cursor_start_ms > end_ms {
+                    return Err(
+                        anyhow::anyhow!("Backfill start_ts is after end_ts").into()
+                    );
+                }
+                let est_total = (((end_ms - cursor_start_ms) / interval_ms) as usize + 1).max(1);
+                let mut acc: Vec<Bar> = Vec::new();
+
+                for page_idx in 0..max_pages {
+                    if cursor_start_ms > end_ms {
+                        break;
+                    }
+                    if page_idx > 0 && !pacing.is_zero() {
+                        tokio::time::sleep(pacing).await;
+                    }
+                    let url = format!(
+                        "{base_url}/api/v3/klines?symbol={sym_enc}&interval={interval}&startTime={cursor_start_ms}&endTime={end_ms}&limit={page_limit}"
+                    );
+                    let body = http_get_bytes(&url).await?;
+                    let mut page_bars = parse_binance_kline_rows(&sym, &body)?;
+                    page_bars.retain(|b| (b.ts_ns / 1_000_000) <= end_ms);
+                    if page_bars.is_empty() {
+                        break;
+                    }
+                    let raw_count = page_bars.len();
+                    let last_ms = page_bars
+                        .last()
+                        .map(|b| b.ts_ns / 1_000_000)
+                        .unwrap_or(end_ms);
+                    acc.extend(page_bars);
+
+                    let pct = ((acc.len() as f64 / est_total as f64) * 100.0).clamp(1.0, 99.0);
+                    let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                        run_id: progress_run_id.clone(),
+                        processed: acc.len(),
+                        total: est_total.max(acc.len()),
+                        pct,
+                        p99_us: 0.0,
+                        equity: (page_idx + 1) as f64,
+                    });
+
+                    let next_ms = last_ms.saturating_add(interval_ms);
+                    if next_ms <= cursor_start_ms || next_ms > end_ms || raw_count < page_limit {
+                        break;
+                    }
+                    cursor_start_ms = next_ms;
+                }
+                acc
+            };
+
             if bars.is_empty() {
                 return Err(anyhow::anyhow!("No valid klines returned for {sym}").into());
             }
-            let ds_name = req
-                .dataset_name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("binance-{}-{interval}", sym.to_lowercase()));
             let desc = format!("Binance Vision public historical klines ({sym} {interval})");
+            let stream_tx = st.stream_tx.clone();
             let info = run_blocking(move || {
-                st.catalog.store_bars(
+                st.catalog.store_or_append_bars(
                     &ds_name,
                     &desc,
                     AssetClass::Crypto,
                     resolution,
                     DataProvenance::RealHistorical,
                     bars,
+                    append_to_existing,
                 )
             })
             .await?;
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
             Ok(Json(json!(info)))
         }
         "coinbase" => {
@@ -641,76 +1024,166 @@ async fn fetch_public_dataset(
                 format!("{clean}-USD")
             };
             let (gran, resolution, label) = match req.interval.as_str() {
-                "1m" => (60, Resolution::Minute, "1m"),
-                "5m" => (300, Resolution::Minute, "5m"),
-                "15m" => (900, Resolution::Minute, "15m"),
-                "1d" => (86400, Resolution::Daily, "1d"),
-                _ => (3600, Resolution::Hour, "1h"),
+                "1m" => (60_i64, Resolution::Minute, "1m"),
+                "5m" => (300_i64, Resolution::Minute, "5m"),
+                "15m" => (900_i64, Resolution::Minute, "15m"),
+                "1d" => (86_400_i64, Resolution::Daily, "1d"),
+                _ => (3_600_i64, Resolution::Hour, "1h"),
             };
-            let cb_enc = percent_encode_component(&cb_sym);
-            let url = format!(
-                "https://api.exchange.coinbase.com/products/{cb_enc}/candles?granularity={gran}"
-            );
-            let body = http_get_bytes(&url).await?;
-            let val: Value = serde_json::from_slice(&body).map_err(|_| {
-                let preview: String = String::from_utf8_lossy(&body).chars().take(160).collect();
-                anyhow::anyhow!("Non-JSON response from Coinbase Exchange: {preview}")
-            })?;
-            if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
-                return Err(anyhow::anyhow!("Coinbase Exchange error ({cb_sym}): {msg}").into());
-            }
-            let rows = val
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected Coinbase Exchange candles payload"))?;
             let bar_sym = cb_sym.replace('-', "");
-            let mut bars = Vec::with_capacity(rows.len());
-            for row in rows {
-                let Some(arr) = row.as_array() else { continue };
-                if arr.len() < 6 {
-                    continue;
-                }
-                let ts_sec = arr[0].as_i64().unwrap_or(0);
-                let low = arr[1].as_f64().unwrap_or(0.0);
-                let high = arr[2].as_f64().unwrap_or(0.0);
-                let open = arr[3].as_f64().unwrap_or(0.0);
-                let close = arr[4].as_f64().unwrap_or(0.0);
-                let volume = arr[5].as_f64().unwrap_or(0.0);
-                if ts_sec > 0 && close > 0.0 {
-                    bars.push(Bar {
-                        symbol: bar_sym.clone(),
-                        ts_ns: ts_sec * 1_000_000_000,
-                        open,
-                        high,
-                        low,
-                        close,
-                        volume,
-                    });
-                }
-            }
-            bars.sort_by_key(|b| b.ts_ns);
-            let limit = req.limit.clamp(50, 1000);
-            if bars.len() > limit {
-                bars = bars.split_off(bars.len() - limit);
-            }
-            if bars.is_empty() {
-                return Err(anyhow::anyhow!("Coinbase returned no valid candles for {cb_sym}").into());
-            }
             let ds_name = req
                 .dataset_name
+                .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("coinbase-{}-{label}", bar_sym.to_lowercase()));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+
+            let base_url = loopback_base
+                .unwrap_or_else(|| "https://api.exchange.coinbase.com".to_string());
+            let cb_enc = percent_encode_component(&cb_sym);
+            let paginated = start_ns.is_some() || end_ns.is_some();
+
+            let parse_cb_rows = |body: &[u8]| -> anyhow::Result<Vec<Bar>> {
+                let val: Value = serde_json::from_slice(body).map_err(|_| {
+                    let preview: String =
+                        String::from_utf8_lossy(body).chars().take(160).collect();
+                    anyhow::anyhow!("Non-JSON response from Coinbase Exchange: {preview}")
+                })?;
+                if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
+                    anyhow::bail!("Coinbase Exchange error ({cb_sym}): {msg}");
+                }
+                let rows = val.as_array().ok_or_else(|| {
+                    anyhow::anyhow!("Unexpected Coinbase Exchange candles payload")
+                })?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let Some(arr) = row.as_array() else { continue };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let ts_sec = arr[0].as_i64().unwrap_or(0);
+                    let low = arr[1].as_f64().unwrap_or(0.0);
+                    let high = arr[2].as_f64().unwrap_or(0.0);
+                    let open = arr[3].as_f64().unwrap_or(0.0);
+                    let close = arr[4].as_f64().unwrap_or(0.0);
+                    let volume = arr[5].as_f64().unwrap_or(0.0);
+                    if ts_sec > 0 && close > 0.0 {
+                        out.push(Bar {
+                            symbol: bar_sym.clone(),
+                            ts_ns: ts_sec * 1_000_000_000,
+                            open,
+                            high,
+                            low,
+                            close,
+                            volume,
+                        });
+                    }
+                }
+                out.sort_by_key(|b| b.ts_ns);
+                Ok(out)
+            };
+
+            let mut bars = if !paginated {
+                let url = format!("{base_url}/products/{cb_enc}/candles?granularity={gran}");
+                let body = http_get_bytes(&url).await?;
+                let mut out = parse_cb_rows(&body)?;
+                let limit = req.limit.clamp(50, 1000);
+                if out.len() > limit {
+                    out = out.split_off(out.len() - limit);
+                }
+                let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                    run_id: progress_run_id.clone(),
+                    processed: out.len(),
+                    total: out.len().max(1),
+                    pct: 100.0,
+                    p99_us: 0.0,
+                    equity: 1.0,
+                });
+                out
+            } else {
+                let page_candles = (req.limit.clamp(1, 300)) as i64;
+                let max_pages = req.max_pages.unwrap_or(40).clamp(1, 300);
+                let pacing = Duration::from_millis(req.pacing_ms.unwrap_or(150).min(5_000));
+                let end_sec = (end_ns.unwrap_or_else(quantlab_core::now_ns) / 1_000_000_000).max(1);
+                let mut cursor_sec = start_ns
+                    .map(|ns| (ns / 1_000_000_000).max(0))
+                    .unwrap_or_else(|| (end_sec - page_candles * gran * 3).max(0));
+                let est_total = (((end_sec - cursor_sec).max(gran) / gran) as usize + 1).max(1);
+                let mut acc = Vec::new();
+
+                for page_idx in 0..max_pages {
+                    if cursor_sec > end_sec {
+                        break;
+                    }
+                    if page_idx > 0 && !pacing.is_zero() {
+                        tokio::time::sleep(pacing).await;
+                    }
+                    let win_end = (cursor_sec + page_candles * gran - 1).min(end_sec);
+                    let s_iso = percent_encode_component(
+                        &chrono::TimeZone::timestamp_opt(&chrono::Utc, cursor_sec, 0)
+                            .single()
+                            .unwrap_or_else(chrono::Utc::now)
+                            .to_rfc3339(),
+                    );
+                    let e_iso = percent_encode_component(
+                        &chrono::TimeZone::timestamp_opt(&chrono::Utc, win_end, 0)
+                            .single()
+                            .unwrap_or_else(chrono::Utc::now)
+                            .to_rfc3339(),
+                    );
+                    let url = format!(
+                        "{base_url}/products/{cb_enc}/candles?granularity={gran}&start={s_iso}&end={e_iso}"
+                    );
+                    let body = http_get_bytes(&url).await?;
+                    let page_bars = parse_cb_rows(&body)?;
+                    acc.extend(page_bars);
+
+                    let pct = ((acc.len() as f64 / est_total as f64) * 100.0).clamp(1.0, 99.0);
+                    let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                        run_id: progress_run_id.clone(),
+                        processed: acc.len(),
+                        total: est_total.max(acc.len()),
+                        pct,
+                        p99_us: 0.0,
+                        equity: (page_idx + 1) as f64,
+                    });
+
+                    cursor_sec = win_end + 1;
+                }
+                acc
+            };
+
+            bars.sort_by_key(|b| b.ts_ns);
+            if bars.is_empty() {
+                return Err(
+                    anyhow::anyhow!("Coinbase returned no valid candles for {cb_sym}").into(),
+                );
+            }
             let desc = format!("Coinbase Exchange spot candles ({cb_sym} {label})");
+            let stream_tx = st.stream_tx.clone();
             let info = run_blocking(move || {
-                st.catalog.store_bars(
+                st.catalog.store_or_append_bars(
                     &ds_name,
                     &desc,
                     AssetClass::Crypto,
                     resolution,
                     DataProvenance::RealHistorical,
                     bars,
+                    append_to_existing,
                 )
             })
             .await?;
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
             Ok(Json(json!(info)))
         }
         "stooq" => {
@@ -721,30 +1194,75 @@ async fn fetch_public_dataset(
                 "1mo" | "m" => ("m", "1mo"),
                 _ => ("d", "1d"),
             };
-            let sym_enc = percent_encode_component(&stooq_sym);
-            let url = format!("https://stooq.com/q/d/l/?s={sym_enc}&i={stooq_i}");
-            let body = http_get_bytes(&url).await?;
-            let mut bars = parse_stooq_csv(&display_sym, &body)?;
-            let limit = req.limit.clamp(50, 5000);
-            if bars.len() > limit {
-                bars = bars.split_off(bars.len() - limit);
-            }
             let ds_name = req
                 .dataset_name
+                .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("stooq-{}-{label}", display_sym.to_lowercase()));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+
+            let base_url = loopback_base.unwrap_or_else(|| "https://stooq.com".to_string());
+            let sym_enc = percent_encode_component(&stooq_sym);
+            let mut url = format!("{base_url}/q/d/l/?s={sym_enc}&i={stooq_i}");
+            if let Some(sns) = start_ns {
+                let d1 = chrono::TimeZone::timestamp_nanos(&chrono::Utc, sns)
+                    .format("%Y%m%d")
+                    .to_string();
+                url.push_str(&format!("&d1={d1}"));
+            }
+            if let Some(ens) = end_ns {
+                let d2 = chrono::TimeZone::timestamp_nanos(&chrono::Utc, ens)
+                    .format("%Y%m%d")
+                    .to_string();
+                url.push_str(&format!("&d2={d2}"));
+            }
+            let body = http_get_bytes(&url).await?;
+            let mut bars = parse_stooq_csv(&display_sym, &body)?;
+            if let Some(sns) = start_ns {
+                bars.retain(|b| b.ts_ns >= sns);
+            }
+            if let Some(ens) = end_ns {
+                bars.retain(|b| b.ts_ns <= ens);
+            }
+            if start_ns.is_none() && end_ns.is_none() {
+                let limit = req.limit.clamp(50, 5000);
+                if bars.len() > limit {
+                    bars = bars.split_off(bars.len() - limit);
+                }
+            }
+            let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                run_id: progress_run_id.clone(),
+                processed: bars.len(),
+                total: bars.len().max(1),
+                pct: 100.0,
+                p99_us: 0.0,
+                equity: 1.0,
+            });
             let desc = format!("Stooq historical CSV OHLCV bars ({stooq_sym} {label})");
+            let stream_tx = st.stream_tx.clone();
             let info = run_blocking(move || {
-                st.catalog.store_bars(
+                st.catalog.store_or_append_bars(
                     &ds_name,
                     &desc,
                     AssetClass::Equity,
                     Resolution::Daily,
                     DataProvenance::RealHistorical,
                     bars,
+                    append_to_existing,
                 )
             })
             .await?;
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
             Ok(Json(json!(info)))
         }
         "yahoo" => {
@@ -752,100 +1270,151 @@ async fn fetch_public_dataset(
                 .strip_suffix(".US")
                 .unwrap_or(&raw_sym)
                 .to_string();
-            let (yh_interval, yh_range, resolution) = match req.interval.as_str() {
-                "1m" => ("1m", "7d", Resolution::Minute),
-                "5m" => ("5m", "60d", Resolution::Minute),
-                "15m" => ("15m", "60d", Resolution::Minute),
-                "1h" => ("1h", "730d", Resolution::Hour),
-                _ => ("1d", "5y", Resolution::Daily),
+            let (yh_interval, yh_range, resolution, chunk_secs) = match req.interval.as_str() {
+                "1m" => ("1m", "7d", Resolution::Minute, 6 * 86_400_i64),
+                "5m" => ("5m", "60d", Resolution::Minute, 55 * 86_400_i64),
+                "15m" => ("15m", "60d", Resolution::Minute, 55 * 86_400_i64),
+                "1h" => ("1h", "730d", Resolution::Hour, 365 * 86_400_i64),
+                _ => ("1d", "5y", Resolution::Daily, 1825 * 86_400_i64),
             };
-            let yh_enc = percent_encode_component(&yh_sym);
-            let url1 = format!(
-                "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
-            );
-            let body = match http_get_bytes(&url1).await {
-                Ok(b) => b,
-                Err(_) => {
-                    let url2 = format!(
-                        "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
-                    );
-                    http_get_bytes(&url2).await?
-                }
-            };
-            let val: Value = serde_json::from_slice(&body).map_err(|_| {
-                let preview: String = String::from_utf8_lossy(&body).chars().take(160).collect();
-                anyhow::anyhow!("Non-JSON response from Yahoo Finance: {preview}")
-            })?;
-            if let Some(desc) = val
-                .pointer("/chart/error/description")
-                .and_then(|d| d.as_str())
-            {
-                return Err(anyhow::anyhow!("Yahoo Finance error ({yh_sym}): {desc}").into());
-            }
-            let res0 = val
-                .pointer("/chart/result/0")
-                .ok_or_else(|| anyhow::anyhow!("No chart data found for symbol {yh_sym}"))?;
-            let timestamps = res0
-                .get("timestamp")
-                .and_then(|t| t.as_array())
-                .ok_or_else(|| anyhow::anyhow!("Missing timestamp array for {yh_sym}"))?;
-            let quote0 = res0
-                .pointer("/indicators/quote/0")
-                .ok_or_else(|| anyhow::anyhow!("Missing OHLCV quote payload for {yh_sym}"))?;
-            let opens = quote0.get("open").and_then(|v| v.as_array());
-            let highs = quote0.get("high").and_then(|v| v.as_array());
-            let lows = quote0.get("low").and_then(|v| v.as_array());
-            let closes = quote0.get("close").and_then(|v| v.as_array());
-            let volumes = quote0.get("volume").and_then(|v| v.as_array());
-
-            let mut bars = Vec::with_capacity(timestamps.len());
-            for (i, ts_v) in timestamps.iter().enumerate() {
-                let Some(ts_sec) = ts_v.as_i64() else { continue };
-                let o = opens.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
-                let h = highs.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
-                let l = lows.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
-                let c = closes.and_then(|a| a.get(i)).and_then(|v| v.as_f64());
-                let vol = volumes
-                    .and_then(|a| a.get(i))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                if let (Some(open), Some(high), Some(low), Some(close)) = (o, h, l, c) {
-                    if close > 0.0 {
-                        bars.push(Bar {
-                            symbol: yh_sym.clone(),
-                            ts_ns: ts_sec * 1_000_000_000,
-                            open,
-                            high,
-                            low,
-                            close,
-                            volume: vol,
-                        });
-                    }
-                }
-            }
-            let limit = req.limit.clamp(50, 5000);
-            if bars.len() > limit {
-                bars = bars.split_off(bars.len() - limit);
-            }
-            if bars.is_empty() {
-                return Err(anyhow::anyhow!("Yahoo Finance returned no valid bars for {yh_sym}").into());
-            }
             let ds_name = req
                 .dataset_name
+                .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("yahoo-{}-{yh_interval}", yh_sym.to_lowercase()));
+            start_ns = resolve_incremental_resume_start(
+                st.catalog.clone(),
+                &ds_name,
+                append_to_existing,
+                start_ns,
+            )
+            .await;
+
+            let yh_enc = percent_encode_component(&yh_sym);
+            let paginated = start_ns.is_some() || end_ns.is_some();
+
+            let mut bars = if !paginated {
+                let body = if let Some(ref base) = loopback_base {
+                    let url = format!(
+                        "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                    );
+                    http_get_bytes(&url).await?
+                } else {
+                    let url1 = format!(
+                        "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                    );
+                    match http_get_bytes(&url1).await {
+                        Ok(b) => b,
+                        Err(_) => {
+                            let url2 = format!(
+                                "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
+                            );
+                            http_get_bytes(&url2).await?
+                        }
+                    }
+                };
+                let mut out = parse_yahoo_chart_bars(&yh_sym, &body)?;
+                let limit = req.limit.clamp(50, 5000);
+                if out.len() > limit {
+                    out = out.split_off(out.len() - limit);
+                }
+                let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                    run_id: progress_run_id.clone(),
+                    processed: out.len(),
+                    total: out.len().max(1),
+                    pct: 100.0,
+                    p99_us: 0.0,
+                    equity: 1.0,
+                });
+                out
+            } else {
+                let max_pages = req.max_pages.unwrap_or(24).clamp(1, 120);
+                let pacing = Duration::from_millis(req.pacing_ms.unwrap_or(200).min(5_000));
+                let end_sec = (end_ns.unwrap_or_else(quantlab_core::now_ns) / 1_000_000_000).max(1);
+                let mut cursor_sec = start_ns
+                    .map(|ns| (ns / 1_000_000_000).max(0))
+                    .unwrap_or_else(|| (end_sec - chunk_secs).max(0));
+                let total_windows =
+                    (((end_sec - cursor_sec).max(1) / chunk_secs) as usize + 1).max(1);
+                let mut acc = Vec::new();
+
+                for page_idx in 0..max_pages {
+                    if cursor_sec >= end_sec {
+                        break;
+                    }
+                    if page_idx > 0 && !pacing.is_zero() {
+                        tokio::time::sleep(pacing).await;
+                    }
+                    let win_end = (cursor_sec + chunk_secs).min(end_sec);
+                    let body = if let Some(ref base) = loopback_base {
+                        let url = format!(
+                            "{base}/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                        );
+                        http_get_bytes(&url).await?
+                    } else {
+                        let url1 = format!(
+                            "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                        );
+                        match http_get_bytes(&url1).await {
+                            Ok(b) => b,
+                            Err(_) => {
+                                let url2 = format!(
+                                    "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&period1={cursor_sec}&period2={win_end}"
+                                );
+                                http_get_bytes(&url2).await?
+                            }
+                        }
+                    };
+                    let page_bars = parse_yahoo_chart_bars(&yh_sym, &body)?;
+                    acc.extend(page_bars);
+
+                    let pct = (((page_idx + 1) as f64 / total_windows as f64) * 100.0)
+                        .clamp(1.0, 99.0);
+                    let _ = st.stream_tx.send(EngineStreamEvent::Progress {
+                        run_id: progress_run_id.clone(),
+                        processed: acc.len(),
+                        total: acc.len().max(total_windows),
+                        pct,
+                        p99_us: 0.0,
+                        equity: (page_idx + 1) as f64,
+                    });
+
+                    cursor_sec = win_end;
+                }
+                acc
+            };
+
+            if let Some(sns) = start_ns {
+                bars.retain(|b| b.ts_ns >= sns);
+            }
+            if let Some(ens) = end_ns {
+                bars.retain(|b| b.ts_ns <= ens);
+            }
+            if bars.is_empty() {
+                return Err(
+                    anyhow::anyhow!("Yahoo Finance returned no valid bars for {yh_sym}").into(),
+                );
+            }
+            let asset_class = SymbolProperties::preset_for(&yh_sym).asset_class;
             let desc = format!("Yahoo Finance historical OHLCV bars ({yh_sym} {yh_interval})");
+            let stream_tx = st.stream_tx.clone();
             let info = run_blocking(move || {
-                st.catalog.store_bars(
+                st.catalog.store_or_append_bars(
                     &ds_name,
                     &desc,
-                    AssetClass::Equity,
+                    asset_class,
                     resolution,
                     DataProvenance::RealHistorical,
                     bars,
+                    append_to_existing,
                 )
             })
             .await?;
+            let _ = stream_tx.send(EngineStreamEvent::Completed {
+                run_id: progress_run_id,
+                status: BacktestStatus::Completed,
+                error: None,
+            });
             Ok(Json(json!(info)))
         }
         other => Err(anyhow::anyhow!("Unsupported public data provider: {other}").into()),
@@ -867,6 +1436,18 @@ struct FetchIbkrDatasetReq {
     pub dataset_name: Option<String>,
     #[serde(default)]
     pub ibkr: Option<IbkrConfig>,
+    #[serde(default)]
+    pub start_ts: Option<String>,
+    #[serde(default)]
+    pub end_ts: Option<String>,
+    #[serde(default)]
+    pub append_to_existing: bool,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub max_pages: Option<usize>,
+    #[serde(default)]
+    pub pacing_ms: Option<u64>,
 }
 
 fn default_ibkr_duration() -> String {
@@ -887,6 +1468,8 @@ async fn fetch_ibkr_dataset(
     if raw_sym.is_empty() {
         return Err(anyhow::anyhow!("Symbol cannot be empty").into());
     }
+    let (mut start_ns, end_ns) =
+        parse_optional_bounds_ns(req.start_ts.as_deref(), req.end_ts.as_deref())?;
     let cfg = match req.ibkr {
         Some(c) => c,
         None => {
@@ -896,6 +1479,27 @@ async fn fetch_ibkr_dataset(
                 .unwrap_or_default()
         }
     };
+    let bar_lower = req.bar_size.to_ascii_lowercase();
+    let tag_bar = bar_lower.replace(' ', "");
+    let ds_name = req
+        .dataset_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "ibkr-{}-{tag_bar}",
+                raw_sym.to_lowercase().replace(['/', '_'], "-")
+            )
+        });
+    let append_to_existing = req.append_to_existing;
+    start_ns = resolve_incremental_resume_start(
+        st.catalog.clone(),
+        &ds_name,
+        append_to_existing,
+        start_ns,
+    )
+    .await;
+
     let hist_req = IbkrHistoricalRequest {
         symbol: raw_sym.clone(),
         duration_str: req.duration_str.clone(),
@@ -903,45 +1507,74 @@ async fn fetch_ibkr_dataset(
         what_to_show: req.what_to_show.clone(),
         use_rth: req.use_rth,
     };
-    let bars = fetch_ibkr_historical_bars(&cfg, &hist_req).await?;
+    let progress_run_id = req
+        .run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ibkr-backfill-{}", uuid::Uuid::new_v4()));
+    let tx_progress = st.stream_tx.clone();
+    let rid_progress = progress_run_id.clone();
 
-    let bar_lower = req.bar_size.to_ascii_lowercase();
-    let resolution = if bar_lower.contains("day") || bar_lower.contains("week") || bar_lower.contains("month") {
-        Resolution::Daily
-    } else if bar_lower.contains("hour") {
-        Resolution::Hour
-    } else if bar_lower.contains("sec") {
-        Resolution::Second
-    } else {
-        Resolution::Minute
-    };
+    let bars = fetch_ibkr_historical_bars_paginated(
+        &cfg,
+        &hist_req,
+        start_ns,
+        end_ns,
+        req.max_pages.unwrap_or(24),
+        req.pacing_ms.unwrap_or(250),
+        move |page, max_p, total_bars| {
+            let pct = ((page as f64 / max_p.max(1) as f64) * 100.0).clamp(1.0, 99.0);
+            let _ = tx_progress.send(EngineStreamEvent::Progress {
+                run_id: rid_progress.clone(),
+                processed: total_bars,
+                total: total_bars.max(1),
+                pct,
+                p99_us: 0.0,
+                equity: page as f64,
+            });
+        },
+    )
+    .await?;
+
+    let resolution =
+        if bar_lower.contains("day") || bar_lower.contains("week") || bar_lower.contains("month") {
+            Resolution::Daily
+        } else if bar_lower.contains("hour") {
+            Resolution::Hour
+        } else if bar_lower.contains("sec") {
+            Resolution::Second
+        } else {
+            Resolution::Minute
+        };
     let asset_class = match cfg.sec_type.trim().to_uppercase().as_str() {
         "CASH" => AssetClass::Forex,
         "FUT" => AssetClass::Futures,
         "CRYPTO" => AssetClass::Crypto,
         _ => AssetClass::Equity,
     };
-    let tag_bar = bar_lower.replace(' ', "");
-    let ds_name = req
-        .dataset_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("ibkr-{}-{tag_bar}", raw_sym.to_lowercase().replace(['/', '_'], "-")));
     let desc = format!(
         "IBKR TWS/Gateway historical OHLCV bars ({} {}, duration={}, what={})",
         raw_sym, req.bar_size, req.duration_str, req.what_to_show
     );
 
+    let stream_tx = st.stream_tx.clone();
     let info = run_blocking(move || {
-        st.catalog.store_bars(
+        st.catalog.store_or_append_bars(
             &ds_name,
             &desc,
             asset_class,
             resolution,
             DataProvenance::RealHistorical,
             bars,
+            append_to_existing,
         )
     })
     .await?;
+    let _ = stream_tx.send(EngineStreamEvent::Completed {
+        run_id: progress_run_id,
+        status: BacktestStatus::Completed,
+        error: None,
+    });
     Ok(Json(json!(info)))
 }
 
@@ -956,6 +1589,7 @@ async fn upload_dataset(
     let mut resolution = Resolution::Minute;
     let mut provenance = DataProvenance::RealHistorical;
     let mut is_tick = false;
+    let mut explicit_schema: Option<DatasetSchemaKind> = None;
     let mut filename = "upload.csv".to_string();
     let max_bytes = max_upload_bytes();
     let tmp_guard = TempFileGuard::new(
@@ -993,6 +1627,13 @@ async fn upload_dataset(
             "is_tick" => {
                 let s = field.text().await.unwrap_or_default();
                 is_tick = s == "true" || s == "1";
+            }
+            "schema_kind" => {
+                let s = field.text().await.unwrap_or_default();
+                if let Ok(parsed) = serde_json::from_str::<DatasetSchemaKind>(&format!("\"{s}\""))
+                {
+                    explicit_schema = Some(parsed);
+                }
             }
             "file" => {
                 if let Some(fname) = field.file_name() {
@@ -1038,11 +1679,20 @@ async fn upload_dataset(
             .trim_end_matches(".csv")
             .trim_end_matches(".parquet")
             .trim_end_matches(".pq")
+            .trim_end_matches(".jsonl")
+            .trim_end_matches(".ndjson")
             .to_string();
     }
+    let resolved_schema = explicit_schema.or_else(|| {
+        if is_tick {
+            Some(DatasetSchemaKind::Ticks)
+        } else {
+            None
+        }
+    });
 
     let (info, report) = run_blocking(move || {
-        let res = st.catalog.import_file(
+        let res = st.catalog.import_file_with_schema(
             &name,
             &description,
             &filename,
@@ -1050,7 +1700,7 @@ async fn upload_dataset(
             asset_class,
             resolution,
             provenance,
-            is_tick,
+            resolved_schema,
             tmp_guard.path(),
         );
         drop(tmp_guard);
