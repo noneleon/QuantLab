@@ -2,12 +2,12 @@
 
 Indicators run natively in O(1) inside the Rust engine; strategy code is loaded dynamically.
 """
-from quantlab import QCAlgorithm
+from AlgorithmImports import QCAlgorithm
 
 
 class SmaCrossoverPython(QCAlgorithm):
     def initialize(self):
-        self.symbol = str(self.get_parameter("symbol", "SPY"))
+        self.symbol = str(self.get_parameter("symbol", "SPY")).strip().upper()
         self.fast_period = int(self.get_parameter("fast", 10))
         self.slow_period = int(self.get_parameter("slow", 30))
         self.allocation = float(self.get_parameter("allocation", 0.95))

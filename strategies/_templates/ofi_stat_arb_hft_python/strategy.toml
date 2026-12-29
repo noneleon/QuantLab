@@ -2,7 +2,7 @@ name = "OFI + Microprice HFT Alpha Maker (Python)"
 description = "Cont-Kukanov-Stoikov OFI + Multi-Level OBI + Stoikov Microprice HFT alpha maker harvesting spread and -0.20 bps Maker Rebates with VPIN toxicity shield"
 language = "python"
 entry_file = "main.py"
-default_dataset = "synth-btcusdt-25ms"
+default_dataset = "synth-btcusdt-ticks"
 resolution = "tick"
 tags = ["hft", "ofi", "microprice", "maker-rebate", "python"]
 

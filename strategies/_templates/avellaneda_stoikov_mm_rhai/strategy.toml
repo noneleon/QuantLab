@@ -2,7 +2,7 @@ name = "Avellaneda-Stoikov HFT Market Maker (Rhai μs)"
 description = "Sub-millisecond inventory-skewed market maker anchored on Stoikov Microprice with OBI/VPIN adverse-selection shield and FIFO queue-preserving Post-Only quotes"
 language = "rhai"
 entry_file = "main.rhai"
-default_dataset = "synth-btcusdt-25ms"
+default_dataset = "synth-btcusdt-ticks"
 resolution = "tick"
 tags = ["hft", "market-making", "avellaneda-stoikov", "vpin", "rhai"]
 

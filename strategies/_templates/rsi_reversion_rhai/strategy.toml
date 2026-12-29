@@ -14,3 +14,6 @@ oversold = 32.0
 overbought = 68.0
 max_hold_bars = 20
 allocation = 0.90
+atr_period = 14
+max_atr_pct = 0.045
+atr_stop_mult = 2.5

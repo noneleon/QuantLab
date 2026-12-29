@@ -1,7 +1,7 @@
 // Dual SMA Crossover — Dynamic Rhai Strategy (runs in-process in Rust at microsecond latency)
 
 fn initialize(ctx) {
-    let sym = ctx.param_str("symbol", "SPY");
+    let sym = ctx.param_symbol("symbol", "SPY");
     let fast = ctx.param_int("fast", 12);
     let slow = ctx.param_int("slow", 36);
     let alloc = ctx.param_float("allocation", 0.95);

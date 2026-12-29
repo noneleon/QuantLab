@@ -86,8 +86,9 @@ fn hft_microstructure_profiler_detects_positive_predictive_alpha_and_vpin() {
 fn rhai_avellaneda_stoikov_hft_market_maker_earns_maker_rebates_with_fifo_queue() {
     let root = repo_root();
     let runtime_dir = root.join("runtime");
-    let projects = StrategyProjectStore::open(&root).expect("open StrategyProjectStore");
     let (tmp_dir, catalog) = temp_catalog_with_hft_ticks(8_000);
+    let projects = StrategyProjectStore::open_with_workspace(&root, &tmp_dir.join("workspace"))
+        .expect("open StrategyProjectStore");
 
     let project = projects
         .get_project("avellaneda_stoikov_mm_rhai")
@@ -162,8 +163,9 @@ fn rhai_avellaneda_stoikov_hft_market_maker_earns_maker_rebates_with_fifo_queue(
 fn python_ofi_stat_arb_hft_sniper_and_rayon_latency_sweep_work() {
     let root = repo_root();
     let runtime_dir = root.join("runtime");
-    let projects = StrategyProjectStore::open(&root).expect("open StrategyProjectStore");
     let (tmp_dir, catalog) = temp_catalog_with_hft_ticks(3_500);
+    let projects = StrategyProjectStore::open_with_workspace(&root, &tmp_dir.join("workspace"))
+        .expect("open StrategyProjectStore");
 
     let project = projects
         .get_project("ofi_stat_arb_hft_python")

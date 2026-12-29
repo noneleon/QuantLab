@@ -72,6 +72,11 @@ impl ScriptContext {
         }
     }
 
+    fn param_symbol(&mut self, key: ImmutableString, default: ImmutableString) -> ImmutableString {
+        let raw = self.param_str(key, default);
+        raw.trim().to_uppercase().into()
+    }
+
     fn param_int(&mut self, key: ImmutableString, default: i64) -> i64 {
         let g = self.inner.lock();
         match g.parameters.get(key.as_str()) {
@@ -747,6 +752,7 @@ pub fn create_rhai_engine() -> Engine {
     engine
         .register_type_with_name::<ScriptContext>("AlgoContext")
         .register_fn("param_str", ScriptContext::param_str)
+        .register_fn("param_symbol", ScriptContext::param_symbol)
         .register_fn("param_int", ScriptContext::param_int)
         .register_fn("param_float", ScriptContext::param_float)
         .register_fn("state_set", ScriptContext::state_set)

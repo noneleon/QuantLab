@@ -2,7 +2,7 @@
 // Runs directly on 50ms tick streams to exercise sub-millisecond Rust engine latency.
 
 fn initialize(ctx) {
-    let sym = ctx.param_str("symbol", "BTCUSDT");
+    let sym = ctx.param_symbol("symbol", "BTCUSDT");
     let fast = ctx.param_int("fast_ticks", 20);
     let slow = ctx.param_int("slow_ticks", 80);
 
@@ -14,13 +14,14 @@ fn initialize(ctx) {
     ctx.state_set("cooldown", ctx.param_int("cooldown_ticks", 30));
     ctx.state_set("ticks_since_trade", 9999);
     ctx.state_set("tick_count", 0);
+    ctx.state_set("inflight_until_tick", 0);
 
     ctx.log("Initialized HFT Tick Microstructure on " + sym);
 }
 
 fn on_tick(ctx, tick) {
     let sym = ctx.state_str("symbol");
-    if tick.symbol != sym {
+    if tick.symbol != sym || tick.price <= 0.0 {
         return;
     }
 
@@ -51,7 +52,8 @@ fn on_tick(ctx, tick) {
     }
 
     let cooldown = ctx.state_int("cooldown", 30);
-    if since < cooldown {
+    let inflight_until = ctx.state_int("inflight_until_tick", 0);
+    if since < cooldown || count < inflight_until {
         return;
     }
 
@@ -63,9 +65,17 @@ fn on_tick(ctx, tick) {
         let buy_qty = qty_size - pos;
         ctx.market_order(sym, buy_qty);
         ctx.state_set("ticks_since_trade", 0);
+        ctx.state_set("inflight_until_tick", count + 100);
     } else if fast < slow && imbalance < -thresh && pos >= 0.0 {
         let sell_qty = qty_size + pos;
         ctx.market_order(sym, -sell_qty);
         ctx.state_set("ticks_since_trade", 0);
+        ctx.state_set("inflight_until_tick", count + 100);
+    }
+}
+
+fn on_order_event(ctx, order) {
+    if order.status == "filled" || order.status == "cancelled" || order.status == "rejected" {
+        ctx.state_set("inflight_until_tick", 0);
     }
 }

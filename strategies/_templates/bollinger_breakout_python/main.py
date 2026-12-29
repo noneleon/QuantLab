@@ -4,7 +4,7 @@ from AlgorithmImports import QCAlgorithm
 
 class BollingerBreakout(QCAlgorithm):
     def initialize(self):
-        self.symbol = str(self.get_parameter("symbol", "AAPL"))
+        self.symbol = str(self.get_parameter("symbol", "AAPL")).strip().upper()
         period = int(self.get_parameter("bb_period", 20))
         std_k = float(self.get_parameter("bb_std", 2.0))
         rsi_p = int(self.get_parameter("rsi_period", 14))
