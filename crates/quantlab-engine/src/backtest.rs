@@ -118,6 +118,7 @@ pub enum EngineStreamEvent {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_backtest(
     run_id: Option<String>,
     project: &StrategyProject,

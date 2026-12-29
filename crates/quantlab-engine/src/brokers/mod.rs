@@ -75,6 +75,7 @@ pub struct BrokerReconciliation {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum BrokerEvent {
     Tick(Tick),
     OrderBook(OrderBookSnapshot),

@@ -1169,6 +1169,12 @@ impl Vwap {
     }
 }
 
+impl Default for Vwap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Rolling fixed-window VWAP over the last `period` bars/observations.
 #[derive(Debug, Clone)]
 pub struct RollingVwap {
@@ -1245,6 +1251,12 @@ impl Obv {
 
     pub fn current(&self) -> IndicatorValue {
         IndicatorValue::simple(self.value, self.ready)
+    }
+}
+
+impl Default for Obv {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

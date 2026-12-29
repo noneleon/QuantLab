@@ -41,16 +41,12 @@ pub enum OptimizationMethod {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum WalkForwardMode {
+    #[default]
     Single,
     Rolling,
     Anchored,
-}
-
-impl Default for WalkForwardMode {
-    fn default() -> Self {
-        Self::Single
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,11 +176,11 @@ fn align_cut_to_ts_boundary(events: &[MarketEvent], raw_cut: usize) -> usize {
 /// Computes timestamp-aligned IS and OOS slices, carrying a warm-up prefix from the tail of IS
 /// into OOS (`oos_warmup_events`) so indicators start warm at the exact OOS boundary without
 /// splitting multi-symbol events that share the same timestamp.
-fn split_walk_forward_events<'a>(
-    events: &'a [MarketEvent],
+fn split_walk_forward_events(
+    events: &[MarketEvent],
     split_ratio: f64,
     min_warmup_events: usize,
-) -> (&'a [MarketEvent], Option<(&'a [MarketEvent], usize)>) {
+) -> (&[MarketEvent], Option<(&[MarketEvent], usize)>) {
     let ratio = split_ratio.clamp(0.4, 0.9);
     let raw_cut = ((events.len() as f64) * ratio) as usize;
     if raw_cut <= 10 || events.len().saturating_sub(raw_cut) <= 10 {
@@ -204,13 +200,13 @@ fn split_walk_forward_events<'a>(
 }
 
 /// Builds multi-window Rolling or Anchored walk-forward `(is_slice, oos_slice_with_warmup, oos_warmup_len)` folds.
-fn build_walk_forward_folds<'a>(
-    events: &'a [MarketEvent],
+fn build_walk_forward_folds(
+    events: &[MarketEvent],
     mode: WalkForwardMode,
     windows: usize,
     is_ratio: f64,
     min_warmup_events: usize,
-) -> Vec<(&'a [MarketEvent], &'a [MarketEvent], usize)> {
+) -> Vec<(&[MarketEvent], &[MarketEvent], usize)> {
     let k = windows.clamp(2, 10);
     let n = events.len();
     if n < (k + 2) * 12 {
@@ -320,6 +316,7 @@ fn objective_from_metrics(metrics: &BacktestMetrics, objective: &str) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_combo(
     idx: usize,
     combo: HashMap<String, Value>,
@@ -601,6 +598,7 @@ pub fn compute_deflated_sharpe_ratio(
 ) -> (f64, f64, f64) {
     let n_trials = all_trial_srs.len().max(1);
     let sr_std_ann = sample_std(all_trial_srs);
+    #[allow(clippy::approx_constant)]
     let gamma = 0.577_215_664_9_f64;
     let sr_0_ann = if n_trials <= 1 {
         0.0
@@ -662,6 +660,9 @@ impl<'a> TrialControl<'a> {
     }
 }
 
+type TrialEvalRow = (OptimizationTrial, f64, f64, usize);
+type TrialPassOutput = (Vec<TrialEvalRow>, usize, bool);
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_pass_trials(
     project: &StrategyProject,
@@ -672,7 +673,7 @@ fn run_single_pass_trials(
     oos_plan: Option<(&[MarketEvent], usize)>,
     req: &OptimizationRequest,
     ctrl: &TrialControl<'_>,
-) -> (Vec<(OptimizationTrial, f64, f64, usize)>, usize, bool) {
+) -> TrialPassOutput {
     let limit = req.max_trials.clamp(1, ctrl.max_trials_cap.max(1));
     if req.method == OptimizationMethod::BayesianTpe {
         let dims = req.param_ranges.len();

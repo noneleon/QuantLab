@@ -2312,7 +2312,7 @@ async fn upload_dataset(
             .trim_end_matches(".ndjson")
             .to_string();
     }
-    let resolved_schema = explicit_schema.or_else(|| {
+    let resolved_schema = explicit_schema.or({
         if is_tick {
             Some(DatasetSchemaKind::Ticks)
         } else {

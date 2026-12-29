@@ -11,7 +11,9 @@ use crate::research::pearson_corr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AllocationMode {
+    #[default]
     EqualWeight,
     InverseVolatility,
     Custom,
@@ -19,12 +21,6 @@ pub enum AllocationMode {
     MinVariance,
     MinCvar,
     Hrp,
-}
-
-impl Default for AllocationMode {
-    fn default() -> Self {
-        Self::EqualWeight
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

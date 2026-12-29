@@ -5,16 +5,12 @@ use crate::types::{AssetClass, OrderSide, TimestampNs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DatasetSchemaKind {
+    #[default]
     Bars,
     Ticks,
     OrderBookL2,
-}
-
-impl Default for DatasetSchemaKind {
-    fn default() -> Self {
-        Self::Bars
-    }
 }
 
 fn default_quote_currency() -> String {

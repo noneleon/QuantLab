@@ -99,6 +99,7 @@ fn infer_periods_per_year(sampled_len: usize, span_days: f64, dt_sec: f64) -> f6
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_metrics(
     initial_cash: f64,
     equity_curve: &[EquityPoint],

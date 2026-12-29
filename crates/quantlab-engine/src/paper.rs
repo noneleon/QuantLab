@@ -139,6 +139,7 @@ fn resolve_effective_feed(
     Ok(eff)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_public_market_feed(
     feed_source: MarketFeedSource,
     venue: ExecutionVenue,
@@ -354,6 +355,7 @@ pub struct PaperSessionSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum PaperWsEvent {
     Snapshot { snapshot: PaperSessionSnapshot },
     Log { session_id: String, entry: LogEntry },
@@ -1143,9 +1145,7 @@ impl PaperEngineManager {
             _ => ExchangeCalendar::Crypto24x7,
         };
 
-        for (comp_spec, (project, project_dir)) in
-            spec.components.iter().zip(components.into_iter())
-        {
+        for (comp_spec, (project, project_dir)) in spec.components.iter().zip(components) {
             let mut merged_params: HashMap<String, Value> = project
                 .manifest
                 .parameters
@@ -3375,7 +3375,7 @@ impl IbkrSessionOmsState {
             .cloned()
             .chain(self.rejected_local_orders.iter().cloned())
             .collect();
-        all.sort_by(|a, b| b.updated_ts_ns.cmp(&a.updated_ts_ns));
+        all.sort_by_key(|a| std::cmp::Reverse(a.updated_ts_ns));
         all.truncate(50);
         all
     }
@@ -5681,6 +5681,7 @@ fn evaluate_strategy_on_tick(
 
             *primary_event_count += 1;
             for (every_n, sched_name) in schedules {
+                #[allow(clippy::manual_is_multiple_of)]
                 if *every_n > 0 && (*primary_event_count) % *every_n == 0 {
                     match runtime.on_schedule(sched_name, &view) {
                         Ok(acts) => all_actions.extend(acts),
@@ -5708,6 +5709,7 @@ fn evaluate_strategy_on_tick(
                 history: Some(&hist_arc),
             };
             for (every_n, sched_name) in schedules {
+                #[allow(clippy::manual_is_multiple_of)]
                 if *every_n > 0 && (*primary_event_count) % *every_n == 0 {
                     match runtime.on_schedule(sched_name, &view) {
                         Ok(acts) => all_actions.extend(acts),
@@ -6555,6 +6557,7 @@ async fn run_broker_adapter_session(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use quantlab_core::Bar;

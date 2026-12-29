@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)]
 use quantlab_core::{
     ExecutionConfig, OrderSide, OrderStatus, OrderType, RiskConfig, StrategyLanguage,
 };
@@ -1049,13 +1050,15 @@ fn on_tick(ctx, tick) {
     );
 
     // Verify real-time ObjectStore persistence sink received both init and tick StoreSet keys!
-    let saved = persisted_store.lock();
-    assert_eq!(saved.get("boot_flag").map(|s| s.as_str()), Some("1"));
-    assert_eq!(saved.get("ordered").map(|s| s.as_str()), Some("1"));
-    assert!(
-        saved.contains_key("last_tick_px"),
-        "Live StoreSet mutations must be persisted via ObjectStorePersistFn sink"
-    );
+    {
+        let saved = persisted_store.lock();
+        assert_eq!(saved.get("boot_flag").map(|s| s.as_str()), Some("1"));
+        assert_eq!(saved.get("ordered").map(|s| s.as_str()), Some("1"));
+        assert!(
+            saved.contains_key("last_tick_px"),
+            "Live StoreSet mutations must be persisted via ObjectStorePersistFn sink"
+        );
+    }
 
     manager.stop(&snap.id).await.unwrap();
     let _ = store.delete_project(&proj.id);

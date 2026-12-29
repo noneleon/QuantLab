@@ -547,12 +547,13 @@ impl RiskGate {
         let sym_open_sell_after = sym_sell_after_agg.total();
 
         // Enforce short-selling prohibition (including open resting sell orders).
-        if !cfg.allow_short && req.side == OrderSide::Sell {
-            if sym_open_sell_after > current_qty.max(0.0) + 1e-9 {
-                return RiskDecision::reject(
-                    "Short selling disabled by account/brokerage model (including open sell orders)",
-                );
-            }
+        if !cfg.allow_short
+            && req.side == OrderSide::Sell
+            && sym_open_sell_after > current_qty.max(0.0) + 1e-9
+        {
+            return RiskDecision::reject(
+                "Short selling disabled by account/brokerage model (including open sell orders)",
+            );
         }
 
         // Enforce AccountType::Cash buying power constraint (cash >= frozen open buys + new buy + est fee).
@@ -717,6 +718,7 @@ impl RiskGate {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use quantlab_core::{OrderStatus, Position, TimeInForce};

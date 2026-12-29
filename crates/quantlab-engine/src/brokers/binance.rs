@@ -1246,14 +1246,13 @@ impl BinanceRestCore {
         }
 
         // Futures batch-create path when placing two fresh quotes simultaneously
-        if self.is_futures
-            && existing_bid.is_none()
-            && existing_ask.is_none()
-            && bid_target.is_some()
-            && ask_target.is_some()
-        {
-            let bp = bid_target.unwrap();
-            let ap = ask_target.unwrap();
+        if let (true, None, None, Some(bp), Some(ap)) = (
+            self.is_futures,
+            existing_bid.as_ref(),
+            existing_ask.as_ref(),
+            bid_target,
+            ask_target,
+        ) {
             self.seq += 1;
             let bid_cid = format!("ql-q-{}-b", self.seq);
             self.seq += 1;

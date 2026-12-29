@@ -20,7 +20,9 @@ pub const STANDARD_LIVE_PORTS: &[u16] = &[7496, 4001];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ExecutionVenue {
+    #[default]
     LocalPaper,
     IbkrPaper,
     IbkrLive,
@@ -34,12 +36,6 @@ pub enum ExecutionVenue {
     OkxLive,
     AlpacaPaper,
     AlpacaLive,
-}
-
-impl Default for ExecutionVenue {
-    fn default() -> Self {
-        Self::LocalPaper
-    }
 }
 
 impl ExecutionVenue {
@@ -157,15 +153,11 @@ impl ExecutionVenue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum IbkrTradingMode {
+    #[default]
     Paper,
     Live,
-}
-
-impl Default for IbkrTradingMode {
-    fn default() -> Self {
-        Self::Paper
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1359,6 +1351,7 @@ pub fn encode_place_order_fields(
 
 /// Converts QuantLab order request attributes into one or more IBKR wire orders
 /// (single order or native parent + TP/SL OCO bracket group).
+#[allow(clippy::too_many_arguments)]
 pub fn build_ibkr_wire_orders(
     first_order_id: &mut i64,
     side: OrderSide,
@@ -1745,10 +1738,8 @@ where
                     req_id: erid,
                     code,
                     message,
-                } => {
-                    if !is_informational_ibkr_code(code) && (erid == req_id as i64 || erid == -1) {
-                        bail!("IBKR Historical Data error [{code}]: {message}");
-                    }
+                } if !is_informational_ibkr_code(code) && (erid == req_id as i64 || erid == -1) => {
+                    bail!("IBKR Historical Data error [{code}]: {message}");
                 }
                 _ => {}
             }
@@ -1982,7 +1973,7 @@ pub fn make_ibkr_position(
         avg_cost
     };
     let mv = quantity * px;
-    let upnl = unrealized_pnl.unwrap_or_else(|| (px - avg_cost) * quantity);
+    let upnl = unrealized_pnl.unwrap_or((px - avg_cost) * quantity);
     Position {
         symbol: symbol.to_uppercase(),
         quantity,
@@ -2281,6 +2272,7 @@ pub fn now_order_ts_ns() -> i64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 

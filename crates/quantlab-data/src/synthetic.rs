@@ -136,12 +136,9 @@ fn box_muller(rng: &mut ChaCha8Rng) -> f64 {
 
 pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
     let sym_cap = spec.symbols.len().min(MAX_SYNTHETIC_SYMBOLS);
-    let per_sym_cap = if sym_cap > 0 {
-        spec.count_per_symbol
-            .min(MAX_SYNTHETIC_TOTAL_BARS / sym_cap)
-    } else {
-        0
-    };
+    let per_sym_cap = MAX_SYNTHETIC_TOTAL_BARS
+        .checked_div(sym_cap)
+        .map_or(0, |cap| spec.count_per_symbol.min(cap));
     let step_secs: i64 = match spec.resolution {
         Resolution::Daily => 86_400,
         Resolution::Hour => 3_600,

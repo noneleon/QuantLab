@@ -64,18 +64,14 @@ pub fn parse_timestamp_ns(raw: &str) -> Option<TimestampNs> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Resolution {
     Tick,
     Second,
+    #[default]
     Minute,
     Hour,
     Daily,
-}
-
-impl Default for Resolution {
-    fn default() -> Self {
-        Self::Minute
-    }
 }
 
 impl Resolution {
@@ -115,7 +111,9 @@ impl Resolution {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AssetClass {
+    #[default]
     Equity,
     Crypto,
     Futures,
@@ -123,25 +121,15 @@ pub enum AssetClass {
     Custom,
 }
 
-impl Default for AssetClass {
-    fn default() -> Self {
-        Self::Equity
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DataProvenance {
+    #[default]
     RealHistorical,
     LiveRecorded,
     Synthetic,
     Sample,
-}
-
-impl Default for DataProvenance {
-    fn default() -> Self {
-        Self::RealHistorical
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,17 +230,13 @@ pub enum OrderType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum TimeInForce {
+    #[default]
     Gtc,
     Ioc,
     Fok,
     Day,
-}
-
-impl Default for TimeInForce {
-    fn default() -> Self {
-        Self::Gtc
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -435,7 +419,9 @@ pub struct PortfolioSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum BrokeragePreset {
+    #[default]
     Custom,
     InteractiveBrokers,
     BinanceSpot,
@@ -444,39 +430,25 @@ pub enum BrokeragePreset {
     HftMakerRebate,
 }
 
-impl Default for BrokeragePreset {
-    fn default() -> Self {
-        Self::Custom
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AccountType {
+    #[default]
     Margin,
     Cash,
-}
-
-impl Default for AccountType {
-    fn default() -> Self {
-        Self::Margin
-    }
 }
 
 /// Controls when orders submitted from a bar event are eligible to fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum BarFillMode {
     /// Causal default: orders placed on bar N fill on bar N+1 open (zero look-ahead bias).
+    #[default]
     NextBarOpen,
     /// Explicit closing-auction simulation: marketable orders on bar N may fill at bar N close.
     SameBarClose,
-}
-
-impl Default for BarFillMode {
-    fn default() -> Self {
-        Self::NextBarOpen
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -259,7 +259,7 @@ impl PortfolioAccountant {
                 .open_base_cost
                 .get(&sym)
                 .copied()
-                .unwrap_or_else(|| old_qty * pos.avg_cost * unit_scale);
+                .unwrap_or(old_qty * pos.avg_cost * unit_scale);
             let closed_base_cost = prev_base_cost * close_ratio;
             let closed_proceeds_base = if old_qty > 0.0 {
                 closed * fill.price * unit_scale

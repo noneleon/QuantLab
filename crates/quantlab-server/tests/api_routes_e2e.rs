@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)]
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},

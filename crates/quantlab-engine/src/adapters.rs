@@ -6,7 +6,9 @@ use tokio_tungstenite::connect_async;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum MarketFeedSource {
+    #[default]
     SimulatedTick,
     BinanceWs,
     BinanceHftL2,
@@ -14,12 +16,6 @@ pub enum MarketFeedSource {
     OkxWs,
     AlpacaWs,
     IbkrTws,
-}
-
-impl Default for MarketFeedSource {
-    fn default() -> Self {
-        Self::SimulatedTick
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +112,7 @@ pub fn list_available_adapters() -> Vec<AdapterDescriptor> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -458,9 +455,7 @@ pub async fn stream_bybit_public_ws(
     tx: mpsc::Sender<LiveMarketPacket>,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let sym_upper = validate_market_symbol(&symbol)?
-        .replace('-', "")
-        .replace('/', "");
+    let sym_upper = validate_market_symbol(&symbol)?.replace(['-', '/'], "");
     let url = if is_testnet {
         "wss://stream-testnet.bybit.com/v5/public/linear"
     } else {
@@ -617,7 +612,7 @@ pub async fn stream_bybit_public_ws_url(
                         .get("lastPrice")
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or_else(|| if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
+                        .unwrap_or(if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
                     if last > 0.0 {
                         if bid > 0.0 { best_bid = bid; }
                         if ask > 0.0 { best_ask = ask; }
@@ -815,7 +810,7 @@ pub async fn stream_okx_public_ws_url(
                             .get("last")
                             .and_then(|v| v.as_str())
                             .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or_else(|| if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
+                            .unwrap_or(if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
                         let last_sz = item.get("lastSz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                         if last > 0.0 {
                             if bid > 0.0 { best_bid = bid; }
@@ -921,7 +916,7 @@ pub async fn stream_alpaca_public_ws_url(
                     let ts_ns = item
                         .get("t")
                         .and_then(|v| v.as_str())
-                        .and_then(|s| quantlab_core::parse_timestamp_ns(s))
+                        .and_then(quantlab_core::parse_timestamp_ns)
                         .unwrap_or_else(now_ns);
                     let sym = item
                         .get("S")

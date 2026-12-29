@@ -875,6 +875,7 @@ impl DataCatalog {
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn store_l2_events(
         &self,
         name: &str,

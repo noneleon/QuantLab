@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)]
 use quantlab_core::{
     AssetClass, ExecutionConfig, OrderStatus, Resolution, RiskConfig, StrategyLanguage,
 };
