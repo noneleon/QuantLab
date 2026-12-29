@@ -77,7 +77,7 @@ impl MatchingEngine {
         let symbol = req.symbol.to_uppercase();
         let eff_ts_ns = ts_ns.saturating_add(self.latency_ns());
 
-        let decision = risk.check_order(&req, ref_price, &snap);
+        let decision = risk.check_order(&req, ref_price, &snap, &self.config, &self.open_orders);
         if !decision.approved {
             let rejected = Order {
                 id,
@@ -107,46 +107,6 @@ impl MatchingEngine {
             };
             self.record_order(rejected.clone());
             return (rejected, None);
-        }
-
-        if !self.config.allow_short && req.side == OrderSide::Sell {
-            let cur_qty = snap
-                .positions
-                .get(&symbol)
-                .map(|p| p.quantity)
-                .unwrap_or(0.0);
-            if req.quantity > cur_qty + 1e-9 {
-                let rejected = Order {
-                    id,
-                    client_order_id,
-                    symbol,
-                    side: req.side,
-                    order_type: req.order_type,
-                    quantity: req.quantity,
-                    filled_qty: 0.0,
-                    avg_fill_price: 0.0,
-                    limit_price: req.limit_price,
-                    stop_price: req.stop_price,
-                    trailing_amount: req.trailing_amount,
-                    trailing_pct: req.trailing_pct,
-                    oco_group: req.oco_group,
-                    time_in_force: req.time_in_force,
-                    post_only: req.post_only,
-                    queue_ahead_qty: 0.0,
-                    effective_ts_ns: eff_ts_ns,
-                    status: OrderStatus::RiskRejected,
-                    fee: 0.0,
-                    slippage: 0.0,
-                    created_ts_ns: ts_ns,
-                    updated_ts_ns: ts_ns,
-                    reject_reason: Some(
-                        "Short selling disabled by account/brokerage model".into(),
-                    ),
-                    tag: req.tag,
-                };
-                self.all_orders.push(rejected.clone());
-                return (rejected, None);
-            }
         }
 
         let initial_stop =

@@ -915,6 +915,7 @@ async fn route_order_via_ibkr(
     ref_price: f64,
     bypass_risk_for_flatten: bool,
     ibkr_cfg: &IbkrConfig,
+    exec_cfg: &ExecutionConfig,
     sock: &mut IbkrSocket,
     risk: &RiskGate,
     portfolio: &PortfolioAccountant,
@@ -926,7 +927,8 @@ async fn route_order_via_ibkr(
     let snap = portfolio.snapshot(ts_ns);
 
     if !bypass_risk_for_flatten {
-        let decision = risk.check_order(&req, ref_price, &snap);
+        let open_orders = oms.open_orders_vec();
+        let decision = risk.check_order(&req, ref_price, &snap, exec_cfg, &open_orders);
         if !decision.approved {
             oms.order_seq += 1;
             let rej_id = format!("ql-rej-{}", oms.order_seq);
@@ -1298,6 +1300,7 @@ async fn run_ibkr_broker_session(
                                     px,
                                     true,
                                     &ibkr_cfg,
+                                    &exec_cfg,
                                     &mut sock,
                                     &risk,
                                     &portfolio,
@@ -1343,6 +1346,7 @@ async fn run_ibkr_broker_session(
                             ref_px,
                             false,
                             &ibkr_cfg,
+                                    &exec_cfg,
                             &mut sock,
                             &risk,
                             &portfolio,
@@ -1495,6 +1499,7 @@ async fn run_ibkr_broker_session(
                                             rpx,
                                             false,
                                             &ibkr_cfg,
+                                    &exec_cfg,
                                             &mut sock,
                                             &risk,
                                             &portfolio,
@@ -1571,6 +1576,7 @@ async fn run_ibkr_broker_session(
                                                         rpx,
                                                         false,
                                                         &ibkr_cfg,
+                                    &exec_cfg,
                                                         &mut sock,
                                                         &risk,
                                                         &portfolio,
@@ -1597,6 +1603,7 @@ async fn run_ibkr_broker_session(
                                                         rpx,
                                                         false,
                                                         &ibkr_cfg,
+                                    &exec_cfg,
                                                         &mut sock,
                                                         &risk,
                                                         &portfolio,
@@ -1622,6 +1629,7 @@ async fn run_ibkr_broker_session(
                                                 rpx,
                                                 false,
                                                 &ibkr_cfg,
+                                    &exec_cfg,
                                                 &mut sock,
                                                 &risk,
                                                 &portfolio,
@@ -1644,6 +1652,7 @@ async fn run_ibkr_broker_session(
                                                 rpx,
                                                 false,
                                                 &ibkr_cfg,
+                                    &exec_cfg,
                                                 &mut sock,
                                                 &risk,
                                                 &portfolio,
@@ -1683,6 +1692,7 @@ async fn run_ibkr_broker_session(
                                                 rpx,
                                                 false,
                                                 &ibkr_cfg,
+                                    &exec_cfg,
                                                 &mut sock,
                                                 &risk,
                                                 &portfolio,
@@ -1804,6 +1814,7 @@ async fn run_ibkr_broker_session(
                                     rpx,
                                     false,
                                     &ibkr_cfg,
+                                    &exec_cfg,
                                     &mut sock,
                                     &risk,
                                     &portfolio,
