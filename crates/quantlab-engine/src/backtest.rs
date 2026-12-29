@@ -781,6 +781,20 @@ pub fn run_backtest(
     metrics.total_funding_cash = portfolio.total_funding_cash;
     metrics.base_currency = portfolio.base_currency.clone();
     metrics.cash_balances = portfolio.cash_balances.clone();
+    let final_metrics_snap =
+        portfolio.snapshot(active_events.last().map(|e| e.ts_ns()).unwrap_or(0));
+    metrics.stress_margin_req = final_metrics_snap.stress_margin_req;
+    let g = &final_metrics_snap.portfolio_greeks;
+    let has_nonzero_greeks = g.net_delta_dollars.abs() > 1e-6
+        || g.net_gamma_1pct_dollars.abs() > 1e-6
+        || g.net_vega_1vol_dollars.abs() > 1e-6
+        || g.net_theta_daily_dollars.abs() > 1e-6
+        || !g.by_underlying.is_empty();
+    metrics.portfolio_greeks = if has_nonzero_greeks {
+        Some(g.clone())
+    } else {
+        None
+    };
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)
@@ -1208,6 +1222,7 @@ fn process_actions(
             }
             StrategyActionKind::SubmitOrder { .. }
             | StrategyActionKind::SubmitAlgoOrder { .. }
+            | StrategyActionKind::SubmitCombo { .. }
             | StrategyActionKind::QuoteTwoSided { .. }
             | StrategyActionKind::SetHoldings { .. }
             | StrategyActionKind::RebalancePortfolio { .. }

@@ -1,6 +1,6 @@
-# QuantLab v3.2.0 Architecture Specification
+# QuantLab v3.2.1 Architecture Specification
 
-QuantLab v3.2.0 is a **single-binary native Rust sub-millisecond quantitative engine** paired with a **13-page React 19 + TypeScript Web Workstation** (including the dedicated **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
+QuantLab v3.2.1 is a **single-binary native Rust sub-millisecond quantitative engine** paired with a **13-page React 19 + TypeScript Web Workstation** (including the dedicated **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
 
 ## 1. System Topology
 

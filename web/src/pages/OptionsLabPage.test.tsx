@@ -1,5 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { api } from "../api";
 import { GreeksStrip } from "../components/GreeksStrip";
 import { OptionsLabPage } from "./OptionsLabPage";
 
@@ -35,6 +36,7 @@ vi.mock("../api", () => ({
       underlying_price: 500,
       risk_free_rate: 0.045,
       dividend_yield: 0.013,
+      snapshot_count: 3,
       contracts: [
         { symbol: "SPY-20261218-480-P", underlying: "SPY", expiry_ymd: 20261218, expiry_ts_ns: 1, strike: 480, right: "put", multiplier: 100, bid: 1.0, ask: 1.1, mark_iv: 0.25, greeks: { delta: -0.18, gamma: 0.01, theta_per_day: -0.05, vega_per_vol_pt: 0.3, rho: -0.1, vanna: 0, volga: 0 } },
         { symbol: "SPY-20261218-485-P", underlying: "SPY", expiry_ymd: 20261218, expiry_ts_ns: 1, strike: 485, right: "put", multiplier: 100, bid: 1.8, ask: 1.9, mark_iv: 0.23, greeks: { delta: -0.25, gamma: 0.015, theta_per_day: -0.06, vega_per_vol_pt: 0.35, rho: -0.12, vanna: 0, volga: 0 } },
@@ -68,11 +70,15 @@ describe("OptionsLabPage & GreeksStrip", () => {
     expect(screen.getByText(/\$350\.00/)).toBeTruthy();
   });
 
-  it("loads option chain ladder, payoff diagram, and SVI smile", async () => {
+  it("loads option chain ladder, payoff diagram, SVI smile, and scrubs snapshots", async () => {
     render(<OptionsLabPage />);
     expect(await screen.findByText(/Option Chain Ladder/)).toBeTruthy();
     expect(await screen.findByText(/SPY \$500\.00/)).toBeTruthy();
     expect(screen.getByText(/Multi-Leg Expiration Payoff/)).toBeTruthy();
     expect(screen.getByText(/SVI Volatility Smile/)).toBeTruthy();
+    expect(screen.getByText(/Snapshot 1 \/ 3/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Next Snapshot"));
+    expect(await screen.findByText(/Snapshot 2 \/ 3/)).toBeTruthy();
+    expect(api.getDatasetOptionChain).toHaveBeenCalledWith("synth-spy-options", 1);
   });
 });

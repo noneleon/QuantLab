@@ -1360,3 +1360,131 @@ fn v320_exec_algo_vwap_risk_gate_and_tca_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[test]
+fn v321_backtest_persists_portfolio_greeks_stress_margin_and_html() {
+    let tmp_ws = std::env::temp_dir().join(format!("ql-v321-greeks-{}", uuid::Uuid::new_v4()));
+    let pdir = tmp_ws.join("opt-greeks-proj");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let script = r#"
+fn initialize(ctx) {
+    ctx.set_option_filter(0.0, 90.0, 0.0, 1.0, 4);
+    ctx.state_set("placed", 0);
+}
+fn on_option_chain(ctx, chain) {
+    if ctx.state_get("placed") > 0 { return; }
+    let calls = [];
+    for c in chain.contracts {
+        if c.right == "call" { calls.push(c); }
+    }
+    if calls.len() >= 2 {
+        let buy_sym = calls[0].symbol;
+        let sell_sym = calls[1].symbol;
+        ctx.vertical_spread(chain.underlying, buy_sym, sell_sym, 1.0, 500.0, "v321-vert");
+        ctx.state_set("placed", 1);
+    }
+}
+"#;
+    std::fs::write(pdir.join("main.rhai"), script).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "opt-greeks-proj".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "Option Greeks Persist Test".into(),
+            description: String::new(),
+            language: quantlab_core::StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            default_dataset: "ds-opt-v321".into(),
+            resolution: quantlab_core::Resolution::Daily,
+            parameters: std::collections::BTreeMap::new(),
+            symbol_properties: std::collections::BTreeMap::new(),
+            tags: Vec::new(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+        },
+        files: Vec::new(),
+        tree_hash: "v321-opt-hash".into(),
+    };
+    let spec = quantlab_data::SyntheticOptionChainSpec {
+        underlying: "SPY".into(),
+        snapshots: 4,
+        start_spot: 500.0,
+        atm_iv: 0.22,
+        skew_slope: -0.25,
+        smile_curvature: 0.40,
+        dtes: vec![30],
+        strikes_each_side: 3,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.012,
+        seed: 42,
+    };
+    let chains = quantlab_data::generate_synthetic_option_chains(&spec);
+    let events: Vec<quantlab_core::MarketEvent> = chains
+        .into_iter()
+        .map(|c| quantlab_core::MarketEvent::OptionChain(std::sync::Arc::new(c)))
+        .collect();
+    let ds = quantlab_data::DatasetInfo {
+        id: "ds-opt-v321".into(),
+        name: "ds-opt-v321".into(),
+        asset_class: quantlab_core::AssetClass::OptionContract,
+        schema_kind: quantlab_core::DatasetSchemaKind::OptionChain,
+        resolution: quantlab_core::Resolution::Daily,
+        provenance: quantlab_core::DataProvenance::Synthetic,
+        symbols: vec!["SPY".into()],
+        row_count: events.len(),
+        is_tick: false,
+        start_ts_ns: events.first().map(|e| e.ts_ns()),
+        end_ts_ns: events.last().map(|e| e.ts_ns()),
+        content_hash: "opt-v321".into(),
+        file_path: String::new(),
+        file_size_bytes: 0,
+        warnings: Vec::new(),
+        description: String::new(),
+        created_at: "2026-12-29T00:00:00Z".into(),
+        symbol_properties: std::collections::BTreeMap::new(),
+        corporate_actions: Vec::new(),
+    };
+    let req = BacktestRequest {
+        run_id: Some("bt-v321-greeks".into()),
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: std::collections::HashMap::new(),
+        execution: quantlab_core::ExecutionConfig {
+            initial_cash: 100_000.0,
+            fee_bps: 0.0,
+            slippage_bps: 0.0,
+            ..Default::default()
+        },
+        risk: Some(quantlab_core::RiskConfig::default()),
+        benchmark_symbol: None,
+    };
+    let mut obj_store = std::collections::HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &pdir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut obj_store,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !rec.fills.is_empty(),
+        "expected vertical spread combo fills"
+    );
+    assert!(
+        rec.metrics.portfolio_greeks.is_some(),
+        "expected persisted portfolio_greeks on BacktestMetrics"
+    );
+    assert!(
+        rec.metrics.stress_margin_req > 0.0,
+        "expected positive SPAN stress margin, got {}",
+        rec.metrics.stress_margin_req
+    );
+    let html = quantlab_engine::render_backtest_html_report(&rec);
+    assert!(html.contains("Portfolio Greeks &amp; SPAN Stress Margin"));
+    assert!(html.contains("SPAN Stress Margin"));
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

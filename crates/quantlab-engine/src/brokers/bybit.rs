@@ -856,20 +856,52 @@ impl BrokerAdapter for BybitAdapter {
     }
 
     async fn cancel_all(&mut self, symbol: Option<&str>) -> Result<usize> {
-        let mut payload = json!({ "category": self.category });
+        let mut categories = Vec::new();
         if let Some(s) = symbol {
-            payload["symbol"] = json!(s.to_uppercase());
-        }
-        self.signed_call("POST", "/v5/order/cancel-all", "", Some(payload))
-            .await?;
-        let before = self.open_orders.len();
-        if let Some(s) = symbol {
-            let su = s.to_uppercase();
-            self.open_orders.retain(|_, o| o.symbol != su);
-            self.active_quotes.retain(|(k, _, _), _| k != &su);
+            categories.push(infer_bybit_category(s, self.category));
         } else {
-            self.open_orders.clear();
-            self.active_quotes.clear();
+            categories.push(self.category);
+            if self.category != "option"
+                && self
+                    .open_orders
+                    .values()
+                    .any(|o| infer_bybit_category(&o.symbol, self.category) == "option")
+            {
+                categories.push("option");
+            }
+        }
+        let before = self.open_orders.len();
+        let mut first_err: Option<anyhow::Error> = None;
+        for cat in categories {
+            let mut payload = json!({ "category": cat });
+            if let Some(s) = symbol {
+                payload["symbol"] = json!(s.to_uppercase());
+            }
+            match self
+                .signed_call("POST", "/v5/order/cancel-all", "", Some(payload))
+                .await
+            {
+                Ok(_) => {
+                    if let Some(s) = symbol {
+                        let su = s.to_uppercase();
+                        self.open_orders.retain(|_, o| o.symbol != su);
+                        self.active_quotes.retain(|(k, _, _), _| k != &su);
+                    } else {
+                        self.open_orders
+                            .retain(|_, o| infer_bybit_category(&o.symbol, self.category) != cat);
+                        self.active_quotes
+                            .retain(|(k, _, _), _| infer_bybit_category(k, self.category) != cat);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(before.saturating_sub(self.open_orders.len()))
     }
@@ -976,7 +1008,7 @@ impl BrokerAdapter for BybitAdapter {
                 combo.legs.len()
             );
         }
-        let mut warnings = vec![
+        let warnings = vec![
             "Legged execution warning: Bybit V5 submits multi-leg option combos sequentially with best-effort rollback on leg failure".to_string(),
         ];
         let mut submitted = Vec::with_capacity(combo.legs.len());
@@ -995,19 +1027,25 @@ impl BrokerAdapter for BybitAdapter {
             match self.submit_order(&req, ref_price).await {
                 Ok(ord) => submitted.push(ord),
                 Err(err) => {
+                    let mut rollback_errors = Vec::new();
                     for prev in &submitted {
                         if let Err(ce) = self.cancel_order(&prev.id).await {
-                            warnings.push(format!(
-                                "Rollback cancel failed for leg {} ({}): {ce}",
-                                prev.symbol, prev.id
-                            ));
+                            rollback_errors.push(format!("{} ({}): {ce}", prev.symbol, prev.id));
                         }
                     }
+                    let rb_note = if rollback_errors.is_empty() {
+                        format!("rolled back {} prior legs", submitted.len())
+                    } else {
+                        format!(
+                            "rollback failures on {}: {}",
+                            submitted.len(),
+                            rollback_errors.join("; ")
+                        )
+                    };
                     bail!(
-                        "Bybit combo aborted on leg {} ({}): {err} (attempted rollback on {} prior legs)",
+                        "Bybit combo aborted on leg {} ({}): {err} ({rb_note})",
                         idx + 1,
-                        leg.symbol,
-                        submitted.len()
+                        leg.symbol
                     );
                 }
             }

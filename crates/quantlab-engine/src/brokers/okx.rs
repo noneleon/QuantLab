@@ -999,7 +999,7 @@ impl BrokerAdapter for OkxAdapter {
                 combo.legs.len()
             );
         }
-        let mut warnings = vec![
+        let warnings = vec![
             "Legged execution warning: OKX V5 submits multi-leg option combos sequentially with best-effort rollback on leg failure".to_string(),
         ];
         let mut submitted = Vec::with_capacity(combo.legs.len());
@@ -1019,19 +1019,25 @@ impl BrokerAdapter for OkxAdapter {
             match self.submit_order(&req, ref_price).await {
                 Ok(ord) => submitted.push(ord),
                 Err(err) => {
+                    let mut rollback_errors = Vec::new();
                     for prev in &submitted {
                         if let Err(ce) = self.cancel_order(&prev.id).await {
-                            warnings.push(format!(
-                                "Rollback cancel failed for leg {} ({}): {ce}",
-                                prev.symbol, prev.id
-                            ));
+                            rollback_errors.push(format!("{} ({}): {ce}", prev.symbol, prev.id));
                         }
                     }
+                    let rb_note = if rollback_errors.is_empty() {
+                        format!("rolled back {} prior legs", submitted.len())
+                    } else {
+                        format!(
+                            "rollback failures on {}: {}",
+                            submitted.len(),
+                            rollback_errors.join("; ")
+                        )
+                    };
                     bail!(
-                        "OKX combo aborted on leg {} ({}): {err} (attempted rollback on {} prior legs)",
+                        "OKX combo aborted on leg {} ({}): {err} ({rb_note})",
                         idx + 1,
-                        leg.symbol,
-                        submitted.len()
+                        leg.symbol
                     );
                 }
             }

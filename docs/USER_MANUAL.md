@@ -1,6 +1,6 @@
-# QuantLab v3.2.0 User Manual & Developer Guide
+# QuantLab v3.2.1 User Manual & Developer Guide
 
-**QuantLab v3.2.0** is a 100% self-hosted, local-first quantitative research, algorithmic execution, options/derivatives pricing & volatility surface analytics, cross-sectional factor research, async parameter optimization, multi-strategy portfolio construction, multi-currency FX accounting, and live multi-broker execution workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust sub-millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
+**QuantLab v3.2.1** is a 100% self-hosted, local-first quantitative research, algorithmic execution, options/derivatives pricing & volatility surface analytics, cross-sectional factor research, async parameter optimization, multi-strategy portfolio construction, multi-currency FX accounting, and live multi-broker execution workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust sub-millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
 
 ---
 
@@ -365,3 +365,10 @@ Use `/object-store` (or `ctx.store_get(key)` / `ctx.store_set(key, val)` in Rhai
 4. **Options Lab & Volatility Surface Web UI (`/options`) & Starter Templates**:
    - New dedicated **Options Lab** page featuring an Option Chain ladder, interactive SVG multi-leg expiration payoff diagram, SVI volatility smile curve, and ATM term structure, plus live `GreeksStrip` telemetry in Live & Paper Trading.
    - Two new contract-tested options starter templates: `iron_condor_delta_hedge_python` and `vol_surface_mm_rhai`.
+
+### v3.2.1 Patch Notes
+- **IBKR `BAG` Combo Safety & OMS Tracking**: Rejects multi-leg `BAG` combo submissions missing a verified `con_id > 0` across both `IbkrTwsAdapter::submit_combo` and `dispatch_ibkr_strategy_actions` (eliminating fabricated placeholder contract IDs), and registers placed `BAG` orders in `IbkrSessionOmsState`.
+- **Live/Paper Broker Combo `RiskGate`**: Enforces `RiskGate::check_combo_order` (kill switch, daily loss limit, Delta/Gamma/Vega caps, and order rate limit) before submitting combos in both `execute_broker_action_queue` and `dispatch_ibkr_strategy_actions`.
+- **Bybit Option `cancel_all` & Combo Rollback Surfacing**: `BybitAdapter::cancel_all` now cancels both default and `"option"` categories whenever option orders are targeted or open, and both `BybitAdapter::submit_combo` and `OkxAdapter::submit_combo` surface rollback cancel failures directly in the returned abort error.
+- **Backtest Combo Recursion Guard & Live Expiring-Option BP Warnings**: Adds `SubmitCombo` to `MAX_EVENT_CHAIN_DEPTH` guarding in `backtest.rs` and emits expiring-option buying-power warnings in `run_broker_adapter_session` without mutating remote-reconciled cash balances.
+- **Backtest Portfolio Greeks Persistence & Options Lab Scrubber**: Persists `portfolio_greeks` and `stress_margin_req` on `BacktestMetrics`, renders a `Portfolio Greeks & SPAN Stress Margin` card in HTML tearsheets and `<GreeksStrip>` in `IdeWorkspace`, and adds Prev/Next snapshot pagination to `OptionsLabPage`.
