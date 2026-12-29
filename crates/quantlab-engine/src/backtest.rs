@@ -193,10 +193,8 @@ pub fn run_backtest(
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
-    let mut primitives = SessionPrimitives::new(
-        Some(project_dir.to_path_buf()),
-        ExchangeCalendar::default_for_asset_class(dataset_info.asset_class),
-    );
+    let active_cal = ExchangeCalendar::default_for_asset_class(dataset_info.asset_class);
+    let mut primitives = SessionPrimitives::new(Some(project_dir.to_path_buf()), active_cal);
     let mut portfolio = PortfolioAccountant::with_config(
         exec_cfg.initial_cash,
         exec_cfg.account_type,
@@ -206,10 +204,19 @@ pub fn run_backtest(
         exec_cfg.auto_fx_sweep,
         exec_cfg.fx_spread_bps,
         exec_cfg.fx_borrow_apr_bps,
+    )
+    .with_equity_rules(
+        active_cal,
+        exec_cfg.enforce_t1_settlement,
+        exec_cfg.allow_unsettled_buys,
+        exec_cfg.enforce_gfv_block,
+        exec_cfg.enforce_pdt,
     );
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
+    matcher.exchange_calendar = active_cal;
+    matcher.active_resolution = Some(dataset_info.resolution);
     let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
@@ -282,6 +289,7 @@ pub fn run_backtest(
         let sym = event.symbol().to_uppercase();
         let px = event.last_price();
         let is_warming_up = idx < warmup_bars;
+        portfolio.settle_due_cash(ts_ns);
 
         // 1. Accrue daily margin-loan & short-borrow financing carry across UTC day boundaries
         let cur_utc_day = ts_ns.div_euclid(86_400_000_000_000);
@@ -331,6 +339,23 @@ pub fn run_backtest(
                 }
                 _ => {}
             }
+        }
+
+        if let MarketEvent::TradingHalt {
+            symbol,
+            halted,
+            reason,
+            ..
+        } = event
+        {
+            let _ = matcher.match_resting_orders(event, &risk, &mut portfolio);
+            let msg = if *halted {
+                format!("[TRADING_HALT] {symbol} halted: {reason}")
+            } else {
+                format!("[TRADING_RESUME] {symbol} resumed")
+            };
+            push_log(&mut logs, ts_ns, "WARN", msg, stream_tx, &id);
+            continue;
         }
 
         last_prices.insert(sym.clone(), px);
@@ -409,6 +434,7 @@ pub fn run_backtest(
                 last_prices.insert(ch.underlying.to_uppercase(), ch.underlying_price);
                 None
             }
+            MarketEvent::TradingHalt { .. } => None,
         };
 
         // Evaluate declarative Rust-side ONNX feature bindings natively without IPC overhead
@@ -417,6 +443,17 @@ pub fn run_backtest(
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
         let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
         portfolio.mark_to_market(&last_prices);
+        if exec_cfg.enforce_reg_t_eod
+            && matches!(
+                active_cal.classify_session(ts_ns),
+                quantlab_core::TradingSessionKind::PostMarket
+                    | quantlab_core::TradingSessionKind::Closed
+            )
+        {
+            if let Some(call_msg) = portfolio.check_reg_t_eod(ts_ns) {
+                push_log(&mut logs, ts_ns, "RISK", call_msg, stream_tx, &id);
+            }
+        }
 
         for (ord, fill) in resting_fills {
             algo_scheduler.on_child_fill(
@@ -481,7 +518,9 @@ pub fn run_backtest(
             let mkt_vol = match event {
                 MarketEvent::Bar(b) => b.volume,
                 MarketEvent::Tick(t) => t.size,
-                MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => 0.0,
+                MarketEvent::OrderBook(_)
+                | MarketEvent::OptionChain(_)
+                | MarketEvent::TradingHalt { .. } => 0.0,
             };
             let (algo_children, algo_cancels) = algo_scheduler.on_market_event(
                 ts_ns,
@@ -551,6 +590,7 @@ pub fn run_backtest(
                     MarketEvent::OptionChain(ch) => {
                         actions.extend(runtime.on_option_chain(ch, &view)?)
                     }
+                    MarketEvent::TradingHalt { .. } => {}
                 }
             }
 

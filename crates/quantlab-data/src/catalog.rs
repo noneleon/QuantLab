@@ -1364,7 +1364,9 @@ impl DataCatalog {
                                 preview_ticks.push(t);
                             }
                         }
-                        MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {}
+                        MarketEvent::Bar(_)
+                        | MarketEvent::OptionChain(_)
+                        | MarketEvent::TradingHalt { .. } => {}
                     }
                     if preview_orderbooks.len() >= preview_limit
                         && preview_ticks.len() >= preview_limit

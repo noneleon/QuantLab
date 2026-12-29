@@ -884,7 +884,7 @@ async fn resample_dataset(
                         out_bars.push(done);
                     }
                 }
-                MarketEvent::OptionChain(_) => continue,
+                MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
                 MarketEvent::OrderBook(ob) => {
                     if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
                         let mid = (b0.price + a0.price) * 0.5;

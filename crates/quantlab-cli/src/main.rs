@@ -511,7 +511,9 @@ async fn run() -> Result<()> {
                     let emitted = match ev {
                         MarketEvent::Bar(b) => cons.update_bar(b),
                         MarketEvent::Tick(t) => cons.update_tick(t),
-                        MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => None,
+                        MarketEvent::OrderBook(_)
+                        | MarketEvent::OptionChain(_)
+                        | MarketEvent::TradingHalt { .. } => None,
                     };
                     if let Some(b) = emitted {
                         bars.push(b);

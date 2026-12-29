@@ -159,7 +159,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
             req.time_in_force,
             &sock.verified_account,
             &order_ref,
-            self.cfg.outside_rth,
+            self.cfg.outside_rth || req.extended_hours,
         );
         if let Some(dq) = req.display_qty {
             if dq.is_finite() && dq > 0.0 && dq < req.quantity {
@@ -194,6 +194,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
             effective_ts_ns: ts_ns,
             pending_cancel_ts_ns: None,
             parent_algo_id: req.parent_algo_id.clone(),
+            extended_hours: req.extended_hours,
             status: OrderStatus::PendingSubmit,
             fee: 0.0,
             slippage: 0.0,
@@ -659,6 +660,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
             effective_ts_ns: ts_ns,
             pending_cancel_ts_ns: None,
             parent_algo_id: None,
+            extended_hours: false,
             status: OrderStatus::PendingSubmit,
             fee: 0.0,
             slippage: 0.0,

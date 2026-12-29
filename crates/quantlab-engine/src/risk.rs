@@ -546,17 +546,51 @@ impl RiskGate {
         let sym_open_buy_after = sym_buy_after_agg.total();
         let sym_open_sell_after = sym_sell_after_agg.total();
 
-        // Enforce short-selling prohibition (including open resting sell orders).
-        if !cfg.allow_short
-            && req.side == OrderSide::Sell
-            && sym_open_sell_after > current_qty.max(0.0) + 1e-9
-        {
-            return RiskDecision::reject(
-                "Short selling disabled by account/brokerage model (including open sell orders)",
-            );
+        // Enforce short-selling prohibition (including open resting sell orders) and per-symbol locate limits.
+        if req.side == OrderSide::Sell && sym_open_sell_after > current_qty.max(0.0) + 1e-9 {
+            if !cfg.allow_short {
+                return RiskDecision::reject(
+                    "Short selling disabled by account/brokerage model (including open sell orders)",
+                );
+            }
+            if !props.shortable && props.asset_class == quantlab_core::AssetClass::Equity {
+                return RiskDecision::reject(format!(
+                    "Short sale rejected: {} is marked non-shortable (no borrow locate)",
+                    sym
+                ));
+            }
+            let projected_short_qty = (sym_open_sell_after - current_qty.max(0.0)).max(0.0);
+            if let Some(locate_cap) = props.locate_max_qty {
+                if projected_short_qty > locate_cap + 1e-9 {
+                    return RiskDecision::reject(format!(
+                        "Short locate cap exceeded for {}: projected short qty {projected_short_qty:.4} > locate_max_qty {locate_cap:.4}",
+                        sym
+                    ));
+                }
+            }
         }
 
-        // Enforce AccountType::Cash buying power constraint (cash >= frozen open buys + new buy + est fee).
+        // Enforce FINRA Pattern Day Trader (PDT) rule for margin accounts under $25,000.
+        if cfg.enforce_pdt
+            && cfg.account_type == AccountType::Margin
+            && matches!(
+                props.asset_class,
+                quantlab_core::AssetClass::Equity | quantlab_core::AssetClass::OptionContract
+            )
+            && !is_flatten_tag
+            && portfolio.equity < 25_000.0
+        {
+            let increases_or_opens = req.side == OrderSide::Buy && current_qty >= -1e-9
+                || req.side == OrderSide::Sell && current_qty <= 1e-9;
+            if increases_or_opens && (portfolio.pdt_flagged || portfolio.day_trades_5d >= 3) {
+                return RiskDecision::reject(format!(
+                    "[PDT_GUARD] Opening order blocked: equity ${:.2} < $25,000 with {} day trades in 5 business days (flagged={})",
+                    portfolio.equity, portfolio.day_trades_5d, portfolio.pdt_flagged
+                ));
+            }
+        }
+
+        // Enforce AccountType::Cash buying power constraint (available settled cash >= frozen open buys + new buy + est fee).
         if cfg.account_type == AccountType::Cash && req.side == OrderSide::Buy {
             let new_fee = estimate_order_fee(
                 notional,
@@ -576,10 +610,14 @@ impl RiskGate {
                     non_oco_buy_cash + oco_buy_cash.values().sum::<f64>() + new_cost
                 };
             let frozen_before = non_oco_buy_cash + oco_buy_cash.values().sum::<f64>();
-            if total_required_cash > portfolio.cash + 1e-6 {
+            let avail_cash = if cfg.enforce_t1_settlement && !cfg.allow_unsettled_buys {
+                (portfolio.cash - portfolio.unsettled_cash).max(0.0)
+            } else {
+                portfolio.cash
+            };
+            if total_required_cash > avail_cash + 1e-6 {
                 return RiskDecision::reject(format!(
-                    "Cash account buying power exceeded: required ${total_required_cash:.2} (order ${notional:.2} + est fee ${new_fee:.2} + open buy freeze ${frozen_before:.2}) > available cash ${:.2}",
-                    portfolio.cash
+                    "Cash account buying power exceeded: required ${total_required_cash:.2} (order ${notional:.2} + est fee ${new_fee:.2} + open buy freeze ${frozen_before:.2}) > available cash ${avail_cash:.2}"
                 ));
             }
         }
@@ -927,6 +965,7 @@ mod tests {
             effective_ts_ns: 0,
             pending_cancel_ts_ns: None,
             parent_algo_id: None,
+            extended_hours: false,
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,

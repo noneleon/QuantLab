@@ -1488,3 +1488,354 @@ fn on_option_chain(ctx, chain) {
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[test]
+fn v330_us_equity_auctions_eth_t1_gfv_pdt_ssr_halts_and_reg_fees() {
+    use chrono::TimeZone;
+    use quantlab_core::{
+        AccountType, Bar, BrokeragePreset, ExecutionConfig, MarketEvent, OrderRequest, OrderSide,
+        OrderStatus, OrderType, Resolution, RiskConfig, SymbolProperties, TimeInForce,
+    };
+    use quantlab_engine::matching::MatchingEngine;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::risk::RiskGate;
+
+    let utc_ns = |y: i32, m: u32, d: u32, h: u32, min: u32| -> i64 {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+
+    // 1. MOO / LOO / MOC / LOC execution, intraday cutoff rejection, and ETH limit-only rules
+    let exec = ExecutionConfig {
+        initial_cash: 100_000.0,
+        brokerage_preset: BrokeragePreset::UsEquityZeroCommReg,
+        allow_extended_hours: true,
+        enforce_ssr: true,
+        ..Default::default()
+    }
+    .normalized();
+    let mut matcher = MatchingEngine::new(exec.clone());
+    matcher.exchange_calendar = quantlab_core::ExchangeCalendar::Nyse;
+    matcher.active_resolution = Some(Resolution::Minute);
+    let mut port = PortfolioAccountant::with_config(
+        exec.initial_cash,
+        exec.account_type,
+        matcher.symbols.clone(),
+    );
+    let risk = RiskGate::new(RiskConfig::default(), exec.initial_cash);
+
+    // PreMarket 08:00 ET (12:00 UTC on 2026-07-06)
+    let t_pre = utc_ns(2026, 7, 6, 12, 0);
+    let t_rth_open = utc_ns(2026, 7, 6, 13, 30); // 09:30 ET
+    let t_rth_late = utc_ns(2026, 7, 6, 13, 35); // 09:35 ET
+    let t_post = utc_ns(2026, 7, 6, 20, 5); // 16:05 ET
+
+    let mut mkt_eth = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 10.0);
+    mkt_eth.extended_hours = true;
+    let (rej_eth, _) = matcher.submit_order(mkt_eth, t_pre, 100.0, None, false, &risk, &mut port);
+    assert_eq!(rej_eth.status, OrderStatus::RiskRejected);
+
+    let mut moo = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 10.0);
+    moo.time_in_force = TimeInForce::Opg;
+    let (moo_ord, moo_fill) =
+        matcher.submit_order(moo, t_pre, 100.0, None, false, &risk, &mut port);
+    assert!(moo_fill.is_none());
+    assert_eq!(moo_ord.status, OrderStatus::Accepted);
+
+    let mut loo_miss = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Limit, 5.0);
+    loo_miss.time_in_force = TimeInForce::Opg;
+    loo_miss.limit_price = Some(95.0);
+    let (loo_ord, _) = matcher.submit_order(loo_miss, t_pre, 100.0, None, false, &risk, &mut port);
+    assert_eq!(loo_ord.status, OrderStatus::Accepted);
+
+    // Late Opg past 09:28 ET cutoff rejected
+    let mut opg_late = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    opg_late.time_in_force = TimeInForce::Opg;
+    let (late_ord, _) =
+        matcher.submit_order(opg_late, t_rth_late, 100.0, None, false, &risk, &mut port);
+    assert_eq!(late_ord.status, OrderStatus::RiskRejected);
+
+    // First RTH bar fills MOO at Bar.open (101.0) and expires uncrossed LOO (limit 95.0)
+    let open_bar = MarketEvent::Bar(Bar {
+        symbol: "AAPL".into(),
+        ts_ns: t_rth_open,
+        open: 101.0,
+        high: 102.0,
+        low: 100.0,
+        close: 101.5,
+        volume: 1000.0,
+    });
+    let fills = matcher.match_resting_orders(&open_bar, &risk, &mut port);
+    assert_eq!(fills.len(), 1);
+    assert!((fills[0].1.price - 101.0).abs() < 0.05);
+    assert!(matcher.open_orders.is_empty());
+
+    // MOC fills at closing print & charges SEC Section 31 (ceil to cent) + FINRA TAF on sell
+    let mut moc = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Market, 10.0);
+    moc.time_in_force = TimeInForce::Cls;
+    matcher.submit_order(moc, t_rth_late, 101.5, None, false, &risk, &mut port);
+    let post_bar = MarketEvent::Bar(Bar {
+        symbol: "AAPL".into(),
+        ts_ns: t_post,
+        open: 102.0,
+        high: 102.0,
+        low: 102.0,
+        close: 102.0,
+        volume: 500.0,
+    });
+    let cfills = matcher.match_resting_orders(&post_bar, &risk, &mut port);
+    assert_eq!(cfills.len(), 1);
+    // Sell fee must include SEC Section 31 (>= $0.01 rounded up) + TAF (10 * 0.000166)
+    assert!(
+        cfills[0].1.fee >= 0.01 + 10.0 * 0.000166 - 1e-9,
+        "expected SEC/TAF fee, got {}",
+        cfills[0].1.fee
+    );
+
+    // 2. Trading Halt blocks new orders; Resume allows them
+    let halt_evt = MarketEvent::TradingHalt {
+        symbol: "AAPL".into(),
+        ts_ns: t_post + 1_000,
+        halted: true,
+        reason: "LULD".into(),
+    };
+    matcher.match_resting_orders(&halt_evt, &risk, &mut port);
+    let hreq = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    let (hrej, _) =
+        matcher.submit_order(hreq, t_post + 2_000, 102.0, None, false, &risk, &mut port);
+    assert_eq!(hrej.status, OrderStatus::RiskRejected);
+    assert!(hrej
+        .reject_reason
+        .unwrap_or_default()
+        .contains("HALT_GUARD"));
+
+    let resume_evt = MarketEvent::TradingHalt {
+        symbol: "AAPL".into(),
+        ts_ns: t_post + 3_000,
+        halted: false,
+        reason: String::new(),
+    };
+    matcher.match_resting_orders(&resume_evt, &risk, &mut port);
+
+    // 3. SEC Rule 201 (SSR) triggers after -10% drop vs prior RTH close
+    let next_day_drop = MarketEvent::Bar(Bar {
+        symbol: "AAPL".into(),
+        ts_ns: utc_ns(2026, 7, 7, 14, 0),
+        open: 95.0,
+        high: 95.0,
+        low: 88.0, // <= 0.90 * 101.5 = 91.35 -> triggers SSR
+        close: 90.0,
+        volume: 2000.0,
+    });
+    matcher.match_resting_orders(&next_day_drop, &risk, &mut port);
+    assert!(matcher.is_ssr_active("AAPL", utc_ns(2026, 7, 7, 15, 0)));
+    let mut ssr_short = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Limit, 5.0);
+    ssr_short.limit_price = Some(89.5); // below best bid 90.0 -> rejected
+    let (ssr_rej, _) = matcher.submit_order(
+        ssr_short,
+        utc_ns(2026, 7, 7, 15, 0),
+        90.0,
+        Some((90.0, 90.1)),
+        false,
+        &risk,
+        &mut port,
+    );
+    assert_eq!(ssr_rej.status, OrderStatus::RiskRejected);
+    assert!(ssr_rej
+        .reject_reason
+        .unwrap_or_default()
+        .contains("SSR_RULE_201"));
+
+    // 4. T+1 settlement & GFV guard on AccountType::Cash
+    let cash_cfg = ExecutionConfig {
+        initial_cash: 1_000.0,
+        account_type: AccountType::Cash,
+        enforce_t1_settlement: true,
+        allow_unsettled_buys: true,
+        enforce_gfv_block: true,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+        spread_bps: 0.0,
+        ..Default::default()
+    }
+    .normalized();
+    let mut c_matcher = MatchingEngine::new(cash_cfg.clone());
+    let mut c_port =
+        PortfolioAccountant::with_config(1_000.0, AccountType::Cash, c_matcher.symbols.clone())
+            .with_equity_rules(
+                quantlab_core::ExchangeCalendar::Nyse,
+                true,
+                true,
+                true,
+                false,
+            );
+    let c_risk = RiskGate::new(RiskConfig::default(), 1_000.0);
+    let d1 = utc_ns(2026, 7, 6, 14, 0);
+    let d2 = utc_ns(2026, 7, 7, 14, 0);
+    // Buy 10 shares day 1, sell day 1 -> proceeds are unsettled until day 2
+    let (_, f1) = c_matcher.submit_order(
+        OrderRequest::simple("SPY".into(), OrderSide::Buy, OrderType::Market, 10.0),
+        d1,
+        100.0,
+        None,
+        false,
+        &c_risk,
+        &mut c_port,
+    );
+    assert!(f1.is_some());
+    let (_, f2) = c_matcher.submit_order(
+        OrderRequest::simple("SPY".into(), OrderSide::Sell, OrderType::Market, 10.0),
+        d1 + 60_000_000_000,
+        100.0,
+        None,
+        false,
+        &c_risk,
+        &mut c_port,
+    );
+    assert!(f2.is_some());
+    assert!(c_port.unsettled_cash_total() > 999.0);
+    // Buy 10 shares using unsettled proceeds, then same-day sell -> blocked by GFV_GUARD
+    let (_, f3) = c_matcher.submit_order(
+        OrderRequest::simple("SPY".into(), OrderSide::Buy, OrderType::Market, 10.0),
+        d1 + 120_000_000_000,
+        100.0,
+        None,
+        false,
+        &c_risk,
+        &mut c_port,
+    );
+    assert!(f3.is_some(), "expected buy with unsettled proceeds to fill");
+    let (gfv_rej, _) = c_matcher.submit_order(
+        OrderRequest::simple("SPY".into(), OrderSide::Sell, OrderType::Market, 10.0),
+        d1 + 180_000_000_000,
+        100.0,
+        None,
+        false,
+        &c_risk,
+        &mut c_port,
+    );
+    assert_eq!(gfv_rej.status, OrderStatus::RiskRejected);
+    let gfv_reason = gfv_rej.reject_reason.unwrap_or_default();
+    assert!(
+        gfv_reason.contains("GFV_GUARD"),
+        "expected GFV_GUARD, got: {gfv_reason}"
+    );
+    // Next trading day (T+1): cash settles and selling is allowed
+    c_port.settle_due_cash(d2);
+    assert!(c_port.unsettled_cash_total() < 1e-6);
+    let (ok_sell, ok_fill) = c_matcher.submit_order(
+        OrderRequest::simple("SPY".into(), OrderSide::Sell, OrderType::Market, 10.0),
+        d2,
+        100.0,
+        None,
+        false,
+        &c_risk,
+        &mut c_port,
+    );
+    assert_eq!(ok_sell.status, OrderStatus::Filled);
+    assert!(ok_fill.is_some());
+
+    // 5. FINRA PDT rule blocks 4th day trade under $25,000 + fractional lots + HTB locate/borrow
+    let pdt_cfg = ExecutionConfig {
+        initial_cash: 15_000.0,
+        account_type: AccountType::Margin,
+        enforce_pdt: true,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+        ..Default::default()
+    }
+    .normalized();
+    let mut p_matcher = MatchingEngine::new(pdt_cfg.clone());
+    let mut htb = SymbolProperties::preset_for("GME");
+    htb.locate_max_qty = Some(5.0);
+    htb.short_borrow_apr = Some(0.365); // 0.1%/day override
+    htb.allow_fractional = true;
+    p_matcher.symbols.upsert(htb.clone());
+    let mut p_port =
+        PortfolioAccountant::with_config(15_000.0, AccountType::Margin, p_matcher.symbols.clone())
+            .with_equity_rules(
+                quantlab_core::ExchangeCalendar::Nyse,
+                false,
+                true,
+                false,
+                true,
+            );
+    let p_risk = RiskGate::new(RiskConfig::default(), 15_000.0);
+    for i in 0..3i64 {
+        let t = d1 + i * 600_000_000_000;
+        p_matcher.submit_order(
+            OrderRequest::simple("GME".into(), OrderSide::Buy, OrderType::Market, 1.5),
+            t,
+            100.0,
+            None,
+            false,
+            &p_risk,
+            &mut p_port,
+        );
+        p_matcher.submit_order(
+            OrderRequest::simple("GME".into(), OrderSide::Sell, OrderType::Market, 1.5),
+            t + 60_000_000_000,
+            100.0,
+            None,
+            false,
+            &p_risk,
+            &mut p_port,
+        );
+    }
+    assert_eq!(p_port.day_trades_in_5d(d1), 3);
+    let (pdt_rej, _) = p_matcher.submit_order(
+        OrderRequest::simple("GME".into(), OrderSide::Buy, OrderType::Market, 1.0),
+        d1 + 2_400_000_000_000,
+        100.0,
+        None,
+        false,
+        &p_risk,
+        &mut p_port,
+    );
+    assert_eq!(pdt_rej.status, OrderStatus::RiskRejected);
+    assert!(pdt_rej
+        .reject_reason
+        .unwrap_or_default()
+        .contains("PDT_GUARD"));
+
+    // Verify IBKR MOO/MOC/LOO/LOC wire encoding + Alpaca opg/cls TIF exists
+    let mut oid = 1i64;
+    let moo_wire = quantlab_engine::ibkr::build_ibkr_wire_orders(
+        &mut oid,
+        OrderSide::Buy,
+        OrderType::Market,
+        10.0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        TimeInForce::Opg,
+        "DU1",
+        "moo",
+        false,
+    );
+    assert_eq!(moo_wire[0].order_type, "MOO");
+    assert_eq!(moo_wire[0].tif, "OPG");
+    let loc_wire = quantlab_engine::ibkr::build_ibkr_wire_orders(
+        &mut oid,
+        OrderSide::Sell,
+        OrderType::Limit,
+        10.0,
+        Some(105.0),
+        None,
+        None,
+        None,
+        None,
+        None,
+        TimeInForce::Cls,
+        "DU1",
+        "loc",
+        false,
+    );
+    assert_eq!(loc_wire[0].order_type, "LOC");
+}

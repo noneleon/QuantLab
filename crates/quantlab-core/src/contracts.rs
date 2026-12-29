@@ -42,8 +42,13 @@ fn round_decimal(val: f64) -> f64 {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Multi-asset exchange contract specification governing notional valuation, margin collateral,
-/// FX conversion to account base currency, and exchange lot/tick order quantization.
+/// FX conversion to account base currency, US equity short-locate/borrow rules, and exchange
+/// lot/tick order quantization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SymbolProperties {
@@ -68,6 +73,19 @@ pub struct SymbolProperties {
     pub initial_margin_rate: f64,
     #[serde(default = "default_maint_margin")]
     pub maintenance_margin_rate: f64,
+    #[serde(default = "default_true")]
+    pub shortable: bool,
+    #[serde(default = "default_true")]
+    pub easy_to_borrow: bool,
+    /// Optional locate share inventory ceiling for hard-to-borrow short sales.
+    #[serde(default)]
+    pub locate_max_qty: Option<f64>,
+    /// Optional per-symbol annualized stock-loan fee override (e.g. `0.15` = 15%/yr HTB).
+    #[serde(default)]
+    pub short_borrow_apr: Option<f64>,
+    /// Allows sub-share fractional US equity orders (e.g. Alpaca fractional trading).
+    #[serde(default)]
+    pub allow_fractional: bool,
 }
 
 impl Default for SymbolProperties {
@@ -84,6 +102,11 @@ impl Default for SymbolProperties {
             min_notional: 1.0,
             initial_margin_rate: 0.25,
             maintenance_margin_rate: 0.20,
+            shortable: true,
+            easy_to_borrow: true,
+            locate_max_qty: None,
+            short_borrow_apr: None,
+            allow_fractional: false,
         }
     }
 }
@@ -125,19 +148,39 @@ impl SymbolProperties {
             out.maintenance_margin_rate =
                 (out.initial_margin_rate * 0.8).min(out.initial_margin_rate);
         }
+        if let Some(cap) = out.locate_max_qty {
+            if !cap.is_finite() || cap < 0.0 {
+                out.locate_max_qty = None;
+            }
+        }
+        if let Some(apr) = out.short_borrow_apr {
+            if !apr.is_finite() || apr < 0.0 {
+                out.short_borrow_apr = None;
+            }
+        }
         out
     }
 
-    /// Rounds a signed or unsigned order quantity toward zero to the nearest `lot_size` multiple.
+    pub fn effective_lot_size(&self) -> f64 {
+        if self.allow_fractional && self.asset_class == AssetClass::Equity && self.lot_size >= 1.0 {
+            0.0001
+        } else {
+            self.lot_size
+        }
+    }
+
+    /// Rounds a signed or unsigned order quantity toward zero to the nearest `lot_size` multiple
+    /// (supporting sub-share lots when `allow_fractional` is enabled for US equities).
     pub fn quantize_qty_toward_zero(&self, qty: f64) -> f64 {
         if !qty.is_finite() || qty == 0.0 {
             return 0.0;
         }
-        if self.lot_size <= 0.0 || !self.lot_size.is_finite() {
+        let lot = self.effective_lot_size();
+        if lot <= 0.0 || !lot.is_finite() {
             return qty;
         }
-        let steps = ((qty.abs() / self.lot_size) + 1e-9).floor();
-        round_decimal(qty.signum() * steps * self.lot_size)
+        let steps = ((qty.abs() / lot) + 1e-9).floor();
+        round_decimal(qty.signum() * steps * lot)
     }
 
     /// Rounds a trigger/stop price to the nearest valid `tick_size` increment.
@@ -202,6 +245,7 @@ impl SymbolProperties {
             min_notional: 1.0,
             initial_margin_rate: 0.25,
             maintenance_margin_rate: 0.20,
+            ..Self::default()
         };
         let future = |sym: &str, mult: f64, tick: f64, init_m: f64, maint_m: f64| Self {
             symbol: sym.to_string(),
@@ -215,6 +259,7 @@ impl SymbolProperties {
             min_notional: 1.0,
             initial_margin_rate: init_m,
             maintenance_margin_rate: maint_m,
+            ..Self::default()
         };
         let fx = |sym: &str, quote: &str, fx_to_usd: f64, tick: f64| Self {
             symbol: sym.to_string(),
@@ -228,6 +273,7 @@ impl SymbolProperties {
             min_notional: 100.0,
             initial_margin_rate: 0.02,
             maintenance_margin_rate: 0.01,
+            ..Self::default()
         };
         let crypto = |sym: &str, quote: &str, tick: f64, lot: f64| Self {
             symbol: sym.to_string(),
@@ -241,6 +287,7 @@ impl SymbolProperties {
             min_notional: 5.0,
             initial_margin_rate: 0.10,
             maintenance_margin_rate: 0.05,
+            ..Self::default()
         };
 
         vec![
@@ -344,6 +391,7 @@ impl SymbolProperties {
                 min_notional: 5.0,
                 initial_margin_rate: 0.10,
                 maintenance_margin_rate: 0.05,
+                ..Self::default()
             };
         }
 
@@ -367,6 +415,7 @@ impl SymbolProperties {
                 min_notional: 100.0,
                 initial_margin_rate: 0.02,
                 maintenance_margin_rate: 0.01,
+                ..Self::default()
             };
         }
 
@@ -383,6 +432,7 @@ impl SymbolProperties {
                 min_notional: 1.0,
                 initial_margin_rate: 0.05,
                 maintenance_margin_rate: 0.045,
+                ..Self::default()
             };
         }
 
@@ -526,6 +576,7 @@ impl SymbolPropertiesRegistry {
                 min_notional: 0.0,
                 initial_margin_rate: 1.0,
                 maintenance_margin_rate: 1.0,
+                ..SymbolProperties::default()
             };
             opt_props.fx_rate_to_base = self.fx_rate_for(&opt_props);
             return opt_props;

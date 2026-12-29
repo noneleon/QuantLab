@@ -29,6 +29,17 @@ pub struct MatchingEngine {
     /// Cached `(bid, ask, last)` quotes keyed by upper-case/OCC/compact option symbol.
     last_option_quotes: HashMap<String, (f64, f64, f64)>,
     last_option_vols: HashMap<String, f64>,
+    pub exchange_calendar: quantlab_core::ExchangeCalendar,
+    pub active_resolution: Option<quantlab_core::Resolution>,
+    /// Active exchange trading halts keyed by uppercase symbol -> halt reason.
+    pub halted_symbols: HashMap<String, String>,
+    /// Prior RTH closing price per symbol used for SEC Rule 201 (-10% SSR) detection.
+    pub prior_rth_close: HashMap<String, f64>,
+    /// Active SSR expiry date (inclusive) per symbol when Rule 201 has triggered.
+    pub ssr_active_until_date: HashMap<String, chrono::NaiveDate>,
+    last_rth_close_candidate: HashMap<String, (chrono::NaiveDate, f64)>,
+    last_opening_auction_date: HashMap<String, chrono::NaiveDate>,
+    last_closing_auction_date: HashMap<String, chrono::NaiveDate>,
 }
 
 impl MatchingEngine {
@@ -52,6 +63,71 @@ impl MatchingEngine {
             last_books: HashMap::new(),
             last_option_quotes: HashMap::new(),
             last_option_vols: HashMap::new(),
+            exchange_calendar: quantlab_core::ExchangeCalendar::Nyse,
+            active_resolution: None,
+            halted_symbols: HashMap::new(),
+            prior_rth_close: HashMap::new(),
+            ssr_active_until_date: HashMap::new(),
+            last_rth_close_candidate: HashMap::new(),
+            last_opening_auction_date: HashMap::new(),
+            last_closing_auction_date: HashMap::new(),
+        }
+    }
+
+    pub fn is_ssr_active(&self, symbol: &str, ts_ns: TimestampNs) -> bool {
+        let sym = symbol.trim().to_uppercase();
+        let Some(&until_dt) = self.ssr_active_until_date.get(&sym) else {
+            return false;
+        };
+        let today = self.exchange_calendar.session_date(ts_ns);
+        today <= until_dt
+    }
+
+    fn compute_fill_fee(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        fill_qty: f64,
+        notional: f64,
+        is_maker: bool,
+    ) -> f64 {
+        let props = self.symbols.resolve(symbol);
+        if self.config.enable_us_reg_fees && props.asset_class == quantlab_core::AssetClass::Equity
+        {
+            let comm = if self.config.commission_per_share > 0.0 {
+                (fill_qty * self.config.commission_per_share).max(self.config.min_fee)
+            } else if self.config.fee_bps > 0.0 {
+                (notional * (self.config.fee_bps / 10_000.0)).max(self.config.min_fee)
+            } else {
+                self.config.min_fee
+            };
+            let reg_sell = if side == OrderSide::Sell {
+                let sec_raw =
+                    (notional / 1_000_000.0) * self.config.sec_fee_rate_per_million.max(0.0);
+                // SEC Section 31 fee rounds UP to the nearest cent when positive.
+                let sec_fee = if sec_raw > 0.0 {
+                    (sec_raw * 100.0).ceil() / 100.0
+                } else {
+                    0.0
+                };
+                let taf_fee = (fill_qty * self.config.taf_fee_per_share.max(0.0))
+                    .min(self.config.taf_fee_cap_usd.max(0.0));
+                sec_fee + taf_fee
+            } else {
+                0.0
+            };
+            return comm + reg_sell;
+        }
+        let fee_bps = if is_maker {
+            self.config.maker_fee_bps.unwrap_or(self.config.fee_bps)
+        } else {
+            self.config.taker_fee_bps.unwrap_or(self.config.fee_bps)
+        };
+        let raw_fee = notional * (fee_bps / 10_000.0);
+        if fee_bps < 0.0 {
+            raw_fee
+        } else {
+            raw_fee.max(self.config.min_fee)
         }
     }
 
@@ -220,7 +296,76 @@ impl MatchingEngine {
         let decision = if raw_qty.is_finite() && raw_qty > 0.0 && req.quantity <= 0.0 {
             crate::risk::RiskDecision::reject(format!(
                 "Order qty {:.6} for {} quantized to 0 below exchange lot_size {:.6}",
-                raw_qty, symbol, props.lot_size
+                raw_qty,
+                symbol,
+                props.effective_lot_size()
+            ))
+        } else if let Some(reason) = self.halted_symbols.get(&symbol) {
+            crate::risk::RiskDecision::reject(format!(
+                "[HALT_GUARD] {} is currently halted: {}",
+                symbol, reason
+            ))
+        } else if self.config.enforce_gfv_block
+            && req.side == OrderSide::Sell
+            && portfolio.would_cause_gfv(&symbol, req.quantity, ts_ns)
+        {
+            crate::risk::RiskDecision::reject(format!(
+                "[GFV_GUARD] Good-Faith Violation blocked: selling {:.4} {} purchased with unsettled T+1 proceeds",
+                req.quantity, symbol
+            ))
+        } else if self.config.enforce_ssr
+            && props.asset_class == quantlab_core::AssetClass::Equity
+            && req.side == OrderSide::Sell
+            && self.is_ssr_active(&symbol, ts_ns)
+            && req.quantity
+                > portfolio
+                    .positions
+                    .get(&symbol)
+                    .map(|p| p.quantity.max(0.0))
+                    .unwrap_or(0.0)
+                    + 1e-9
+            && {
+                let best_bid = bid_ask
+                    .map(|(b, _)| b)
+                    .filter(|b| b.is_finite() && *b > 0.0)
+                    .unwrap_or(ref_price);
+                match req.order_type {
+                    OrderType::Market => true,
+                    OrderType::Limit => req
+                        .limit_price
+                        .map(|lim| lim <= best_bid + 1e-12)
+                        .unwrap_or(true),
+                    _ => false,
+                }
+            }
+        {
+            crate::risk::RiskDecision::reject(format!(
+                "[SSR_RULE_201] Short sale rejected for {}: SSR active; order price must exceed National Best Bid",
+                symbol
+            ))
+        } else if req.extended_hours
+            && (!self.config.allow_extended_hours
+                || !matches!(req.order_type, OrderType::Limit)
+                || matches!(req.time_in_force, TimeInForce::Opg | TimeInForce::Cls))
+        {
+            crate::risk::RiskDecision::reject(format!(
+                "Extended-hours order rejected for {}: only Limit orders allowed when allow_extended_hours is enabled (no Market/Stop/Auction)",
+                symbol
+            ))
+        } else if matches!(req.time_in_force, TimeInForce::Opg | TimeInForce::Cls)
+            && self.active_resolution != Some(quantlab_core::Resolution::Daily)
+            && !self
+                .exchange_calendar
+                .is_before_auction_cutoff(ts_ns, req.time_in_force == TimeInForce::Opg)
+        {
+            let kind = if req.time_in_force == TimeInForce::Opg {
+                "Opg (09:28 ET)"
+            } else {
+                "Cls (15:50 ET / 12:50 ET early close)"
+            };
+            crate::risk::RiskDecision::reject(format!(
+                "Auction order rejected for {}: past intraday {} cutoff deadline",
+                symbol, kind
             ))
         } else {
             risk.check_order_with_specs_at(
@@ -256,6 +401,7 @@ impl MatchingEngine {
                 effective_ts_ns: eff_ts_ns,
                 pending_cancel_ts_ns: None,
                 parent_algo_id: req.parent_algo_id.clone(),
+                extended_hours: req.extended_hours,
                 status: OrderStatus::RiskRejected,
                 fee: 0.0,
                 slippage: 0.0,
@@ -314,6 +460,7 @@ impl MatchingEngine {
             effective_ts_ns: eff_ts_ns,
             pending_cancel_ts_ns: None,
             parent_algo_id: req.parent_algo_id.clone(),
+            extended_hours: req.extended_hours,
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -342,10 +489,12 @@ impl MatchingEngine {
             }
         }
 
-        // If gateway latency is simulated (> 0 us) OR causal NextBarOpen mode is active on a Bar
-        // event, orders travel to the book and execute at `effective_ts_ns` (next bar open / next
-        // tick after wire delay), eliminating same-bar close look-ahead bias and the 0us->1us jump!
-        if self.config.simulated_latency_us > 0 || defer_to_next_bar {
+        // If gateway latency is simulated (> 0 us), causal NextBarOpen mode is active on a Bar
+        // event, OR order is an Opening/Closing auction order (Opg/Cls), queue in open_orders.
+        if self.config.simulated_latency_us > 0
+            || defer_to_next_bar
+            || matches!(order.time_in_force, TimeInForce::Opg | TimeInForce::Cls)
+        {
             self.open_orders.push(order.clone());
             self.record_order(order.clone());
             return (order, None);
@@ -746,6 +895,7 @@ impl MatchingEngine {
                         effective_ts_ns: ts_ns,
                         pending_cancel_ts_ns: None,
                         parent_algo_id: None,
+                        extended_hours: false,
                         status: OrderStatus::Cancelled,
                         fee: 0.0,
                         slippage: 0.0,
@@ -799,6 +949,7 @@ impl MatchingEngine {
                     effective_ts_ns: ts_ns,
                     pending_cancel_ts_ns: None,
                     parent_algo_id: None,
+                    extended_hours: false,
                     status: OrderStatus::RiskRejected,
                     fee: 0.0,
                     slippage: 0.0,
@@ -852,6 +1003,7 @@ impl MatchingEngine {
                 effective_ts_ns: ts_ns,
                 pending_cancel_ts_ns: None,
                 parent_algo_id: None,
+                extended_hours: false,
                 status: OrderStatus::Accepted,
                 fee: 0.0,
                 slippage: 0.0,
@@ -1099,6 +1251,7 @@ impl MatchingEngine {
                 effective_ts_ns: eff_ts,
                 pending_cancel_ts_ns: None,
                 parent_algo_id: None,
+                extended_hours: false,
                 status: if decision.approved {
                     OrderStatus::Accepted
                 } else {
@@ -1160,6 +1313,7 @@ impl MatchingEngine {
                 effective_ts_ns: eff_ts,
                 pending_cancel_ts_ns: None,
                 parent_algo_id: None,
+                extended_hours: false,
                 status: if decision.approved {
                     OrderStatus::Accepted
                 } else {
@@ -1366,11 +1520,97 @@ impl MatchingEngine {
         portfolio: &mut PortfolioAccountant,
     ) -> Vec<(Order, Fill)> {
         let evt_sym = event.symbol().to_uppercase();
+        if let MarketEvent::TradingHalt {
+            symbol,
+            halted,
+            reason,
+            ..
+        } = event
+        {
+            let sym = symbol.trim().to_uppercase();
+            if *halted {
+                self.halted_symbols.insert(
+                    sym,
+                    if reason.is_empty() {
+                        "Exchange halt".into()
+                    } else {
+                        reason.clone()
+                    },
+                );
+            } else {
+                self.halted_symbols.remove(&sym);
+            }
+            return Vec::new();
+        }
         self.symbols
             .update_fx_from_market_price(&evt_sym, event.last_price());
 
         if let MarketEvent::OptionChain(chain) = event {
             self.update_option_chain(chain);
+        }
+
+        let ts_ns = event.ts_ns();
+        let sym_props = self.symbols.resolve(&evt_sym);
+        let today = self.exchange_calendar.session_date(ts_ns);
+        let session_kind = if sym_props.asset_class == quantlab_core::AssetClass::Equity {
+            self.exchange_calendar.classify_session(ts_ns)
+        } else {
+            quantlab_core::TradingSessionKind::Regular
+        };
+        let is_daily = self.active_resolution == Some(quantlab_core::Resolution::Daily);
+
+        // Track prior RTH closing price and SEC Rule 201 (-10% intraday SSR circuit breaker).
+        if sym_props.asset_class == quantlab_core::AssetClass::Equity {
+            if let Some((prev_dt, prev_c)) = self.last_rth_close_candidate.get(&evt_sym).copied() {
+                if today > prev_dt && prev_c.is_finite() && prev_c > 0.0 {
+                    self.prior_rth_close.insert(evt_sym.clone(), prev_c);
+                }
+            }
+            let evt_low = match event {
+                MarketEvent::Bar(b) => b.low,
+                MarketEvent::Tick(t) => t.price,
+                _ => event.last_price(),
+            };
+            if self.config.enforce_ssr && evt_low.is_finite() && evt_low > 0.0 {
+                if let Some(&prior_c) = self.prior_rth_close.get(&evt_sym) {
+                    if prior_c > 0.0 && evt_low <= 0.90 * prior_c + 1e-12 {
+                        let until = self.exchange_calendar.next_trading_day(today);
+                        self.ssr_active_until_date
+                            .entry(evt_sym.clone())
+                            .and_modify(|d| {
+                                if until > *d {
+                                    *d = until;
+                                }
+                            })
+                            .or_insert(until);
+                    }
+                }
+            }
+            if is_daily || session_kind == quantlab_core::TradingSessionKind::Regular {
+                let c = event.last_price();
+                if c.is_finite() && c > 0.0 {
+                    self.last_rth_close_candidate
+                        .insert(evt_sym.clone(), (today, c));
+                }
+            }
+        }
+
+        let is_opening_print = is_daily
+            || (session_kind == quantlab_core::TradingSessionKind::Regular
+                && self.last_opening_auction_date.get(&evt_sym) != Some(&today));
+        if is_opening_print && !is_daily {
+            self.last_opening_auction_date
+                .insert(evt_sym.clone(), today);
+        }
+        let is_closing_print = is_daily
+            || (matches!(
+                session_kind,
+                quantlab_core::TradingSessionKind::PostMarket
+                    | quantlab_core::TradingSessionKind::Closed
+            ) && self.last_closing_auction_date.get(&evt_sym) != Some(&today));
+        if is_closing_print && !is_daily {
+            self.last_closing_auction_date
+                .insert(evt_sym.clone(), today);
         }
 
         if self.open_orders.is_empty() {
@@ -1381,7 +1621,9 @@ impl MatchingEngine {
                 MarketEvent::Bar(_) => {
                     self.last_books.remove(&evt_sym);
                 }
-                MarketEvent::Tick(_) | MarketEvent::OptionChain(_) => {}
+                MarketEvent::Tick(_)
+                | MarketEvent::OptionChain(_)
+                | MarketEvent::TradingHalt { .. } => {}
             }
             return Vec::new();
         }
@@ -1393,7 +1635,7 @@ impl MatchingEngine {
         };
         let mut working_book = match event {
             MarketEvent::OrderBook(ob) => Some(ob.clone()),
-            MarketEvent::OptionChain(_) => None,
+            MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => None,
             _ => None,
         };
 
@@ -1402,7 +1644,6 @@ impl MatchingEngine {
         let mut bracket_spawns: Vec<(Order, f64, f64)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.open_orders.len());
         let mut open = std::mem::take(&mut self.open_orders);
-        let ts_ns = event.ts_ns();
 
         // On Bar events, evaluate protective Stop / TrailingStop / StopLimit orders BEFORE
         // Limit (Take-Profit) orders so if a single bar touches both OCO TP and SL, the
@@ -1414,8 +1655,6 @@ impl MatchingEngine {
                 OrderType::Limit => 2u8,
             });
         }
-
-        let sym_props = self.symbols.resolve(&evt_sym);
 
         for mut ord in open {
             // Complete in-flight cancels whose wire latency has elapsed before matching.
@@ -1440,34 +1679,95 @@ impl MatchingEngine {
                 remaining.push(ord);
                 continue;
             }
+            if self.halted_symbols.contains_key(&ord.symbol) {
+                remaining.push(ord);
+                continue;
+            }
 
             let rem_qty = (ord.quantity - ord.filled_qty).max(0.0);
             if rem_qty <= 1e-12 {
                 continue;
             }
 
-            let outcome = match event {
-                MarketEvent::Bar(bar) => check_and_ratchet_bar(&mut ord, bar, rem_qty),
-                MarketEvent::Tick(tick) => check_and_ratchet_tick(
-                    &mut ord,
-                    tick,
-                    rem_qty,
-                    self.config.queue_position_model,
-                ),
-                MarketEvent::OptionChain(_) => continue,
-                MarketEvent::OrderBook(_) => {
-                    if let Some(ref mut wb) = working_book {
-                        check_and_ratchet_orderbook(
-                            &mut ord,
-                            wb,
-                            prev_book.as_ref(),
-                            rem_qty,
-                            self.config.queue_position_model,
-                            sym_props.lot_size,
-                            sym_props.tick_size,
-                        )
+            let outcome = if matches!(ord.time_in_force, TimeInForce::Opg | TimeInForce::Cls) {
+                let is_opg = ord.time_in_force == TimeInForce::Opg;
+                let triggered = if is_opg {
+                    is_opening_print
+                } else {
+                    is_closing_print
+                };
+                if !triggered {
+                    MatchOutcome::Resting
+                } else {
+                    let auction_px = match event {
+                        MarketEvent::Bar(bar) => {
+                            if is_opg {
+                                bar.open
+                            } else {
+                                bar.close
+                            }
+                        }
+                        MarketEvent::Tick(t) => t.price,
+                        _ => event.last_price(),
+                    };
+                    let lim_ok = match (ord.order_type, ord.side, ord.limit_price) {
+                        (OrderType::Limit, OrderSide::Buy, Some(lim)) => auction_px <= lim + 1e-12,
+                        (OrderType::Limit, OrderSide::Sell, Some(lim)) => auction_px >= lim - 1e-12,
+                        _ => true,
+                    };
+                    if auction_px > 0.0 && lim_ok {
+                        MatchOutcome::Fill {
+                            price: auction_px,
+                            qty: rem_qty,
+                            is_maker: false,
+                            l2_impact_per_unit: None,
+                        }
                     } else {
-                        MatchOutcome::Resting
+                        MatchOutcome::ExpireOrReject {
+                            status: OrderStatus::Expired,
+                            reason: Some(format!(
+                                "{} auction print {:.4} did not satisfy order limit",
+                                if is_opg { "Opening" } else { "Closing" },
+                                auction_px
+                            )),
+                        }
+                    }
+                }
+            } else if !is_daily
+                && self.config.allow_extended_hours
+                && matches!(
+                    session_kind,
+                    quantlab_core::TradingSessionKind::PreMarket
+                        | quantlab_core::TradingSessionKind::PostMarket
+                )
+                && !ord.extended_hours
+            {
+                // Hold RTH-only orders inactive during PreMarket/PostMarket sessions.
+                MatchOutcome::Resting
+            } else {
+                match event {
+                    MarketEvent::Bar(bar) => check_and_ratchet_bar(&mut ord, bar, rem_qty),
+                    MarketEvent::Tick(tick) => check_and_ratchet_tick(
+                        &mut ord,
+                        tick,
+                        rem_qty,
+                        self.config.queue_position_model,
+                    ),
+                    MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
+                    MarketEvent::OrderBook(_) => {
+                        if let Some(ref mut wb) = working_book {
+                            check_and_ratchet_orderbook(
+                                &mut ord,
+                                wb,
+                                prev_book.as_ref(),
+                                rem_qty,
+                                self.config.queue_position_model,
+                                sym_props.effective_lot_size(),
+                                sym_props.tick_size,
+                            )
+                        } else {
+                            MatchOutcome::Resting
+                        }
                     }
                 }
             };
@@ -1607,18 +1907,7 @@ impl MatchingEngine {
         };
 
         let notional = fill_price * fill_qty * unit_scale;
-
-        let fee_bps = if is_maker {
-            self.config.maker_fee_bps.unwrap_or(self.config.fee_bps)
-        } else {
-            self.config.taker_fee_bps.unwrap_or(self.config.fee_bps)
-        };
-        let raw_fee = notional * (fee_bps / 10_000.0);
-        let fee = if fee_bps < 0.0 {
-            raw_fee // Negative fee = Maker Rebate credited directly to portfolio cash
-        } else {
-            raw_fee.max(self.config.min_fee)
-        };
+        let fee = self.compute_fill_fee(&order.symbol, order.side, fill_qty, notional, is_maker);
 
         let prev_filled = order.filled_qty;
         let new_filled = (prev_filled + fill_qty).min(order.quantity);

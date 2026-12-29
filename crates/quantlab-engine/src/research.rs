@@ -107,7 +107,9 @@ pub fn run_quantbook_research(
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
 
@@ -552,7 +554,9 @@ fn extract_bars_by_symbol(events: &[MarketEvent]) -> BTreeMap<String, Vec<Bar>> 
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
     for (sym, ticks) in ticks_by_sym {

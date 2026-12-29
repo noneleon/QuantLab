@@ -380,7 +380,7 @@ impl MicrostructureRegistry {
         match event {
             MarketEvent::Tick(t) => Some(self.update_tick(t).clone()),
             MarketEvent::OrderBook(ob) => Some(self.update_orderbook(ob).clone()),
-            MarketEvent::OptionChain(_) => None,
+            MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => None,
             MarketEvent::Bar(b) => {
                 // Synthesize basic L1 quote from OHLCV bar so hybrid strategies never see zeros
                 let half_sp = (b.high - b.low).max(b.close * 0.0001) * 0.05;

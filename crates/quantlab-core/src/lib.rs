@@ -10,7 +10,7 @@ pub mod options;
 pub mod types;
 
 pub use algo::*;
-pub use calendar::{DateRule, ExchangeCalendar, ScheduledRule, TimeRule};
+pub use calendar::{DateRule, ExchangeCalendar, ScheduledRule, TimeRule, TradingSessionKind};
 pub use consolidator::{BarConsolidator, ConsolidatedBarEvent, ConsolidatorRegistry};
 pub use contracts::*;
 pub use history::{HistoryBuffer, UniverseCandidate, DEFAULT_HISTORY_CAPACITY};

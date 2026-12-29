@@ -17,6 +17,16 @@ pub enum ExchangeCalendar {
     Crypto24x7,
 }
 
+/// Intra-day US/multi-asset trading session classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradingSessionKind {
+    PreMarket,
+    Regular,
+    PostMarket,
+    Closed,
+}
+
 impl ExchangeCalendar {
     pub fn default_for_asset_class(asset_class: AssetClass) -> Self {
         match asset_class {
@@ -118,6 +128,30 @@ impl ExchangeCalendar {
         }
     }
 
+    /// Next valid exchange trading day strictly after `date` (used for US equity T+1 settlement).
+    pub fn next_trading_day(self, date: NaiveDate) -> NaiveDate {
+        let mut d = date + Duration::days(1);
+        for _ in 0..14 {
+            if self.is_trading_day(d) {
+                return d;
+            }
+            d += Duration::days(1);
+        }
+        d
+    }
+
+    /// Previous valid exchange trading day strictly before `date`.
+    pub fn prev_trading_day(self, date: NaiveDate) -> NaiveDate {
+        let mut d = date - Duration::days(1);
+        for _ in 0..14 {
+            if self.is_trading_day(d) {
+                return d;
+            }
+            d -= Duration::days(1);
+        }
+        d
+    }
+
     /// Regular or extended session `(open_ts_ns, close_ts_ns)` in UTC nanoseconds for `date`.
     /// Returns `None` on weekends or full exchange holidays.
     pub fn session_bounds_utc(
@@ -136,7 +170,9 @@ impl ExchangeCalendar {
                 } else {
                     NaiveTime::from_hms_opt(9, 30, 0)?
                 };
-                let close_t = if early {
+                let close_t = if early && extended {
+                    NaiveTime::from_hms_opt(17, 0, 0)?
+                } else if early {
                     NaiveTime::from_hms_opt(13, 0, 0)?
                 } else if extended {
                     NaiveTime::from_hms_opt(20, 0, 0)?
@@ -178,6 +214,78 @@ impl ExchangeCalendar {
                     .timestamp_nanos_opt()?;
                 Some((open, close))
             }
+        }
+    }
+
+    /// Classifies a UTC nanosecond timestamp into `PreMarket`, `Regular`, `PostMarket`, or `Closed`.
+    /// For `ExchangeCalendar::Nyse`, supports `04:00-09:30 ET` pre-market, `09:30-16:00 ET`
+    /// (`13:00 ET` early close) regular hours, and `16:00-20:00 ET` (`13:00-17:00 ET` early close)
+    /// post-market sessions.
+    pub fn classify_session(self, ts_ns: TimestampNs) -> TradingSessionKind {
+        let sdate = self.session_date(ts_ns);
+        if !self.is_trading_day(sdate) {
+            return TradingSessionKind::Closed;
+        }
+        match self {
+            Self::Nyse => {
+                let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&New_York).time();
+                let pre_open = NaiveTime::from_hms_opt(4, 0, 0).unwrap();
+                let rth_open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+                let early = self.is_early_close(sdate);
+                let rth_close = if early {
+                    NaiveTime::from_hms_opt(13, 0, 0).unwrap()
+                } else {
+                    NaiveTime::from_hms_opt(16, 0, 0).unwrap()
+                };
+                let post_close = if early {
+                    NaiveTime::from_hms_opt(17, 0, 0).unwrap()
+                } else {
+                    NaiveTime::from_hms_opt(20, 0, 0).unwrap()
+                };
+                if local_t >= pre_open && local_t < rth_open {
+                    TradingSessionKind::PreMarket
+                } else if local_t >= rth_open && local_t < rth_close {
+                    TradingSessionKind::Regular
+                } else if local_t >= rth_close && local_t < post_close {
+                    TradingSessionKind::PostMarket
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
+            _ => {
+                if self.is_market_open(ts_ns, false) {
+                    TradingSessionKind::Regular
+                } else if self.is_market_open(ts_ns, true) {
+                    TradingSessionKind::PostMarket
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
+        }
+    }
+
+    /// Checks whether an intraday `Opg` (`09:28 ET`) or `Cls` (`15:50 ET`, or `12:50 ET` on early close)
+    /// auction order submission is before the NYSE/NASDAQ imbalance cutoff deadline.
+    pub fn is_before_auction_cutoff(self, ts_ns: TimestampNs, is_opening: bool) -> bool {
+        if self != Self::Nyse {
+            return true;
+        }
+        let local = Utc.timestamp_nanos(ts_ns).with_timezone(&New_York);
+        let date = local.date_naive();
+        if !self.is_trading_day(date) {
+            return true;
+        }
+        let t = local.time();
+        if is_opening {
+            let cutoff = NaiveTime::from_hms_opt(9, 28, 0).unwrap();
+            t <= cutoff
+        } else {
+            let cutoff = if self.is_early_close(date) {
+                NaiveTime::from_hms_opt(12, 50, 0).unwrap()
+            } else {
+                NaiveTime::from_hms_opt(15, 50, 0).unwrap()
+            };
+            t <= cutoff
         }
     }
 
@@ -562,5 +670,76 @@ mod tests {
         assert!(cal.is_week_start(NaiveDate::from_ymd_opt(2026, 1, 20).unwrap()));
         // 2026-11-27 (Black Friday) is last trading day of that week
         assert!(cal.is_week_end(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()));
+    }
+
+    #[test]
+    fn v330_nyse_sessions_early_close_and_auction_cutoffs() {
+        let cal = ExchangeCalendar::Nyse;
+        // Normal EDT day: 2026-07-06 (Monday)
+        let pre = Utc
+            .with_ymd_and_hms(2026, 7, 6, 12, 0, 0) // 08:00 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let rth = Utc
+            .with_ymd_and_hms(2026, 7, 6, 14, 0, 0) // 10:00 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let post = Utc
+            .with_ymd_and_hms(2026, 7, 6, 21, 0, 0) // 17:00 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert_eq!(cal.classify_session(pre), TradingSessionKind::PreMarket);
+        assert_eq!(cal.classify_session(rth), TradingSessionKind::Regular);
+        assert_eq!(cal.classify_session(post), TradingSessionKind::PostMarket);
+
+        // Black Friday 2026-11-27 (EST, early close 13:00 ET, post close 17:00 ET)
+        let bf_post = Utc
+            .with_ymd_and_hms(2026, 11, 27, 18, 30, 0) // 13:30 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let bf_closed = Utc
+            .with_ymd_and_hms(2026, 11, 27, 22, 30, 0) // 17:30 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert_eq!(
+            cal.classify_session(bf_post),
+            TradingSessionKind::PostMarket
+        );
+        assert_eq!(cal.classify_session(bf_closed), TradingSessionKind::Closed);
+        assert_eq!(
+            cal.next_trading_day(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+        );
+
+        // Auction cutoffs: Opg <= 09:28 ET, Cls <= 15:50 ET (12:50 ET early close)
+        let opg_ok = Utc
+            .with_ymd_and_hms(2026, 7, 6, 13, 27, 0) // 09:27 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let opg_late = Utc
+            .with_ymd_and_hms(2026, 7, 6, 13, 29, 0) // 09:29 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(cal.is_before_auction_cutoff(opg_ok, true));
+        assert!(!cal.is_before_auction_cutoff(opg_late, true));
+        let bf_cls_ok = Utc
+            .with_ymd_and_hms(2026, 11, 27, 17, 45, 0) // 12:45 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let bf_cls_late = Utc
+            .with_ymd_and_hms(2026, 11, 27, 17, 55, 0) // 12:55 ET
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(cal.is_before_auction_cutoff(bf_cls_ok, false));
+        assert!(!cal.is_before_auction_cutoff(bf_cls_late, false));
     }
 }

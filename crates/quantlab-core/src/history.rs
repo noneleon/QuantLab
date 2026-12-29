@@ -56,7 +56,9 @@ impl HistoryBuffer {
                     dq.pop_front();
                 }
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
 
