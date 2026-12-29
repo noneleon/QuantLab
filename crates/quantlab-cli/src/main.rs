@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.3.0 headless quantitative trading CLI"
+    about = "QuantLab v3.4.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -207,6 +207,9 @@ enum BacktestAction {
         /// Optional path to write standalone HTML tearsheet report.
         #[arg(long)]
         html_out: Option<PathBuf>,
+        /// Force out-of-core Parquet streaming replay (auto-enabled when rows > threshold).
+        #[arg(long)]
+        streaming: bool,
         /// CI gate: exit with code 2 if Sharpe ratio is below this threshold.
         #[arg(long)]
         min_sharpe: Option<f64>,
@@ -707,6 +710,7 @@ async fn run() -> Result<()> {
                 slippage_bps,
                 fill_mode,
                 html_out,
+                streaming,
                 min_sharpe,
                 max_drawdown,
             } => {
@@ -714,23 +718,6 @@ async fn run() -> Result<()> {
                 let proj = store.get_project(&project)?;
                 let proj_dir = store.project_dir(&project)?;
                 let catalog = DataCatalog::open(&data_dir)?;
-                let (primary_info, primary_events) = catalog.load_events(&dataset)?;
-                let (info, events) = if auxiliary_datasets.is_empty() {
-                    (primary_info, primary_events)
-                } else {
-                    let mut aux_infos = Vec::with_capacity(auxiliary_datasets.len());
-                    let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
-                    streams.push(primary_events);
-                    for aux in &auxiliary_datasets {
-                        let (a_info, a_events) = catalog.load_events(aux)?;
-                        aux_infos.push(a_info);
-                        streams.push(a_events);
-                    }
-                    (
-                        quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos),
-                        quantlab_data::merge_event_streams_kway(streams),
-                    )
-                };
                 let parameters = parse_param_overrides(&params, params_json.as_deref())?;
                 let mut execution = ExecutionConfig::default();
                 if let Some(cash) = initial_cash {
@@ -755,28 +742,107 @@ async fn run() -> Result<()> {
                         }
                     };
                 }
-                let req = BacktestRequest {
-                    run_id: None,
-                    project_id: proj.id.clone(),
-                    dataset: info.name.clone(),
-                    auxiliary_datasets,
-                    parameters,
-                    execution,
-                    risk: None,
-                    benchmark_symbol: None,
-                };
+                let primary_meta = catalog.get(&dataset)?;
+                let mut aux_metas = Vec::with_capacity(auxiliary_datasets.len());
+                let mut total_rows = primary_meta.row_count;
+                for aux in &auxiliary_datasets {
+                    let m = catalog.get(aux)?;
+                    total_rows = total_rows.saturating_add(m.row_count);
+                    aux_metas.push(m);
+                }
+                let use_streaming = streaming || total_rows > execution.streaming_threshold_rows;
                 let mut object_store = HashMap::new();
-                let rec = run_backtest(
-                    None,
-                    &proj,
-                    &proj_dir,
-                    &runtime_dir,
-                    &info,
-                    &events,
-                    &req,
-                    &mut object_store,
-                    None,
-                )?;
+                let rec = if use_streaming {
+                    let (p_info, p_stream) = catalog.open_event_stream(&dataset)?;
+                    let info = if auxiliary_datasets.is_empty() {
+                        p_info
+                    } else {
+                        quantlab_data::merge_dataset_metadata(&p_info, &aux_metas)
+                    };
+                    let req = BacktestRequest {
+                        run_id: None,
+                        project_id: proj.id.clone(),
+                        dataset: info.name.clone(),
+                        auxiliary_datasets: auxiliary_datasets.clone(),
+                        parameters,
+                        execution,
+                        risk: None,
+                        benchmark_symbol: None,
+                    };
+                    if auxiliary_datasets.is_empty() {
+                        quantlab_engine::run_backtest_stream(
+                            None,
+                            &proj,
+                            &proj_dir,
+                            &runtime_dir,
+                            &info,
+                            p_stream,
+                            Some(total_rows),
+                            &req,
+                            &mut object_store,
+                            None,
+                        )?
+                    } else {
+                        let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
+                        streams.push(p_stream);
+                        for aux in &auxiliary_datasets {
+                            let (_, s) = catalog.open_event_stream(aux)?;
+                            streams.push(s);
+                        }
+                        let merged = quantlab_data::KWayStreamingEventIter::new(streams);
+                        quantlab_engine::run_backtest_stream(
+                            None,
+                            &proj,
+                            &proj_dir,
+                            &runtime_dir,
+                            &info,
+                            merged,
+                            Some(total_rows),
+                            &req,
+                            &mut object_store,
+                            None,
+                        )?
+                    }
+                } else {
+                    let (primary_info, primary_events) = catalog.load_events(&dataset)?;
+                    let (info, events) = if auxiliary_datasets.is_empty() {
+                        (primary_info, primary_events)
+                    } else {
+                        let mut aux_infos = Vec::with_capacity(auxiliary_datasets.len());
+                        let mut streams = Vec::with_capacity(auxiliary_datasets.len() + 1);
+                        streams.push(primary_events);
+                        for aux in &auxiliary_datasets {
+                            let (a_info, a_events) = catalog.load_events(aux)?;
+                            aux_infos.push(a_info);
+                            streams.push(a_events);
+                        }
+                        (
+                            quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos),
+                            quantlab_data::merge_event_streams_kway(streams),
+                        )
+                    };
+                    let req = BacktestRequest {
+                        run_id: None,
+                        project_id: proj.id.clone(),
+                        dataset: info.name.clone(),
+                        auxiliary_datasets,
+                        parameters,
+                        execution,
+                        risk: None,
+                        benchmark_symbol: None,
+                    };
+                    run_backtest(
+                        None,
+                        &proj,
+                        &proj_dir,
+                        &runtime_dir,
+                        &info,
+                        &events,
+                        &req,
+                        &mut object_store,
+                        None,
+                    )?
+                };
                 if let Some(out_path) = html_out {
                     let html = render_backtest_html_report(&rec);
                     fs::write(&out_path, html)

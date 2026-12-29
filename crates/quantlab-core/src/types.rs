@@ -698,6 +698,9 @@ pub struct ExecutionConfig {
     /// Default dividend withholding tax fraction (e.g. `0.15` = 15%) when a Dividend omits one.
     #[serde(default)]
     pub dividend_withholding_tax_rate: f64,
+    /// Auto-enable out-of-core Parquet streaming replay when dataset rows exceed this threshold.
+    #[serde(default = "default_streaming_threshold_rows")]
+    pub streaming_threshold_rows: usize,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -707,6 +710,10 @@ pub struct ExecutionConfig {
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+fn default_streaming_threshold_rows() -> usize {
+    5_000_000
 }
 
 fn default_ashare_stamp_bps() -> f64 {
@@ -795,6 +802,7 @@ impl Default for ExecutionConfig {
             enable_wash_sale_tracking: false,
             enable_drip: false,
             dividend_withholding_tax_rate: 0.0,
+            streaming_threshold_rows: default_streaming_threshold_rows(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             start_ts_ns: None,

@@ -2997,4 +2997,233 @@ fn on_bar(ctx, bar) {
         .map(|r| r.total_active_effect_pct)
         .sum();
     assert!((sum_eff - attr.total_active_return_pct.unwrap()).abs() < 1e-6);
+
+fn v340_streaming_backtest_and_pooled_python_optimizer_parity() {
+    use quantlab_data::io::write_bars_parquet;
+    use quantlab_data::StreamingParquetEventIter;
+    use quantlab_engine::{
+        run_backtest_stream, run_optimization, OptimizationMethod, OptimizationRequest, ParamRange,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ql_v340_stream_pool_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class SmaCrossPoolTest(QCAlgorithm):
+    def initialize(self):
+        self.fast_n = int(self.get_parameter("fast", 3))
+        self.slow_n = int(self.get_parameter("slow", 7))
+        self.fast = self.sma("SPY", self.fast_n)
+        self.slow = self.sma("SPY", self.slow_n)
+
+    def on_bar(self, bar):
+        if not (self.fast.is_ready and self.slow.is_ready):
+            return
+        qty = self.portfolio["SPY"].Quantity
+        if self.fast.value > self.slow.value and qty <= 0:
+            self.market_order("SPY", 10)
+        elif self.fast.value < self.slow.value and qty > 0:
+            self.liquidate("SPY")
+"#;
+    let main_py = proj_dir.join("main.py");
+    std::fs::write(&main_py, py_code).unwrap();
+    std::fs::write(
+        proj_dir.join("strategy.toml"),
+        "name = \"sma_pool_test\"\nlanguage = \"python\"\nentry_file = \"main.py\"\ndefault_dataset = \"test\"\n",
+    )
+    .unwrap();
+
+    let project = quantlab_runtime::StrategyProject {
+        id: "v340-pool-test".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "sma_pool_test".into(),
+            description: "v3.4 streaming & pool parity test".into(),
+            language: quantlab_core::StrategyLanguage::Python,
+            entry_file: "main.py".into(),
+            default_dataset: "test".into(),
+            resolution: quantlab_core::Resolution::Daily,
+            parameters: Default::default(),
+            symbol_properties: Default::default(),
+            tags: vec![],
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        },
+        tree_hash: "deadbeef".into(),
+        files: vec![],
+    };
+
+    let t0 = 1_704_067_200_000_000_000i64;
+    let day = 86_400_000_000_000i64;
+    let bars: Vec<quantlab_core::Bar> = (0..40)
+        .map(|i| {
+            let px = 400.0 + ((i as f64) * 0.45).sin() * 18.0 + (i as f64) * 0.3;
+            quantlab_core::Bar {
+                symbol: "SPY".into(),
+                ts_ns: t0 + i * day,
+                open: px - 0.5,
+                high: px + 1.0,
+                low: px - 1.0,
+                close: px,
+                volume: 100_000.0,
+            }
+        })
+        .collect();
+    let pq_path = tmp_dir.join("spy.parquet");
+    write_bars_parquet(&pq_path, &bars).unwrap();
+    let events: Vec<quantlab_core::MarketEvent> = bars
+        .iter()
+        .cloned()
+        .map(quantlab_core::MarketEvent::Bar)
+        .collect();
+
+    let dataset_info = quantlab_data::DatasetInfo {
+        id: "ds-v340".into(),
+        name: "test-spy".into(),
+        description: String::new(),
+        asset_class: quantlab_core::AssetClass::Equity,
+        schema_kind: quantlab_core::DatasetSchemaKind::Bars,
+        resolution: quantlab_core::Resolution::Daily,
+        provenance: quantlab_core::DataProvenance::Synthetic,
+        symbols: vec!["SPY".into()],
+        row_count: bars.len(),
+        is_tick: false,
+        start_ts_ns: Some(bars.first().unwrap().ts_ns),
+        end_ts_ns: Some(bars.last().unwrap().ts_ns),
+        file_path: pq_path.to_string_lossy().to_string(),
+        content_hash: "hash".into(),
+        file_size_bytes: 0,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        warnings: vec![],
+        symbol_properties: Default::default(),
+        corporate_actions: vec![],
+        fundamentals: vec![],
+        earnings_events: vec![],
+        constituent_windows: Default::default(),
+    };
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let runtime_dir = repo_root.join("runtime");
+
+    // 1. Streaming vs in-memory bit-identity check
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: project.id.clone(),
+        dataset: dataset_info.name.clone(),
+        auxiliary_datasets: vec![],
+        parameters: HashMap::from([
+            ("fast".to_string(), serde_json::json!(3)),
+            ("slow".to_string(), serde_json::json!(6)),
+        ]),
+        execution: ExecutionConfig::default(),
+        risk: None,
+        benchmark_symbol: None,
+    };
+    let mut store_mem = HashMap::new();
+    let rec_mem = run_backtest(
+        None,
+        &project,
+        &proj_dir,
+        &runtime_dir,
+        &dataset_info,
+        &events,
+        &req,
+        &mut store_mem,
+        None,
+    )
+    .unwrap();
+
+    let stream =
+        StreamingParquetEventIter::open(&pq_path, quantlab_core::DatasetSchemaKind::Bars, 5)
+            .unwrap();
+    let mut store_str = HashMap::new();
+    let rec_str = run_backtest_stream(
+        None,
+        &project,
+        &proj_dir,
+        &runtime_dir,
+        &dataset_info,
+        stream,
+        Some(bars.len()),
+        &req,
+        &mut store_str,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rec_mem.fills.len(), rec_str.fills.len());
+    assert!(
+        rec_mem.fills.len() >= 2,
+        "expected strategy to place trades"
+    );
+    assert_eq!(
+        rec_mem.metrics.total_return_pct,
+        rec_str.metrics.total_return_pct
+    );
+    assert_eq!(rec_mem.metrics.sharpe_ratio, rec_str.metrics.sharpe_ratio);
+    assert_eq!(
+        rec_mem.metrics.max_drawdown_pct,
+        rec_str.metrics.max_drawdown_pct
+    );
+    assert_eq!(rec_mem.metrics.total_fees, rec_str.metrics.total_fees);
+    assert_eq!(rec_mem.metrics.final_equity, rec_str.metrics.final_equity);
+
+    // 2. Pooled Python optimizer determinism vs standalone run_backtest
+    let opt_req = OptimizationRequest {
+        project_id: project.id.clone(),
+        dataset: dataset_info.name.clone(),
+        method: OptimizationMethod::Grid,
+        param_ranges: vec![
+            ParamRange {
+                name: "fast".into(),
+                min: 2.0,
+                max: 4.0,
+                step: 1.0,
+                is_int: true,
+            },
+            ParamRange {
+                name: "slow".into(),
+                min: 6.0,
+                max: 7.0,
+                step: 1.0,
+                is_int: true,
+            },
+        ],
+        max_trials: 12,
+        objective: "sharpe_ratio".into(),
+        walk_forward_split: None,
+        walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
+        walk_forward_windows: None,
+        base_parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: None,
+    };
+    let opt_res = run_optimization(
+        &project,
+        &proj_dir,
+        &runtime_dir,
+        &dataset_info,
+        &events,
+        &opt_req,
+    )
+    .unwrap();
+    assert_eq!(opt_res.trial_count, 6);
+    let matching = opt_res
+        .trials
+        .iter()
+        .find(|t| {
+            t.parameters.get("fast") == Some(&serde_json::json!(3))
+                && t.parameters.get("slow") == Some(&serde_json::json!(6))
+        })
+        .expect("expected (fast=3, slow=6) trial in optimization result");
+    assert_eq!(matching.total_return_pct, rec_mem.metrics.total_return_pct);
+    assert_eq!(matching.sharpe_ratio, rec_mem.metrics.sharpe_ratio);
+    assert_eq!(matching.total_trades, rec_mem.metrics.total_trades);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

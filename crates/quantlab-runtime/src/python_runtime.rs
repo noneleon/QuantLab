@@ -45,6 +45,14 @@ struct WorkerResponse {
     indicators: Vec<IndicatorRegistration>,
     #[serde(default)]
     selected_symbols: Option<Vec<String>>,
+    #[serde(default)]
+    flushed_at: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct BatchEventsRequest<'a> {
+    op: &'static str,
+    events: &'a [Value],
 }
 
 #[derive(Serialize)]
@@ -955,9 +963,234 @@ impl StrategyRuntime for PythonStrategyRuntime {
     }
 }
 
+impl PythonStrategyRuntime {
+    /// Returns true if the underlying Python child process is still running.
+    pub fn check_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Resets the resident worker by re-instantiating the `QCAlgorithm` subclass in-process
+    /// and calling `initialize()` without paying OS process spawn or import overhead.
+    pub fn reset_for_trial(
+        &mut self,
+        ctx: &mut StrategyInitContext<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        self.synced_object_store.clear();
+        self.synced_last_prices.clear();
+        self.full_sync_done = false;
+        self.synced_history_ts.clear();
+        self.synced_history_epoch = 0;
+        self.synced_pit_revision = 0;
+        self.pending_dynamic_indicators.clear();
+        self.option_filter = None;
+
+        let req = InitRequest {
+            op: "reset",
+            parameters: ctx.parameters,
+            object_store: ctx.object_store,
+        };
+        let resp = self.rpc_with_timeout(&req, self.init_timeout)?;
+        self.synced_object_store = ctx.object_store.clone();
+        for act in &resp.actions {
+            if let StrategyActionKind::StoreSet { key, value } = &act.kind {
+                self.synced_object_store.insert(key.clone(), value.clone());
+            }
+        }
+        Self::apply_indicators(ctx.indicators, resp.indicators);
+        Self::apply_init_actions(
+            &resp.actions,
+            ctx.consolidators,
+            ctx.schedules,
+            &mut self.option_filter,
+        );
+        Ok(resp.actions)
+    }
+
+    /// Sends a micro-batch of serialized event frames in a single NDJSON round-trip.
+    /// Returns `(actions, flushed_at)` where `flushed_at` is the 0-based index of the event
+    /// that triggered an early flush (or `None` when every event completed with no actions).
+    pub fn send_batch_events(
+        &mut self,
+        events: &[Value],
+        indicators: &mut IndicatorRegistry,
+    ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
+        if events.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let req = BatchEventsRequest {
+            op: "batch_events",
+            events,
+        };
+        let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
+        if !resp.indicators.is_empty() {
+            Self::apply_indicators(indicators, resp.indicators);
+            self.full_sync_done = false;
+        }
+        for act in &resp.actions {
+            match &act.kind {
+                StrategyActionKind::StoreSet { key, value } => {
+                    self.synced_object_store.insert(key.clone(), value.clone());
+                }
+                StrategyActionKind::SetOptionFilter { filter } => {
+                    self.option_filter = Some(filter.clone());
+                }
+                _ => {}
+            }
+        }
+        Ok((resp.actions, resp.flushed_at))
+    }
+
+    /// Returns the OS process ID of the resident Python worker (useful for pool reuse verification).
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
 impl Drop for PythonStrategyRuntime {
     fn drop(&mut self) {
         self.kill_worker();
+    }
+}
+
+/// Thread-safe pool of resident `PythonStrategyRuntime` workers shared across parallel
+/// Rayon optimization trials. Reuses workers via `op: "reset"` and recycles any worker
+/// that errors, times out, exits, or exceeds `max_reuses_per_worker`.
+pub struct PythonWorkerPool {
+    project_dir: PathBuf,
+    entry_file: String,
+    runtime_dir: PathBuf,
+    max_workers: usize,
+    max_reuses_per_worker: usize,
+    idle: Mutex<Vec<(PythonStrategyRuntime, usize)>>,
+}
+
+impl PythonWorkerPool {
+    pub fn new(
+        project_dir: PathBuf,
+        entry_file: String,
+        runtime_dir: PathBuf,
+        max_workers: usize,
+    ) -> Self {
+        Self {
+            project_dir,
+            entry_file,
+            runtime_dir,
+            max_workers: max_workers.max(1),
+            max_reuses_per_worker: 250,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_max_reuses(mut self, max_reuses: usize) -> Self {
+        self.max_reuses_per_worker = max_reuses.max(1);
+        self
+    }
+
+    pub fn acquire(&self) -> Result<PooledPythonWorker<'_>> {
+        loop {
+            let candidate = self.idle.lock().pop();
+            match candidate {
+                Some((mut worker, reuses)) => {
+                    if reuses < self.max_reuses_per_worker && worker.check_alive() {
+                        return Ok(PooledPythonWorker {
+                            pool: self,
+                            worker: Some(worker),
+                            reuses,
+                            is_reused: true,
+                            tainted: false,
+                        });
+                    }
+                    let _ = worker.shutdown();
+                }
+                None => {
+                    let worker = PythonStrategyRuntime::spawn(
+                        &self.project_dir,
+                        &self.entry_file,
+                        &self.runtime_dir,
+                        HashMap::new(),
+                    )?;
+                    return Ok(PooledPythonWorker {
+                        pool: self,
+                        worker: Some(worker),
+                        reuses: 0,
+                        is_reused: false,
+                        tainted: false,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().len()
+    }
+}
+
+/// RAII lease for a pooled `PythonStrategyRuntime` worker.
+pub struct PooledPythonWorker<'a> {
+    pool: &'a PythonWorkerPool,
+    worker: Option<PythonStrategyRuntime>,
+    reuses: usize,
+    is_reused: bool,
+    tainted: bool,
+}
+
+impl<'a> PooledPythonWorker<'a> {
+    pub fn is_reused(&self) -> bool {
+        self.is_reused
+    }
+
+    pub fn reuses(&self) -> usize {
+        self.reuses
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.worker.as_ref().map(|w| w.pid())
+    }
+
+    /// Marks this worker tainted so it will be terminated instead of returned to the pool.
+    pub fn mark_tainted(&mut self) {
+        self.tainted = true;
+    }
+
+    pub fn as_runtime_mut(&mut self) -> &mut PythonStrategyRuntime {
+        self.worker.as_mut().expect("pooled worker missing")
+    }
+
+    /// Initializes a freshly spawned worker or fast-resets a reused worker via `op: "reset"`.
+    pub fn initialize_or_reset(
+        &mut self,
+        ctx: &mut StrategyInitContext<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        let reused = self.is_reused;
+        let res = {
+            let w = self.as_runtime_mut();
+            if reused {
+                w.reset_for_trial(ctx)
+            } else {
+                w.initialize(ctx)
+            }
+        };
+        if res.is_err() {
+            self.tainted = true;
+        }
+        res
+    }
+}
+
+impl<'a> Drop for PooledPythonWorker<'a> {
+    fn drop(&mut self) {
+        let Some(mut worker) = self.worker.take() else {
+            return;
+        };
+        if !self.tainted && self.reuses < self.pool.max_reuses_per_worker && worker.check_alive() {
+            let mut idle = self.pool.idle.lock();
+            if idle.len() < self.pool.max_workers {
+                idle.push((worker, self.reuses + 1));
+                return;
+            }
+        }
+        let _ = worker.shutdown();
     }
 }
 
@@ -1304,6 +1537,111 @@ class OptFilterAlgo(QCAlgorithm):
             n > 0 && n <= 25,
             "Expected 500-contract chain pre-pruned to <= 25 puts in Rust before Python IPC, got {n}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn python_worker_pool_reuses_resets_respawns_and_flushes_batch_events_causally() {
+        let tmp = unique_tmp("ql_py_pool");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let code = r#"
+from quantlab import QCAlgorithm
+
+class PoolAlgo(QCAlgorithm):
+    def initialize(self):
+        self.counter = 0
+        self.tag = str(self.get_parameter("tag", "default"))
+        self.log(f"INIT_TAG={self.tag}")
+
+    def on_bar(self, bar):
+        self.counter += 1
+        if bar.close >= 105.0:
+            self.log(f"TRIGGER_{self.tag}_{self.counter}_{bar.close:.1f}")
+"#;
+        std::fs::write(tmp.join("main.py"), code).unwrap();
+        let pool = PythonWorkerPool::new(tmp.clone(), "main.py".into(), repo_runtime_dir(), 1)
+            .with_max_reuses(5);
+
+        let run_init = |worker: &mut PooledPythonWorker<'_>, tag: &str| {
+            let mut indicators = IndicatorRegistry::new();
+            let mut consolidators = ConsolidatorRegistry::new();
+            let mut schedules = Vec::new();
+            let object_store = HashMap::new();
+            let params = HashMap::from([("tag".to_string(), serde_json::json!(tag))]);
+            worker
+                .initialize_or_reset(&mut StrategyInitContext {
+                    parameters: &params,
+                    indicators: &mut indicators,
+                    consolidators: &mut consolidators,
+                    schedules: &mut schedules,
+                    object_store: &object_store,
+                })
+                .unwrap()
+        };
+
+        let pid1 = {
+            let mut w1 = pool.acquire().unwrap();
+            assert!(!w1.is_reused());
+            let pid = w1.pid().unwrap();
+            let acts = run_init(&mut w1, "A");
+            assert!(acts.iter().any(|a| matches!(
+                &a.kind,
+                StrategyActionKind::Log { message, .. } if message.contains("INIT_TAG=A")
+            )));
+            pid
+        };
+        assert_eq!(pool.idle_count(), 1);
+
+        // Second acquire must reuse the exact same OS PID and cleanly reset state/parameters.
+        {
+            let mut w2 = pool.acquire().unwrap();
+            assert!(w2.is_reused());
+            assert_eq!(w2.pid().unwrap(), pid1);
+            let acts = run_init(&mut w2, "B");
+            assert!(acts.iter().any(|a| matches!(
+                &a.kind,
+                StrategyActionKind::Log { message, .. } if message.contains("INIT_TAG=B")
+            )));
+
+            // Micro-batched events: index 0 & 1 emit nothing; index 2 crosses 105 and flushes immediately.
+            let snap = empty_snap();
+            let mk_evt = |i: i64, close: f64| {
+                serde_json::json!({
+                    "op": "on_bar",
+                    "ts_ns": i * 60_000_000_000i64,
+                    "is_warming_up": false,
+                    "bar": { "symbol": "AAPL", "ts_ns": i * 60_000_000_000i64, "open": close, "high": close, "low": close, "close": close, "volume": 100.0 },
+                    "portfolio": snap,
+                })
+            };
+            let batch = vec![
+                mk_evt(1, 100.0),
+                mk_evt(2, 101.0),
+                mk_evt(3, 106.0),
+                mk_evt(4, 107.0),
+            ];
+            let mut inds = IndicatorRegistry::new();
+            let (b_acts, flushed_at) = w2
+                .as_runtime_mut()
+                .send_batch_events(&batch, &mut inds)
+                .unwrap();
+            assert_eq!(flushed_at, Some(2));
+            assert!(b_acts.iter().any(|a| matches!(
+                &a.kind,
+                StrategyActionKind::Log { message, .. } if message == "TRIGGER_B_3_106.0"
+            )));
+
+            // Taint worker to verify pool discards and respawns cleanly on next acquire.
+            w2.mark_tainted();
+        }
+        assert_eq!(pool.idle_count(), 0);
+
+        {
+            let mut w3 = pool.acquire().unwrap();
+            assert!(!w3.is_reused());
+            let _ = run_init(&mut w3, "C");
+        }
+        assert_eq!(pool.idle_count(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

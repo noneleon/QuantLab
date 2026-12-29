@@ -1,8 +1,8 @@
-# QuantConnect Cloud / LEAN vs. QuantLab v3.3.0 (Native Rust Local Edition)
+# QuantConnect Cloud / LEAN vs. QuantLab v3.4.0 (Native Rust Local Edition)
 
-This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.3.0 (100% Self-Hosted Native Rust Edition)**.
+This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.4.0 (100% Self-Hosted Native Rust Edition)**.
 
-| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.3.0 Local Rust Implementation | Status |
+| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.4.0 Local Rust Implementation | Status |
 |---|---|---|---|
 | **Core Event Engine** | C# / .NET LEAN Event Loop | **Native Rust Nanosecond-Clock Event Engine** (Tick / Second / Minute / Hour / Daily + 5-level L2 OrderBook + `OptionChain` replay) | Active |
 | **Dynamic Strategy Runtimes** | Python (`pythonnet`) + C# | **Zero-Hardcoded Dual Runtimes + ONNX**:<br>1. **Rhai** embedded Rust AST (~5-35 μs P50)<br>2. **Python `QCAlgorithm`** persistent stdio IPC worker (~30-150 μs P50)<br>3. **In-process Rust ONNX (`ort 2.0`)** zero-copy inference | Active |
@@ -18,4 +18,7 @@ This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v
 | **Parallel Optimizer** | Cloud Grid / Euler Optimizer | **Async Cancelable `OptimizationJobManager`**: Rayon up to **5,000 trials** (sync CLI kept at 200), Grid/Random/LHS/Bayesian TPE, Single/Rolling/Anchored WFO, `DSR` & `PBO`, cooperative cancel, 10 Hz `/ws/engine` progress, SQLite WAL persistence | Active |
 | **Portfolio Lab & Meta-Portfolios** | Single-algorithm deployment | **7-Solver Portfolio Lab** (`EqualWeight`, `InverseVolatility`, `Custom`, `MinVariance`, `MaxSharpe`, `MinCVaR`, `HRP` + Ledoit-Wolf shrinkage) & executable **Multi-Sleeve Meta-Portfolios** with quiet-market 25ms/15s reconcile parity + **IBKR Paper & Armed Live** multi-symbol routing | Active |
 | **Live & Paper Brokerage Execution** | Cloud Live / Paper Nodes | **13 Unified `BrokerAdapter` Venues**: `LocalPaper`, `IbkrPaper`/`IbkrLive` (native binary TCP v157..176), `BinanceSpot`/`Futures` (deferred Spot OCO & Futures `reduceOnly` brackets), `Bybit` V5, `Okx` V5, `Alpaca` Paper/Live + private WS + OS Keyring vault | Active |
-| **Market Data Center & Security** | Cloud Data Store | **Snappy Parquet / CSV / JSONL Catalog**, Binance/Bybit/OKX/Yahoo/Coinbase/Stooq/IBKR fetchers with SSRF IP guard, rotating `LiveRecorded` WS recorder (vaulted Alpaca creds), 4-layer localhost security gate | Active |
+| **Market Data Center & Security** | Cloud Data Store | **Snappy Parquet / CSV / JSONL Catalog**, Binance/Bybit/OKX/Yahoo/Coinbase/Stooq/IBKR fetchers + real Option Chain fetchers (`bybit`/`okx`/`deribit`/`alpaca`/`ibkr`), rotating `LiveRecorded` WS/OptionChain recorder (vaulted Alpaca creds), 4-layer localhost security gate | Active |
+| **Crash Recovery & Multi-Venue** | Cloud node auto-restart | **SQLite WAL OMS/Algo Crash Recovery** (`live_sessions`, `oms_order_journal`, `algo_parent_snapshots`, resume & flatten-orphans endpoints) + **`MultiVenueAdapter`** (`symbol@VENUE`, shared `PortfolioAccountant` & `RiskGate`) + **K-way `auxiliary_datasets`** + **Continuous Futures Stitcher** | Active |
+| **Global Equities, Tax-Lots & DRIP** | Multi-market equities & tax lots | **`HKEX`/`SSE-SZSE`/`LSE`/`TSE` calendars** (lunch breaks), A-Share `T+1`/board-lot/price-limit cages/stamp duty, HKEX tick table/fees, **`FIFO`/`LIFO`/`HIFO` tax-lots + 30-day Wash-Sale**, Ex/Pay-Date **`DRIP` + withholding tax**, live FX cross oracle | Active |
+| **Ultra-Scale Replay & Worker Pool** | Cloud distributed nodes | **Out-of-core `StreamingParquetEventIter` + `KWayStreamingEventIter`** (2-batch prefetch, bit-identical `run_backtest_stream`) + **resident `PythonWorkerPool` (`op: "reset"`)** + causal micro-batched `batch_events` IPC | Active |

@@ -1,6 +1,6 @@
-# QuantLab v3.3.0 Architecture Specification
+# QuantLab v3.4.0 Architecture Specification
 
-QuantLab v3.3.0 is a **single-binary native Rust sub-millisecond quantitative engine** paired with a **13-page React 19 + TypeScript Web Workstation** (including the dedicated **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
+QuantLab v3.4.0 is a **single-binary native Rust sub-millisecond quantitative engine** paired with a **13-page React 19 + TypeScript Web Workstation** (including the dedicated **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
 
 ## 1. System Topology
 
@@ -54,3 +54,11 @@ QuantLab enforces a **4-layer localhost defense-in-depth model**:
 2. Fetch Metadata, `Origin`, CSRF (`X-Requested-With`), and CSWSH guards; one-time startup bootstrap ticket (`GET /api/auth/bootstrap?ticket=...`).
 3. Per-boot 256-bit capability token stored owner-only (`0600` / Windows SID ACL) in `data/.api_token`.
 4. OS Keyring secret isolation, SHA-256 hash-locked CSP, SSRF IP blocking (`validate_outbound_ip`) across redirects, loopback-only IBKR sockets unless allowlisted, and explicit per-session live-trading arming (`arm_live_trading`).
+
+## 5. v3.4.0 Hardening, Multi-Venue, Global Markets & Scaling
+
+- **Unified `LiveSessionEngine` & SQLite WAL Recovery (`crates/quantlab-engine/src/paper/`, `crates/quantlab-server/src/db.rs`)**: Single canonical async session loop and pre-trade dispatcher across `LocalPaper`, `IBKR`, `Alpaca`, `Binance`, `Bybit`, `OKX`, and `Meta-Portfolio`, persisting `live_sessions`, `oms_order_journal`, and `algo_parent_snapshots` in SQLite WAL for crash-safe startup reconciliation (`GET /api/paper/persisted`, `POST /api/paper/{id}/resume`, `POST /api/paper/{id}/flatten-orphans`).
+- **Multi-Venue Execution & Continuous Futures (`brokers/multi_venue.rs`, `quantlab-data/src/continuous.rs`)**: `MultiVenueAdapter` routes `symbol@VENUE` / `extra_venues` under one shared `PortfolioAccountant` and `RiskGate`. K-way min-heap merging (`merge_event_streams_kway` / `KWayStreamingEventIter`) synchronizes primary + `auxiliary_datasets` deterministically. `build_continuous_futures_dataset` stitches contracts with `PanamaAdditive`, `RatioMultiplicative`, or `Unadjusted + FuturesRoll` continuity.
+- **Global Microstructure, Tax-Lots & DRIP (`calendar.rs`, `contracts.rs`, `portfolio.rs`, `matching.rs`)**: Adds `Hkex`, `SseSzse`, `Lse`, and `Tse` calendars with intraday lunch breaks, China A-Share `T+1` sell lock, 100-share buy board lots & price-limit cages, HKEX dynamic tick table & fees, `TaxLotMethod::{AverageCost, Fifo, Lifo, Hifo}` with ST/LT tracking and 30-day Wash-Sale carryforward, Ex/Pay-Date `dividend_receivable` + withholding tax + `enable_drip`, and live FX cross oracle updates.
+- **Out-of-Core Streaming Parquet Replay & `PythonWorkerPool` (`quantlab-data/src/io.rs`, `quantlab-runtime/src/python_runtime.rs`, `runtime/python_worker.py`)**: `StreamingParquetEventIter` reads one Arrow `RecordBatch` at a time via a bounded 2-batch prefetch channel (`sync_channel(2)`) and composes with `KWayStreamingEventIter` and `run_backtest_stream` for bounded-memory replay (`--streaming` or `> streaming_threshold_rows`). `PythonWorkerPool` reuses resident workers across Rayon optimization trials via fast `op: "reset"` and supports causal early-flushing `op: "batch_events"` micro-batching.
+

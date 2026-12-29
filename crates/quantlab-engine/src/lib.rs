@@ -25,7 +25,8 @@ pub use analytics::{
     compute_brinson_fachler, compute_equity_attribution, compute_equity_attribution_with_open,
 };
 pub use backtest::{
-    run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
+    run_backtest, run_backtest_stream, run_backtest_with_pooled_python, BacktestRequest,
+    BacktestRunRecord, BacktestStatus, EngineStreamEvent,
 };
 pub use hft_lab::{
     analyze_hft_microstructure, run_hft_latency_sweep, HftAnalyzeRequest, HftLatencySweepRequest,

@@ -296,7 +296,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.3.0 (Institutional US Equity Auctions/T+1/PDT/SSR + PIT Fundamentals + Barra Multi-Factor + L/S & 130/30 Optimizer + Brinson Attribution)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.4.0 (WAL Recovery + Multi-Venue Router + Global Calendars/Tax-Lots/DRIP + Out-of-Core Parquet Streaming + PythonWorkerPool)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
@@ -2794,36 +2794,84 @@ async fn execute_backtest(
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
-        let (primary_info, primary_events) = st_bg.catalog.load_events(&req.dataset)?;
-        let (dataset_info, events) = if req.auxiliary_datasets.is_empty() {
-            (primary_info, primary_events)
-        } else {
-            let mut aux_infos = Vec::with_capacity(req.auxiliary_datasets.len());
-            let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
-            streams.push(primary_events);
-            for aux_name in &req.auxiliary_datasets {
-                let (a_info, a_events) = st_bg.catalog.load_events(aux_name)?;
-                aux_infos.push(a_info);
-                streams.push(a_events);
-            }
-            let merged_info = quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos);
-            let merged_events = quantlab_data::merge_event_streams_kway(streams);
-            (merged_info, merged_events)
-        };
+        let primary_meta = st_bg.catalog.get(&req.dataset)?;
+        let mut aux_metas = Vec::with_capacity(req.auxiliary_datasets.len());
+        let mut total_rows = primary_meta.row_count;
+        for aux_name in &req.auxiliary_datasets {
+            let m = st_bg.catalog.get(aux_name)?;
+            total_rows = total_rows.saturating_add(m.row_count);
+            aux_metas.push(m);
+        }
         let mut object_store = st_bg.db.load_object_store_map()?;
         let tx = st_bg.stream_tx.clone();
+        let use_streaming = total_rows > req.execution.streaming_threshold_rows;
 
-        let rec = run_backtest(
-            req.run_id.clone(),
-            &project,
-            &project_dir,
-            &runtime_dir,
-            &dataset_info,
-            &events,
-            &req,
-            &mut object_store,
-            Some(&tx),
-        )?;
+        let rec = if use_streaming {
+            let (p_info, p_stream) = st_bg.catalog.open_event_stream(&req.dataset)?;
+            if req.auxiliary_datasets.is_empty() {
+                quantlab_engine::run_backtest_stream(
+                    req.run_id.clone(),
+                    &project,
+                    &project_dir,
+                    &runtime_dir,
+                    &p_info,
+                    p_stream,
+                    Some(total_rows),
+                    &req,
+                    &mut object_store,
+                    Some(&tx),
+                )?
+            } else {
+                let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
+                streams.push(p_stream);
+                for aux_name in &req.auxiliary_datasets {
+                    let (_, s) = st_bg.catalog.open_event_stream(aux_name)?;
+                    streams.push(s);
+                }
+                let merged_info = quantlab_data::merge_dataset_metadata(&p_info, &aux_metas);
+                let merged_stream = quantlab_data::KWayStreamingEventIter::new(streams);
+                quantlab_engine::run_backtest_stream(
+                    req.run_id.clone(),
+                    &project,
+                    &project_dir,
+                    &runtime_dir,
+                    &merged_info,
+                    merged_stream,
+                    Some(total_rows),
+                    &req,
+                    &mut object_store,
+                    Some(&tx),
+                )?
+            }
+        } else {
+            let (primary_info, primary_events) = st_bg.catalog.load_events(&req.dataset)?;
+            let (dataset_info, events) = if req.auxiliary_datasets.is_empty() {
+                (primary_info, primary_events)
+            } else {
+                let mut aux_infos = Vec::with_capacity(req.auxiliary_datasets.len());
+                let mut streams = Vec::with_capacity(req.auxiliary_datasets.len() + 1);
+                streams.push(primary_events);
+                for aux_name in &req.auxiliary_datasets {
+                    let (a_info, a_events) = st_bg.catalog.load_events(aux_name)?;
+                    aux_infos.push(a_info);
+                    streams.push(a_events);
+                }
+                let merged_info = quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos);
+                let merged_events = quantlab_data::merge_event_streams_kway(streams);
+                (merged_info, merged_events)
+            };
+            run_backtest(
+                req.run_id.clone(),
+                &project,
+                &project_dir,
+                &runtime_dir,
+                &dataset_info,
+                &events,
+                &req,
+                &mut object_store,
+                Some(&tx),
+            )?
+        };
 
         // Atomically UPSERT only dirty keys mutated via StoreSet during this run,
         // preventing Lost Updates when multiple backtests or live sessions run concurrently.

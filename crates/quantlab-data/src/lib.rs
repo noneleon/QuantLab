@@ -12,7 +12,10 @@ pub use continuous::{
     build_continuous_futures_dataset, stitch_contract_bars, AdjustmentMethod,
     ContinuousContractInput, ContinuousFuturesRequest, ContinuousRollEvent, RollRule,
 };
-pub use io::merge_event_streams_kway;
+pub use io::{
+    merge_event_streams_kway, KWayStreamingEventIter, StreamingParquetEventIter,
+    DEFAULT_STREAMING_BATCH_SIZE,
+};
 pub use synthetic::{
     generate_synthetic_option_chains, SyntheticBarSpec, SyntheticOptionChainSpec,
     SyntheticTickSpec, MAX_SYNTHETIC_SYMBOLS, MAX_SYNTHETIC_TICKS, MAX_SYNTHETIC_TOTAL_BARS,

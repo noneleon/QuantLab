@@ -19,6 +19,7 @@ use crate::io::{
     read_l2_events_parquet, read_option_chains_parquet, read_orderbooks_parquet,
     read_ticks_parquet, sanitize_csv_cell, write_bars_parquet, write_l2_events_parquet,
     write_option_chains_parquet, write_orderbooks_parquet, write_ticks_parquet,
+    StreamingParquetEventIter, DEFAULT_STREAMING_BATCH_SIZE,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
@@ -1355,6 +1356,26 @@ impl DataCatalog {
                 .collect(),
         };
         Ok((info, events))
+    }
+
+    /// Opens an out-of-core bounded-memory Parquet event stream backed by a 2-batch prefetch buffer.
+    pub fn open_event_stream(
+        &self,
+        id_or_name: &str,
+    ) -> Result<(DatasetInfo, StreamingParquetEventIter)> {
+        self.open_event_stream_with_batch_size(id_or_name, DEFAULT_STREAMING_BATCH_SIZE)
+    }
+
+    /// Opens an out-of-core Parquet event stream with an explicit Arrow `RecordBatch` row size.
+    pub fn open_event_stream_with_batch_size(
+        &self,
+        id_or_name: &str,
+        batch_size: usize,
+    ) -> Result<(DatasetInfo, StreamingParquetEventIter)> {
+        let info = self.get(id_or_name)?;
+        let path = PathBuf::from(&info.file_path);
+        let iter = StreamingParquetEventIter::open(&path, info.schema_kind, batch_size)?;
+        Ok((info, iter))
     }
 
     pub fn save_option_chains_dataset(

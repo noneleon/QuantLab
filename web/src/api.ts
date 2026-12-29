@@ -337,6 +337,18 @@ export interface DatasetSummary {
   preview_orderbooks?: OrderBookSnapshot[];
 }
 
+export type FeeModel = "standard" | "us_equity_reg" | "china_ashare" | "hkex_equity";
+export type TaxLotMethod = "average_cost" | "fifo" | "lifo" | "hifo";
+export type ExchangeCalendar =
+  | "crypto24x7"
+  | "nyse"
+  | "cme"
+  | "fx24x5"
+  | "hkex"
+  | "sse_szse"
+  | "lse"
+  | "tse";
+
 export interface ExecutionConfig {
   initial_cash: number;
   base_currency?: string;
@@ -370,6 +382,14 @@ export interface ExecutionConfig {
   enforce_ssr?: boolean;
   enable_us_reg_fees?: boolean;
   commission_per_share?: number;
+  fee_model?: FeeModel;
+  china_ashare_stamp_duty_bps?: number;
+  exchange_calendar?: ExchangeCalendar | null;
+  tax_lot_method?: TaxLotMethod;
+  enable_wash_sale_tracking?: boolean;
+  enable_drip?: boolean;
+  dividend_withholding_tax_rate?: number;
+  streaming_threshold_rows?: number;
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
@@ -1236,12 +1256,70 @@ export interface RecorderStartRequest {
   asset_class?: AssetClass;
   rotate_daily?: boolean;
   capture_l2?: boolean;
+  capture_option_chain?: boolean;
+  option_chain_interval_secs?: number;
   flush_every_events?: number;
   sim_interval_ms?: number;
   sim_start_price?: number;
   ibkr?: IbkrConfig;
   credential_profile?: string;
   ws_endpoint_override?: string;
+}
+
+export interface VenueBinding {
+  alias: string;
+  venue: ExecutionVenue;
+  credential_profile?: string | null;
+  arm_live_trading?: boolean;
+}
+
+export type LiveSessionStatus = "running" | "paused" | "stopped" | "crashed";
+
+export interface LiveSessionRecord {
+  session_id: string;
+  config_json: string;
+  status: LiveSessionStatus;
+  portfolio_snapshot_json: string;
+  risk_state_json: string;
+  started_at: string;
+  updated_at: string;
+}
+
+export type ContinuousRollRule =
+  | { mode: "calendar_days_before_expiry"; days: number }
+  | { mode: "volume_crossover"; consecutive_bars?: number }
+  | { mode: "open_interest_crossover"; consecutive_bars?: number };
+
+export type ContinuousAdjustmentMethod =
+  | "panama_additive"
+  | "ratio_multiplicative"
+  | "unadjusted";
+
+export interface ContinuousContractInput {
+  symbol: string;
+  dataset: string;
+  expiry_ts_ns: number;
+  open_interest?: number | null;
+}
+
+export interface ContinuousFuturesRequest {
+  output_dataset: string;
+  continuous_symbol: string;
+  contracts: ContinuousContractInput[];
+  roll_rule?: ContinuousRollRule;
+  adjustment?: ContinuousAdjustmentMethod;
+  asset_class?: AssetClass;
+  resolution?: Resolution | null;
+}
+
+export interface ContinuousRollEvent {
+  ts_ns: number;
+  from_contract: string;
+  to_contract: string;
+  from_price: number;
+  to_price: number;
+  price_offset: number;
+  ratio: number;
 }
 
 export interface RecorderSessionSnapshot {
@@ -1631,7 +1709,18 @@ export const api = {
       body: form,
     }),
   fetchPublicDataset: (body: {
-    provider: "binance" | "binance_futures" | "bybit" | "okx" | "yahoo" | "coinbase" | "stooq";
+    provider:
+      | "binance"
+      | "binance_futures"
+      | "bybit"
+      | "okx"
+      | "yahoo"
+      | "coinbase"
+      | "stooq"
+      | "bybit_options"
+      | "okx_options"
+      | "deribit_options"
+      | "alpaca_options";
     symbol: string;
     interval: string;
     limit: number;
@@ -1640,6 +1729,7 @@ export const api = {
     end_ts?: string;
     append_to_existing?: boolean;
     include_actions?: boolean;
+    credential_profile?: string;
     run_id?: string;
     max_pages?: number;
     pacing_ms?: number;
@@ -1649,6 +1739,15 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  stitchContinuousFutures: (body: ContinuousFuturesRequest) =>
+    req<{ dataset: DatasetInfo; rolls: ContinuousRollEvent[] }>(
+      "/api/datasets/futures/continuous",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
   fetchIbkrDataset: (body: {
     symbol: string;
     duration_str: string;
@@ -1765,6 +1864,7 @@ export const api = {
     run_id?: string | null;
     project_id: string;
     dataset: string;
+    auxiliary_datasets?: string[];
     parameters: Record<string, unknown>;
     execution: ExecutionConfig;
     risk?: RiskConfig | null;
@@ -1929,6 +2029,16 @@ export const api = {
     ),
 
   listPaperSessions: () => req<PaperSessionSnapshot[]>("/api/paper"),
+  listPersistedPaperSessions: () => req<LiveSessionRecord[]>("/api/paper/persisted"),
+  resumePaperSession: (id: string) =>
+    req<PaperSessionSnapshot>(`/api/paper/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    }),
+  flattenOrphansPaperSession: (id: string) =>
+    req<{ flattened: boolean; session_id: string }>(
+      `/api/paper/${encodeURIComponent(id)}/flatten-orphans`,
+      { method: "POST" }
+    ),
   deployPaper: (body: {
     project_id: string;
     symbol: string;
@@ -1942,6 +2052,7 @@ export const api = {
     ibkr?: IbkrConfig;
     credential_profile?: string | null;
     arm_live_trading?: boolean;
+    extra_venues?: VenueBinding[];
   }) =>
     req<PaperSessionSnapshot>("/api/paper", {
       method: "POST",

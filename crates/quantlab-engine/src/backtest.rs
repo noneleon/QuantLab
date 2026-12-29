@@ -135,13 +135,7 @@ pub fn run_backtest(
     object_store: &mut HashMap<String, String>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
 ) -> Result<BacktestRunRecord> {
-    let id = run_id
-        .or_else(|| req.run_id.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let created_at = chrono::Utc::now().to_rfc3339();
     let exec_cfg = req.execution.normalized();
-
     let filtered_storage: Vec<MarketEvent>;
     let active_events: &[MarketEvent] = if exec_cfg.start_ts_ns.is_some()
         || exec_cfg.end_ts_ns.is_some()
@@ -175,6 +169,199 @@ pub fn run_backtest(
         events
     };
 
+    run_backtest_inner(
+        run_id,
+        project,
+        project_dir,
+        runtime_dir,
+        dataset_info,
+        active_events
+            .iter()
+            .map(|e| Ok(std::borrow::Cow::Borrowed(e))),
+        Some(active_events.len()),
+        Some(active_events),
+        None,
+        req,
+        object_store,
+        stream_tx,
+    )
+}
+
+/// Runs an in-memory backtest using a leased worker from `PythonWorkerPool`.
+/// Skips OS process spawning and Python module import by calling `reset_for_trial` on reused workers,
+/// and leaves the worker alive for subsequent trials unless an error/timeout marks it tainted.
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_with_pooled_python(
+    run_id: Option<String>,
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    dataset_info: &DatasetInfo,
+    events: &[MarketEvent],
+    pooled: &mut quantlab_runtime::PooledPythonWorker<'_>,
+    req: &BacktestRequest,
+    object_store: &mut HashMap<String, String>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+) -> Result<BacktestRunRecord> {
+    let exec_cfg = req.execution.normalized();
+    let filtered_storage: Vec<MarketEvent>;
+    let active_events: &[MarketEvent] = if exec_cfg.start_ts_ns.is_some()
+        || exec_cfg.end_ts_ns.is_some()
+        || exec_cfg.max_events.is_some()
+    {
+        let start_bound = exec_cfg.start_ts_ns.unwrap_or(i64::MIN);
+        let end_bound = exec_cfg.end_ts_ns.unwrap_or(i64::MAX);
+        if start_bound > end_bound {
+            anyhow::bail!(
+                "Backtest start timestamp cannot be after end timestamp (start_ts_ns > end_ts_ns)"
+            );
+        }
+        let max_n = exec_cfg.max_events.filter(|&n| n > 0).unwrap_or(usize::MAX);
+        filtered_storage = events
+            .iter()
+            .filter(|e| {
+                let t = e.ts_ns();
+                t >= start_bound && t <= end_bound
+            })
+            .take(max_n)
+            .cloned()
+            .collect();
+        if filtered_storage.is_empty() {
+            anyhow::bail!("No market events found within the selected date/event range");
+        }
+        &filtered_storage
+    } else {
+        if events.is_empty() {
+            anyhow::bail!("Dataset is empty; cannot execute backtest");
+        }
+        events
+    };
+
+    let res = run_backtest_inner(
+        run_id,
+        project,
+        project_dir,
+        runtime_dir,
+        dataset_info,
+        active_events
+            .iter()
+            .map(|e| Ok(std::borrow::Cow::Borrowed(e))),
+        Some(active_events.len()),
+        Some(active_events),
+        Some(pooled),
+        req,
+        object_store,
+        stream_tx,
+    );
+    if res.is_err() {
+        pooled.mark_tainted();
+    }
+    res
+}
+
+/// Executes a backtest directly over an out-of-core streaming `MarketEvent` iterator
+/// (single Parquet stream or K-way merged streams) with bounded memory while producing
+/// bit-identical `BacktestMetrics` compared to in-memory `run_backtest`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_backtest_stream<I>(
+    run_id: Option<String>,
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    dataset_info: &DatasetInfo,
+    event_iter: I,
+    total_events_hint: Option<usize>,
+    req: &BacktestRequest,
+    object_store: &mut HashMap<String, String>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+) -> Result<BacktestRunRecord>
+where
+    I: IntoIterator<Item = Result<MarketEvent>>,
+{
+    let exec_cfg = req.execution.normalized();
+    let start_bound = exec_cfg.start_ts_ns.unwrap_or(i64::MIN);
+    let end_bound = exec_cfg.end_ts_ns.unwrap_or(i64::MAX);
+    if start_bound > end_bound {
+        anyhow::bail!(
+            "Backtest start timestamp cannot be after end timestamp (start_ts_ns > end_ts_ns)"
+        );
+    }
+    let max_n = exec_cfg.max_events.filter(|&n| n > 0).unwrap_or(usize::MAX);
+    let mut emitted = 0usize;
+    let filtered_iter = event_iter.into_iter().filter_map(move |res| match res {
+        Ok(ev) => {
+            if emitted >= max_n {
+                return None;
+            }
+            let t = ev.ts_ns();
+            if t < start_bound {
+                return None;
+            }
+            if t > end_bound {
+                return None;
+            }
+            emitted += 1;
+            Some(Ok(std::borrow::Cow::Owned(ev)))
+        }
+        Err(e) => Some(Err(e)),
+    });
+    run_backtest_inner(
+        run_id,
+        project,
+        project_dir,
+        runtime_dir,
+        dataset_info,
+        filtered_iter,
+        total_events_hint,
+        None,
+        None,
+        req,
+        object_store,
+        stream_tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_backtest_inner<'a, I>(
+    run_id: Option<String>,
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    dataset_info: &DatasetInfo,
+    event_iter: I,
+    total_events_hint: Option<usize>,
+    in_memory_events: Option<&[MarketEvent]>,
+    mut pooled_python: Option<&mut quantlab_runtime::PooledPythonWorker<'_>>,
+    req: &BacktestRequest,
+    object_store: &mut HashMap<String, String>,
+    stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
+) -> Result<BacktestRunRecord>
+where
+    I: IntoIterator<Item = Result<std::borrow::Cow<'a, MarketEvent>>>,
+{
+    let id = run_id
+        .or_else(|| req.run_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let exec_cfg = req.execution.normalized();
+
+    let mut iter = event_iter.into_iter();
+    let first_event = match iter.next() {
+        Some(res) => res?,
+        None => {
+            if exec_cfg.start_ts_ns.is_some()
+                || exec_cfg.end_ts_ns.is_some()
+                || exec_cfg.max_events.is_some()
+            {
+                anyhow::bail!("No market events found within the selected date/event range");
+            }
+            anyhow::bail!("Dataset is empty; cannot execute backtest");
+        }
+    };
+    let start_ts = first_event.ts_ns();
+    let end_ts_cap = exec_cfg.end_ts_ns.unwrap_or(i64::MAX);
+
     let mut merged_params: HashMap<String, Value> = project
         .manifest
         .parameters
@@ -191,7 +378,17 @@ pub fn run_backtest(
     symbol_specs.extend_overrides(&project.manifest.symbol_properties);
     symbol_specs.extend_overrides(&exec_cfg.symbol_properties);
 
-    let mut runtime = build_runtime(project, project_dir, runtime_dir, merged_params.clone())?;
+    let is_pooled = pooled_python.is_some();
+    let mut owned_rt: Option<Box<dyn StrategyRuntime>> = if is_pooled {
+        None
+    } else {
+        Some(build_runtime(
+            project,
+            project_dir,
+            runtime_dir,
+            merged_params.clone(),
+        )?)
+    };
     let mut indicators = IndicatorRegistry::new();
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
@@ -237,7 +434,8 @@ pub fn run_backtest(
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
-    let mut raw_equity: Vec<EquityPoint> = Vec::with_capacity(active_events.len().min(60_000));
+    let mut raw_equity: Vec<EquityPoint> =
+        Vec::with_capacity(total_events_hint.unwrap_or(10_000).min(60_000));
     let mut primary_bars: Vec<Bar> = Vec::new();
 
     let primary_symbol = merged_params
@@ -259,17 +457,23 @@ pub fn run_backtest(
             schedules: &mut schedules,
             object_store,
         };
-        runtime.initialize(&mut init_ctx)?
+        if let Some(ref mut p) = pooled_python {
+            p.initialize_or_reset(&mut init_ctx)?
+        } else {
+            owned_rt.as_mut().unwrap().initialize(&mut init_ctx)?
+        }
+    };
+    let runtime: &mut dyn StrategyRuntime = match pooled_python {
+        Some(ref mut p) => p.as_runtime_mut(),
+        None => owned_rt.as_mut().unwrap().as_mut(),
     };
     let mut dirty_store_keys: BTreeSet<String> = BTreeSet::new();
-    let start_ts = active_events.first().map(|e| e.ts_ns()).unwrap_or(0);
-    let end_ts = active_events.last().map(|e| e.ts_ns()).unwrap_or(i64::MAX);
 
     let mut corporate_actions: Vec<CorporateAction> = dataset_info
         .corporate_actions
         .iter()
         .chain(exec_cfg.corporate_actions.iter())
-        .filter(|ca| ca.ts_ns >= start_ts && ca.ts_ns <= end_ts)
+        .filter(|ca| ca.ts_ns >= start_ts && ca.ts_ns <= end_ts_cap)
         .cloned()
         .collect();
     corporate_actions.sort_by_key(|ca| ca.ts_ns);
@@ -292,9 +496,9 @@ pub fn run_backtest(
     consolidators.set_calendar(primitives.active_calendar);
     indicators.set_calendar(primitives.active_calendar);
 
-    let total_events = active_events.len();
+    let est_total = total_events_hint.unwrap_or(10_000).max(1);
     let warmup_bars = exec_cfg.warmup_bars;
-    let progress_stride = (total_events / 25).max(1);
+    let progress_stride = (est_total / 25).max(1);
     let mut invested_events = 0usize;
     let mut sum_gross_exp_pct = 0.0_f64;
     let mut sum_net_exp_pct = 0.0_f64;
@@ -305,12 +509,26 @@ pub fn run_backtest(
     let mut first_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(100_000);
     tracker.reset_clock();
+    let mut total_events = 0usize;
+    let mut last_event_meta: Option<(TimestampNs, String, f64, bool)> = None;
+    let mut stream_bar_agg = if in_memory_events.is_none() {
+        Some(StreamingTickBarAggregator::new(&primary_symbol, 500))
+    } else {
+        None
+    };
 
-    for (idx, event) in active_events.iter().enumerate() {
+    for (idx, event_res) in std::iter::once(Ok(first_event)).chain(iter).enumerate() {
+        let event_cow = event_res?;
+        let event: &MarketEvent = event_cow.as_ref();
+        total_events += 1;
         let t0 = Instant::now();
         let ts_ns = event.ts_ns();
         let sym = event.symbol().to_uppercase();
         let px = event.last_price();
+        last_event_meta = Some((ts_ns, sym.clone(), px, matches!(event, MarketEvent::Bar(_))));
+        if let Some(ref mut agg) = stream_bar_agg {
+            agg.push(event);
+        }
         let is_warming_up = idx < warmup_bars;
         portfolio.settle_due_cash(ts_ns);
 
@@ -471,7 +689,7 @@ pub fn run_backtest(
             &mut consolidators,
             &last_prices,
             object_store,
-            runtime.as_mut(),
+            runtime,
             None,
         )?;
         for act in sc_actions {
@@ -595,7 +813,7 @@ pub fn run_backtest(
                     &sym,
                     px,
                     bid_ask,
-                    runtime.as_mut(),
+                    runtime,
                     &indicators,
                     &microstructure,
                     &mut consolidators,
@@ -651,7 +869,7 @@ pub fn run_backtest(
                     &sym,
                     px,
                     bid_ask,
-                    runtime.as_mut(),
+                    runtime,
                     &indicators,
                     &microstructure,
                     &mut consolidators,
@@ -719,12 +937,7 @@ pub fn run_backtest(
             }
 
             // Dispatch timezone-aware ExchangeCalendar DateRule/TimeRule callbacks
-            actions.extend(primitives.fire_due_schedule_rules(
-                ts_ns,
-                &view,
-                runtime.as_mut(),
-                None,
-            )?);
+            actions.extend(primitives.fire_due_schedule_rules(ts_ns, &view, runtime, None)?);
         }
         runtime.flush_dynamic_indicators(&mut indicators);
         for act in &actions {
@@ -741,7 +954,7 @@ pub fn run_backtest(
             &sym,
             px,
             bid_ask,
-            runtime.as_mut(),
+            runtime,
             &indicators,
             &microstructure,
             &mut consolidators,
@@ -816,13 +1029,13 @@ pub fn run_backtest(
         tracker.record_ns(t0.elapsed().as_nanos() as u64);
 
         if let Some(tx) = stream_tx {
-            if idx % progress_stride == 0 || idx + 1 == total_events {
+            if idx % progress_stride == 0 || idx + 1 == est_total {
                 let rep = tracker.report();
                 let _ = tx.send(EngineStreamEvent::Progress {
                     run_id: id.clone(),
                     processed: idx + 1,
-                    total: total_events,
-                    pct: ((idx + 1) as f64 / total_events.max(1) as f64) * 100.0,
+                    total: est_total.max(idx + 1),
+                    pct: (((idx + 1) as f64 / est_total.max(idx + 1) as f64) * 100.0).min(100.0),
                     p99_us: rep.p99_us,
                     equity: end_snap.equity,
                 });
@@ -832,10 +1045,7 @@ pub fn run_backtest(
 
     // Flush any final partial/closing consolidated bars before end-of-algorithm hook.
     if !consolidators.is_empty() {
-        if let Some(last_evt) = active_events.last() {
-            let last_ts = last_evt.ts_ns();
-            let last_sym = last_evt.symbol().to_uppercase();
-            let last_px = last_evt.last_price();
+        if let Some((last_ts, ref last_sym, last_px, last_is_bar)) = last_event_meta {
             let flushed = consolidators.flush_all();
             if !flushed.is_empty() {
                 let snap = portfolio.snapshot(last_ts);
@@ -863,13 +1073,13 @@ pub fn run_backtest(
                     process_actions(
                         flush_actions,
                         false,
-                        matches!(last_evt, MarketEvent::Bar(_)),
+                        last_is_bar,
                         0,
                         last_ts,
-                        &last_sym,
+                        last_sym,
                         last_px,
                         None,
-                        runtime.as_mut(),
+                        runtime,
                         &indicators,
                         &microstructure,
                         &mut consolidators,
@@ -893,10 +1103,10 @@ pub fn run_backtest(
     }
 
     // End-of-algorithm hook
-    if let Some(last_evt) = active_events.last() {
-        let final_snap = portfolio.snapshot(last_evt.ts_ns());
+    if let Some((last_ts, _, _, _)) = last_event_meta {
+        let final_snap = portfolio.snapshot(last_ts);
         let view = RuntimeContextView {
-            ts_ns: last_evt.ts_ns(),
+            ts_ns: last_ts,
             is_warming_up: false,
             portfolio: &final_snap,
             indicators: &indicators,
@@ -909,7 +1119,7 @@ pub fn run_backtest(
             for a in end_acts {
                 handle_non_order_action(
                     &a,
-                    last_evt.ts_ns(),
+                    last_ts,
                     &mut logs,
                     &mut plots,
                     object_store,
@@ -921,7 +1131,9 @@ pub fn run_backtest(
         }
     }
 
-    let _ = runtime.shutdown();
+    if !is_pooled {
+        let _ = runtime.shutdown();
+    }
     let latency = tracker.report();
     let round_trips =
         extract_round_trips_with_specs(&matcher.fills, &portfolio.symbols, &corporate_actions);
@@ -947,8 +1159,7 @@ pub fn run_backtest(
     metrics.total_funding_cash = portfolio.total_funding_cash;
     metrics.base_currency = portfolio.base_currency.clone();
     metrics.cash_balances = portfolio.cash_balances.clone();
-    let final_metrics_snap =
-        portfolio.snapshot(active_events.last().map(|e| e.ts_ns()).unwrap_or(0));
+    let final_metrics_snap = portfolio.snapshot(last_event_meta.map(|m| m.0).unwrap_or(0));
     metrics.stress_margin_req = final_metrics_snap.stress_margin_req;
     metrics.dividend_receivable = final_metrics_snap.dividend_receivable;
     metrics.short_term_realized_gains = final_metrics_snap.short_term_realized_gains;
@@ -1001,8 +1212,10 @@ pub fn run_backtest(
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)
+    } else if let Some(events_slice) = in_memory_events {
+        aggregate_ticks_to_bars(events_slice, &primary_symbol, 500)
     } else {
-        aggregate_ticks_to_bars(active_events, &primary_symbol, 500)
+        stream_bar_agg.map(|a| a.finish()).unwrap_or_default()
     };
 
     let record = BacktestRunRecord {
@@ -1711,4 +1924,101 @@ fn aggregate_ticks_to_bars(events: &[MarketEvent], symbol: &str, target_bars: us
         });
     }
     bars
+}
+
+/// Bounded-memory streaming OHLC bar aggregator for Tick/OrderBook streams.
+/// Halves resolution by merging adjacent pairs whenever buffered bars exceed `2 * target_bars`.
+struct StreamingTickBarAggregator {
+    symbol: String,
+    target_bars: usize,
+    bars: Vec<Bar>,
+    group_size: usize,
+    pending_count: usize,
+    pending: Option<Bar>,
+}
+
+impl StreamingTickBarAggregator {
+    fn new(symbol: &str, target_bars: usize) -> Self {
+        Self {
+            symbol: symbol.to_string(),
+            target_bars: target_bars.max(10),
+            bars: Vec::with_capacity(target_bars.max(10) * 2),
+            group_size: 1,
+            pending_count: 0,
+            pending: None,
+        }
+    }
+
+    fn push(&mut self, event: &MarketEvent) {
+        let (ts_ns, px, sz) = match event {
+            MarketEvent::Tick(t) if t.symbol.eq_ignore_ascii_case(&self.symbol) => {
+                (t.ts_ns, t.price, t.size)
+            }
+            MarketEvent::OrderBook(ob) if ob.symbol.eq_ignore_ascii_case(&self.symbol) => {
+                let p = event.last_price();
+                if p <= 0.0 {
+                    return;
+                }
+                let top_sz = ob.bids.first().map(|l| l.size).unwrap_or(0.0)
+                    + ob.asks.first().map(|l| l.size).unwrap_or(0.0);
+                (ob.ts_ns, p, top_sz * 0.5)
+            }
+            _ => return,
+        };
+        if let Some(ref mut b) = self.pending {
+            if px > b.high {
+                b.high = px;
+            }
+            if px < b.low {
+                b.low = px;
+            }
+            b.close = px;
+            b.volume += sz;
+        } else {
+            self.pending = Some(Bar {
+                symbol: self.symbol.clone(),
+                ts_ns,
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: sz,
+            });
+        }
+        self.pending_count += 1;
+        if self.pending_count >= self.group_size {
+            if let Some(done) = self.pending.take() {
+                self.bars.push(done);
+            }
+            self.pending_count = 0;
+            if self.bars.len() >= self.target_bars * 2 {
+                let mut merged = Vec::with_capacity(self.bars.len() / 2 + 1);
+                let mut it = std::mem::take(&mut self.bars).into_iter();
+                while let Some(a) = it.next() {
+                    if let Some(b) = it.next() {
+                        merged.push(Bar {
+                            symbol: a.symbol,
+                            ts_ns: a.ts_ns,
+                            open: a.open,
+                            high: a.high.max(b.high),
+                            low: a.low.min(b.low),
+                            close: b.close,
+                            volume: a.volume + b.volume,
+                        });
+                    } else {
+                        merged.push(a);
+                    }
+                }
+                self.bars = merged;
+                self.group_size = self.group_size.saturating_mul(2);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Bar> {
+        if let Some(last) = self.pending.take() {
+            self.bars.push(last);
+        }
+        self.bars
+    }
 }
