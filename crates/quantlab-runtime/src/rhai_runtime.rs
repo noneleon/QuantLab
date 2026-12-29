@@ -2,8 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{
     Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
-    OrderRequest, OrderSide, OrderType, PortfolioSnapshot, StrategyAction, StrategyActionKind,
-    StrategyLanguage, Tick, TimeInForce,
+    OrderBookSnapshot, OrderRequest, OrderSide, OrderType, PortfolioSnapshot, StrategyAction,
+    StrategyActionKind, StrategyLanguage, Tick, TimeInForce,
 };
 use rhai::{Dynamic, Engine, ImmutableString, Map, Scope, AST};
 use serde_json::Value;
@@ -871,6 +871,7 @@ pub struct RhaiStrategyRuntime {
     has_initialize: bool,
     has_on_bar: bool,
     has_on_tick: bool,
+    has_on_orderbook: bool,
     has_on_consolidated_bar: bool,
     has_on_schedule: bool,
     has_on_order_event: bool,
@@ -892,6 +893,7 @@ impl RhaiStrategyRuntime {
         let mut has_initialize = false;
         let mut has_on_bar = false;
         let mut has_on_tick = false;
+        let mut has_on_orderbook = false;
         let mut has_on_consolidated_bar = false;
         let mut has_on_schedule = false;
         let mut has_on_order_event = false;
@@ -901,6 +903,7 @@ impl RhaiStrategyRuntime {
                 ("initialize", 1) => has_initialize = true,
                 ("on_bar", 2) => has_on_bar = true,
                 ("on_tick", 2) => has_on_tick = true,
+                ("on_orderbook", 2) => has_on_orderbook = true,
                 ("on_consolidated_bar", 3) => has_on_consolidated_bar = true,
                 ("on_schedule", 2) => has_on_schedule = true,
                 ("on_order_event", 2) => has_on_order_event = true,
@@ -925,6 +928,7 @@ impl RhaiStrategyRuntime {
             has_initialize,
             has_on_bar,
             has_on_tick,
+            has_on_orderbook,
             has_on_consolidated_bar,
             has_on_schedule,
             has_on_order_event,
@@ -1071,6 +1075,62 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             .engine
             .call_fn::<Dynamic>(&mut self.scope, &self.ast, "on_tick", (self.ctx.clone(), m))
             .map_err(|e| anyhow!("Rhai on_tick() error: {e}"))?;
+        Ok(self.drain_actions())
+    }
+
+    fn on_orderbook(
+        &mut self,
+        book: &OrderBookSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_orderbook {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let mut m = Map::new();
+        m.insert("symbol".into(), Dynamic::from(book.symbol.clone()));
+        m.insert("ts_ns".into(), Dynamic::from(book.ts_ns));
+        let bids: rhai::Array = book
+            .bids
+            .iter()
+            .map(|l| {
+                let mut lm = Map::new();
+                lm.insert("price".into(), Dynamic::from(l.price));
+                lm.insert("size".into(), Dynamic::from(l.size));
+                Dynamic::from(lm)
+            })
+            .collect();
+        let asks: rhai::Array = book
+            .asks
+            .iter()
+            .map(|l| {
+                let mut lm = Map::new();
+                lm.insert("price".into(), Dynamic::from(l.price));
+                lm.insert("size".into(), Dynamic::from(l.size));
+                Dynamic::from(lm)
+            })
+            .collect();
+        let best_bid = book.bids.first().map(|l| l.price).unwrap_or(0.0);
+        let best_ask = book.asks.first().map(|l| l.price).unwrap_or(best_bid);
+        let mid = if best_bid > 0.0 && best_ask > 0.0 {
+            (best_bid + best_ask) * 0.5
+        } else {
+            best_bid.max(best_ask)
+        };
+        m.insert("best_bid".into(), Dynamic::from(best_bid));
+        m.insert("best_ask".into(), Dynamic::from(best_ask));
+        m.insert("mid".into(), Dynamic::from(mid));
+        m.insert("bids".into(), Dynamic::from(bids));
+        m.insert("asks".into(), Dynamic::from(asks));
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_orderbook",
+                (self.ctx.clone(), m),
+            )
+            .map_err(|e| anyhow!("Rhai on_orderbook() error: {e}"))?;
         Ok(self.drain_actions())
     }
 

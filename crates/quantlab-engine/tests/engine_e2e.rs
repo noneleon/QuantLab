@@ -429,3 +429,99 @@ fn parallel_grid_optimization_runs_all_trials() {
     let _ = store.delete_project(&proj.id);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
+    use quantlab_core::{MarketEvent, OrderBookLevel, OrderBookSnapshot};
+
+    let store = StrategyProjectStore::open(&repo_root()).unwrap();
+    let proj_id = format!("test-ob-oe-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let proj = store
+        .create_project(&proj_id, "orderbook + order_event test", StrategyLanguage::Rhai, None)
+        .unwrap();
+    let script = r#"
+        fn initialize(ctx) {
+            ctx.state_set("entered", false);
+            ctx.state_set("hedged", false);
+        }
+        fn on_orderbook(ctx, book) {
+            if !ctx.state_get("entered") {
+                ctx.state_set("entered", true);
+                ctx.market_order(book.symbol, 5.0);
+            }
+        }
+        fn on_order_event(ctx, ord) {
+            if ord.status == "filled" && !ctx.state_get("hedged") {
+                ctx.state_set("hedged", true);
+                ctx.market_order(ord.symbol, -2.0);
+            }
+        }
+    "#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+    let runtime_dir = repo_root().join("runtime");
+
+    let events = vec![
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 1_000_000,
+            bids: vec![OrderBookLevel { price: 100.0, size: 10.0 }],
+            asks: vec![OrderBookLevel { price: 100.5, size: 10.0 }],
+        }),
+        MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 2_000_000,
+            bids: vec![OrderBookLevel { price: 101.0, size: 10.0 }],
+            asks: vec![OrderBookLevel { price: 101.5, size: 10.0 }],
+        }),
+    ];
+    let info = quantlab_data::DatasetInfo {
+        id: "ob-test-id".into(),
+        name: "ob-test".into(),
+        description: "orderbook test".into(),
+        asset_class: AssetClass::Crypto,
+        resolution: Resolution::Tick,
+        provenance: quantlab_core::DataProvenance::Synthetic,
+        symbols: vec!["BTCUSDT".into()],
+        row_count: events.len(),
+        is_tick: true,
+        start_ts_ns: Some(1_000_000),
+        end_ts_ns: Some(2_000_000),
+        content_hash: "test-hash".into(),
+        file_path: String::new(),
+        warnings: Vec::new(),
+        created_at: String::new(),
+    };
+    let req = BacktestRequest {
+        project_id: proj.id.clone(),
+        dataset: info.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: RiskConfig::default(),
+        benchmark_symbol: Some("BTCUSDT".into()),
+    };
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &runtime_dir,
+        &info,
+        &events,
+        &req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        rec.fills.len(),
+        2,
+        "on_orderbook entry fill must trigger on_order_event follow-up hedge order"
+    );
+    assert!((rec.fills[0].quantity - 5.0).abs() < 1e-9);
+    assert!((rec.fills[1].quantity - 2.0).abs() < 1e-9);
+
+    let _ = store.delete_project(&proj.id);
+}
+

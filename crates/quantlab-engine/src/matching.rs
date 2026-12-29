@@ -1,6 +1,6 @@
 use quantlab_core::{
-    Bar, ExecutionConfig, Fill, MarketEvent, Order, OrderRequest, OrderSide, OrderStatus,
-    OrderType, Tick, TimeInForce, TimestampNs,
+    Bar, BarFillMode, ExecutionConfig, Fill, MarketEvent, Order, OrderRequest, OrderSide,
+    OrderStatus, OrderType, Tick, TimeInForce, TimestampNs,
 };
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
@@ -10,8 +10,9 @@ use crate::risk::RiskGate;
 
 /// Deterministic low-latency HFT & Institutional OMS / Matching Engine supporting:
 /// - Market, Limit, Post-Only (GTX), IOC/FOK, Stop, StopLimit, TrailingStop, and Bracket/OCO
+/// - Causal Bar Execution (`BarFillMode::NextBarOpen` default, optional `SameBarClose`)
 /// - Maker Rebates vs. Taker Fees
-/// - Microsecond Order-Entry Gateway Latency (`simulated_latency_us`)
+/// - Symmetric Microsecond Order-Entry & Cancel Gateway Latency (`simulated_latency_us`)
 /// - FIFO Queue-Position & Trade-At-Touch / Trade-Through Partial & Full Fills (`queue_position_model`)
 /// - Atomic Two-Sided Market-Maker Quote Replace (`sync_two_sided_quotes`) preserving queue priority
 pub struct MatchingEngine {
@@ -59,12 +60,14 @@ impl MatchingEngine {
         (self.config.simulated_latency_us as i64).saturating_mul(1_000)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_order(
         &mut self,
         req: OrderRequest,
         ts_ns: TimestampNs,
         ref_price: f64,
         bid_ask: Option<(f64, f64)>,
+        is_bar_event: bool,
         risk: &RiskGate,
         portfolio: &mut PortfolioAccountant,
     ) -> (Order, Option<Fill>) {
@@ -75,7 +78,14 @@ impl MatchingEngine {
             .clone()
             .unwrap_or_else(|| format!("QL-{}", &id[..8]));
         let symbol = req.symbol.to_uppercase();
-        let eff_ts_ns = ts_ns.saturating_add(self.latency_ns());
+        let lat_ns = self.latency_ns();
+        let defer_to_next_bar =
+            is_bar_event && self.config.bar_fill_mode == BarFillMode::NextBarOpen;
+        let eff_ts_ns = if defer_to_next_bar {
+            ts_ns.saturating_add(lat_ns.max(1))
+        } else {
+            ts_ns.saturating_add(lat_ns)
+        };
 
         let decision = risk.check_order(&req, ref_price, &snap, &self.config, &self.open_orders);
         if !decision.approved {
@@ -92,11 +102,14 @@ impl MatchingEngine {
                 stop_price: req.stop_price,
                 trailing_amount: req.trailing_amount,
                 trailing_pct: req.trailing_pct,
+                take_profit: req.take_profit,
+                stop_loss: req.stop_loss,
                 oco_group: req.oco_group,
                 time_in_force: req.time_in_force,
                 post_only: req.post_only,
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts_ns,
+                pending_cancel_ts_ns: None,
                 status: OrderStatus::RiskRejected,
                 fee: 0.0,
                 slippage: 0.0,
@@ -126,9 +139,6 @@ impl MatchingEngine {
                 req.stop_price
             };
 
-        let attached_tp = req.take_profit;
-        let attached_sl = req.stop_loss;
-
         let init_queue = if self.config.queue_position_model && req.order_type == OrderType::Limit {
             -1.0 // Sentinel: capture live book queue depth when order reaches book at effective_ts_ns
         } else {
@@ -148,11 +158,14 @@ impl MatchingEngine {
             stop_price: initial_stop,
             trailing_amount: req.trailing_amount,
             trailing_pct: req.trailing_pct,
+            take_profit: req.take_profit,
+            stop_loss: req.stop_loss,
             oco_group: req.oco_group,
             time_in_force: req.time_in_force,
             post_only: req.post_only,
             queue_ahead_qty: init_queue,
             effective_ts_ns: eff_ts_ns,
+            pending_cancel_ts_ns: None,
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -181,9 +194,10 @@ impl MatchingEngine {
             }
         }
 
-        // If gateway latency is simulated (> 0 us), even Market and crossing Limit orders travel
-        // across the wire and execute upon arrival at `effective_ts_ns` rather than zero-latency sniping!
-        if self.config.simulated_latency_us > 0 {
+        // If gateway latency is simulated (> 0 us) OR causal NextBarOpen mode is active on a Bar
+        // event, orders travel to the book and execute at `effective_ts_ns` (next bar open / next
+        // tick after wire delay), eliminating same-bar close look-ahead bias and the 0us->1us jump!
+        if self.config.simulated_latency_us > 0 || defer_to_next_bar {
             self.open_orders.push(order.clone());
             self.record_order(order.clone());
             return (order, None);
@@ -206,7 +220,7 @@ impl MatchingEngine {
             self.record_order(order.clone());
             self.fills.push(fill.clone());
             self.cancel_oco_siblings(&order, ts_ns);
-            self.spawn_bracket_children(&order, attached_tp, attached_sl, ts_ns);
+            self.spawn_bracket_children(&order, fill.quantity, fill.price, ts_ns, risk, portfolio);
             return (order, Some(fill));
         }
 
@@ -232,7 +246,14 @@ impl MatchingEngine {
                     self.record_order(order.clone());
                     self.fills.push(fill.clone());
                     self.cancel_oco_siblings(&order, ts_ns);
-                    self.spawn_bracket_children(&order, attached_tp, attached_sl, ts_ns);
+                    self.spawn_bracket_children(
+                        &order,
+                        fill.quantity,
+                        fill.price,
+                        ts_ns,
+                        risk,
+                        portfolio,
+                    );
                     return (order, Some(fill));
                 } else if matches!(order.time_in_force, TimeInForce::Ioc | TimeInForce::Fok) {
                     order.status = OrderStatus::Expired;
@@ -263,6 +284,7 @@ impl MatchingEngine {
         ts_ns: TimestampNs,
         ref_price: f64,
         bid_ask: Option<(f64, f64)>,
+        is_bar_event: bool,
         risk: &RiskGate,
         portfolio: &mut PortfolioAccountant,
     ) {
@@ -283,8 +305,19 @@ impl MatchingEngine {
         let existing_bid = self
             .open_orders
             .iter()
-            .find(|o| o.symbol == sym && o.side == OrderSide::Buy && o.tag == bid_tag)
-            .map(|o| (o.id.clone(), o.limit_price.unwrap_or(0.0), o.quantity - o.filled_qty));
+            .find(|o| {
+                o.symbol == sym
+                    && o.side == OrderSide::Buy
+                    && o.tag == bid_tag
+                    && o.pending_cancel_ts_ns.is_none()
+            })
+            .map(|o| {
+                (
+                    o.id.clone(),
+                    o.limit_price.unwrap_or(0.0),
+                    o.quantity - o.filled_qty,
+                )
+            });
 
         match bid_price.filter(|p| *p > 0.0 && bid_size > 1e-12) {
             Some(target_bp) => {
@@ -304,7 +337,15 @@ impl MatchingEngine {
                     req.limit_price = Some(target_bp);
                     req.post_only = true;
                     req.tag = bid_tag;
-                    let _ = self.submit_order(req, ts_ns, ref_price, bid_ask, risk, portfolio);
+                    let _ = self.submit_order(
+                        req,
+                        ts_ns,
+                        ref_price,
+                        bid_ask,
+                        is_bar_event,
+                        risk,
+                        portfolio,
+                    );
                 }
             }
             None => {
@@ -318,8 +359,19 @@ impl MatchingEngine {
         let existing_ask = self
             .open_orders
             .iter()
-            .find(|o| o.symbol == sym && o.side == OrderSide::Sell && o.tag == ask_tag)
-            .map(|o| (o.id.clone(), o.limit_price.unwrap_or(0.0), o.quantity - o.filled_qty));
+            .find(|o| {
+                o.symbol == sym
+                    && o.side == OrderSide::Sell
+                    && o.tag == ask_tag
+                    && o.pending_cancel_ts_ns.is_none()
+            })
+            .map(|o| {
+                (
+                    o.id.clone(),
+                    o.limit_price.unwrap_or(0.0),
+                    o.quantity - o.filled_qty,
+                )
+            });
 
         match ask_price.filter(|p| *p > 0.0 && ask_size > 1e-12) {
             Some(target_ap) => {
@@ -339,7 +391,15 @@ impl MatchingEngine {
                     req.limit_price = Some(target_ap);
                     req.post_only = true;
                     req.tag = ask_tag;
-                    let _ = self.submit_order(req, ts_ns, ref_price, bid_ask, risk, portfolio);
+                    let _ = self.submit_order(
+                        req,
+                        ts_ns,
+                        ref_price,
+                        bid_ask,
+                        is_bar_event,
+                        risk,
+                        portfolio,
+                    );
                 }
             }
             None => {
@@ -353,21 +413,35 @@ impl MatchingEngine {
     fn spawn_bracket_children(
         &mut self,
         parent: &Order,
-        take_profit: Option<f64>,
-        stop_loss: Option<f64>,
+        filled_qty: f64,
+        ref_price: f64,
         ts_ns: TimestampNs,
+        risk: &RiskGate,
+        portfolio: &PortfolioAccountant,
     ) {
-        if take_profit.is_none() && stop_loss.is_none() {
+        let take_profit = parent.take_profit.filter(|v| v.is_finite() && *v > 0.0);
+        let stop_loss = parent.stop_loss.filter(|v| v.is_finite() && *v > 0.0);
+        if (take_profit.is_none() && stop_loss.is_none()) || filled_qty <= 1e-12 {
             return;
         }
         let exit_side = match parent.side {
             OrderSide::Buy => OrderSide::Sell,
             OrderSide::Sell => OrderSide::Buy,
         };
-        let oco_id = format!("oco-{}", &parent.id[..8]);
-        let eff_ts = ts_ns.saturating_add(self.latency_ns());
+        let suffix = Uuid::new_v4().to_string();
+        let oco_id = format!("oco-{}-{}", &parent.id[..8], &suffix[..4]);
+        let eff_ts = ts_ns.saturating_add(self.latency_ns().max(1));
+        let snap = portfolio.snapshot(ts_ns);
 
-        if let Some(tp) = take_profit.filter(|v| *v > 0.0) {
+        if let Some(tp) = take_profit {
+            let mut tp_req =
+                OrderRequest::simple(parent.symbol.clone(), exit_side, OrderType::Limit, filled_qty);
+            tp_req.limit_price = Some(tp);
+            tp_req.oco_group = Some(oco_id.clone());
+            tp_req.tag = "bracket-tp".into();
+
+            let decision =
+                risk.check_order(&tp_req, ref_price, &snap, &self.config, &self.open_orders);
             let tp_id = Uuid::new_v4().to_string();
             let tp_ord = Order {
                 id: tp_id.clone(),
@@ -375,31 +449,48 @@ impl MatchingEngine {
                 symbol: parent.symbol.clone(),
                 side: exit_side,
                 order_type: OrderType::Limit,
-                quantity: parent.quantity,
+                quantity: filled_qty,
                 filled_qty: 0.0,
                 avg_fill_price: 0.0,
                 limit_price: Some(tp),
                 stop_price: None,
                 trailing_amount: None,
                 trailing_pct: None,
+                take_profit: None,
+                stop_loss: None,
                 oco_group: Some(oco_id.clone()),
                 time_in_force: TimeInForce::Gtc,
                 post_only: false,
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts,
-                status: OrderStatus::Accepted,
+                pending_cancel_ts_ns: None,
+                status: if decision.approved {
+                    OrderStatus::Accepted
+                } else {
+                    OrderStatus::RiskRejected
+                },
                 fee: 0.0,
                 slippage: 0.0,
                 created_ts_ns: ts_ns,
                 updated_ts_ns: ts_ns,
-                reject_reason: None,
+                reject_reason: decision.reason,
                 tag: "bracket-tp".into(),
             };
-            self.open_orders.push(tp_ord.clone());
+            if decision.approved {
+                self.open_orders.push(tp_ord.clone());
+            }
             self.record_order(tp_ord);
         }
 
-        if let Some(sl) = stop_loss.filter(|v| *v > 0.0) {
+        if let Some(sl) = stop_loss {
+            let mut sl_req =
+                OrderRequest::simple(parent.symbol.clone(), exit_side, OrderType::Stop, filled_qty);
+            sl_req.stop_price = Some(sl);
+            sl_req.oco_group = Some(oco_id.clone());
+            sl_req.tag = "bracket-sl".into();
+
+            let decision =
+                risk.check_order(&sl_req, ref_price, &snap, &self.config, &self.open_orders);
             let sl_id = Uuid::new_v4().to_string();
             let sl_ord = Order {
                 id: sl_id.clone(),
@@ -407,27 +498,36 @@ impl MatchingEngine {
                 symbol: parent.symbol.clone(),
                 side: exit_side,
                 order_type: OrderType::Stop,
-                quantity: parent.quantity,
+                quantity: filled_qty,
                 filled_qty: 0.0,
                 avg_fill_price: 0.0,
                 limit_price: None,
                 stop_price: Some(sl),
                 trailing_amount: None,
                 trailing_pct: None,
+                take_profit: None,
+                stop_loss: None,
                 oco_group: Some(oco_id),
                 time_in_force: TimeInForce::Gtc,
                 post_only: false,
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts,
-                status: OrderStatus::Accepted,
+                pending_cancel_ts_ns: None,
+                status: if decision.approved {
+                    OrderStatus::Accepted
+                } else {
+                    OrderStatus::RiskRejected
+                },
                 fee: 0.0,
                 slippage: 0.0,
                 created_ts_ns: ts_ns,
                 updated_ts_ns: ts_ns,
-                reject_reason: None,
+                reject_reason: decision.reason,
                 tag: "bracket-sl".into(),
             };
-            self.open_orders.push(sl_ord.clone());
+            if decision.approved {
+                self.open_orders.push(sl_ord.clone());
+            }
             self.record_order(sl_ord);
         }
     }
@@ -455,6 +555,23 @@ impl MatchingEngine {
             .open_orders
             .iter()
             .position(|o| o.id == order_id || o.client_order_id == order_id)?;
+
+        // Symmetric cancel latency: when simulated_latency_us > 0, cancel travels across the wire
+        // and the order stays live on the book (exposed to adverse selection) until cancel_eff_ts!
+        let lat_ns = self.latency_ns();
+        if lat_ns > 0 {
+            let cancel_eff = ts_ns.saturating_add(lat_ns);
+            let ord = &mut self.open_orders[pos];
+            ord.pending_cancel_ts_ns = Some(
+                ord.pending_cancel_ts_ns
+                    .map_or(cancel_eff, |prev| prev.min(cancel_eff)),
+            );
+            ord.updated_ts_ns = ts_ns;
+            let snap = ord.clone();
+            self.sync_recorded_order(&snap);
+            return Some(snap);
+        }
+
         let mut ord = self.open_orders.remove(pos);
         ord.status = OrderStatus::Cancelled;
         ord.updated_ts_ns = ts_ns;
@@ -477,6 +594,9 @@ impl MatchingEngine {
             .iter_mut()
             .find(|o| o.id == order_id || o.client_order_id == order_id)
         {
+            if ord.pending_cancel_ts_ns.is_some() {
+                return false;
+            }
             if let Some(q) = quantity.filter(|v| *v > 0.0) {
                 if q > ord.quantity && queue_model {
                     ord.queue_ahead_qty = -1.0; // Size increase loses FIFO queue priority
@@ -509,6 +629,33 @@ impl MatchingEngine {
     pub fn cancel_all(&mut self, symbol: Option<&str>, ts_ns: TimestampNs) -> Vec<Order> {
         let mut cancelled = Vec::new();
         let sym_filter = symbol.map(|s| s.to_uppercase());
+        let lat_ns = self.latency_ns();
+
+        if lat_ns > 0 {
+            let cancel_eff = ts_ns.saturating_add(lat_ns);
+            let mut updated_snaps = Vec::new();
+            for ord in &mut self.open_orders {
+                let matches = match &sym_filter {
+                    Some(s) => ord.symbol == *s,
+                    None => true,
+                };
+                if matches {
+                    ord.pending_cancel_ts_ns = Some(
+                        ord.pending_cancel_ts_ns
+                            .map_or(cancel_eff, |prev| prev.min(cancel_eff)),
+                    );
+                    ord.updated_ts_ns = ts_ns;
+                    let snap = ord.clone();
+                    updated_snaps.push(snap.clone());
+                    cancelled.push(snap);
+                }
+            }
+            for s in &updated_snaps {
+                self.sync_recorded_order(s);
+            }
+            return cancelled;
+        }
+
         self.open_orders.retain(|ord| {
             let matches = match &sym_filter {
                 Some(s) => ord.symbol == *s,
@@ -533,6 +680,7 @@ impl MatchingEngine {
     pub fn match_resting_orders(
         &mut self,
         event: &MarketEvent,
+        risk: &RiskGate,
         portfolio: &mut PortfolioAccountant,
     ) -> Vec<(Order, Fill)> {
         if self.open_orders.is_empty() {
@@ -540,11 +688,33 @@ impl MatchingEngine {
         }
         let mut executed = Vec::new();
         let mut cancelled_oco_groups: Vec<String> = Vec::new();
+        let mut bracket_spawns: Vec<(Order, f64, f64)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.open_orders.len());
-        let open = std::mem::take(&mut self.open_orders);
+        let mut open = std::mem::take(&mut self.open_orders);
         let ts_ns = event.ts_ns();
 
+        // On Bar events, evaluate protective Stop / TrailingStop / StopLimit orders BEFORE
+        // Limit (Take-Profit) orders so if a single bar touches both OCO TP and SL, the
+        // pessimistic Stop-Loss-First rule deterministically triggers instead of optimistic TP!
+        if matches!(event, MarketEvent::Bar(_)) {
+            open.sort_by_key(|o| match o.order_type {
+                OrderType::Market => 0u8,
+                OrderType::Stop | OrderType::TrailingStop | OrderType::StopLimit => 1u8,
+                OrderType::Limit => 2u8,
+            });
+        }
+
         for mut ord in open {
+            // Complete in-flight cancels whose wire latency has elapsed before matching.
+            if let Some(cancel_ts) = ord.pending_cancel_ts_ns {
+                if ts_ns >= cancel_ts {
+                    ord.status = OrderStatus::Cancelled;
+                    ord.updated_ts_ns = cancel_ts;
+                    self.sync_recorded_order(&ord);
+                    continue;
+                }
+            }
+
             if let Some(ref gid) = ord.oco_group {
                 if cancelled_oco_groups.contains(gid) {
                     ord.status = OrderStatus::Cancelled;
@@ -565,9 +735,12 @@ impl MatchingEngine {
 
             let outcome = match event {
                 MarketEvent::Bar(bar) => check_and_ratchet_bar(&mut ord, bar, rem_qty),
-                MarketEvent::Tick(tick) => {
-                    check_and_ratchet_tick(&mut ord, tick, rem_qty, self.config.queue_position_model)
-                }
+                MarketEvent::Tick(tick) => check_and_ratchet_tick(
+                    &mut ord,
+                    tick,
+                    rem_qty,
+                    self.config.queue_position_model,
+                ),
                 MarketEvent::OrderBook(ob) => {
                     if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
                         let synth = Tick {
@@ -608,6 +781,9 @@ impl MatchingEngine {
                     } else if matches!(ord.time_in_force, TimeInForce::Ioc) {
                         ord.status = OrderStatus::Cancelled;
                     }
+                    if ord.take_profit.is_some() || ord.stop_loss.is_some() {
+                        bracket_spawns.push((ord.clone(), fill.quantity, fill.price));
+                    }
                     self.sync_recorded_order(&ord);
                     self.fills.push(fill.clone());
                     executed.push((ord.clone(), fill));
@@ -628,6 +804,7 @@ impl MatchingEngine {
                         self.sync_recorded_order(&ord);
                     } else {
                         if let Some(&idx) = self.order_idx_by_id.get(&ord.id) {
+                            self.all_orders[idx].order_type = ord.order_type;
                             self.all_orders[idx].stop_price = ord.stop_price;
                             self.all_orders[idx].queue_ahead_qty = ord.queue_ahead_qty;
                         }
@@ -654,6 +831,12 @@ impl MatchingEngine {
         }
 
         self.open_orders = remaining;
+
+        // Spawn persistent Bracket TP/SL children for any resting/delayed parent orders that filled.
+        for (parent, filled_qty, fill_px) in bracket_spawns {
+            self.spawn_bracket_children(&parent, filled_qty, fill_px, ts_ns, risk, portfolio);
+        }
+
         executed
     }
 
@@ -762,7 +945,8 @@ impl MatchingEngine {
         Some(req)
     }
 
-    /// Generates sell-first then buy rebalancing orders across multiple assets.
+    /// QuantConnect-style Portfolio Construction / Rebalancing:
+    /// Generates sells first (to free cash/margin) then buys to match target weights.
     pub fn build_portfolio_rebalance_orders(
         targets: &BTreeMap<String, f64>,
         tag: &str,
@@ -772,8 +956,9 @@ impl MatchingEngine {
         let mut sells = Vec::new();
         let mut buys = Vec::new();
 
-        for sym in portfolio.positions.keys() {
-            if !targets.contains_key(sym) {
+        // Liquidate positions not present in target map
+        for (sym, pos) in &portfolio.positions {
+            if !targets.contains_key(sym) && pos.quantity.abs() > 1e-12 {
                 if let Some(req) = Self::build_target_weight_order(
                     sym,
                     0.0,
@@ -851,21 +1036,66 @@ fn check_and_ratchet_bar(ord: &mut Order, bar: &Bar, rem_qty: f64) -> MatchOutco
             }
         }
         OrderType::StopLimit => {
+            // Causal intrabar OHLC path:
+            // - Bullish bar (close >= open): Open -> Low -> High -> Close
+            // - Bearish bar (close < open):  Open -> High -> Low -> Close
+            // Once the stop price is triggered, the order converts to a resting Limit order
+            // so it can only fill on price excursions AFTER the stop trigger!
             let (Some(stp), Some(lim)) = (ord.stop_price, ord.limit_price) else {
                 return MatchOutcome::Resting;
             };
+            let bullish = bar.close >= bar.open;
             match ord.side {
-                OrderSide::Buy if bar.high >= stp && bar.low <= lim => MatchOutcome::Fill {
-                    price: lim,
-                    qty: rem_qty,
-                    is_maker: false,
-                },
-                OrderSide::Sell if bar.low <= stp && bar.high >= lim => MatchOutcome::Fill {
-                    price: lim,
-                    qty: rem_qty,
-                    is_maker: false,
-                },
-                _ => MatchOutcome::Resting,
+                OrderSide::Buy => {
+                    if bar.high < stp {
+                        return MatchOutcome::Resting;
+                    }
+                    ord.order_type = OrderType::Limit;
+                    ord.stop_price = None;
+                    let trigger_px = stp.max(bar.open);
+                    if trigger_px <= lim + 1e-12 {
+                        return MatchOutcome::Fill {
+                            price: trigger_px.min(lim),
+                            qty: rem_qty,
+                            is_maker: false,
+                        };
+                    }
+                    let post_trigger_low = if bullish { bar.close } else { bar.low };
+                    if post_trigger_low <= lim + 1e-12 {
+                        MatchOutcome::Fill {
+                            price: lim,
+                            qty: rem_qty,
+                            is_maker: true,
+                        }
+                    } else {
+                        MatchOutcome::Resting
+                    }
+                }
+                OrderSide::Sell => {
+                    if bar.low > stp {
+                        return MatchOutcome::Resting;
+                    }
+                    ord.order_type = OrderType::Limit;
+                    ord.stop_price = None;
+                    let trigger_px = stp.min(bar.open);
+                    if trigger_px >= lim - 1e-12 {
+                        return MatchOutcome::Fill {
+                            price: trigger_px.max(lim),
+                            qty: rem_qty,
+                            is_maker: false,
+                        };
+                    }
+                    let post_trigger_high = if bullish { bar.high } else { bar.close };
+                    if post_trigger_high >= lim - 1e-12 {
+                        MatchOutcome::Fill {
+                            price: lim,
+                            qty: rem_qty,
+                            is_maker: true,
+                        }
+                    } else {
+                        MatchOutcome::Resting
+                    }
+                }
             }
         }
         OrderType::TrailingStop => {
@@ -1070,16 +1300,34 @@ fn check_and_ratchet_tick(
                 return MatchOutcome::Resting;
             };
             match ord.side {
-                OrderSide::Buy if tick.price >= stp && tick.ask <= lim => MatchOutcome::Fill {
-                    price: tick.ask,
-                    qty: rem_qty,
-                    is_maker: false,
-                },
-                OrderSide::Sell if tick.price <= stp && tick.bid >= lim => MatchOutcome::Fill {
-                    price: tick.bid,
-                    qty: rem_qty,
-                    is_maker: false,
-                },
+                OrderSide::Buy if tick.price >= stp => {
+                    ord.order_type = OrderType::Limit;
+                    ord.stop_price = None;
+                    let ask = if tick.ask > 0.0 { tick.ask } else { tick.price };
+                    if ask <= lim + 1e-12 {
+                        MatchOutcome::Fill {
+                            price: ask,
+                            qty: rem_qty,
+                            is_maker: false,
+                        }
+                    } else {
+                        MatchOutcome::Resting
+                    }
+                }
+                OrderSide::Sell if tick.price <= stp => {
+                    ord.order_type = OrderType::Limit;
+                    ord.stop_price = None;
+                    let bid = if tick.bid > 0.0 { tick.bid } else { tick.price };
+                    if bid >= lim - 1e-12 {
+                        MatchOutcome::Fill {
+                            price: bid,
+                            qty: rem_qty,
+                            is_maker: false,
+                        }
+                    } else {
+                        MatchOutcome::Resting
+                    }
+                }
                 _ => MatchOutcome::Resting,
             }
         }
@@ -1140,7 +1388,8 @@ mod tests {
         let risk = RiskGate::new(RiskConfig::default(), 100_000.0);
 
         // 1. Post-Only crossing spread -> rejected immediately
-        let mut cross_req = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+        let mut cross_req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
         cross_req.limit_price = Some(100.10);
         cross_req.post_only = true;
         let (rej, fill0) = engine.submit_order(
@@ -1148,6 +1397,7 @@ mod tests {
             1_000_000,
             100.05,
             Some((100.00, 100.10)),
+            false,
             &risk,
             &mut portfolio,
         );
@@ -1155,7 +1405,8 @@ mod tests {
         assert_eq!(rej.status, OrderStatus::Cancelled);
 
         // 2. Passive Post-Only Bid at 100.00 submitted at t = 1_000_000 ns (effective at 1_200_000 ns)
-        let mut mm_bid = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
+        let mut mm_bid =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
         mm_bid.limit_price = Some(100.00);
         mm_bid.post_only = true;
         let (ord, _) = engine.submit_order(
@@ -1163,6 +1414,7 @@ mod tests {
             1_000_000,
             100.05,
             Some((100.00, 100.10)),
+            false,
             &risk,
             &mut portfolio,
         );
@@ -1179,7 +1431,9 @@ mod tests {
             bid_size: 10.0,
             ask_size: 10.0,
         });
-        assert!(engine.match_resting_orders(&early_tick, &mut portfolio).is_empty());
+        assert!(engine
+            .match_resting_orders(&early_tick, &risk, &mut portfolio)
+            .is_empty());
 
         // Tick after latency arrival (t = 1_250_000 ns): joins behind bid_size = 10.0; size = 6.0 drains queue to 4.0
         let drain_tick = MarketEvent::Tick(Tick {
@@ -1192,7 +1446,9 @@ mod tests {
             bid_size: 10.0,
             ask_size: 10.0,
         });
-        assert!(engine.match_resting_orders(&drain_tick, &mut portfolio).is_empty());
+        assert!(engine
+            .match_resting_orders(&drain_tick, &risk, &mut portfolio)
+            .is_empty());
         assert!((engine.open_orders[0].queue_ahead_qty - 4.0).abs() < 1e-9);
 
         // Next sell hit at 100.00 with size = 5.0 -> clears remaining 4.0 queue and partially fills 1.0 of our 2.0 order!
@@ -1206,11 +1462,161 @@ mod tests {
             bid_size: 5.0,
             ask_size: 10.0,
         });
-        let fills = engine.match_resting_orders(&partial_tick, &mut portfolio);
+        let fills = engine.match_resting_orders(&partial_tick, &risk, &mut portfolio);
         assert_eq!(fills.len(), 1);
         assert!((fills[0].1.quantity - 1.0).abs() < 1e-9);
         assert!(fills[0].1.is_maker);
-        assert!(fills[0].1.fee < 0.0, "Maker fill should earn negative-fee Maker Rebate!");
+        assert!(
+            fills[0].1.fee < 0.0,
+            "Maker fill should earn negative-fee Maker Rebate!"
+        );
         assert_eq!(fills[0].0.status, OrderStatus::PartiallyFilled);
+    }
+
+    #[test]
+    fn next_bar_open_eliminates_same_bar_lookahead_and_persists_bracket_and_sl_first() {
+        let mut cfg = ExecutionConfig::default();
+        cfg.bar_fill_mode = BarFillMode::NextBarOpen;
+        cfg.slippage_bps = 0.0;
+        cfg.fee_bps = 0.0;
+        let mut engine = MatchingEngine::new(cfg);
+        let mut portfolio = PortfolioAccountant::new(100_000.0);
+        let risk = RiskGate::new(RiskConfig::default(), 100_000.0);
+
+        // Bar 1 signal submits Market Buy with TP=110 and SL=95 -> must NOT fill on Bar 1!
+        let mut req = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 10.0);
+        req.take_profit = Some(110.0);
+        req.stop_loss = Some(95.0);
+        let (ord, imm_fill) = engine.submit_order(
+            req,
+            1_000_000_000,
+            100.0,
+            None,
+            true,
+            &risk,
+            &mut portfolio,
+        );
+        assert!(imm_fill.is_none(), "NextBarOpen must not fill on signal bar");
+        assert_eq!(ord.take_profit, Some(110.0));
+        assert_eq!(ord.stop_loss, Some(95.0));
+
+        // Bar 2 opens at 101.0 -> Market order fills at 101.0 and spawns OCO TP & SL children!
+        let bar2 = MarketEvent::Bar(Bar {
+            symbol: "AAPL".into(),
+            ts_ns: 2_000_000_000,
+            open: 101.0,
+            high: 103.0,
+            low: 100.5,
+            close: 102.0,
+            volume: 1000.0,
+        });
+        let fills2 = engine.match_resting_orders(&bar2, &risk, &mut portfolio);
+        assert_eq!(fills2.len(), 1);
+        assert!((fills2[0].1.price - 101.0).abs() < 1e-9);
+        assert_eq!(
+            engine.open_orders.len(),
+            2,
+            "Resting fill must spawn both TP and SL bracket children"
+        );
+
+        // Bar 3 touches BOTH SL=95 (low=90) and TP=110 (high=115) -> pessimistic SL-first must trigger!
+        let bar3 = MarketEvent::Bar(Bar {
+            symbol: "AAPL".into(),
+            ts_ns: 3_000_000_000,
+            open: 102.0,
+            high: 115.0,
+            low: 90.0,
+            close: 108.0,
+            volume: 5000.0,
+        });
+        let fills3 = engine.match_resting_orders(&bar3, &risk, &mut portfolio);
+        assert_eq!(fills3.len(), 1);
+        assert_eq!(
+            fills3[0].0.tag, "bracket-sl",
+            "Dual-touch bar must trigger SL pessimistically before TP"
+        );
+        assert!((fills3[0].1.price - 95.0).abs() < 1e-9);
+        assert!(engine.open_orders.is_empty(), "OCO sibling TP must be cancelled");
+    }
+
+    #[test]
+    fn symmetric_cancel_latency_exposes_order_to_adverse_selection_while_in_flight() {
+        let mut cfg = ExecutionConfig::default();
+        cfg.simulated_latency_us = 500; // 500 us wire latency
+        cfg.fee_bps = 0.0;
+        let mut engine = MatchingEngine::new(cfg);
+        let mut portfolio = PortfolioAccountant::new(100_000.0);
+        let risk = RiskGate::new(RiskConfig::default(), 100_000.0);
+
+        // Submit resting buy limit at t = 1_000_000 ns (effective at 1_500_000 ns)
+        let mut req = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+        req.limit_price = Some(100.0);
+        let (ord, _) = engine.submit_order(
+            req,
+            1_000_000,
+            100.5,
+            Some((100.0, 100.5)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+
+        // Request cancel at t = 2_000_000 ns -> effective at t = 2_500_000 ns
+        let cancel_res = engine.cancel_order(&ord.id, 2_000_000).unwrap();
+        assert_eq!(cancel_res.pending_cancel_ts_ns, Some(2_500_000));
+        assert_eq!(
+            engine.open_orders.len(),
+            1,
+            "Order remains resting while cancel is in flight"
+        );
+
+        // Toxic flow hits 99.5 at t = 2_200_000 ns (< 2_500_000 ns) -> fills BEFORE cancel arrives!
+        let toxic_tick = MarketEvent::Tick(Tick {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 2_200_000,
+            price: 99.5,
+            size: 10.0,
+            bid: 99.4,
+            ask: 99.5,
+            bid_size: 10.0,
+            ask_size: 10.0,
+        });
+        let fills = engine.match_resting_orders(&toxic_tick, &risk, &mut portfolio);
+        assert_eq!(
+            fills.len(),
+            1,
+            "Order must be adversarially filled while cancel is in flight"
+        );
+
+        // Second test: cancel arrives before market crosses -> properly cancelled, zero fill.
+        let mut req2 =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+        req2.limit_price = Some(98.0);
+        let (ord2, _) = engine.submit_order(
+            req2,
+            3_000_000,
+            99.0,
+            Some((98.5, 99.0)),
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        engine.cancel_order(&ord2.id, 4_000_000); // effective at 4_500_000
+        let late_tick = MarketEvent::Tick(Tick {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 4_600_000, // >= 4_500_000 -> cancel wins!
+            price: 97.0,
+            size: 10.0,
+            bid: 97.0,
+            ask: 97.1,
+            bid_size: 10.0,
+            ask_size: 10.0,
+        });
+        let fills2 = engine.match_resting_orders(&late_tick, &risk, &mut portfolio);
+        assert!(
+            fills2.is_empty(),
+            "Order must be cancelled once cancel latency has elapsed"
+        );
+        assert!(engine.open_orders.is_empty());
     }
 }

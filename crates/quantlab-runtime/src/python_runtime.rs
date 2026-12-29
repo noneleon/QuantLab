@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, Order, StrategyAction, StrategyActionKind,
-    StrategyLanguage, Tick,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, Order, OrderBookSnapshot, StrategyAction,
+    StrategyActionKind, StrategyLanguage, Tick,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -263,6 +263,25 @@ impl StrategyRuntime for PythonStrategyRuntime {
             "ts_ns": view.ts_ns,
             "is_warming_up": view.is_warming_up,
             "tick": tick,
+            "portfolio": view.portfolio,
+            "indicators": view.indicators.snapshot_all(),
+            "microstructure": view.microstructure.snapshot_all(),
+            "last_prices": view.last_prices,
+            "object_store": view.object_store,
+        });
+        Ok(self.rpc(&req)?.actions)
+    }
+
+    fn on_orderbook(
+        &mut self,
+        book: &OrderBookSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        let req = json!({
+            "op": "on_orderbook",
+            "ts_ns": view.ts_ns,
+            "is_warming_up": view.is_warming_up,
+            "orderbook": book,
             "portfolio": view.portfolio,
             "indicators": view.indicators.snapshot_all(),
             "microstructure": view.microstructure.snapshot_all(),

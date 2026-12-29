@@ -1,7 +1,7 @@
 use anyhow::Result;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, MicrostructureRegistry, Order, PortfolioSnapshot,
-    StrategyAction, StrategyLanguage, Tick, TimestampNs,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, MicrostructureRegistry, Order, OrderBookSnapshot,
+    PortfolioSnapshot, StrategyAction, StrategyLanguage, Tick, TimestampNs,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -38,6 +38,13 @@ pub trait StrategyRuntime: Send {
         tick: &Tick,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>>;
+    fn on_orderbook(
+        &mut self,
+        _book: &OrderBookSnapshot,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
     fn on_consolidated_bar(
         &mut self,
         _period_secs: i64,

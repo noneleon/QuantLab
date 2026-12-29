@@ -268,6 +268,9 @@ class QCAlgorithm:
     def on_tick(self, tick: TickData) -> None:
         pass
 
+    def on_orderbook(self, book: dict[str, Any]) -> None:
+        pass
+
     def on_consolidated_bar(self, period_secs: int, bar: BarData) -> None:
         pass
 
@@ -704,6 +707,9 @@ def main() -> None:
                 tick = TickData(msg["tick"])
                 algo.on_tick(tick)
                 algo.on_data(SliceData(tick=tick))
+            elif op == "on_orderbook":
+                _sync(algo, msg)
+                algo.on_orderbook(msg.get("orderbook") or {})
             elif op == "on_consolidated_bar":
                 _sync(algo, msg)
                 algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
