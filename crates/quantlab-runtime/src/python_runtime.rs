@@ -97,6 +97,11 @@ struct OrderBookPayload<'a> {
 }
 
 #[derive(Serialize)]
+struct OptionChainPayload<'a> {
+    chain: &'a quantlab_core::OptionChainSnapshot,
+}
+
+#[derive(Serialize)]
 struct ConsolidatedBarPayload<'a> {
     period_secs: i64,
     bar: &'a Bar,
@@ -218,6 +223,8 @@ pub struct PythonStrategyRuntime {
     synced_history_ts: HashMap<String, i64>,
     /// Dynamic indicators registered during runtime callbacks (flushed into engine registry).
     pending_dynamic_indicators: Vec<IndicatorRegistration>,
+    /// Optional Rust-side option chain filter applied before NDJSON IPC serialization.
+    option_filter: Option<quantlab_core::OptionChainFilter>,
 }
 
 impl PythonStrategyRuntime {
@@ -331,6 +338,7 @@ impl PythonStrategyRuntime {
             full_sync_done: false,
             synced_history_ts: HashMap::new(),
             pending_dynamic_indicators: Vec::new(),
+            option_filter: None,
         })
     }
 
@@ -563,8 +571,14 @@ impl PythonStrategyRuntime {
         }
         // Keep synced_object_store aligned with any StoreSet the worker itself just emitted.
         for act in &resp.actions {
-            if let StrategyActionKind::StoreSet { key, value } = &act.kind {
-                self.synced_object_store.insert(key.clone(), value.clone());
+            match &act.kind {
+                StrategyActionKind::StoreSet { key, value } => {
+                    self.synced_object_store.insert(key.clone(), value.clone());
+                }
+                StrategyActionKind::SetOptionFilter { filter } => {
+                    self.option_filter = Some(filter.clone());
+                }
+                _ => {}
             }
         }
         Ok(resp.actions)
@@ -684,6 +698,7 @@ impl PythonStrategyRuntime {
         actions: &[StrategyAction],
         consolidators: &mut ConsolidatorRegistry,
         schedules: &mut Vec<(usize, String)>,
+        option_filter: &mut Option<quantlab_core::OptionChainFilter>,
     ) {
         for act in actions {
             match &act.kind {
@@ -695,6 +710,9 @@ impl PythonStrategyRuntime {
                 }
                 StrategyActionKind::ScheduleInterval { every_n_bars, name } => {
                     schedules.push((*every_n_bars, name.clone()));
+                }
+                StrategyActionKind::SetOptionFilter { filter } => {
+                    *option_filter = Some(filter.clone());
                 }
                 _ => {}
             }
@@ -721,7 +739,12 @@ impl StrategyRuntime for PythonStrategyRuntime {
             }
         }
         Self::apply_indicators(ctx.indicators, resp.indicators);
-        Self::apply_init_actions(&resp.actions, ctx.consolidators, ctx.schedules);
+        Self::apply_init_actions(
+            &resp.actions,
+            ctx.consolidators,
+            ctx.schedules,
+            &mut self.option_filter,
+        );
         Ok(resp.actions)
     }
 
@@ -747,6 +770,24 @@ impl StrategyRuntime for PythonStrategyRuntime {
             OrderBookPayload { orderbook: book },
             view,
             Some(&book.symbol),
+        )
+    }
+
+    fn on_option_chain(
+        &mut self,
+        chain: &quantlab_core::OptionChainSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        // Enrich IV/Greeks and pre-prune natively in Rust BEFORE NDJSON serialization.
+        let filtered = match &self.option_filter {
+            Some(f) => f.enrich_and_apply(chain),
+            None => quantlab_core::enrich_option_chain(chain),
+        };
+        self.send_event(
+            "on_option_chain",
+            OptionChainPayload { chain: &filtered },
+            view,
+            Some(&chain.underlying),
         )
     }
 
@@ -1069,6 +1110,138 @@ class HangAlgo(QCAlgorithm):
             "Expected timeout error, got: {err}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn option_chain_filter_pre_prunes_500_contracts_before_python_ipc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ql_py_opt_{}_{}",
+            std::process::id(),
+            quantlab_core::now_ns()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = r#"
+from AlgorithmImports import QCAlgorithm
+
+class OptFilterAlgo(QCAlgorithm):
+    def initialize(self):
+        self.set_option_filter(
+            dte_range=(15.0, 45.0),
+            abs_delta_range=(0.15, 0.35),
+            max_strikes_around_atm=10,
+            rights=["put"],
+        )
+    def on_option_chain(self, chain):
+        n = len(chain.get("contracts", []))
+        self.log(f"FILTERED_COUNT={n}")
+        if n > 0:
+            c = chain["contracts"][0]
+            self.log(f"FIRST_DELTA={c['greeks']['delta']:.3f}")
+"#;
+        std::fs::write(tmp.join("main.py"), script).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut rt = PythonStrategyRuntime::spawn(
+            &tmp,
+            "main.py",
+            &repo_root.join("runtime"),
+            HashMap::new(),
+        )
+        .unwrap();
+        let mut indicators = IndicatorRegistry::new();
+        let mut consolidators = ConsolidatorRegistry::new();
+        let mut schedules = Vec::new();
+        let object_store = HashMap::new();
+        let params = HashMap::new();
+        rt.initialize(&mut StrategyInitContext {
+            parameters: &params,
+            indicators: &mut indicators,
+            consolidators: &mut consolidators,
+            schedules: &mut schedules,
+            object_store: &object_store,
+        })
+        .unwrap();
+
+        // Construct a 500-contract option chain (250 strikes x Call/Put) at 30 DTE.
+        let t0 = 1_704_067_200_000_000_000i64;
+        let exp_ts = t0 + 30 * 86_400_000_000_000i64;
+        let mut contracts = Vec::with_capacity(500);
+        for i in 0..250 {
+            let strike = 375.0 + i as f64 * 1.0;
+            for right in [
+                quantlab_core::OptionRight::Call,
+                quantlab_core::OptionRight::Put,
+            ] {
+                let theo = quantlab_core::bsm_price(
+                    500.0,
+                    strike,
+                    30.0 / 365.0,
+                    0.045,
+                    0.012,
+                    0.22,
+                    right,
+                );
+                contracts.push(quantlab_core::OptionContractQuote {
+                    symbol: format!("SPY-20240203-{strike:.0}-{}", right.code()),
+                    underlying: "SPY".into(),
+                    expiry_ymd: 20240203,
+                    expiry_ts_ns: exp_ts,
+                    strike,
+                    right,
+                    exercise_style: quantlab_core::ExerciseStyle::European,
+                    settlement: quantlab_core::SettlementKind::Physical,
+                    multiplier: 100.0,
+                    bid: (theo - 0.05).max(0.01),
+                    ask: (theo + 0.05).max(0.02),
+                    bid_size: 10.0,
+                    ask_size: 10.0,
+                    volume: 100.0,
+                    open_interest: 1000.0,
+                    mark_iv: 0.22,
+                    greeks: None,
+                });
+            }
+        }
+        assert_eq!(contracts.len(), 500);
+        let chain = quantlab_core::OptionChainSnapshot {
+            underlying: "SPY".into(),
+            ts_ns: t0,
+            underlying_price: 500.0,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.012,
+            contracts,
+        };
+        let snap = empty_snap();
+        let micro = MicrostructureRegistry::new();
+        let last_prices = HashMap::from([("SPY".to_string(), 500.0)]);
+        let view = RuntimeContextView {
+            ts_ns: t0,
+            is_warming_up: false,
+            portfolio: &snap,
+            indicators: &indicators,
+            microstructure: &micro,
+            last_prices: &last_prices,
+            object_store: &object_store,
+            history: None,
+        };
+        let acts = rt.on_option_chain(&chain, &view).unwrap();
+        let mut saw_filtered = None;
+        for a in acts {
+            if let StrategyActionKind::Log { message, .. } = a.kind {
+                if let Some(rest) = message.strip_prefix("FILTERED_COUNT=") {
+                    saw_filtered = rest.parse::<usize>().ok();
+                }
+            }
+        }
+        let n = saw_filtered.expect("expected FILTERED_COUNT log");
+        assert!(
+            n > 0 && n <= 25,
+            "Expected 500-contract chain pre-pruned to <= 25 puts in Rust before Python IPC, got {n}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

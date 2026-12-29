@@ -51,6 +51,13 @@ pub trait StrategyRuntime: Send {
     ) -> Result<Vec<StrategyAction>> {
         Ok(Vec::new())
     }
+    fn on_option_chain(
+        &mut self,
+        _chain: &quantlab_core::OptionChainSnapshot,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
     fn on_consolidated_bar(
         &mut self,
         _period_secs: i64,

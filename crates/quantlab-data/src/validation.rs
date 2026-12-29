@@ -261,7 +261,7 @@ pub fn validate_and_sort_l2_events(raw: Vec<MarketEvent>) -> (Vec<MarketEvent>, 
                 }
                 cleaned.push(MarketEvent::Tick(t));
             }
-            MarketEvent::Bar(_) => {
+            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {
                 dropped += 1;
             }
         }
@@ -291,6 +291,65 @@ pub fn validate_and_sort_l2_events(raw: Vec<MarketEvent>) -> (Vec<MarketEvent>, 
         end_ts_ns: cleaned.last().map(MarketEvent::ts_ns),
     };
     (cleaned, report)
+}
+
+pub fn validate_and_sort_option_chains(
+    mut chains: Vec<quantlab_core::OptionChainSnapshot>,
+) -> (Vec<quantlab_core::OptionChainSnapshot>, ValidationReport) {
+    let mut dropped = 0usize;
+    let mut symbols = BTreeSet::new();
+    chains.retain_mut(|ch| {
+        ch.underlying = ch.underlying.trim().to_uppercase();
+        if ch.underlying.is_empty()
+            || !ch.underlying_price.is_finite()
+            || ch.underlying_price <= 0.0
+        {
+            dropped += ch.contracts.len().max(1);
+            return false;
+        }
+        let before = ch.contracts.len();
+        ch.contracts.retain(|c| {
+            c.strike.is_finite()
+                && c.strike > 0.0
+                && c.bid.is_finite()
+                && c.bid >= 0.0
+                && c.ask.is_finite()
+                && c.ask >= c.bid
+        });
+        dropped += before - ch.contracts.len();
+        ch.contracts.sort_by(|a, b| {
+            a.expiry_ymd
+                .cmp(&b.expiry_ymd)
+                .then_with(|| a.strike.total_cmp(&b.strike))
+                .then_with(|| a.right.is_call().cmp(&b.right.is_call()))
+        });
+        if !ch.contracts.is_empty() {
+            symbols.insert(ch.underlying.clone());
+            true
+        } else {
+            false
+        }
+    });
+    chains.sort_by(|a, b| {
+        a.ts_ns
+            .cmp(&b.ts_ns)
+            .then_with(|| a.underlying.cmp(&b.underlying))
+    });
+    let total_rows: usize = chains.iter().map(|c| c.contracts.len()).sum();
+    let report = ValidationReport {
+        valid_rows: total_rows,
+        dropped_rows: dropped,
+        duplicate_rows: 0,
+        warnings: if dropped > 0 {
+            vec![format!("Dropped {dropped} invalid option quote row(s).")]
+        } else {
+            Vec::new()
+        },
+        symbols: symbols.into_iter().collect(),
+        start_ts_ns: chains.first().map(|c| c.ts_ns),
+        end_ts_ns: chains.last().map(|c| c.ts_ns),
+    };
+    (chains, report)
 }
 
 #[cfg(test)]

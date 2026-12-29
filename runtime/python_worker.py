@@ -330,6 +330,9 @@ class QCAlgorithm:
     def on_orderbook(self, book: dict[str, Any]) -> None:
         pass
 
+    def on_option_chain(self, chain: dict[str, Any]) -> None:
+        pass
+
     def on_consolidated_bar(self, period_secs: int, bar: BarData) -> None:
         pass
 
@@ -848,6 +851,27 @@ class QCAlgorithm:
     def cancel_algo(self, parent_id: str) -> None:
         self._actions.append({"action": "cancel_algo_order", "parent_id": str(parent_id)})
 
+    def set_option_filter(
+        self,
+        dte_range: tuple[float, float] | None = None,
+        abs_delta_range: tuple[float, float] | None = None,
+        max_strikes_around_atm: int | None = None,
+        min_open_interest: float | None = None,
+        rights: list[str] | None = None,
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "set_option_filter",
+                "filter": {
+                    "dte_range": list(dte_range) if dte_range is not None else None,
+                    "abs_delta_range": list(abs_delta_range) if abs_delta_range is not None else None,
+                    "max_strikes_around_atm": int(max_strikes_around_atm) if max_strikes_around_atm is not None else None,
+                    "min_open_interest": float(min_open_interest) if min_open_interest is not None else None,
+                    "rights": list(rights) if rights is not None else None,
+                },
+            }
+        )
+
     def modify_order(
         self,
         order_id: str,
@@ -1138,6 +1162,9 @@ def main() -> None:
             elif op == "on_orderbook":
                 _sync(algo, msg)
                 algo.on_orderbook(msg.get("orderbook") or {})
+            elif op == "on_option_chain":
+                _sync(algo, msg)
+                algo.on_option_chain(msg.get("chain") or {})
             elif op == "on_consolidated_bar":
                 _sync(algo, msg)
                 algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))

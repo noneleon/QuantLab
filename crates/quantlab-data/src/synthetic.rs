@@ -305,3 +305,205 @@ pub fn generate_synthetic_ticks(spec: &SyntheticTickSpec) -> Vec<Tick> {
     }
     out
 }
+
+/// Parametric synthetic option-chain generator producing realistic equity/crypto term-structure
+/// volatility skew/smile surfaces across multiple timestamps and expiries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyntheticOptionChainSpec {
+    pub underlying: String,
+    pub snapshots: usize,
+    #[serde(default = "default_opt_start_spot")]
+    pub start_spot: f64,
+    #[serde(default = "default_atm_iv")]
+    pub atm_iv: f64,
+    #[serde(default = "default_opt_skew")]
+    pub skew_slope: f64,
+    #[serde(default = "default_opt_smile")]
+    pub smile_curvature: f64,
+    #[serde(default = "default_opt_dtes")]
+    pub dtes: Vec<u32>,
+    #[serde(default = "default_strikes_each_side")]
+    pub strikes_each_side: usize,
+    #[serde(default = "default_rf")]
+    pub risk_free_rate: f64,
+    #[serde(default = "default_div")]
+    pub dividend_yield: f64,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+}
+
+fn default_opt_start_spot() -> f64 {
+    500.0
+}
+fn default_atm_iv() -> f64 {
+    0.22
+}
+fn default_opt_skew() -> f64 {
+    -0.35
+}
+fn default_opt_smile() -> f64 {
+    0.45
+}
+fn default_opt_dtes() -> Vec<u32> {
+    vec![14, 30, 60]
+}
+fn default_strikes_each_side() -> usize {
+    6
+}
+fn default_rf() -> f64 {
+    0.045
+}
+fn default_div() -> f64 {
+    0.012
+}
+
+impl SyntheticOptionChainSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.underlying.trim().is_empty() {
+            bail!("underlying symbol must not be empty");
+        }
+        if self.snapshots == 0 || self.snapshots > 500 {
+            bail!("snapshots must be between 1 and 500");
+        }
+        if !self.start_spot.is_finite() || self.start_spot <= 0.0 {
+            bail!("start_spot must be positive and finite");
+        }
+        if self.dtes.is_empty() || self.dtes.len() > 8 {
+            bail!("dtes must contain 1..=8 expiries");
+        }
+        if self.strikes_each_side == 0 || self.strikes_each_side > 25 {
+            bail!("strikes_each_side must be between 1 and 25");
+        }
+        Ok(())
+    }
+}
+
+pub fn generate_synthetic_option_chains(
+    spec: &SyntheticOptionChainSpec,
+) -> Vec<quantlab_core::OptionChainSnapshot> {
+    let und = spec.underlying.trim().to_uppercase();
+    let is_crypto = matches!(und.as_str(), "BTC" | "ETH" | "SOL");
+    let is_index = matches!(und.as_str(), "SPX" | "SPXW" | "NDX" | "RUT" | "VIX" | "XSP");
+    let style = if is_crypto || is_index {
+        quantlab_core::ExerciseStyle::European
+    } else {
+        quantlab_core::ExerciseStyle::American
+    };
+    let settlement = if is_crypto || is_index {
+        quantlab_core::SettlementKind::Cash
+    } else {
+        quantlab_core::SettlementKind::Physical
+    };
+    let mult = if is_crypto { 1.0 } else { 100.0 };
+    let strike_step = if spec.start_spot >= 10_000.0 {
+        1_000.0
+    } else if spec.start_spot >= 1_000.0 {
+        25.0
+    } else {
+        5.0
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 1, 5, 14, 30, 0)
+        .single()
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    let day_ns = 86_400_000_000_000i64;
+    let mut spot = spec.start_spot;
+    let mut out = Vec::with_capacity(spec.snapshots);
+
+    for snap_i in 0..spec.snapshots {
+        if snap_i > 0 {
+            let shock: f64 = rng.gen_range(-0.018..0.018);
+            spot = (spot * (1.0 + shock)).max(strike_step * 2.0);
+        }
+        let ts_ns = base_ts + snap_i as i64 * day_ns;
+        let atm_k = (spot / strike_step).round() * strike_step;
+        let mut contracts = Vec::new();
+        for &dte in &spec.dtes {
+            let exp_ts = base_ts + (dte as i64 + (snap_i as i64 / 30) * 30) * day_ns;
+            let eff_exp_ts = if exp_ts <= ts_ns + day_ns {
+                ts_ns + dte as i64 * day_ns
+            } else {
+                exp_ts
+            };
+            let exp_ymd = quantlab_core::ts_ns_to_ymd(eff_exp_ts);
+            let t_yrs = ((eff_exp_ts - ts_ns) as f64 / (365.0 * day_ns as f64)).max(1.0 / 365.0);
+            let term_adj = 1.0 + 0.08 * (30.0 / dte.max(1) as f64).ln().clamp(-0.3, 0.5);
+            for idx in -(spec.strikes_each_side as i32)..=(spec.strikes_each_side as i32) {
+                let k = (atm_k + idx as f64 * strike_step).max(strike_step);
+                let log_m = (k / spot).ln();
+                let iv = (spec.atm_iv * term_adj
+                    + spec.skew_slope * log_m
+                    + spec.smile_curvature * log_m * log_m)
+                    .clamp(0.06, 2.5);
+                for right in [
+                    quantlab_core::OptionRight::Call,
+                    quantlab_core::OptionRight::Put,
+                ] {
+                    let theo = quantlab_core::option_price(
+                        spot,
+                        k,
+                        t_yrs,
+                        spec.risk_free_rate,
+                        spec.dividend_yield,
+                        iv,
+                        right,
+                        style,
+                    );
+                    let half_spread = (theo * 0.015).max(0.02);
+                    let bid = (theo - half_spread).max(0.01);
+                    let ask = (theo + half_spread).max(bid + 0.01);
+                    let greeks = quantlab_core::bsm_greeks(
+                        spot,
+                        k,
+                        t_yrs,
+                        spec.risk_free_rate,
+                        spec.dividend_yield,
+                        iv,
+                        right,
+                    );
+                    let o_spec = quantlab_core::OptionSpec {
+                        underlying: und.clone(),
+                        expiry_ts_ns: eff_exp_ts,
+                        expiry_ymd: exp_ymd,
+                        strike: k,
+                        right,
+                        exercise_style: style,
+                        settlement,
+                        multiplier: mult,
+                    };
+                    contracts.push(quantlab_core::OptionContractQuote {
+                        symbol: o_spec.format_compact_symbol(),
+                        underlying: und.clone(),
+                        expiry_ymd: exp_ymd,
+                        expiry_ts_ns: eff_exp_ts,
+                        strike: k,
+                        right,
+                        exercise_style: style,
+                        settlement,
+                        multiplier: mult,
+                        bid,
+                        ask,
+                        bid_size: rng.gen_range(10.0..80.0),
+                        ask_size: rng.gen_range(10.0..80.0),
+                        volume: rng.gen_range(5.0..600.0),
+                        open_interest: rng.gen_range(100.0..5000.0),
+                        mark_iv: iv,
+                        greeks: Some(greeks),
+                    });
+                }
+            }
+        }
+        out.push(quantlab_core::OptionChainSnapshot {
+            underlying: und.clone(),
+            ts_ns,
+            underlying_price: spot,
+            risk_free_rate: spec.risk_free_rate,
+            dividend_yield: spec.dividend_yield,
+            contracts,
+        });
+    }
+    out
+}

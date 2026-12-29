@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{
     AssetClass, Bar, CorporateAction, DataProvenance, DatasetSchemaKind, MarketEvent,
@@ -16,8 +16,9 @@ use crate::io::{
     bars_to_csv, orderbooks_to_csv, orderbooks_to_jsonl, parse_bars_csv, parse_bars_csv_file,
     parse_orderbooks_csv, parse_orderbooks_csv_file, parse_orderbooks_jsonl,
     parse_orderbooks_jsonl_file, parse_ticks_csv, parse_ticks_csv_file, read_bars_parquet,
-    read_l2_events_parquet, read_orderbooks_parquet, read_ticks_parquet, sanitize_csv_cell,
-    write_bars_parquet, write_l2_events_parquet, write_orderbooks_parquet, write_ticks_parquet,
+    read_l2_events_parquet, read_option_chains_parquet, read_orderbooks_parquet,
+    read_ticks_parquet, sanitize_csv_cell, write_bars_parquet, write_l2_events_parquet,
+    write_option_chains_parquet, write_orderbooks_parquet, write_ticks_parquet,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
@@ -573,6 +574,9 @@ impl DataCatalog {
                 )?;
                 Ok((info, report))
             }
+            DatasetSchemaKind::OptionChain => {
+                bail!("OptionChain datasets must be imported via save_option_chains_dataset or synthetic option generator")
+            }
         }
     }
 
@@ -708,6 +712,9 @@ impl DataCatalog {
                     None,
                 )?;
                 Ok((info, report))
+            }
+            DatasetSchemaKind::OptionChain => {
+                bail!("OptionChain datasets must be imported via save_option_chains_dataset or synthetic option generator")
             }
         }
     }
@@ -1207,6 +1214,10 @@ impl DataCatalog {
         let path = PathBuf::from(&info.file_path);
         let events = match info.schema_kind {
             DatasetSchemaKind::OrderBookL2 => read_l2_events_parquet(&path)?,
+            DatasetSchemaKind::OptionChain => read_option_chains_parquet(&path)?
+                .into_iter()
+                .map(|ch| MarketEvent::OptionChain(std::sync::Arc::new(ch)))
+                .collect(),
             DatasetSchemaKind::Ticks => read_ticks_parquet(&path)?
                 .into_iter()
                 .map(MarketEvent::Tick)
@@ -1217,6 +1228,77 @@ impl DataCatalog {
                 .collect(),
         };
         Ok((info, events))
+    }
+
+    pub fn save_option_chains_dataset(
+        &self,
+        name: &str,
+        description: &str,
+        provenance: DataProvenance,
+        raw_chains: Vec<quantlab_core::OptionChainSnapshot>,
+    ) -> Result<DatasetInfo> {
+        let (chains, report) = crate::validation::validate_and_sort_option_chains(raw_chains);
+        if chains.is_empty() {
+            bail!("No valid option chain snapshots remained after validation");
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let safe_name = sanitize_name(name);
+        let file_path = self
+            .root_dir
+            .join("datasets")
+            .join(format!("{safe_name}.parquet"));
+        let tmp_guard = TempFileGuard::new(
+            self.root_dir
+                .join("datasets")
+                .join(format!(".{safe_name}.{}.tmp.parquet", uuid::Uuid::new_v4())),
+        );
+        write_option_chains_parquet(tmp_guard.path(), &chains)?;
+        fs::rename(tmp_guard.path(), &file_path)?;
+        let content_hash = sha256_file_hex(&file_path)?;
+        let file_size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let info = DatasetInfo {
+            id,
+            name: safe_name,
+            description: description.to_string(),
+            asset_class: AssetClass::OptionContract,
+            resolution: Resolution::Daily,
+            provenance,
+            is_tick: false,
+            schema_kind: DatasetSchemaKind::OptionChain,
+            symbols: report.symbols.clone(),
+            row_count: report.valid_rows,
+            start_ts_ns: report.start_ts_ns,
+            end_ts_ns: report.end_ts_ns,
+            content_hash,
+            file_path: file_path.to_string_lossy().to_string(),
+            file_size_bytes,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            warnings: report.warnings.clone(),
+            symbol_properties: BTreeMap::new(),
+            corporate_actions: Vec::new(),
+        };
+        self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
+    pub fn generate_synthetic_options_dataset(
+        &self,
+        name: &str,
+        spec: &crate::synthetic::SyntheticOptionChainSpec,
+    ) -> Result<DatasetInfo> {
+        spec.validate()?;
+        let chains = crate::synthetic::generate_synthetic_option_chains(spec);
+        self.save_option_chains_dataset(
+            name,
+            &format!(
+                "Synthetic {} option chain ({} snapshots, {} expiries)",
+                spec.underlying.to_uppercase(),
+                spec.snapshots,
+                spec.dtes.len()
+            ),
+            DataProvenance::Synthetic,
+            chains,
+        )
     }
 
     pub fn load_bars(&self, id_or_name: &str, limit: Option<usize>) -> Result<Vec<Bar>> {
@@ -1265,7 +1347,7 @@ impl DataCatalog {
                                 preview_ticks.push(t);
                             }
                         }
-                        MarketEvent::Bar(_) => {}
+                        MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {}
                     }
                     if preview_orderbooks.len() >= preview_limit
                         && preview_ticks.len() >= preview_limit
@@ -1278,6 +1360,28 @@ impl DataCatalog {
                     preview_bars: Vec::new(),
                     preview_ticks,
                     preview_orderbooks,
+                })
+            }
+            DatasetSchemaKind::OptionChain => {
+                let chains = read_option_chains_parquet(&path)?;
+                let preview_bars = chains
+                    .into_iter()
+                    .take(preview_limit)
+                    .map(|ch| Bar {
+                        symbol: ch.underlying,
+                        ts_ns: ch.ts_ns,
+                        open: ch.underlying_price,
+                        high: ch.underlying_price,
+                        low: ch.underlying_price,
+                        close: ch.underlying_price,
+                        volume: ch.contracts.len() as f64,
+                    })
+                    .collect();
+                Ok(DatasetSummary {
+                    info,
+                    preview_bars,
+                    preview_ticks: Vec::new(),
+                    preview_orderbooks: Vec::new(),
                 })
             }
             DatasetSchemaKind::Ticks => {
@@ -1309,6 +1413,45 @@ impl DataCatalog {
             DatasetSchemaKind::OrderBookL2 => {
                 let books = read_orderbooks_parquet(Path::new(&info.file_path))?;
                 orderbooks_to_csv(&books)
+            }
+            DatasetSchemaKind::OptionChain => {
+                let chains = read_option_chains_parquet(Path::new(&info.file_path))?;
+                let mut wtr = csv::Writer::from_writer(Vec::new());
+                wtr.write_record([
+                    "ts_ns",
+                    "underlying",
+                    "underlying_px",
+                    "expiry_ymd",
+                    "strike",
+                    "is_call",
+                    "bid",
+                    "ask",
+                    "bid_sz",
+                    "ask_sz",
+                    "volume",
+                    "open_interest",
+                    "mark_iv",
+                ])?;
+                for ch in chains {
+                    for c in ch.contracts {
+                        wtr.write_record([
+                            ch.ts_ns.to_string(),
+                            sanitize_csv_cell(&ch.underlying),
+                            format!("{:.4}", ch.underlying_price),
+                            c.expiry_ymd.to_string(),
+                            format!("{:.4}", c.strike),
+                            if c.right.is_call() { "1" } else { "0" }.to_string(),
+                            format!("{:.4}", c.bid),
+                            format!("{:.4}", c.ask),
+                            format!("{:.4}", c.bid_size),
+                            format!("{:.4}", c.ask_size),
+                            format!("{:.4}", c.volume),
+                            format!("{:.4}", c.open_interest),
+                            format!("{:.6}", c.mark_iv),
+                        ])?;
+                    }
+                }
+                Ok(String::from_utf8(wtr.into_inner()?)?)
             }
             DatasetSchemaKind::Ticks => {
                 let ticks = read_ticks_parquet(Path::new(&info.file_path))?;

@@ -6,6 +6,7 @@ pub mod history;
 pub mod indicators;
 pub mod latency;
 pub mod microstructure;
+pub mod options;
 pub mod types;
 
 pub use algo::*;
@@ -21,4 +22,5 @@ pub use latency::{LatencyBucket, LatencyReport, LatencyTracker};
 pub use microstructure::{
     MicrostructureRegistry, MicrostructureSnapshot, SymbolMicrostructureTracker,
 };
+pub use options::*;
 pub use types::*;

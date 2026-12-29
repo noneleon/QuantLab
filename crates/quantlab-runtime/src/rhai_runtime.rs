@@ -989,6 +989,39 @@ impl ScriptContext {
         });
     }
 
+    fn set_option_filter(
+        &mut self,
+        min_dte: f64,
+        max_dte: f64,
+        min_abs_delta: f64,
+        max_abs_delta: f64,
+        max_strikes_around_atm: i64,
+    ) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SetOptionFilter {
+                filter: quantlab_core::OptionChainFilter {
+                    dte_range: if max_dte > 0.0 {
+                        Some((min_dte.max(0.0), max_dte))
+                    } else {
+                        None
+                    },
+                    abs_delta_range: if max_abs_delta > 0.0 {
+                        Some((min_abs_delta.max(0.0), max_abs_delta))
+                    } else {
+                        None
+                    },
+                    max_strikes_around_atm: if max_strikes_around_atm > 0 {
+                        Some(max_strikes_around_atm as usize)
+                    } else {
+                        None
+                    },
+                    min_open_interest: None,
+                    rights: None,
+                },
+            },
+        });
+    }
+
     fn stop_order(&mut self, symbol: ImmutableString, qty: f64, stop_price: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1316,6 +1349,7 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("pov_order", ScriptContext::pov_order)
         .register_fn("iceberg_order", ScriptContext::iceberg_order)
         .register_fn("cancel_algo", ScriptContext::cancel_algo)
+        .register_fn("set_option_filter", ScriptContext::set_option_filter)
         .register_fn("stop_order", ScriptContext::stop_order)
         .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
         .register_fn("trailing_stop", ScriptContext::trailing_stop)
@@ -1386,6 +1420,8 @@ pub struct RhaiStrategyRuntime {
     has_on_bar: bool,
     has_on_tick: bool,
     has_on_orderbook: bool,
+    has_on_option_chain: bool,
+    option_filter: Option<quantlab_core::OptionChainFilter>,
     has_on_consolidated_bar: bool,
     has_on_schedule: bool,
     has_on_universe_selection: bool,
@@ -1410,6 +1446,7 @@ impl RhaiStrategyRuntime {
         let mut has_on_bar = false;
         let mut has_on_tick = false;
         let mut has_on_orderbook = false;
+        let mut has_on_option_chain = false;
         let mut has_on_consolidated_bar = false;
         let mut has_on_schedule = false;
         let mut has_on_universe_selection = false;
@@ -1422,6 +1459,7 @@ impl RhaiStrategyRuntime {
                 ("on_bar", 2) => has_on_bar = true,
                 ("on_tick", 2) => has_on_tick = true,
                 ("on_orderbook", 2) => has_on_orderbook = true,
+                ("on_option_chain", 2) => has_on_option_chain = true,
                 ("on_consolidated_bar", 3) => has_on_consolidated_bar = true,
                 ("on_schedule", 2) => has_on_schedule = true,
                 ("on_universe_selection", 2) => has_on_universe_selection = true,
@@ -1452,6 +1490,8 @@ impl RhaiStrategyRuntime {
             has_on_bar,
             has_on_tick,
             has_on_orderbook,
+            has_on_option_chain,
+            option_filter: None,
             has_on_consolidated_bar,
             has_on_schedule,
             has_on_universe_selection,
@@ -1611,7 +1651,13 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             init_ctx.consolidators,
             init_ctx.schedules,
         );
-        Ok(self.drain_actions())
+        let acts = self.drain_actions();
+        for a in &acts {
+            if let StrategyActionKind::SetOptionFilter { filter } = &a.kind {
+                self.option_filter = Some(filter.clone());
+            }
+        }
+        Ok(acts)
     }
 
     fn on_bar(&mut self, bar: &Bar, view: &RuntimeContextView<'_>) -> Result<Vec<StrategyAction>> {
@@ -1711,6 +1757,74 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             )
             .map_err(|e| anyhow!("Rhai on_orderbook() error: {e}"))?;
         Ok(self.drain_actions())
+    }
+
+    fn on_option_chain(
+        &mut self,
+        chain: &quantlab_core::OptionChainSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_option_chain {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let enriched = match &self.option_filter {
+            Some(f) => f.enrich_and_apply(chain),
+            None => quantlab_core::enrich_option_chain(chain),
+        };
+        let mut m = Map::new();
+        m.insert("underlying".into(), Dynamic::from(enriched.underlying));
+        m.insert("ts_ns".into(), Dynamic::from(enriched.ts_ns));
+        m.insert(
+            "underlying_price".into(),
+            Dynamic::from(enriched.underlying_price),
+        );
+        let contracts: rhai::Array = enriched
+            .contracts
+            .into_iter()
+            .map(|c| {
+                let mut cm = Map::new();
+                cm.insert("symbol".into(), Dynamic::from(c.symbol));
+                cm.insert("underlying".into(), Dynamic::from(c.underlying));
+                cm.insert("expiry_ymd".into(), Dynamic::from(c.expiry_ymd as i64));
+                cm.insert("expiry_ts_ns".into(), Dynamic::from(c.expiry_ts_ns));
+                cm.insert("strike".into(), Dynamic::from(c.strike));
+                cm.insert(
+                    "right".into(),
+                    Dynamic::from(if c.right.is_call() { "call" } else { "put" }),
+                );
+                cm.insert("multiplier".into(), Dynamic::from(c.multiplier));
+                cm.insert("bid".into(), Dynamic::from(c.bid));
+                cm.insert("ask".into(), Dynamic::from(c.ask));
+                cm.insert("mark_iv".into(), Dynamic::from(c.mark_iv));
+                if let Some(g) = c.greeks {
+                    cm.insert("delta".into(), Dynamic::from(g.delta));
+                    cm.insert("gamma".into(), Dynamic::from(g.gamma));
+                    cm.insert("theta".into(), Dynamic::from(g.theta_per_day));
+                    cm.insert("vega".into(), Dynamic::from(g.vega_per_vol_pt));
+                    cm.insert("vanna".into(), Dynamic::from(g.vanna));
+                    cm.insert("volga".into(), Dynamic::from(g.volga));
+                }
+                Dynamic::from(cm)
+            })
+            .collect();
+        m.insert("contracts".into(), Dynamic::from(contracts));
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_option_chain",
+                (self.ctx.clone(), m),
+            )
+            .map_err(|e| anyhow!("Rhai on_option_chain() error: {e}"))?;
+        let actions = self.drain_actions();
+        for a in &actions {
+            if let StrategyActionKind::SetOptionFilter { filter } = &a.kind {
+                self.option_filter = Some(filter.clone());
+            }
+        }
+        Ok(actions)
     }
 
     fn on_consolidated_bar(

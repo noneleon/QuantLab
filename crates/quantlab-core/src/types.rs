@@ -118,6 +118,7 @@ pub enum AssetClass {
     Crypto,
     Futures,
     Forex,
+    OptionContract,
     Custom,
 }
 
@@ -175,6 +176,7 @@ pub enum MarketEvent {
     Bar(Bar),
     Tick(Tick),
     OrderBook(OrderBookSnapshot),
+    OptionChain(std::sync::Arc<crate::options::OptionChainSnapshot>),
 }
 
 impl MarketEvent {
@@ -183,6 +185,7 @@ impl MarketEvent {
             MarketEvent::Bar(b) => &b.symbol,
             MarketEvent::Tick(t) => &t.symbol,
             MarketEvent::OrderBook(ob) => &ob.symbol,
+            MarketEvent::OptionChain(ch) => &ch.underlying,
         }
     }
 
@@ -191,6 +194,7 @@ impl MarketEvent {
             MarketEvent::Bar(b) => b.ts_ns,
             MarketEvent::Tick(t) => t.ts_ns,
             MarketEvent::OrderBook(ob) => ob.ts_ns,
+            MarketEvent::OptionChain(ch) => ch.ts_ns,
         }
     }
 
@@ -207,6 +211,7 @@ impl MarketEvent {
                     bid.max(ask)
                 }
             }
+            MarketEvent::OptionChain(ch) => ch.underlying_price,
         }
     }
 }
@@ -939,6 +944,9 @@ pub enum StrategyActionKind {
         alias: String,
         model_path: String,
         features: Vec<String>,
+    },
+    SetOptionFilter {
+        filter: crate::options::OptionChainFilter,
     },
     Log {
         level: String,

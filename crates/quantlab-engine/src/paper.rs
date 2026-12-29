@@ -3202,6 +3202,12 @@ async fn run_local_paper_session(
                         algo_scheduler.on_child_order_update(&ord, ts_ns);
                     }
                 }
+                for bp_warn in portfolio.check_expiring_option_buying_power(ts_ns, &last_prices, 0.01) {
+                    logs.push(LogEntry { ts_ns, level: "WARN".into(), message: bp_warn });
+                }
+                for exp_msg in portfolio.settle_expiring_options(ts_ns, &last_prices, 0.01) {
+                    logs.push(LogEntry { ts_ns, level: "INFO".into(), message: exp_msg });
+                }
                 portfolio.mark_to_market(&last_prices);
                 if let Some(msg) = funding_tracker.on_market_packet(
                     &tick.symbol,
@@ -4429,7 +4435,8 @@ async fn dispatch_ibkr_strategy_actions(
             | StrategyActionKind::RegisterUniverse { .. }
             | StrategyActionKind::OnnxBind { .. }
             | StrategyActionKind::SubmitAlgoOrder { .. }
-            | StrategyActionKind::CancelAlgoOrder { .. } => {}
+            | StrategyActionKind::CancelAlgoOrder { .. }
+            | StrategyActionKind::SetOptionFilter { .. } => {}
         }
     }
 }

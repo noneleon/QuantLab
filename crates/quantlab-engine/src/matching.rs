@@ -1028,7 +1028,7 @@ impl MatchingEngine {
                 MarketEvent::Bar(_) => {
                     self.last_books.remove(&evt_sym);
                 }
-                MarketEvent::Tick(_) => {}
+                MarketEvent::Tick(_) | MarketEvent::OptionChain(_) => {}
             }
             return Vec::new();
         }
@@ -1040,6 +1040,7 @@ impl MatchingEngine {
         };
         let mut working_book = match event {
             MarketEvent::OrderBook(ob) => Some(ob.clone()),
+            MarketEvent::OptionChain(_) => None,
             _ => None,
         };
 
@@ -1100,6 +1101,7 @@ impl MatchingEngine {
                     rem_qty,
                     self.config.queue_position_model,
                 ),
+                MarketEvent::OptionChain(_) => continue,
                 MarketEvent::OrderBook(_) => {
                     if let Some(ref mut wb) = working_book {
                         check_and_ratchet_orderbook(

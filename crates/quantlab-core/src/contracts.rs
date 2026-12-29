@@ -11,6 +11,7 @@ pub enum DatasetSchemaKind {
     Bars,
     Ticks,
     OrderBookL2,
+    OptionChain,
 }
 
 fn default_quote_currency() -> String {

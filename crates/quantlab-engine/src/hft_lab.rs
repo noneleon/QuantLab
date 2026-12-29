@@ -175,6 +175,7 @@ pub fn analyze_hft_microstructure(
                     target_events.push(MarketEvent::OrderBook(ob));
                 }
             }
+            MarketEvent::OptionChain(_) => {}
         }
     }
 
@@ -214,6 +215,7 @@ pub fn analyze_hft_microstructure(
         let snap = match ev {
             MarketEvent::Tick(tk) => reg.update_tick(tk),
             MarketEvent::OrderBook(ob) => reg.update_orderbook(ob),
+            MarketEvent::OptionChain(_) => continue,
             MarketEvent::Bar(_) => continue,
         };
         mids.push(snap.mid_price);

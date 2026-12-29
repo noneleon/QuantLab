@@ -163,8 +163,16 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/datasets/synthetic/bars", post(generate_synth_bars))
         .route("/api/datasets/synthetic/ticks", post(generate_synth_ticks))
         .route(
+            "/api/datasets/synthetic/options",
+            post(generate_synth_options),
+        )
+        .route(
             "/api/datasets/{name}",
             get(get_dataset_summary).delete(delete_dataset),
+        )
+        .route(
+            "/api/datasets/{name}/option-chain",
+            get(get_dataset_option_chain),
         )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
         .route("/api/datasets/{name}/export", get(export_dataset_csv))
@@ -876,6 +884,7 @@ async fn resample_dataset(
                         out_bars.push(done);
                     }
                 }
+                MarketEvent::OptionChain(_) => continue,
                 MarketEvent::OrderBook(ob) => {
                     if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
                         let mid = (b0.price + a0.price) * 0.5;
@@ -2385,6 +2394,96 @@ async fn generate_synth_ticks(
     })
     .await?;
     Ok(Json(json!(info)))
+}
+
+#[derive(Deserialize)]
+struct SynthOptionsReq {
+    name: String,
+    spec: quantlab_data::SyntheticOptionChainSpec,
+}
+
+async fn generate_synth_options(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<SynthOptionsReq>,
+) -> ApiResult<Value> {
+    let cat = st.catalog.clone();
+    let info =
+        run_blocking(move || cat.generate_synthetic_options_dataset(&req.name, &req.spec)).await?;
+    Ok(Json(json!(info)))
+}
+
+#[derive(Deserialize)]
+struct OptionChainQuery {
+    #[serde(default = "default_last_snap")]
+    snapshot: i64,
+}
+
+fn default_last_snap() -> i64 {
+    -1
+}
+
+async fn get_dataset_option_chain(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<OptionChainQuery>,
+) -> ApiResult<Value> {
+    let cat = st.catalog.clone();
+    let payload = run_blocking(move || {
+        let info = cat.get(&name)?;
+        if info.schema_kind != quantlab_core::DatasetSchemaKind::OptionChain {
+            anyhow::bail!("Dataset '{}' is not an option_chain dataset", info.name);
+        }
+        let chains =
+            quantlab_data::io::read_option_chains_parquet(std::path::Path::new(&info.file_path))?;
+        if chains.is_empty() {
+            anyhow::bail!("Option chain dataset '{}' is empty", info.name);
+        }
+        let count = chains.len();
+        let idx = if q.snapshot < 0 {
+            count - 1
+        } else {
+            (q.snapshot as usize).min(count - 1)
+        };
+        let enriched = quantlab_core::enrich_option_chain(&chains[idx]);
+        let mut by_exp: std::collections::BTreeMap<u32, (f64, Vec<(f64, f64)>)> =
+            std::collections::BTreeMap::new();
+        for c in &enriched.contracts {
+            let t = ((c.expiry_ts_ns - enriched.ts_ns) as f64 / (365.0 * 86_400_000_000_000.0))
+                .max(1.0 / 365.0);
+            let entry = by_exp.entry(c.expiry_ymd).or_insert((t, Vec::new()));
+            entry.1.push((c.strike, c.mark_iv));
+        }
+        let mut svi_smiles = Vec::new();
+        for (exp_ymd, (t_years, mut pts)) in by_exp {
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
+            let fwd = enriched.underlying_price
+                * ((enriched.risk_free_rate - enriched.dividend_yield) * t_years).exp();
+            if let Some(svi) = quantlab_core::fit_svi_smile(&pts, fwd, t_years) {
+                svi_smiles.push(json!({
+                    "expiry_ymd": exp_ymd,
+                    "t_years": t_years,
+                    "a": svi.a,
+                    "b": svi.b,
+                    "rho": svi.rho,
+                    "m": svi.m,
+                    "sigma": svi.sigma,
+                }));
+            }
+        }
+        Ok(json!({
+            "underlying": enriched.underlying,
+            "ts_ns": enriched.ts_ns,
+            "underlying_price": enriched.underlying_price,
+            "risk_free_rate": enriched.risk_free_rate,
+            "dividend_yield": enriched.dividend_yield,
+            "snapshot_count": count,
+            "contracts": enriched.contracts,
+            "svi_smiles": svi_smiles,
+        }))
+    })
+    .await?;
+    Ok(Json(payload))
 }
 
 // --- Backtests, Monte Carlo & HTML Report ---

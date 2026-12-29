@@ -334,6 +334,12 @@ pub fn run_backtest(
         }
 
         last_prices.insert(sym.clone(), px);
+        for bp_warn in portfolio.check_expiring_option_buying_power(ts_ns, &last_prices, 0.01) {
+            push_log(&mut logs, ts_ns, "WARN", bp_warn, stream_tx, &id);
+        }
+        for exp_msg in portfolio.settle_expiring_options(ts_ns, &last_prices, 0.01) {
+            push_log(&mut logs, ts_ns, "INFO", exp_msg, stream_tx, &id);
+        }
         primitives.push_event(event);
 
         // 3. Daily Coarse/Fine dynamic universe selection (when registered)
@@ -391,6 +397,16 @@ pub fn run_backtest(
                 }
                 microstructure.update_orderbook(ob);
                 Some((bid, ask))
+            }
+            MarketEvent::OptionChain(ch) => {
+                for c in &ch.contracts {
+                    let mid = c.mid();
+                    if mid > 0.0 {
+                        last_prices.insert(c.symbol.to_uppercase(), mid);
+                    }
+                }
+                last_prices.insert(ch.underlying.to_uppercase(), ch.underlying_price);
+                None
             }
         };
 
@@ -464,7 +480,7 @@ pub fn run_backtest(
             let mkt_vol = match event {
                 MarketEvent::Bar(b) => b.volume,
                 MarketEvent::Tick(t) => t.size,
-                MarketEvent::OrderBook(_) => 0.0,
+                MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => 0.0,
             };
             let (algo_children, algo_cancels) = algo_scheduler.on_market_event(
                 ts_ns,
@@ -531,6 +547,9 @@ pub fn run_backtest(
                     MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
                     MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
                     MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
+                    MarketEvent::OptionChain(ch) => {
+                        actions.extend(runtime.on_option_chain(ch, &view)?)
+                    }
                 }
             }
 

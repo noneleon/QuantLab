@@ -640,6 +640,51 @@ export interface ParentAlgoOrder {
   tag: string;
 }
 
+export interface OptionContractQuoteDto {
+  symbol: string;
+  underlying: string;
+  expiry_ymd: number;
+  expiry_ts_ns: number;
+  strike: number;
+  right: "call" | "put";
+  multiplier: number;
+  bid: number;
+  ask: number;
+  volume: number;
+  open_interest: number;
+  mark_iv: number;
+  greeks?: {
+    delta: number;
+    gamma: number;
+    theta_per_day: number;
+    vega_per_vol_pt: number;
+    rho: number;
+    vanna: number;
+    volga: number;
+  } | null;
+}
+
+export interface SviSmileDto {
+  expiry_ymd: number;
+  t_years: number;
+  a: number;
+  b: number;
+  rho: number;
+  m: number;
+  sigma: number;
+}
+
+export interface OptionChainResponse {
+  underlying: string;
+  ts_ns: number;
+  underlying_price: number;
+  risk_free_rate: number;
+  dividend_yield: number;
+  snapshot_count: number;
+  contracts: OptionContractQuoteDto[];
+  svi_smiles: SviSmileDto[];
+}
+
 export interface BacktestSummaryItem {
   id: string;
   project_id: string;
@@ -1493,6 +1538,29 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  generateSynthOptions: (body: {
+    name: string;
+    spec: {
+      underlying: string;
+      snapshots: number;
+      start_spot: number;
+      atm_iv: number;
+      skew_slope?: number;
+      smile_curvature?: number;
+      dtes?: number[];
+      strikes_each_side?: number;
+      seed?: number;
+    };
+  }) =>
+    req<DatasetInfo>("/api/datasets/synthetic/options", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  getDatasetOptionChain: (name: string, snapshot = -1) =>
+    req<OptionChainResponse>(
+      `/api/datasets/${encodeURIComponent(name)}/option-chain?snapshot=${encodeURIComponent(String(snapshot))}`
+    ),
 
   listRecorders: () => req<RecorderSessionSnapshot[]>("/api/recorder"),
   getRecorder: (id: string) =>

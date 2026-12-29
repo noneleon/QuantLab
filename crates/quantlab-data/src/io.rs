@@ -305,7 +305,7 @@ pub fn write_l2_events_parquet(
                 ask_px_list.append(true);
                 ask_sz_list.append(true);
             }
-            MarketEvent::Bar(_) => {
+            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {
                 return Err(anyhow!(
                     "Bar events cannot be written to L2 OrderBook Parquet"
                 ));
@@ -1123,6 +1123,257 @@ pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+fn option_chain_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("ts_ns", DataType::Int64, false),
+        Field::new("underlying", DataType::Utf8, false),
+        Field::new("underlying_px", DataType::Float64, false),
+        Field::new("expiry_ymd", DataType::Int64, false),
+        Field::new("strike", DataType::Float64, false),
+        Field::new("is_call", DataType::Int64, false),
+        Field::new("bid", DataType::Float64, false),
+        Field::new("ask", DataType::Float64, false),
+        Field::new("bid_sz", DataType::Float64, false),
+        Field::new("ask_sz", DataType::Float64, false),
+        Field::new("volume", DataType::Float64, false),
+        Field::new("open_interest", DataType::Float64, false),
+        Field::new("mark_iv", DataType::Float64, false),
+    ]))
+}
+
+/// Writes columnar Snappy Parquet option chain quotes sorted by `(ts_ns, expiry_ymd, strike, is_call)`.
+pub fn write_option_chains_parquet(
+    path: &Path,
+    chains: &[quantlab_core::OptionChainSnapshot],
+) -> Result<()> {
+    type OptionChainRow = (
+        i64,
+        String,
+        f64,
+        u32,
+        f64,
+        bool,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    );
+    let mut rows: Vec<OptionChainRow> = Vec::new();
+    for ch in chains {
+        let und = ch.underlying.trim().to_uppercase();
+        for c in &ch.contracts {
+            rows.push((
+                ch.ts_ns,
+                und.clone(),
+                ch.underlying_price,
+                c.expiry_ymd,
+                c.strike,
+                c.right.is_call(),
+                c.bid,
+                c.ask,
+                c.bid_size,
+                c.ask_size,
+                c.volume,
+                c.open_interest,
+                c.mark_iv,
+            ));
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.total_cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
+    });
+
+    let schema = option_chain_schema();
+    let ts_ns: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let underlying: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    let underlying_px: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    let expiry_ymd: Vec<i64> = rows.iter().map(|r| r.3 as i64).collect();
+    let strike: Vec<f64> = rows.iter().map(|r| r.4).collect();
+    let is_call: Vec<i64> = rows.iter().map(|r| if r.5 { 1 } else { 0 }).collect();
+    let bid: Vec<f64> = rows.iter().map(|r| r.6).collect();
+    let ask: Vec<f64> = rows.iter().map(|r| r.7).collect();
+    let bid_sz: Vec<f64> = rows.iter().map(|r| r.8).collect();
+    let ask_sz: Vec<f64> = rows.iter().map(|r| r.9).collect();
+    let volume: Vec<f64> = rows.iter().map(|r| r.10).collect();
+    let open_interest: Vec<f64> = rows.iter().map(|r| r.11).collect();
+    let mark_iv: Vec<f64> = rows.iter().map(|r| r.12).collect();
+
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ts_ns)),
+            Arc::new(StringArray::from(underlying)),
+            Arc::new(Float64Array::from(underlying_px)),
+            Arc::new(Int64Array::from(expiry_ymd)),
+            Arc::new(Float64Array::from(strike)),
+            Arc::new(Int64Array::from(is_call)),
+            Arc::new(Float64Array::from(bid)),
+            Arc::new(Float64Array::from(ask)),
+            Arc::new(Float64Array::from(bid_sz)),
+            Arc::new(Float64Array::from(ask_sz)),
+            Arc::new(Float64Array::from(volume)),
+            Arc::new(Float64Array::from(open_interest)),
+            Arc::new(Float64Array::from(mark_iv)),
+        ],
+    )?;
+
+    let file = File::create(path).with_context(|| format!("create parquet {}", path.display()))?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+/// Reads columnar Snappy Parquet option chain quotes into grouped chronological `OptionChainSnapshot`s.
+pub fn read_option_chains_parquet(path: &Path) -> Result<Vec<quantlab_core::OptionChainSnapshot>> {
+    let file = File::open(path).with_context(|| format!("open parquet {}", path.display()))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+    let mut grouped: std::collections::BTreeMap<(i64, String), quantlab_core::OptionChainSnapshot> =
+        std::collections::BTreeMap::new();
+
+    for batch_res in reader {
+        let batch = batch_res?;
+        let ts_col = batch
+            .column_by_name("ts_ns")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing ts_ns"))?;
+        let und_col = batch
+            .column_by_name("underlying")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing underlying"))?;
+        let und_px_col = batch
+            .column_by_name("underlying_px")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing underlying_px"))?;
+        let exp_col = batch
+            .column_by_name("expiry_ymd")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing expiry_ymd"))?;
+        let strike_col = batch
+            .column_by_name("strike")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing strike"))?;
+        let is_call_col = batch
+            .column_by_name("is_call")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing is_call"))?;
+        let bid_col = batch
+            .column_by_name("bid")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing bid"))?;
+        let ask_col = batch
+            .column_by_name("ask")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| anyhow!("OptionChain parquet missing ask"))?;
+        let bid_sz_col = batch
+            .column_by_name("bid_sz")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+        let ask_sz_col = batch
+            .column_by_name("ask_sz")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+        let vol_col = batch
+            .column_by_name("volume")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+        let oi_col = batch
+            .column_by_name("open_interest")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+        let iv_col = batch
+            .column_by_name("mark_iv")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+        for i in 0..batch.num_rows() {
+            let ts_ns = ts_col.value(i);
+            let underlying = und_col.value(i).trim().to_uppercase();
+            let underlying_price = und_px_col.value(i);
+            let expiry_ymd = exp_col.value(i).max(0) as u32;
+            let strike = strike_col.value(i);
+            let right = if is_call_col.value(i) != 0 {
+                quantlab_core::OptionRight::Call
+            } else {
+                quantlab_core::OptionRight::Put
+            };
+            let is_crypto = matches!(underlying.as_str(), "BTC" | "ETH" | "SOL");
+            let is_index = matches!(
+                underlying.as_str(),
+                "SPX" | "SPXW" | "NDX" | "RUT" | "VIX" | "XSP"
+            );
+            let spec = quantlab_core::OptionSpec {
+                underlying: underlying.clone(),
+                expiry_ts_ns: quantlab_core::ymd_to_expiry_ts_ns(
+                    expiry_ymd,
+                    if is_crypto { 8 } else { 21 },
+                    0,
+                )
+                .unwrap_or(ts_ns),
+                expiry_ymd,
+                strike,
+                right,
+                exercise_style: if is_crypto || is_index {
+                    quantlab_core::ExerciseStyle::European
+                } else {
+                    quantlab_core::ExerciseStyle::American
+                },
+                settlement: if is_crypto || is_index {
+                    quantlab_core::SettlementKind::Cash
+                } else {
+                    quantlab_core::SettlementKind::Physical
+                },
+                multiplier: if is_crypto { 1.0 } else { 100.0 },
+            };
+            let entry = grouped
+                .entry((ts_ns, underlying.clone()))
+                .or_insert_with(|| quantlab_core::OptionChainSnapshot {
+                    underlying: underlying.clone(),
+                    ts_ns,
+                    underlying_price,
+                    risk_free_rate: 0.045,
+                    dividend_yield: 0.0,
+                    contracts: Vec::new(),
+                });
+            entry.contracts.push(quantlab_core::OptionContractQuote {
+                symbol: spec.format_compact_symbol(),
+                underlying,
+                expiry_ymd,
+                expiry_ts_ns: spec.expiry_ts_ns,
+                strike,
+                right,
+                exercise_style: spec.exercise_style,
+                settlement: spec.settlement,
+                multiplier: spec.multiplier,
+                bid: bid_col.value(i),
+                ask: ask_col.value(i),
+                bid_size: bid_sz_col.map(|c| c.value(i)).unwrap_or(0.0),
+                ask_size: ask_sz_col.map(|c| c.value(i)).unwrap_or(0.0),
+                volume: vol_col.map(|c| c.value(i)).unwrap_or(0.0),
+                open_interest: oi_col.map(|c| c.value(i)).unwrap_or(0.0),
+                mark_iv: iv_col.map(|c| c.value(i)).unwrap_or(0.0),
+                greeks: None,
+            });
+        }
+    }
+
+    let mut out: Vec<quantlab_core::OptionChainSnapshot> = grouped.into_values().collect();
+    for ch in &mut out {
+        ch.contracts.sort_by(|a, b| {
+            a.expiry_ymd
+                .cmp(&b.expiry_ymd)
+                .then_with(|| a.strike.total_cmp(&b.strike))
+                .then_with(|| a.right.is_call().cmp(&b.right.is_call()))
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,6 +1512,71 @@ mod tests {
         let parsed_jsonl = parse_orderbooks_jsonl(jsonl_str.as_bytes(), "BTCUSDT").unwrap();
         assert_eq!(parsed_jsonl.len(), 1);
 
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn option_chain_parquet_round_trip_preserves_sorted_quotes() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("ql_opt_chain_io_{}.parquet", uuid::Uuid::new_v4()));
+        let exp_ts = quantlab_core::ymd_to_expiry_ts_ns(20261218, 21, 0).unwrap();
+        let ch = quantlab_core::OptionChainSnapshot {
+            underlying: "SPY".into(),
+            ts_ns: 1_704_067_200_000_000_000,
+            underlying_price: 500.0,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.012,
+            contracts: vec![
+                quantlab_core::OptionContractQuote {
+                    symbol: "SPY-20261218-505-P".into(),
+                    underlying: "SPY".into(),
+                    expiry_ymd: 20261218,
+                    expiry_ts_ns: exp_ts,
+                    strike: 505.0,
+                    right: quantlab_core::OptionRight::Put,
+                    exercise_style: quantlab_core::ExerciseStyle::American,
+                    settlement: quantlab_core::SettlementKind::Physical,
+                    multiplier: 100.0,
+                    bid: 12.1,
+                    ask: 12.5,
+                    bid_size: 25.0,
+                    ask_size: 20.0,
+                    volume: 140.0,
+                    open_interest: 1200.0,
+                    mark_iv: 0.21,
+                    greeks: None,
+                },
+                quantlab_core::OptionContractQuote {
+                    symbol: "SPY-20261218-500-C".into(),
+                    underlying: "SPY".into(),
+                    expiry_ymd: 20261218,
+                    expiry_ts_ns: exp_ts,
+                    strike: 500.0,
+                    right: quantlab_core::OptionRight::Call,
+                    exercise_style: quantlab_core::ExerciseStyle::American,
+                    settlement: quantlab_core::SettlementKind::Physical,
+                    multiplier: 100.0,
+                    bid: 15.0,
+                    ask: 15.4,
+                    bid_size: 30.0,
+                    ask_size: 30.0,
+                    volume: 520.0,
+                    open_interest: 3400.0,
+                    mark_iv: 0.20,
+                    greeks: None,
+                },
+            ],
+        };
+        write_option_chains_parquet(&tmp_path, &[ch]).unwrap();
+        let back = read_option_chains_parquet(&tmp_path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].underlying, "SPY");
+        assert_eq!(back[0].contracts.len(), 2);
+        // Sorted by (ts_ns, expiry_ymd, strike, is_call) -> 500 call before 505 put.
+        assert!((back[0].contracts[0].strike - 500.0).abs() < 1e-6);
+        assert_eq!(back[0].contracts[0].right, quantlab_core::OptionRight::Call);
+        assert!((back[0].contracts[1].strike - 505.0).abs() < 1e-6);
+        assert_eq!(back[0].contracts[1].right, quantlab_core::OptionRight::Put);
         let _ = std::fs::remove_file(&tmp_path);
     }
 }
