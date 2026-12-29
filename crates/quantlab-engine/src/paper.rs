@@ -2776,6 +2776,7 @@ fn evaluate_strategy_on_tick(
         }
     }
 
+    runtime.flush_dynamic_indicators(indicators);
     all_actions
 }
 

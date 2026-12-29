@@ -318,6 +318,7 @@ pub fn run_backtest(
                 }
             }
         }
+        runtime.flush_dynamic_indicators(&mut indicators);
 
         // During warm-up period, ignore order placement actions while allowing indicator/log/plot updates.
         process_actions(

@@ -71,6 +71,8 @@ pub trait StrategyRuntime: Send {
     ) -> Result<Vec<StrategyAction>> {
         Ok(Vec::new())
     }
+    /// Flushes any indicators dynamically registered during runtime callbacks (outside `initialize`).
+    fn flush_dynamic_indicators(&mut self, _indicators: &mut IndicatorRegistry) {}
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
     }

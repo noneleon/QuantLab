@@ -1232,4 +1232,10 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             .map_err(|e| anyhow!("Rhai on_end_of_algorithm() error: {e}"))?;
         Ok(self.drain_actions())
     }
+
+    fn flush_dynamic_indicators(&mut self, indicators: &mut IndicatorRegistry) {
+        let mut dummy_cons = ConsolidatorRegistry::new();
+        let mut dummy_sched = Vec::new();
+        self.flush_pending_registrations(indicators, &mut dummy_cons, &mut dummy_sched);
+    }
 }

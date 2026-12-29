@@ -1190,6 +1190,15 @@ impl IndicatorRegistry {
             .map(|(k, (_, slot))| (k.clone(), slot.current()))
             .collect()
     }
+
+    pub fn snapshot_for_symbol(&self, symbol: &str) -> HashMap<String, IndicatorValue> {
+        let sym = symbol.to_uppercase();
+        self.slots
+            .iter()
+            .filter(|(_, (slot_sym, _))| *slot_sym == sym)
+            .map(|(k, (_, slot))| (k.clone(), slot.current()))
+            .collect()
+    }
 }
 
 /// Batch computes an indicator series over a slice of bars for QuantBook research & charting.
