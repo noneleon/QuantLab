@@ -1,0 +1,14 @@
+name = "Multi-Factor Sector-Neutral L/S Equity (Python)"
+description = "Cross-sectional Value/Quality/Momentum equity strategy combining PIT fundamental filtering, 100/100 dollar-neutral optimize_equity_basket() weights, and NYSE MOC rebalancing."
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-us-daily"
+resolution = "daily"
+tags = ["python", "equity", "multi-factor", "long-short", "dollar-neutral", "barra"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+lookback_bars = 20
+rebalance_interval = 10
+gross_leverage = 1.6
+max_weight = 0.65

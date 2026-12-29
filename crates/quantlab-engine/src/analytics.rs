@@ -456,6 +456,7 @@ pub fn compute_metrics(
         cash_balances: std::collections::BTreeMap::new(),
         portfolio_greeks: None,
         stress_margin_req: 0.0,
+        equity_attribution: None,
     }
 }
 
@@ -692,6 +693,191 @@ pub fn downsample_slice<T: Clone>(items: &[T], max_points: usize) -> Vec<T> {
     out
 }
 
+/// Computes exact Brinson-Fachler sector attribution rows from `(sector, w_p, w_b, r_p, r_b)`.
+/// Returns `(rows, total_active_return_pct, active_share_pct)`.
+pub fn compute_brinson_fachler(
+    sectors: &[(String, f64, f64, f64, f64)],
+) -> (Vec<quantlab_core::BrinsonSectorAttributionRow>, f64, f64) {
+    let r_p_total: f64 = sectors.iter().map(|s| s.1 * s.3).sum();
+    let r_b_total: f64 = sectors.iter().map(|s| s.2 * s.4).sum();
+    let active_share = 0.5 * sectors.iter().map(|s| (s.1 - s.2).abs()).sum::<f64>();
+    let rows = sectors
+        .iter()
+        .map(|(sec, wp, wb, rp, rb)| {
+            let alloc = (wp - wb) * (rb - r_b_total);
+            let sel = wb * (rp - rb);
+            let inter = (wp - wb) * (rp - rb);
+            let total = alloc + sel + inter;
+            quantlab_core::BrinsonSectorAttributionRow {
+                sector: sec.clone(),
+                portfolio_weight_pct: wp * 100.0,
+                benchmark_weight_pct: wb * 100.0,
+                portfolio_return_pct: rp * 100.0,
+                benchmark_return_pct: rb * 100.0,
+                allocation_effect_pct: alloc * 100.0,
+                selection_effect_pct: sel * 100.0,
+                interaction_effect_pct: inter * 100.0,
+                total_active_effect_pct: total * 100.0,
+            }
+        })
+        .collect();
+    (rows, (r_p_total - r_b_total) * 100.0, active_share * 100.0)
+}
+
+/// Computes institutional Long/Short leg decomposition, exposure summary, tracking error,
+/// and Brinson-Fachler GICS sector attribution across a completed backtest.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_equity_attribution(
+    round_trips: &[RoundTripTrade],
+    equity_curve: &[EquityPoint],
+    initial_cash: f64,
+    total_turnover: f64,
+    avg_gross_exposure_pct: f64,
+    avg_net_exposure_pct: f64,
+    max_gross_exposure_pct: f64,
+    symbol_sectors: &std::collections::HashMap<String, String>,
+    symbol_returns: &std::collections::HashMap<String, f64>,
+) -> quantlab_core::EquityAttributionReport {
+    let mut long_pnl = 0.0;
+    let mut short_pnl = 0.0;
+    let mut long_trades = 0usize;
+    let mut short_trades = 0usize;
+    let mut long_wins = 0usize;
+    let mut short_wins = 0usize;
+    let mut sec_notional_p: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    let mut sec_pnl_p: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut total_notional_p = 0.0;
+
+    for rt in round_trips {
+        let is_short = rt.direction.eq_ignore_ascii_case("short");
+        if is_short {
+            short_trades += 1;
+            short_pnl += rt.net_pnl;
+            if rt.net_pnl > 0.0 {
+                short_wins += 1;
+            }
+        } else {
+            long_trades += 1;
+            long_pnl += rt.net_pnl;
+            if rt.net_pnl > 0.0 {
+                long_wins += 1;
+            }
+        }
+        let sec = symbol_sectors
+            .get(&rt.symbol.to_uppercase())
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let notional = (rt.quantity * rt.entry_price).abs().max(1.0);
+        *sec_notional_p.entry(sec.clone()).or_insert(0.0) += notional;
+        *sec_pnl_p.entry(sec).or_insert(0.0) += rt.net_pnl;
+        total_notional_p += notional;
+    }
+
+    let long_win_rate_pct = if long_trades > 0 {
+        (long_wins as f64 / long_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+    let short_win_rate_pct = if short_trades > 0 {
+        (short_wins as f64 / short_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    // Annualize total turnover over elapsed curve span.
+    let ann_turnover_pct = if equity_curve.len() >= 2 {
+        let span_days = ((equity_curve.last().unwrap().ts_ns - equity_curve.first().unwrap().ts_ns)
+            as f64
+            / 86_400_000_000_000.0)
+            .max(1.0);
+        total_turnover * (365.0 / span_days) * 100.0
+    } else {
+        total_turnover * 100.0
+    };
+
+    // Tracking error vs benchmark series when present.
+    let mut active_rets = Vec::new();
+    for w in equity_curve.windows(2) {
+        if let (Some(b0), Some(b1)) = (w[0].benchmark, w[1].benchmark) {
+            if w[0].equity > 0.0 && b0 > 0.0 {
+                let pr = (w[1].equity - w[0].equity) / w[0].equity;
+                let br = (b1 - b0) / b0;
+                if pr.is_finite() && br.is_finite() {
+                    active_rets.push(pr - br);
+                }
+            }
+        }
+    }
+    let tracking_error_pct = if active_rets.len() >= 3 {
+        let m = active_rets.iter().sum::<f64>() / active_rets.len() as f64;
+        let var = active_rets.iter().map(|r| (r - m).powi(2)).sum::<f64>()
+            / (active_rets.len() - 1) as f64;
+        Some(clamp_finite(var.sqrt() * 252.0_f64.sqrt() * 100.0))
+    } else {
+        None
+    };
+
+    // Brinson-Fachler decomposition across sectors observed in trades or universe metadata.
+    let mut all_sectors: std::collections::BTreeSet<String> =
+        sec_notional_p.keys().cloned().collect();
+    let mut bench_sec_rets: std::collections::BTreeMap<String, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for (sym, ret) in symbol_returns {
+        let sec = symbol_sectors
+            .get(&sym.to_uppercase())
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        all_sectors.insert(sec.clone());
+        bench_sec_rets.entry(sec).or_default().push(*ret);
+    }
+    let b_count = all_sectors.len().max(1) as f64;
+    let brinson_inputs: Vec<(String, f64, f64, f64, f64)> = all_sectors
+        .into_iter()
+        .map(|sec| {
+            let wp = if total_notional_p > 0.0 {
+                sec_notional_p.get(&sec).copied().unwrap_or(0.0) / total_notional_p
+            } else {
+                0.0
+            };
+            let wb = 1.0 / b_count;
+            let rp = match (sec_notional_p.get(&sec), sec_pnl_p.get(&sec)) {
+                (Some(&n), Some(&p)) if n > 0.0 => p / n,
+                _ => 0.0,
+            };
+            let rb = bench_sec_rets
+                .get(&sec)
+                .map(|vs| vs.iter().sum::<f64>() / vs.len().max(1) as f64)
+                .unwrap_or(0.0);
+            (sec, wp, wb, rp, rb)
+        })
+        .collect();
+    let (brinson_sectors, total_active_ret, active_share) =
+        if brinson_inputs.is_empty() || (total_notional_p <= 0.0 && initial_cash >= 0.0) {
+            (Vec::new(), None, None)
+        } else {
+            let (rows, act, ash) = compute_brinson_fachler(&brinson_inputs);
+            (rows, Some(clamp_finite(act)), Some(clamp_finite(ash)))
+        };
+
+    quantlab_core::EquityAttributionReport {
+        long_realized_pnl: clamp_finite(long_pnl),
+        short_realized_pnl: clamp_finite(short_pnl),
+        long_trades,
+        short_trades,
+        long_win_rate_pct: clamp_finite(long_win_rate_pct),
+        short_win_rate_pct: clamp_finite(short_win_rate_pct),
+        avg_gross_exposure_pct: clamp_finite(avg_gross_exposure_pct),
+        avg_net_exposure_pct: clamp_finite(avg_net_exposure_pct),
+        max_gross_exposure_pct: clamp_finite(max_gross_exposure_pct),
+        annualized_turnover_pct: clamp_finite(ann_turnover_pct),
+        tracking_error_pct,
+        active_share_pct: active_share,
+        total_active_return_pct: total_active_ret,
+        brinson_sectors,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,5 +1014,21 @@ mod tests {
         assert!(m.sortino_ratio > m.sharpe_ratio);
         assert!(m.var_95_pct < 0.0);
         assert!(m.cvar_95_pct <= m.var_95_pct);
+    }
+
+    #[test]
+    fn brinson_fachler_sector_attribution_sums_to_total_active_return() {
+        let sector_inputs = vec![
+            ("Information Technology".to_string(), 0.60, 0.50, 0.10, 0.08),
+            ("Financials".to_string(), 0.25, 0.30, 0.04, 0.06),
+            ("Energy".to_string(), 0.15, 0.20, -0.02, -0.04),
+        ];
+        let (rows, active_ret_pct, active_share_pct) = compute_brinson_fachler(&sector_inputs);
+        let total_p: f64 = sector_inputs.iter().map(|r| r.1 * r.3).sum();
+        let total_b: f64 = sector_inputs.iter().map(|r| r.2 * r.4).sum();
+        let sum_effects: f64 = rows.iter().map(|r| r.total_active_effect_pct).sum();
+        assert!((active_ret_pct - (total_p - total_b) * 100.0).abs() < 1e-9);
+        assert!((sum_effects - active_ret_pct).abs() < 1e-9);
+        assert!((active_share_pct - 10.0).abs() < 1e-9);
     }
 }

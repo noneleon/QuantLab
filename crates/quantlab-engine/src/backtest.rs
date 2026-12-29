@@ -285,6 +285,10 @@ pub fn run_backtest(
     let warmup_bars = exec_cfg.warmup_bars;
     let progress_stride = (total_events / 25).max(1);
     let mut invested_events = 0usize;
+    let mut sum_gross_exp_pct = 0.0_f64;
+    let mut sum_net_exp_pct = 0.0_f64;
+    let mut max_gross_exp_pct = 0.0_f64;
+    let mut first_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(100_000);
     tracker.reset_clock();
 
@@ -712,11 +716,29 @@ pub fn run_backtest(
             &id,
         )?;
 
+        if px.is_finite() && px > 0.0 {
+            first_prices.entry(sym.clone()).or_insert(px);
+        }
         portfolio.mark_to_market(&last_prices);
         let end_snap = portfolio.snapshot(ts_ns);
         risk.update_equity(end_snap.equity);
         if !end_snap.positions.is_empty() {
             invested_events += 1;
+        }
+        if end_snap.equity > 1e-6 {
+            let mut gross_mv = 0.0_f64;
+            let mut net_mv = 0.0_f64;
+            for p in end_snap.positions.values() {
+                gross_mv += p.market_value.abs();
+                net_mv += p.market_value;
+            }
+            let g_pct = (gross_mv / end_snap.equity) * 100.0;
+            let n_pct = (net_mv / end_snap.equity) * 100.0;
+            sum_gross_exp_pct += g_pct;
+            sum_net_exp_pct += n_pct;
+            if g_pct > max_gross_exp_pct {
+                max_gross_exp_pct = g_pct;
+            }
         }
 
         let bench_val = last_prices.get(&primary_symbol).copied().map(|p| {
@@ -893,6 +915,32 @@ pub fn run_backtest(
     } else {
         None
     };
+    let denom_events = total_events.max(1) as f64;
+    let mut symbol_sectors: HashMap<String, String> = HashMap::new();
+    for rec in &dataset_info.fundamentals {
+        symbol_sectors
+            .entry(rec.symbol.trim().to_uppercase())
+            .or_insert_with(|| rec.sector.as_str().to_string());
+    }
+    let mut symbol_returns: HashMap<String, f64> = HashMap::new();
+    for (sym_k, &p0) in &first_prices {
+        if let Some(&p1) = last_prices.get(sym_k) {
+            if p0 > 1e-12 && p1.is_finite() {
+                symbol_returns.insert(sym_k.clone(), (p1 - p0) / p0);
+            }
+        }
+    }
+    metrics.equity_attribution = Some(crate::analytics::compute_equity_attribution(
+        &round_trips,
+        &raw_equity,
+        exec_cfg.initial_cash,
+        metrics.turnover,
+        sum_gross_exp_pct / denom_events,
+        sum_net_exp_pct / denom_events,
+        max_gross_exp_pct,
+        &symbol_sectors,
+        &symbol_returns,
+    ));
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)

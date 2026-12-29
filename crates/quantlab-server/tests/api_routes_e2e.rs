@@ -1815,12 +1815,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.2.1
+    // 1. Verify /api/health advertises v3.3.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.2.1"),
-        "expected v3.2.1 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.3.0"),
+        "expected v3.3.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -2449,4 +2449,96 @@ async fn v310_factor_tearsheet_and_async_cancelable_optimizer_jobs_e2e() {
         .await;
     assert_eq!(st_after, StatusCode::OK);
     assert_eq!(after["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn v330_fundamentals_and_equity_basket_optimizer_e2e() {
+    let srv = TestServer::spawn_with_options(true).await;
+
+    // 1. Save & read back PIT fundamentals, earnings, and constituent windows
+    let (st_post, saved) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/synth-us-daily/fundamentals",
+            Some(json!({
+                "fundamentals": [
+                    { "symbol": "AAPL", "report_period": "2026Q2", "filing_ts_ns": 0, "market_cap": 3e12, "sector": "information_technology", "pe_ratio": 28.0, "roe": 0.9 },
+                    { "symbol": "MSFT", "report_period": "2026Q2", "filing_ts_ns": 0, "market_cap": 2.8e12, "sector": "information_technology", "pe_ratio": 31.0, "roe": 0.4 },
+                    { "symbol": "SPY", "report_period": "2026Q2", "filing_ts_ns": 0, "market_cap": 5e11, "sector": "financials", "pe_ratio": 21.0, "roe": 0.2 }
+                ],
+                "earnings_events": [
+                    { "symbol": "AAPL", "announce_ts_ns": 0, "surprise_pct": 12.0 }
+                ],
+                "constituent_windows": {
+                    "AAPL": { "start_ts_ns": 0, "end_ts_ns": null }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_post, StatusCode::OK, "save fundamentals failed: {saved}");
+    let (st_get, fetched) = srv
+        .json_request(
+            Method::GET,
+            "/api/datasets/synth-us-daily/fundamentals",
+            None,
+        )
+        .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(fetched["fundamentals"].as_array().unwrap().len(), 3);
+    assert_eq!(fetched["earnings_events"].as_array().unwrap().len(), 1);
+    assert!(fetched["constituent_windows"]["AAPL"].is_object());
+
+    // 2. Barra composite neutralized factor tearsheet over REST
+    let (st_f, rep) = srv
+        .json_request(
+            Method::POST,
+            "/api/research/factor-tearsheet",
+            Some(json!({
+                "dataset": "synth-us-daily",
+                "factor": "momentum_12m_1m",
+                "lookback": 12,
+                "direction": 1.0,
+                "zscore_normalize": true,
+                "periods": [1, 5],
+                "quantiles": 3,
+                "winsorize": { "mode": "mad", "k": 3.5 },
+                "neutralize_sector": false,
+                "neutralize_log_mcap": false,
+                "neutralize_beta": false,
+                "composite": {
+                    "factors": ["momentum_12m_1m", "value_earnings_yield", "quality_roe"],
+                    "weight_mode": "equal_weight"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_f, StatusCode::OK, "factor tearsheet failed: {rep}");
+    assert!(rep["factor"].as_str().unwrap().starts_with("composite("));
+    assert!(rep["by_period"]["1"]["fama_macbeth_mean_premium"].is_number());
+
+    // 3. Cross-sectional dollar-neutral & 130/30 equity basket optimizer over REST
+    let (st_opt, opt) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/equity-optimize",
+            Some(json!({
+                "mandate": "dollar_neutral_long_short",
+                "gross_leverage": 2.0,
+                "capital_usd": 1000000.0,
+                "min_weight": -0.8,
+                "max_weight": 0.8,
+                "max_sector_net_weight": 0.8,
+                "max_sector_gross_weight": 1.6,
+                "assets": [
+                    { "symbol": "AAPL", "alpha": 0.08, "beta": 1.1, "sector": "information_technology", "volatility": 0.24 },
+                    { "symbol": "MSFT", "alpha": 0.05, "beta": 1.0, "sector": "information_technology", "volatility": 0.22 },
+                    { "symbol": "XOM", "alpha": -0.04, "beta": 0.9, "sector": "energy", "volatility": 0.25 },
+                    { "symbol": "DUK", "alpha": -0.06, "beta": 0.6, "sector": "utilities", "volatility": 0.16 }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st_opt, StatusCode::OK, "equity optimize failed: {opt}");
+    assert!(opt["net_exposure"].as_f64().unwrap().abs() < 1e-2);
+    assert!((opt["gross_exposure"].as_f64().unwrap() - 2.0).abs() < 1e-2);
 }

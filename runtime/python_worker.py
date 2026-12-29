@@ -676,6 +676,51 @@ class QCAlgorithm:
             }
         )
 
+    def optimize_equity_basket(
+        self,
+        alphas: dict[str, float],
+        mandate: str = "dollar_neutral_long_short",
+        gross_leverage: float = 2.0,
+        max_weight: float = 0.25,
+    ) -> dict[str, float]:
+        """Converts cross-sectional alpha scores into constrained equity weights matching QuantLab mandates."""
+        if len(alphas) < 2:
+            return {k.upper(): 0.0 for k in alphas}
+        syms = sorted(k.upper() for k in alphas)
+        raw = [float(alphas[k]) for k in syms]
+        mode = str(mandate).strip().lower()
+        n = len(syms)
+        if mode == "long_only":
+            pos = [max(0.0, a - min(raw) + 1e-6) for a in raw]
+            s = sum(pos) or 1.0
+            return {syms[i]: min(max_weight, pos[i] / s) for i in range(n)}
+        mean_a = sum(raw) / n
+        centered = [a - mean_a for a in raw]
+        pos_sum = sum(x for x in centered if x > 0)
+        neg_sum = sum(-x for x in centered if x < 0)
+        if mode in ("active_extension_13030", "130_30", "130/30"):
+            t_long, t_short = 1.30, 0.30
+        else:
+            t_long = 0.5 * max(0.1, float(gross_leverage))
+            t_short = 0.5 * max(0.1, float(gross_leverage))
+        out: dict[str, float] = {}
+        for i, s in enumerate(syms):
+            if centered[i] > 0 and pos_sum > 1e-12:
+                out[s] = min(max_weight, (centered[i] / pos_sum) * t_long)
+            elif centered[i] < 0 and neg_sum > 1e-12:
+                out[s] = -min(max_weight, (-centered[i] / neg_sum) * t_short)
+            else:
+                out[s] = 0.0
+        # Re-normalize positive/negative legs after clamping to keep exact mandate targets
+        ps = sum(v for v in out.values() if v > 0)
+        ns = sum(-v for v in out.values() if v < 0)
+        for s in syms:
+            if out[s] > 0 and ps > 1e-12:
+                out[s] *= t_long / ps
+            elif out[s] < 0 and ns > 1e-12:
+                out[s] *= t_short / ns
+        return out
+
     def _submit(
         self,
         symbol: str,

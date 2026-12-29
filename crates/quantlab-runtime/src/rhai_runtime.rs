@@ -749,6 +749,69 @@ impl ScriptContext {
         });
     }
 
+    fn optimize_equity_basket(
+        &mut self,
+        alpha_map: Map,
+        mode: ImmutableString,
+        gross_leverage: f64,
+    ) -> Map {
+        let mut assets = Vec::new();
+        for (k, v) in alpha_map {
+            if let Ok(a) = v.as_float().or_else(|_| v.as_int().map(|i| i as f64)) {
+                assets.push(quantlab_core::EquityBasketAssetInput {
+                    symbol: k.to_uppercase(),
+                    alpha: a,
+                    beta: 1.0,
+                    sector: quantlab_core::GicsSector::Unknown,
+                    adv_usd: None,
+                    prev_weight: 0.0,
+                    benchmark_weight: 0.0,
+                    volatility: 0.20,
+                });
+            }
+        }
+        let mandate = match mode.trim().to_lowercase().as_str() {
+            "dollar_neutral_long_short" | "dollar_neutral" | "long_short" => {
+                quantlab_core::EquityMandateMode::DollarNeutralLongShort
+            }
+            "active_extension_13030" | "130_30" | "130/30" => {
+                quantlab_core::EquityMandateMode::ActiveExtension13030
+            }
+            "benchmark_relative" => quantlab_core::EquityMandateMode::BenchmarkRelative,
+            _ => quantlab_core::EquityMandateMode::LongOnly,
+        };
+        let n = assets.len().max(1);
+        let req = quantlab_core::EquityBasketOptimizeRequest {
+            mandate,
+            assets,
+            gross_leverage: if gross_leverage > 0.0 {
+                gross_leverage
+            } else {
+                2.0
+            },
+            min_weight: if mandate == quantlab_core::EquityMandateMode::LongOnly {
+                0.0
+            } else {
+                -1.0
+            },
+            max_weight: if mandate == quantlab_core::EquityMandateMode::ActiveExtension13030 {
+                1.30
+            } else {
+                (2.0 / n as f64).max(0.50)
+            },
+            max_sector_net_weight: 2.0,
+            max_sector_gross_weight: 4.0,
+            ..Default::default()
+        };
+        let mut out = Map::new();
+        if let Ok(res) = quantlab_core::optimize_equity_basket(&req) {
+            for (sym, wt) in res.weights {
+                out.insert(sym.into(), Dynamic::from(wt));
+            }
+        }
+        out
+    }
+
     fn market_order(&mut self, symbol: ImmutableString, qty: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1619,6 +1682,10 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("set_holdings", ScriptContext::set_holdings)
         .register_fn("set_holdings", ScriptContext::set_holdings_tag)
         .register_fn("rebalance", ScriptContext::rebalance)
+        .register_fn(
+            "optimize_equity_basket",
+            ScriptContext::optimize_equity_basket,
+        )
         .register_fn("market_order", ScriptContext::market_order)
         .register_fn("limit_order", ScriptContext::limit_order)
         .register_fn("post_only_limit", ScriptContext::post_only_limit)

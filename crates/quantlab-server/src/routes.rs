@@ -20,8 +20,8 @@ use quantlab_data::{
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
-    run_backtest, run_factor_tearsheet, run_hft_latency_sweep, run_monte_carlo, run_optimization,
-    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
+    run_backtest, run_factor_tearsheet_with_pit, run_hft_latency_sweep, run_monte_carlo,
+    run_optimization, run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
     FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
     IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
     OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
@@ -214,6 +214,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
         .route(
+            "/api/portfolio/equity-optimize",
+            post(execute_equity_optimize),
+        )
+        .route(
             "/api/portfolio/meta",
             get(list_meta_portfolios).post(create_meta_portfolio),
         )
@@ -282,7 +286,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.2.1 (ExecAlgos TWAP/VWAP/POV/Iceberg + OptionChain/BSM/BAW/SVI + Atomic Multi-Leg Combos + SPAN Stress Margin)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.3.0 (Institutional US Equity Auctions/T+1/PDT/SSR + PIT Fundamentals + Barra Multi-Factor + L/S & 130/30 Optimizer + Brinson Attribution)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
@@ -2687,16 +2691,33 @@ async fn execute_factor_tearsheet(
             ));
         }
         let mut combined_events: Vec<MarketEvent> = Vec::new();
+        let mut combined_funds: Vec<quantlab_core::EquityFundamentalRecord> = Vec::new();
+        let mut combined_earns: Vec<quantlab_core::EarningsEvent> = Vec::new();
         let mut resolved_names: Vec<String> = Vec::with_capacity(names.len());
         for name in &names {
             let (info, mut events) = st.catalog.load_events(name)?;
             resolved_names.push(info.name);
             combined_events.append(&mut events);
+            combined_funds.extend(info.fundamentals);
+            combined_earns.extend(info.earnings_events);
         }
-        run_factor_tearsheet(resolved_names, &combined_events, &req)
+        run_factor_tearsheet_with_pit(
+            resolved_names,
+            &combined_events,
+            &combined_funds,
+            &combined_earns,
+            &req,
+        )
     })
     .await?;
     Ok(Json(json!(rep)))
+}
+
+async fn execute_equity_optimize(
+    Json(req): Json<quantlab_core::EquityBasketOptimizeRequest>,
+) -> ApiResult<Value> {
+    let res = quantlab_core::optimize_equity_basket(&req).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(json!(res)))
 }
 
 async fn execute_portfolio_combine(

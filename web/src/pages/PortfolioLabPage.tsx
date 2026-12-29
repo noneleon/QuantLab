@@ -17,11 +17,13 @@ import {
   DrawdownChart,
   EquityDrawdownChart,
 } from "../components/Charts";
+import { EquityBasketOptimizer } from "../components/EquityBasketOptimizer";
 import { IconPlay, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
 export function PortfolioLabPage() {
   const { notify } = useToast();
+  const [activeTab, setActiveTab] = useState<"combine" | "equity_opt">("combine");
   const [runs, setRuns] = useState<BacktestSummaryItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mode, setMode] = useState<AllocationMode>("hrp");
@@ -194,8 +196,29 @@ export function PortfolioLabPage() {
             Synthesize uncorrelated strategy runs using Max-Sharpe, Min-Variance, Min-CVaR (95%), Hierarchical Risk Parity (HRP), or Risk-Parity with box constraints, rebalance friction costs, and unified-capital Meta-Portfolio deployment
           </div>
         </div>
+        <div className="segmented" role="tablist" aria-label="Portfolio lab view">
+          <button
+            role="tab"
+            aria-selected={activeTab === "combine"}
+            className={activeTab === "combine" ? "active" : ""}
+            onClick={() => setActiveTab("combine")}
+          >
+            Strategy Combiner
+          </button>
+          <button
+            role="tab"
+            aria-selected={activeTab === "equity_opt"}
+            className={activeTab === "equity_opt" ? "active" : ""}
+            onClick={() => setActiveTab("equity_opt")}
+          >
+            Cross-Sectional Equity Basket Optimizer
+          </button>
+        </div>
       </div>
 
+      {activeTab === "equity_opt" ? (
+        <EquityBasketOptimizer />
+      ) : (
       <div className="split-workspace">
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="card-title">Select Component Backtests ({selectedIds.length} selected)</div>
@@ -604,6 +627,7 @@ export function PortfolioLabPage() {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

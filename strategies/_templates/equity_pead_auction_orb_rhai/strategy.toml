@@ -1,0 +1,14 @@
+name = "PEAD Auction Momentum & Risk Guards (Rhai μs)"
+description = "Event-driven US equity strategy reading PIT earnings proximity, ranking cross-sectional momentum with optimize_equity_basket(), and placing NYSE auction-aware orders."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-us-daily"
+resolution = "daily"
+tags = ["rhai", "equity", "pead", "earnings", "auction", "momentum"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+symbol = "AAPL"
+lookback = 15
+max_days_avoid_earnings = 2
+target_weight = 0.50

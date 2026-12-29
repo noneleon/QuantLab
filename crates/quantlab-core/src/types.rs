@@ -1015,6 +1015,44 @@ pub struct BacktestMetrics {
     pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
     #[serde(default)]
     pub stress_margin_req: f64,
+    #[serde(default)]
+    pub equity_attribution: Option<EquityAttributionReport>,
+}
+
+/// Per-GICS-sector Brinson-Fachler active return attribution decomposition.
+/// Invariant: sum over sectors of `total_active_effect_pct` equals total portfolio active return.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrinsonSectorAttributionRow {
+    pub sector: String,
+    pub portfolio_weight_pct: f64,
+    pub benchmark_weight_pct: f64,
+    pub portfolio_return_pct: f64,
+    pub benchmark_return_pct: f64,
+    pub allocation_effect_pct: f64,
+    pub selection_effect_pct: f64,
+    pub interaction_effect_pct: f64,
+    pub total_active_effect_pct: f64,
+}
+
+/// Institutional Long/Short leg decomposition and Brinson-Fachler sector attribution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EquityAttributionReport {
+    pub long_realized_pnl: f64,
+    pub short_realized_pnl: f64,
+    pub long_trades: usize,
+    pub short_trades: usize,
+    pub long_win_rate_pct: f64,
+    pub short_win_rate_pct: f64,
+    pub avg_gross_exposure_pct: f64,
+    pub avg_net_exposure_pct: f64,
+    pub max_gross_exposure_pct: f64,
+    pub annualized_turnover_pct: f64,
+    pub tracking_error_pct: Option<f64>,
+    pub active_share_pct: Option<f64>,
+    pub total_active_return_pct: Option<f64>,
+    pub brinson_sectors: Vec<BrinsonSectorAttributionRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

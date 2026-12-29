@@ -74,6 +74,41 @@ class QuantLabSdkTests(unittest.TestCase):
         zs = qb.indicator("zscore", prices, period=5)
         self.assertGreater(zs[-1] or 0.0, 1.0)
 
+    def test_barra_winsorize_neutralize_composite_and_fama_macbeth(self) -> None:
+        clipped = ql.winsorize_cross_section([1.0, 2.0, 2.5, 3.0, 100.0], mode="mad", k=3.0)
+        self.assertLess(clipped[4], 20.0)
+
+        f = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+        x = [
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 2.0],
+            [1.0, 0.0, 3.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 2.0],
+            [1.0, 1.0, 3.0],
+        ]
+        resid = ql.neutralize_factor_cross_section(f, x, ridge_lambda=1e-8)
+        self.assertAlmostEqual(sum(resid), 0.0, places=5)
+        self.assertAlmostEqual(sum(r * row[1] for r, row in zip(resid, x)), 0.0, places=5)
+        self.assertAlmostEqual(sum(r * row[2] for r, row in zip(resid, x)), 0.0, places=5)
+
+        p1 = {"A": [1.0, 2.0], "B": [2.0, 1.0], "C": [3.0, 3.0], "D": [4.0, 4.0]}
+        p2 = {"A": [10.0, 20.0], "B": [20.0, 10.0], "C": [30.0, 30.0], "D": [40.0, 40.0]}
+        comp = ql.combine_factors({"f1": p1, "f2": p2}, rank_average=False)
+        self.assertGreater(comp["D"][0], comp["A"][0])
+
+        syms = ["A", "B", "C", "D", "E", "F"]
+        fp = {s: [float(i) for _ in range(25)] for i, s in enumerate(syms)}
+        pp: dict[str, list[float]] = {s: [100.0] for s in syms}
+        for t in range(1, 25):
+            for i, s in enumerate(syms):
+                r = (0.002 + 0.0004 * math.sin(t * 1.3)) * i
+                pp[s].append(pp[s][-1] * (1.0 + r))
+        fm = ql.fama_macbeth_premium(fp, pp, horizon=1, lags=2)
+        self.assertGreater(fm["mean_premium"], 0.0)
+        self.assertGreater(fm["t_stat"], 5.0)
+        self.assertGreater(fm["newey_west_t_stat"], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

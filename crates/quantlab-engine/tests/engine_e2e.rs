@@ -2027,7 +2027,7 @@ fn v330_normalization_pit_fundamentals_delisting_rename_and_sqrt_adv_slippage() 
     matcher.apply_corporate_action(&delist_ca);
     let msg = port.apply_corporate_action(&delist_ca).unwrap();
     assert!(msg.contains("DELISTING"));
-    assert!(port.positions.get("DEAD").is_none());
+    assert!(!port.positions.contains_key("DEAD"));
     assert!(matcher.open_orders.is_empty());
     // Bought 100 @ 50 (-5000), settled 100 @ 12 (+1200) => cash 96,200, realized -3,800
     assert!((port.cash - 96_200.0).abs() < 1e-6);
@@ -2068,7 +2068,7 @@ fn v330_normalization_pit_fundamentals_delisting_rename_and_sqrt_adv_slippage() 
     };
     matcher.apply_corporate_action(&rename_ca);
     let _ = port.apply_corporate_action(&rename_ca);
-    assert!(port.positions.get("FB").is_none());
+    assert!(!port.positions.contains_key("FB"));
     let meta_pos = port.positions.get("META").unwrap();
     assert!((meta_pos.quantity - 10.0).abs() < 1e-9);
     assert!((port.realized_pnl - pre_realized).abs() < 1e-9);

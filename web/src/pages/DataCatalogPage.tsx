@@ -20,6 +20,7 @@ import {
   type SymbolProperties,
 } from "../api";
 import { CandlestickTradesChart } from "../components/Charts";
+import { FundamentalsPanel } from "../components/FundamentalsPanel";
 import { IconTrash, IconZap } from "../components/Icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
@@ -1550,6 +1551,8 @@ export function DataCatalogPage() {
                   )}
                 </div>
               )}
+
+              <FundamentalsPanel datasetName={selected.info.name} />
 
               {/* L2 OrderBook Depth Ladder Preview (#14) */}
               {firstBook && (
