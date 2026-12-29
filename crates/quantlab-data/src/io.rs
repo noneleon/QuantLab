@@ -329,13 +329,26 @@ pub fn parse_ticks_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Tick>> 
     Ok(ticks)
 }
 
+/// Neutralizes spreadsheet formula execution (CSV Injection / DDE) on string cells
+/// starting with `=`, `+`, `-`, `@`, `\t`, or `\r`.
+pub fn sanitize_csv_cell(val: &str) -> String {
+    let trimmed_start = val.trim_start_matches(' ');
+    if val.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || trimmed_start.starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
+        format!("'{val}")
+    } else {
+        val.to_string()
+    }
+}
+
 pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record(["timestamp", "symbol", "open", "high", "low", "close", "volume"])?;
     for b in bars {
         wtr.write_record([
             b.ts_ns.to_string(),
-            b.symbol.clone(),
+            sanitize_csv_cell(&b.symbol),
             format!("{:.6}", b.open),
             format!("{:.6}", b.high),
             format!("{:.6}", b.low),

@@ -4,20 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>QuantLab v2.5 · Local Rust Sub-Millisecond HFT &amp; Quant Workstation</title>
-    <script>
-      (function () {
-        try {
-          var saved = window.localStorage.getItem("quantlab-theme");
-          var mode =
-            saved === "light" || saved === "dark"
-              ? saved
-              : window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
-                ? "light"
-                : "dark";
-          document.documentElement.setAttribute("data-theme", mode);
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

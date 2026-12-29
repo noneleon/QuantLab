@@ -1,6 +1,37 @@
 use crate::backtest::BacktestRunRecord;
 use std::collections::BTreeMap;
 
+/// Static inline bootstrap & button event-listener script embedded in standalone HTML tearsheets.
+/// Contains zero dynamic user data so its SHA-256 hash can be strictly whitelisted in CSP
+/// without permitting `'unsafe-inline'` scripts or inline `onclick` attributes.
+pub const REPORT_INLINE_SCRIPT: &str = r#"
+  (function() {
+    try {
+      var saved = localStorage.getItem("quantlab-theme");
+      var mode = (saved === "light" || saved === "dark")
+        ? saved
+        : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      document.documentElement.setAttribute("data-theme", mode);
+    } catch(e) {}
+    document.addEventListener("DOMContentLoaded", function() {
+      var tBtn = document.getElementById("btn-toggle-theme");
+      if (tBtn) {
+        tBtn.addEventListener("click", function() {
+          var cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+          document.documentElement.setAttribute("data-theme", cur);
+          try { localStorage.setItem("quantlab-theme", cur); } catch(e) {}
+        });
+      }
+      var pBtn = document.getElementById("btn-print-report");
+      if (pBtn) {
+        pBtn.addEventListener("click", function() {
+          window.print();
+        });
+      }
+    });
+  })();
+"#;
+
 /// Renders a standalone, printable QuantConnect-inspired HTML tearsheet report
 /// with built-in Light & Dark mode support.
 pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
@@ -65,6 +96,7 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
     } else {
         ""
     };
+    let short_sha: String = rec.strategy_hash.chars().take(10).collect();
 
     format!(
         r#"<!doctype html>
@@ -111,22 +143,7 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
     .kpi, .card {{ background:#f8fafc !important; border-color:#cbd5e1 !important; }}
   }}
 </style>
-<script>
-  (function() {{
-    try {{
-      var saved = localStorage.getItem("quantlab-theme");
-      var mode = (saved === "light" || saved === "dark")
-        ? saved
-        : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-      document.documentElement.setAttribute("data-theme", mode);
-    }} catch(e) {{}}
-  }})();
-  function toggleReportTheme() {{
-    var cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", cur);
-    try {{ localStorage.setItem("quantlab-theme", cur); }} catch(e) {{}}
-  }}
-</script>
+<script>{inline_script}</script>
 </head>
 <body>
 <div class="wrap">
@@ -136,8 +153,8 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
       <div class="sub">Run ID: {id} · Runtime: {lang} · Dataset: {ds} · Strategy SHA: {sha} · Created: {created}</div>
     </div>
     <div class="no-print" style="display:flex;gap:8px;">
-      <button class="btn" onclick="toggleReportTheme()">Toggle Light / Dark</button>
-      <button class="btn" onclick="window.print()">Print / Save PDF</button>
+      <button id="btn-toggle-theme" type="button" class="btn">Toggle Light / Dark</button>
+      <button id="btn-print-report" type="button" class="btn">Print / Save PDF</button>
     </div>
   </div>
   {prov_banner}
@@ -177,11 +194,12 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
 </div>
 </body>
 </html>"#,
+        inline_script = REPORT_INLINE_SCRIPT,
         title = html_escape(&rec.project_name),
         id = html_escape(&rec.id),
         lang = rec.language.as_str().to_uppercase(),
         ds = html_escape(&rec.dataset_name),
-        sha = &rec.strategy_hash[..rec.strategy_hash.len().min(10)],
+        sha = html_escape(&short_sha),
         created = html_escape(&rec.created_at),
         ret_cls = if m.total_return_pct >= 0.0 { "pos" } else { "neg" },
         ret = m.total_return_pct,
@@ -238,9 +256,10 @@ fn render_equity_svg(points: &[quantlab_core::EquityPoint]) -> String {
     )
 }
 
-fn html_escape(s: &str) -> String {
+pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }

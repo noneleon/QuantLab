@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::io::{
     bars_to_csv, parse_bars_csv, parse_ticks_csv, read_bars_parquet, read_ticks_parquet,
-    write_bars_parquet, write_ticks_parquet,
+    sanitize_csv_cell, write_bars_parquet, write_ticks_parquet,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
@@ -542,7 +542,7 @@ impl DataCatalog {
             for t in ticks {
                 wtr.write_record([
                     t.ts_ns.to_string(),
-                    t.symbol,
+                    sanitize_csv_cell(&t.symbol),
                     format!("{:.6}", t.price),
                     format!("{:.6}", t.size),
                     format!("{:.6}", t.bid),

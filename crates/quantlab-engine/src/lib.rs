@@ -38,5 +38,5 @@ pub use paper::{
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, PortfolioCombineRequest, PortfolioCombineResult,
 };
-pub use report::render_backtest_html_report;
+pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
 pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};

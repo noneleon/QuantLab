@@ -209,8 +209,22 @@ impl PaperEngineManager {
         if symbol.is_empty() {
             return Err(anyhow!("Target symbol cannot be empty"));
         }
-
         let venue = req.execution_venue;
+        for part in symbol.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match venue {
+                ExecutionVenue::LocalPaper => {
+                    crate::adapters::validate_market_symbol(token)?;
+                }
+                ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                    crate::ibkr::validate_ibkr_symbol_spec(token)?;
+                }
+            }
+        }
+
         let mut ibkr_cfg = req.ibkr.clone();
         match venue {
             ExecutionVenue::LocalPaper => {}

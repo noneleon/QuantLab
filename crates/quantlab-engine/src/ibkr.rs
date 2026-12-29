@@ -483,10 +483,69 @@ pub fn is_ibkr_paper_account(acct: &str) -> bool {
     up.starts_with("DU") || up.starts_with("DF")
 }
 
+fn normalize_host_token(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+/// Restricts outbound IBKR TCP socket targets to local loopback (`127.0.0.1`, `localhost`, `::1`)
+/// by default to prevent blind TCP probing / SSRF, allowing additional LAN gateway hosts only
+/// when explicitly whitelisted by the operator via `QUANTLAB_ALLOWED_IBKR_HOSTS` (comma-separated).
+pub fn is_allowed_ibkr_host(host: &str) -> bool {
+    let h = normalize_host_token(host);
+    if matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("QUANTLAB_ALLOWED_IBKR_HOSTS") {
+        for item in extra.split(',') {
+            let allowed = normalize_host_token(item);
+            if !allowed.is_empty() && allowed == h {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates an IBKR symbol or composite contract specifier (`SYM` or `SYM@EXCH/SECTYPE[/MONTH][:CUR]`).
+pub fn validate_ibkr_symbol_spec(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_uppercase();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        bail!("Invalid IBKR symbol length '{trimmed}': expected 1..=32 characters");
+    }
+    if trimmed.contains("..") || trimmed.starts_with('-') || trimmed.starts_with('/') {
+        bail!("Invalid IBKR symbol syntax '{trimmed}'");
+    }
+    let base = trimmed.split_once('@').map(|(l, _)| l).unwrap_or(&trimmed);
+    if base.is_empty()
+        || base.len() > 24
+        || !base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
+        bail!("Invalid IBKR symbol '{base}': must match ^[A-Z0-9._/-]{{1,24}}$");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-' | '@' | ':'))
+    {
+        bail!("Invalid characters in IBKR contract specifier '{trimmed}'");
+    }
+    Ok(trimmed)
+}
+
 /// Enforces pre-connect safety locks before opening any socket to TWS / IB Gateway.
 pub fn validate_pre_connect_safety(cfg: &IbkrConfig) -> Result<()> {
     if cfg.host.trim().is_empty() {
         bail!("IBKR host cannot be empty");
+    }
+    if !is_allowed_ibkr_host(&cfg.host) {
+        bail!(
+            "Security Lock: Outbound IBKR host '{}' is blocked. Only loopback hosts (127.0.0.1, localhost, ::1) are allowed by default; set QUANTLAB_ALLOWED_IBKR_HOSTS to whitelist a trusted remote IB Gateway.",
+            cfg.host.trim()
+        );
     }
     if cfg.port == 0 {
         bail!("IBKR port must be between 1 and 65535");
@@ -1417,6 +1476,7 @@ pub async fn fetch_ibkr_historical_bars(
     cfg: &IbkrConfig,
     req: &IbkrHistoricalRequest,
 ) -> Result<Vec<Bar>> {
+    validate_ibkr_symbol_spec(&req.symbol)?;
     // Allow historical data pull from a Paper TWS socket safely; still enforce pre-connect checks.
     let mut hist_cfg = cfg.clone();
     if hist_cfg.client_id < 1000 {
@@ -1883,5 +1943,31 @@ mod tests {
         assert_eq!(nq.exchange, "CME");
         assert_eq!(nq.last_trade_date_or_contract_month, "202606");
         assert_eq!(nq.multiplier, "20");
+    }
+
+    #[test]
+    fn blocks_non_loopback_ibkr_hosts_and_invalid_market_symbols() {
+        assert!(is_allowed_ibkr_host("127.0.0.1"));
+        assert!(is_allowed_ibkr_host("localhost"));
+        assert!(is_allowed_ibkr_host("::1"));
+        assert!(is_allowed_ibkr_host("[::1]"));
+        assert!(!is_allowed_ibkr_host("10.0.0.42"));
+        assert!(!is_allowed_ibkr_host("169.254.169.254"));
+        assert!(!is_allowed_ibkr_host("evil.example.com"));
+
+        let mut bad_cfg = IbkrConfig::default();
+        bad_cfg.host = "192.168.1.99".into();
+        let err = validate_pre_connect_safety(&bad_cfg).unwrap_err();
+        assert!(err.to_string().contains("QUANTLAB_ALLOWED_IBKR_HOSTS"));
+
+        assert_eq!(
+            crate::adapters::validate_market_symbol("btc-usdt").unwrap(),
+            "BTC-USDT"
+        );
+        assert!(crate::adapters::validate_market_symbol("btcusdt?streams=evil").is_err());
+        assert!(crate::adapters::validate_market_symbol("../etc/passwd").is_err());
+        assert!(crate::adapters::validate_market_symbol("-bad").is_err());
+        assert!(validate_ibkr_symbol_spec("ESM6@CME/FUT").is_ok());
+        assert!(validate_ibkr_symbol_spec("AAPL?x=1").is_err());
     }
 }

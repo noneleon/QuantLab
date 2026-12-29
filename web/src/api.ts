@@ -1141,10 +1141,7 @@ export const api = {
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const token = getLocalSessionToken();
-  const sep = path.includes("?") ? "&" : "?";
-  const authedPath = token ? `${path}${sep}token=${encodeURIComponent(token)}` : path;
-  return `${proto}//${window.location.host}${authedPath}`;
+  return `${proto}//${window.location.host}${path}`;
 }
 
 export function fmtUsd(v: number): string {

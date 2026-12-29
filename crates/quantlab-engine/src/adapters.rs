@@ -95,13 +95,47 @@ pub fn list_available_adapters() -> Vec<AdapterDescriptor> {
     ]
 }
 
+/// Validates a market data symbol against `^[A-Z0-9._/-]{1,24}$` (after trimming and uppercasing),
+/// blocking URL/path/query injection and control characters.
+pub fn validate_market_symbol(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().to_uppercase();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        anyhow::bail!("Invalid market symbol length '{trimmed}': expected 1..=24 characters");
+    }
+    if trimmed.contains("..") || trimmed.starts_with('-') || trimmed.starts_with('/') {
+        anyhow::bail!("Invalid market symbol syntax '{trimmed}'");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
+        anyhow::bail!(
+            "Invalid market symbol '{trimmed}': must match ^[A-Z0-9._/-]{{1,24}}$"
+        );
+    }
+    Ok(trimmed)
+}
+
+fn normalize_binance_stream_symbol(raw: &str) -> anyhow::Result<(String, String)> {
+    let upper = validate_market_symbol(raw)?;
+    let lower: String = upper
+        .chars()
+        .filter(|c| !matches!(c, '-' | '/' | '_' | '.'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower.len() < 2 || lower.len() > 24 || !lower.chars().all(|c| c.is_ascii_alphanumeric()) {
+        anyhow::bail!("Invalid Binance stream symbol derived from '{raw}'");
+    }
+    Ok((upper, lower))
+}
+
 /// Spawns a live Binance public bookTicker WebSocket reader forwarding real ticks into the Rust Paper Engine.
 pub async fn stream_binance_book_ticker(
     symbol: String,
     tx: mpsc::Sender<LiveMarketPacket>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let lower = symbol.replace(['-', '/'], "").to_lowercase();
+    let (sym_upper, lower) = normalize_binance_stream_symbol(&symbol)?;
     let url = format!("wss://data-stream.binance.vision/ws/{lower}@bookTicker");
     let (ws_stream, _) = connect_async(&url).await?;
     let (_, mut read) = ws_stream.split();
@@ -123,7 +157,7 @@ pub async fn stream_binance_book_ticker(
                         let ask_sz = v["A"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0);
                         if bid > 0.0 && ask > 0.0 {
                             let tick = Tick {
-                                symbol: symbol.to_uppercase(),
+                                symbol: sym_upper.clone(),
                                 ts_ns: now_ns(),
                                 price: (bid + ask) * 0.5,
                                 size: (bid_sz + ask_sz) * 0.1,
@@ -158,8 +192,7 @@ pub async fn stream_binance_hft_l2(
     tx: mpsc::Sender<LiveMarketPacket>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let lower = symbol.replace(['-', '/'], "").to_lowercase();
-    let sym_upper = symbol.to_uppercase();
+    let (sym_upper, lower) = normalize_binance_stream_symbol(&symbol)?;
     let url = format!(
         "wss://data-stream.binance.vision/stream?streams={lower}@depth5@100ms/{lower}@aggTrade"
     );

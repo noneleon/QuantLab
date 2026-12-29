@@ -4,18 +4,21 @@ use axum::{
     http::{
         header::{
             AUTHORIZATION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN,
-            SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            REFERRER_POLICY, SET_COOKIE, UPGRADE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
-        HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri,
+        HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode,
     },
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
+use quantlab_engine::REPORT_INLINE_SCRIPT;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
@@ -27,11 +30,16 @@ pub const SESSION_COOKIE_NAME: &str = "ql_session";
 pub struct SecurityConfig {
     pub api_token: String,
     pub server_port: u16,
+    /// When false (default production mode), `/api/auth/session` refuses unauthenticated callers
+    /// so local multi-user credential isolation remains bounded by `0600` / user-only ACLs on
+    /// `data/.api_token`. Can be enabled explicitly via `QUANTLAB_DEV_BOOTSTRAP=1` if needed.
+    pub allow_dev_session_bootstrap: bool,
 }
 
 impl SecurityConfig {
     /// Initializes a 256-bit per-boot capability token (or uses `QUANTLAB_API_TOKEN` if set)
-    /// and writes it to `<data_root>/.api_token` so local CLI tools and Vite dev proxy can read it seamlessly.
+    /// and writes it to `<data_root>/.api_token` with strict owner-only permissions (`0600` on Unix,
+    /// current-user SID ACL on Windows) so local CLI tools and Vite dev proxy can read it safely.
     pub fn init(data_root: &Path, server_port: u16) -> anyhow::Result<Self> {
         let token = std::env::var("QUANTLAB_API_TOKEN")
             .ok()
@@ -41,13 +49,24 @@ impl SecurityConfig {
                 format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
             });
 
-        let _ = fs::create_dir_all(data_root);
+        let allow_dev_session_bootstrap = std::env::var("QUANTLAB_DEV_BOOTSTRAP")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+        fs::create_dir_all(data_root)?;
         let token_file = data_root.join(".api_token");
-        let _ = fs::write(&token_file, &token);
+        if let Err(err) = write_restricted_token_file(&token_file, &token) {
+            tracing::warn!(
+                "Failed writing restricted token file {}: {err}",
+                token_file.display()
+            );
+        }
 
         Ok(Self {
             api_token: token,
             server_port,
+            allow_dev_session_bootstrap,
         })
     }
 
@@ -75,6 +94,112 @@ impl SecurityConfig {
             format!("{meta_tag}\n{html}")
         }
     }
+}
+
+pub fn write_restricted_token_file(token_file: &Path, token: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(token_file)?;
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+        fs::set_permissions(token_file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(token_file)?;
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        restrict_windows_file_acl(token_file);
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::write(token_file, token)
+    }
+}
+
+#[cfg(windows)]
+fn restrict_windows_file_acl(token_file: &Path) {
+    use std::process::Command;
+
+    let grantee = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let line = String::from_utf8_lossy(&o.stdout);
+            line.trim()
+                .split(',')
+                .nth(1)
+                .map(|sid| sid.trim().trim_matches('"').to_string())
+                .filter(|sid| sid.starts_with("S-1-"))
+                .map(|sid| format!("*{sid}:(F)"))
+        })
+        .or_else(|| {
+            std::env::var("USERNAME")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| format!("{}:(F)", u.trim()))
+        });
+
+    if let Some(grant_arg) = grantee {
+        let _ = Command::new("icacls")
+            .arg(token_file)
+            .args(["/inheritance:r", "/grant:r", &grant_arg])
+            .output();
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn csp_header_value() -> &'static HeaderValue {
+    static CSP: OnceLock<HeaderValue> = OnceLock::new();
+    CSP.get_or_init(|| {
+        let digest = Sha256::digest(REPORT_INLINE_SCRIPT.as_bytes());
+        let b64 = base64_encode(&digest);
+        let policy = format!(
+            "default-src 'self'; script-src 'self' 'sha256-{b64}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        );
+        HeaderValue::from_str(&policy)
+            .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"))
+    })
 }
 
 /// Constant-time byte slice equality to prevent token timing attacks.
@@ -166,18 +291,6 @@ fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option
     None
 }
 
-fn extract_query_token(uri: &Uri) -> Option<String> {
-    let q = uri.query()?;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "token" && !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn reject_json(status: StatusCode, msg: &str) -> Response {
     let mut resp = (status, Json(json!({ "error": msg }))).into_response();
     attach_hardening_headers(resp.headers_mut());
@@ -186,11 +299,9 @@ fn reject_json(status: StatusCode, msg: &str) -> Response {
 
 pub fn attach_hardening_headers(headers: &mut HeaderMap) {
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
-    );
+    headers.insert(CONTENT_SECURITY_POLICY, csp_header_value().clone());
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 }
 
 /// 4-Layer Localhost Security Gate Middleware:
@@ -198,8 +309,10 @@ pub fn attach_hardening_headers(headers: &mut HeaderMap) {
 /// 2. Fetch Metadata (`Sec-Fetch-Site != cross-site`) & `Origin` loopback enforcement
 ///    (blocks drive-by cross-origin `fetch`, `multipart/form-data` simple-request CSRF, and CSWSH).
 /// 3. Per-boot 256-bit capability token verification on `/api/*` and `/ws/*`
-///    (transparent to browser UI via injected `<meta>` + `SameSite=Strict; HttpOnly` cookie).
-/// 4. Anti-framing & `nosniff` response headers (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
+///    (transparent to browser UI via injected `<meta>` + `SameSite=Strict; HttpOnly` cookie;
+///    WebSocket query-string tokens are disallowed to avoid URL/log leakage).
+/// 4. Strict CSP (`default-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'none'`),
+///    anti-framing, and `nosniff` response headers.
 pub async fn localhost_security_gate(
     State(sec): State<Arc<SecurityConfig>>,
     req: Request<Body>,
@@ -232,18 +345,26 @@ pub async fn localhost_security_gate(
         }
     }
 
-    // 3. Strict Loopback `Origin` Check whenever `Origin` is present (CORS, POST/PUT/DELETE, WebSockets)
-    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_loopback_origin(origin, sec.server_port) {
-            return reject_json(
-                StatusCode::FORBIDDEN,
-                "Blocked untrusted Origin header on local QuantLab engine",
-            );
-        }
+    // 3. Strict Loopback `Origin` Check whenever `Origin` is present
+    let origin_header = headers.get(ORIGIN).and_then(|v| v.to_str().ok());
+    let has_valid_loopback_origin = origin_header
+        .map(|o| is_allowed_loopback_origin(o, sec.server_port))
+        .unwrap_or(false);
+    if origin_header.is_some() && !has_valid_loopback_origin {
+        return reject_json(
+            StatusCode::FORBIDDEN,
+            "Blocked untrusted Origin header on local QuantLab engine",
+        );
     }
 
     let is_api = path == "/api" || path.starts_with("/api/");
-    let is_ws = path == "/ws" || path.starts_with("/ws/");
+    let is_ws = path == "/ws"
+        || path.starts_with("/ws/")
+        || headers
+            .get(UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .map(|u| u.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
 
     // Let CORS preflight OPTIONS from verified loopback origins pass through to CorsLayer
     if method == Method::OPTIONS && (is_api || is_ws) {
@@ -252,10 +373,31 @@ pub async fn localhost_security_gate(
         return resp;
     }
 
-    // Same-origin / Vite-dev-proxy session bootstrap (`GET /api/auth/session`):
-    // Strictly requires loopback Host + non-cross-site Sec-Fetch-Site + loopback Origin + custom
-    // `X-Requested-With` header (which HTML tags/<script>/<form> cannot set, and cross-origin
-    // fetch cannot send without failing CORS preflight above).
+    let expected = sec.api_token.as_bytes();
+    let header_token_ok = headers
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
+        .unwrap_or(false)
+        || headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+            .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
+            .unwrap_or(false);
+
+    let cookie_token_ok = extract_cookie_token(headers, SESSION_COOKIE_NAME)
+        .map(|t| constant_time_eq(t.as_bytes(), expected))
+        .unwrap_or(false);
+
+    // Session bootstrap (`GET /api/auth/session`):
+    // By default in production mode, unauthenticated plaintext token bootstrap is DISABLED so
+    // local OS multi-user isolation rests strictly on `0600` `data/.api_token` permissions.
+    // Callers must either:
+    //   a) already hold a valid token (e.g., Vite local dev proxy reading `data/.api_token` and
+    //      injecting `X-QuantLab-Token`, or an active `ql_session` cookie), OR
+    //   b) explicitly opt into dev bootstrap (`QUANTLAB_DEV_BOOTSTRAP=1`) with a verified loopback
+    //      `Origin` and `X-Requested-With` header.
     if method == Method::GET && path == "/api/auth/session" {
         let rwith_ok = headers
             .get(REQUESTED_WITH_HEADER)
@@ -266,6 +408,14 @@ pub async fn localhost_security_gate(
             return reject_json(
                 StatusCode::FORBIDDEN,
                 "Session bootstrap requires custom X-Requested-With header from local QuantLab UI",
+            );
+        }
+        let dev_bootstrap_allowed =
+            sec.allow_dev_session_bootstrap && has_valid_loopback_origin;
+        if !(header_token_ok || cookie_token_ok || dev_bootstrap_allowed) {
+            return reject_json(
+                StatusCode::FORBIDDEN,
+                "Unauthenticated /api/auth/session bootstrap is disabled; open the workstation via GET / or configure dev proxy X-QuantLab-Token from data/.api_token",
             );
         }
         let mut resp = (
@@ -285,28 +435,16 @@ pub async fn localhost_security_gate(
     //    after passing Host, Origin, and Sec-Fetch-Site checks above.)
     let is_health_probe = method == Method::GET && path == "/api/health";
     if (is_api || is_ws) && !is_health_probe {
-        let expected = sec.api_token.as_bytes();
-
-        let header_token_ok = headers
-            .get(TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
-            .unwrap_or(false)
-            || headers
-                .get(AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
-                .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
-                .unwrap_or(false);
-
-        let cookie_token_ok = extract_cookie_token(headers, SESSION_COOKIE_NAME)
-            .map(|t| constant_time_eq(t.as_bytes(), expected))
-            .unwrap_or(false);
-
-        let ws_query_token_ok = is_ws
-            && extract_query_token(req.uri())
-                .map(|t| constant_time_eq(t.as_bytes(), expected))
-                .unwrap_or(false);
+        // Reject query-string `?token=...` on WebSockets and enforce a verified loopback `Origin`
+        // whenever authenticating a WebSocket upgrade via the `ql_session` browser cookie.
+        if is_ws && !header_token_ok {
+            if !has_valid_loopback_origin {
+                return reject_json(
+                    StatusCode::FORBIDDEN,
+                    "WebSocket upgrade using session cookie requires a verified loopback Origin header",
+                );
+            }
+        }
 
         let is_safe_read = matches!(method, Method::GET | Method::HEAD);
 
@@ -315,7 +453,7 @@ pub async fn localhost_security_gate(
         // so HTML `<form>` / `multipart/form-data` simple requests can NEVER ride a cookie.
         let has_requested_with = headers.contains_key(REQUESTED_WITH_HEADER);
         let authorized = if is_safe_read {
-            header_token_ok || cookie_token_ok || ws_query_token_ok
+            header_token_ok || cookie_token_ok
         } else {
             header_token_ok || (cookie_token_ok && has_requested_with)
         };
@@ -344,12 +482,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn spawn_test_server(token: &str) -> u16 {
+    async fn spawn_test_server_with_cfg(token: &str, allow_dev_bootstrap: bool) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let sec = Arc::new(SecurityConfig {
             api_token: token.to_string(),
             server_port: port,
+            allow_dev_session_bootstrap: allow_dev_bootstrap,
         });
         let app = Router::new()
             .route("/api/health", get(|| async { Json(json!({ "status": "ok" })) }))
@@ -370,6 +509,7 @@ mod tests {
                 "/api/backtests/{id}/report.html",
                 get(|| async { "<html>report</html>" }),
             )
+            .route("/ws/engine", get(|| async { "ws-ok" }))
             .layer(build_loopback_cors_layer(port))
             .layer(middleware::from_fn_with_state(sec, localhost_security_gate));
 
@@ -379,12 +519,32 @@ mod tests {
         port
     }
 
+    async fn spawn_test_server(token: &str) -> u16 {
+        spawn_test_server_with_cfg(token, false).await
+    }
+
     async fn send_raw_http(port: u16, raw_req: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         stream.write_all(raw_req.as_bytes()).await.unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).await.unwrap();
         resp
+    }
+
+    #[test]
+    fn token_file_created_with_strict_owner_only_permissions() {
+        let dir = std::env::temp_dir().join(format!("ql_sec_perm_{}", Uuid::new_v4()));
+        let sec = SecurityConfig::init(&dir, 8765).unwrap();
+        let token_path = dir.join(".api_token");
+        let saved = fs::read_to_string(&token_path).unwrap();
+        assert_eq!(saved, sec.api_token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "Expected 0600 permissions on .api_token, got {mode:o}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -456,14 +616,24 @@ mod tests {
         )
         .await;
         assert!(r4.starts_with("HTTP/1.1 401"), "Expected 401, got: {r4}");
+
+        // 5. Unauthenticated /api/auth/session from local process without token is blocked -> 403
+        let r5 = send_raw_http(
+            port,
+            &format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Requested-With: QuantLabWorkstation\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r5.starts_with("HTTP/1.1 403"), "Expected 403 on unauthenticated /api/auth/session, got: {r5}");
     }
 
     #[tokio::test]
-    async fn allows_legitimate_workstation_ui_and_report_tab_seamlessly() {
+    async fn allows_legitimate_workstation_ui_ws_origin_guard_and_strict_csp() {
         let token = "test_secret_token_1234567890";
         let port = spawn_test_server(token).await;
 
-        // 1. Legitimate SPA mutation with X-QuantLab-Token + loopback Origin -> 200 OK
+        // 1. Legitimate SPA mutation with X-QuantLab-Token + loopback Origin -> 200 OK + expanded CSP
         let r1 = send_raw_http(
             port,
             &format!(
@@ -472,7 +642,12 @@ mod tests {
         )
         .await;
         assert!(r1.starts_with("HTTP/1.1 200"), "Expected 200, got: {r1}");
-        assert!(r1.to_ascii_lowercase().contains("x-frame-options: deny"));
+        let r1_low = r1.to_ascii_lowercase();
+        assert!(r1_low.contains("x-frame-options: deny"));
+        assert!(r1_low.contains("default-src 'self'"));
+        assert!(r1_low.contains("object-src 'none'"));
+        assert!(r1_low.contains("base-uri 'self'"));
+        assert!(r1_low.contains("frame-ancestors 'none'"));
 
         // 2. Standalone HTML Tearsheet opened in a new browser tab carries SameSite=Strict cookie -> 200 OK
         let r2 = send_raw_http(
@@ -484,32 +659,42 @@ mod tests {
         .await;
         assert!(r2.starts_with("HTTP/1.1 200"), "Expected 200, got: {r2}");
 
-        // 3. Session bootstrap blocked without X-Requested-With or from cross-origin, allowed for local UI
-        let r3_bad = send_raw_http(
+        // 3. Vite dev proxy injecting X-QuantLab-Token can bootstrap session cookie -> 200 OK
+        let r3_proxy = send_raw_http(
             port,
             &format!(
-                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Requested-With: QuantLabWorkstation\r\nX-QuantLab-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
-        assert!(r3_bad.starts_with("HTTP/1.1 403"), "Expected 403 without X-Requested-With, got: {r3_bad}");
+        assert!(r3_proxy.starts_with("HTTP/1.1 200"), "Expected 200 with proxy-injected token, got: {r3_proxy}");
 
-        let r3_cross = send_raw_http(
+        // 4. WebSocket query token `?token=` is rejected, and cookie-authenticated WS requires loopback Origin
+        let r4_query = send_raw_http(
             port,
             &format!(
-                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nX-Requested-With: QuantLabWorkstation\r\nConnection: close\r\n\r\n"
+                "GET /ws/engine?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
-        assert!(r3_cross.starts_with("HTTP/1.1 403"), "Expected 403 on cross-origin bootstrap, got: {r3_cross}");
+        assert!(r4_query.starts_with("HTTP/1.1 401"), "WS query token must be rejected, got: {r4_query}");
 
-        let r3_ok = send_raw_http(
+        let r4_no_origin = send_raw_http(
             port,
             &format!(
-                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Requested-With: QuantLabWorkstation\r\nConnection: close\r\n\r\n"
+                "GET /ws/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: ql_session={token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
-        assert!(r3_ok.starts_with("HTTP/1.1 200"), "Expected 200 for local UI bootstrap, got: {r3_ok}");
+        assert!(r4_no_origin.starts_with("HTTP/1.1 403"), "Cookie WS without Origin must be 403, got: {r4_no_origin}");
+
+        let r4_valid_ws = send_raw_http(
+            port,
+            &format!(
+                "GET /ws/engine HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: ql_session={token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r4_valid_ws.starts_with("HTTP/1.1 200"), "Cookie WS with loopback Origin must pass, got: {r4_valid_ws}");
     }
 }
