@@ -1807,3 +1807,144 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
         .await;
     assert_eq!(st_del, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Verify /api/health advertises v3.0.1
+    let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert!(
+        health["engine"].as_str().unwrap_or("").contains("v3.0.1"),
+        "expected v3.0.1 in health engine: {health}"
+    );
+
+    // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
+    let (_, bt_aapl) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "synth-us-daily",
+                "parameters": { "symbol": "AAPL", "fast": 3, "slow": 8 }
+            })),
+        )
+        .await;
+    let (_, bt_msft) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": "rsi_reversion_rhai",
+                "dataset": "synth-us-daily",
+                "parameters": { "symbol": "MSFT" }
+            })),
+        )
+        .await;
+    let r1 = bt_aapl["id"].as_str().unwrap();
+    let r2 = bt_msft["id"].as_str().unwrap();
+    let (st_comb, comb) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/combine",
+            Some(json!({
+                "run_ids": [r1, r2],
+                "mode": "equal_weight",
+                "initial_capital": 100000.0
+            })),
+        )
+        .await;
+    assert_eq!(st_comb, StatusCode::OK, "combine failed: {comb}");
+    let allocs = comb["allocations"].as_array().unwrap();
+    let syms: Vec<&str> = allocs
+        .iter()
+        .map(|a| a["primary_symbol"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        syms.contains(&"AAPL") && syms.contains(&"MSFT"),
+        "Expected distinct per-sleeve primary_symbol values [AAPL, MSFT], got {syms:?}"
+    );
+
+    // 3. Create & deploy Meta-Portfolio, open a position via manual order, and confirm Kill Switch flattens it!
+    let (st_c, mp) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/meta",
+            Some(json!({
+                "id": "",
+                "name": "Flatten Test Meta",
+                "mode": "equal_weight",
+                "initial_capital": 100000.0,
+                "rebalance_every_steps": 0,
+                "rebalance_cost_bps": 2.0,
+                "execution_venue": "local_paper",
+                "feed_source": "simulated_tick",
+                "components": [
+                    { "project_id": "sma_crossover_rhai", "project_name": "SMA", "symbol": "AAPL", "weight": 0.5 },
+                    { "project_id": "rsi_reversion_rhai", "project_name": "RSI", "symbol": "MSFT", "weight": 0.5 }
+                ],
+                "created_at": ""
+            })),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::OK);
+    let mp_id = mp["id"].as_str().unwrap().to_string();
+    let (st_d, dep) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/portfolio/meta/{mp_id}/deploy"),
+            None,
+        )
+        .await;
+    assert_eq!(st_d, StatusCode::OK, "deploy failed: {dep}");
+    let sid = dep["id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (st_ord, _) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/paper/{sid}/order"),
+            Some(json!({
+                "symbol": "AAPL",
+                "side": "buy",
+                "order_type": "market",
+                "quantity": 5.0
+            })),
+        )
+        .await;
+    assert_eq!(st_ord, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let (st_ks, _) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/paper/{sid}/kill-switch"),
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(st_ks, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let (st_snap, snap) = srv
+        .json_request(Method::GET, &format!("/api/paper/{sid}"), None)
+        .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(snap["kill_switch_active"], true);
+    let open_pos: f64 = snap["portfolio"]["positions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|p| p["quantity"].as_f64().unwrap_or(0.0).abs())
+                .sum()
+        })
+        .unwrap_or(0.0);
+    assert!(
+        open_pos < 1e-6,
+        "Expected kill switch to flatten all Meta-Portfolio positions, remaining qty={open_pos}, snap={snap}"
+    );
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/paper/{sid}/stop"), None)
+        .await;
+}

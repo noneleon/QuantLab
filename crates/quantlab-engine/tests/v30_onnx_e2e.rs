@@ -269,3 +269,75 @@ class PyOnnx(QCAlgorithm):
     assert!(p_logs.contains("PY_SCORE=16.50"), "logs: {p_logs}");
     let _ = fs::remove_dir_all(&p_dir);
 }
+
+#[tokio::test]
+async fn v301_paper_session_runs_python_onnx_bind_and_score() {
+    use quantlab_engine::ibkr::{ExecutionVenue, IbkrConfig};
+    use quantlab_engine::{MarketFeedSource, PaperDeployRequest, PaperEngineManager};
+
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class LivePyOnnx(QCAlgorithm):
+    def initialize(self):
+        self.onnx_bind("alpha", "alpha.onnx", ["price", "ofi", "obi"])
+        self.logged = False
+
+    def on_tick(self, tick):
+        s = self.onnx_score("alpha")
+        if s > 10.0 and not self.logged:
+            self.logged = True
+            self.log(f"LIVE_PY_ONNX_SCORE={s:.2f}")
+"#;
+    let (mut proj, dir, _) =
+        make_proj_and_ds("live_py_onnx", StrategyLanguage::Python, "main.py", py_code);
+    proj.manifest.resolution = Resolution::Tick;
+    let mgr = PaperEngineManager::new();
+    let snap = mgr
+        .deploy(
+            proj.clone(),
+            dir.clone(),
+            repo_runtime_dir(),
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "SPY".into(),
+                execution_venue: ExecutionVenue::LocalPaper,
+                feed_source: MarketFeedSource::SimulatedTick,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 15,
+                start_price: 100.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: None,
+                ibkr: IbkrConfig::default(),
+                credential_profile: None,
+                arm_live_trading: false,
+                broker_endpoint_override: None,
+                ws_endpoint_override: None,
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut logs = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let cur = mgr.get(&snap.id).unwrap();
+        logs = cur
+            .logs
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if logs.contains("LIVE_PY_ONNX_SCORE=") {
+            break;
+        }
+    }
+    let _ = mgr.stop(&snap.id).await;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        logs.contains("LIVE_PY_ONNX_SCORE="),
+        "Expected live paper session Python ONNX score > 10.0 (0.5*100+1.5=51.5), logs: {logs}"
+    );
+}

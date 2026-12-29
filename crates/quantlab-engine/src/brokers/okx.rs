@@ -4,7 +4,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::{SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
-use quantlab_core::{now_ns, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position};
+use quantlab_core::{
+    now_ns, Fill, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position, TimeInForce,
+};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -45,15 +47,251 @@ pub fn sign_okx_v5(
     BASE64.encode(mac.finalize().into_bytes())
 }
 
+/// Builds a signed OKX V5 private WebSocket `login` frame.
+pub fn build_okx_ws_login_frame(
+    creds: &BrokerCredentials,
+    passphrase: &str,
+    timestamp_sec: i64,
+) -> Value {
+    let ts_str = timestamp_sec.to_string();
+    let sign = sign_okx_v5(&ts_str, "GET", "/users/self/verify", "", &creds.api_secret);
+    json!({
+        "op": "login",
+        "args": [{
+            "apiKey": creds.api_key,
+            "passphrase": passphrase,
+            "timestamp": ts_str,
+            "sign": sign,
+        }]
+    })
+}
+
+/// Infers OKX V5 `tdMode`: `"cross"` for `-SWAP`/`-FUTURES`, `"cash"` for Spot (respecting override).
+pub fn infer_okx_td_mode(inst_id: &str, explicit_override: Option<&str>) -> String {
+    if let Some(m) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_ascii_lowercase();
+    }
+    let up = inst_id.to_uppercase();
+    if up.contains("-SWAP") || up.contains("-FUTURES") || up.ends_with("-PERP") {
+        "cross".to_string()
+    } else {
+        "cash".to_string()
+    }
+}
+
+fn map_okx_status(raw: &str) -> OrderStatus {
+    match raw {
+        "live" => OrderStatus::Accepted,
+        "partially_filled" => OrderStatus::PartiallyFilled,
+        "filled" => OrderStatus::Filled,
+        "canceled" | "cancelled" | "mmp_canceled" => OrderStatus::Cancelled,
+        "rejected" => OrderStatus::RiskRejected,
+        _ => OrderStatus::PendingSubmit,
+    }
+}
+
+fn parse_okx_order_item(item: &Value) -> Option<Order> {
+    let ex_id = item.get("ordId").or_else(|| item.get("algoId"))?.as_str()?;
+    let sym = item.get("instId")?.as_str()?.to_uppercase();
+    let side = if item.get("side").and_then(|x| x.as_str()) == Some("sell") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let ts_ns = item
+        .get("uTime")
+        .or_else(|| item.get("cTime"))
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|ms| ms.saturating_mul(1_000_000))
+        .unwrap_or_else(now_ns);
+    let ord_type_str = item.get("ordType").and_then(|x| x.as_str()).unwrap_or("");
+    let otype = match ord_type_str {
+        "market" => OrderType::Market,
+        "conditional" => OrderType::Stop,
+        _ => OrderType::Limit,
+    };
+    Some(Order {
+        id: format!("okx-{ex_id}"),
+        client_order_id: item
+            .get("clOrdId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        symbol: sym,
+        side,
+        order_type: otype,
+        quantity: item
+            .get("sz")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        filled_qty: item
+            .get("accFillSz")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        avg_fill_price: item
+            .get("avgPx")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        limit_price: item
+            .get("px")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .filter(|&p| p > 0.0),
+        stop_price: item
+            .get("triggerPx")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .filter(|&p| p > 0.0),
+        trailing_amount: None,
+        trailing_pct: None,
+        take_profit: item
+            .get("tpTriggerPx")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .filter(|&p| p > 0.0),
+        stop_loss: item
+            .get("slTriggerPx")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .filter(|&p| p > 0.0),
+        oco_group: None,
+        time_in_force: match ord_type_str {
+            "ioc" => TimeInForce::Ioc,
+            "fok" => TimeInForce::Fok,
+            _ => TimeInForce::Gtc,
+        },
+        post_only: ord_type_str == "post_only",
+        queue_ahead_qty: 0.0,
+        effective_ts_ns: ts_ns,
+        pending_cancel_ts_ns: None,
+        status: map_okx_status(item.get("state").and_then(|x| x.as_str()).unwrap_or("live")),
+        fee: item
+            .get("fee")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(f64::abs)
+            .unwrap_or(0.0),
+        slippage: 0.0,
+        created_ts_ns: ts_ns,
+        updated_ts_ns: ts_ns,
+        reject_reason: None,
+        tag: String::new(),
+    })
+}
+
+fn parse_okx_fill_item(item: &Value) -> Option<Fill> {
+    let trade_id = item
+        .get("tradeId")
+        .or_else(|| item.get("billId"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())?;
+    let order_id = item
+        .get("ordId")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown");
+    let sym = item.get("instId")?.as_str()?.to_uppercase();
+    let qty: f64 = item
+        .get("fillSz")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    if qty <= 0.0 {
+        return None;
+    }
+    let price: f64 = item
+        .get("fillPx")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let side = if item.get("side").and_then(|x| x.as_str()) == Some("sell") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let ts_ns = item
+        .get("fillTime")
+        .or_else(|| item.get("ts"))
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|ms| ms.saturating_mul(1_000_000))
+        .unwrap_or_else(now_ns);
+    Some(Fill {
+        fill_id: format!("okx-t-{trade_id}"),
+        order_id: format!("okx-{order_id}"),
+        symbol: sym,
+        side,
+        quantity: qty,
+        price,
+        fee: item
+            .get("fillFee")
+            .or_else(|| item.get("fee"))
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(f64::abs)
+            .unwrap_or(0.0),
+        slippage: 0.0,
+        ts_ns,
+        realized_pnl: item
+            .get("fillPnl")
+            .or_else(|| item.get("pnl"))
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        is_maker: item.get("execType").and_then(|x| x.as_str()) == Some("M"),
+    })
+}
+
+/// Decodes an OKX V5 private WebSocket `orders` frame into normalized `BrokerEvent`s.
+pub fn parse_okx_ws_event(raw_json: &str) -> Vec<BrokerEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let channel = v
+        .pointer("/arg/channel")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if channel != "orders" {
+        return Vec::new();
+    }
+    let Some(arr) = v.get("data").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(fill) = parse_okx_fill_item(item) {
+            out.push(BrokerEvent::Fill(fill));
+        }
+        if let Some(ord) = parse_okx_order_item(item) {
+            out.push(BrokerEvent::OrderUpdate(ord));
+        }
+    }
+    out
+}
+
 pub struct OkxAdapter {
     venue: ExecutionVenue,
     creds: BrokerCredentials,
     passphrase: String,
     base_url: String,
+    ws_url: String,
     arm_live_trading: bool,
     connected: bool,
     account_id: Option<String>,
     open_orders: BTreeMap<String, Order>,
+    active_quotes: BTreeMap<(String, &'static str, String), String>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
+    ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ws_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for OkxAdapter {
+    fn drop(&mut self) {
+        self.stop_ws_task();
+    }
 }
 
 impl OkxAdapter {
@@ -78,15 +316,134 @@ impl OkxAdapter {
             creds,
             passphrase,
             base_url: base_url.trim_end_matches('/').to_string(),
+            ws_url: venue.default_ws_url().to_string(),
             arm_live_trading,
             connected: false,
             account_id: None,
             open_orders: BTreeMap::new(),
+            active_quotes: BTreeMap::new(),
+            event_rx: None,
+            ws_stop_tx: None,
+            ws_task: None,
         })
+    }
+
+    pub fn with_ws_url(mut self, ws_url: String) -> Self {
+        self.ws_url = ws_url;
+        self
     }
 
     fn is_demo(&self) -> bool {
         !self.venue.is_live()
+    }
+
+    fn stop_ws_task(&mut self) {
+        if let Some(tx) = self.ws_stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = self.ws_task.take() {
+            h.abort();
+        }
+    }
+
+    fn spawn_private_ws(&mut self) {
+        self.stop_ws_task();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<BrokerEvent>(256);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        self.event_rx = Some(ev_rx);
+        self.ws_stop_tx = Some(stop_tx);
+
+        let ws_url = self.ws_url.clone();
+        let creds = self.creds.clone();
+        let passphrase = self.passphrase.clone();
+        let venue_label = self.venue.label().to_string();
+        self.ws_task = Some(tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                match tokio_tungstenite::connect_async(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let (mut write, mut read) = ws_stream.split();
+                        let login =
+                            build_okx_ws_login_frame(&creds, &passphrase, Utc::now().timestamp());
+                        let _ = write.send(Message::Text(login.to_string().into())).await;
+                        let sub = json!({
+                            "op": "subscribe",
+                            "args": [{ "channel": "orders", "instType": "ANY" }]
+                        });
+                        let _ = write.send(Message::Text(sub.to_string().into())).await;
+                        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                        ping_iv.tick().await;
+
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = ping_iv.tick() => {
+                                    if write.send(Message::Text("ping".into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if txt == "pong" {
+                                                continue;
+                                            }
+                                            for ev in parse_okx_ws_event(&txt) {
+                                                let _ = ev_tx.send(ev).await;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            if !*stop_rx.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Disconnected(format!(
+                                                    "{venue_label} private WS closed"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        Some(Err(err)) => {
+                                            if !*stop_rx.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                                    "{venue_label} private WS error: {err}"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !*stop_rx.borrow() {
+                            let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                "{venue_label} private WS connect failed: {err}"
+                            )));
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }));
     }
 
     async fn signed_call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
@@ -223,11 +580,14 @@ impl BrokerAdapter for OkxAdapter {
     async fn connect(&mut self) -> Result<BrokerAccountSnapshot> {
         let acct = self.fetch_account().await?;
         self.account_id = Some(acct.account_id.clone());
+        self.spawn_private_ws();
         self.connected = true;
         Ok(acct)
     }
 
     async fn disconnect(&mut self) -> Result<()> {
+        self.stop_ws_task();
+        self.event_rx = None;
         self.connected = false;
         Ok(())
     }
@@ -237,40 +597,84 @@ impl BrokerAdapter for OkxAdapter {
     }
 
     async fn submit_order(&mut self, req: &OrderRequest, _ref_price: f64) -> Result<Order> {
-        let ord_type = if req.post_only {
-            "post_only"
-        } else {
-            match req.order_type {
-                OrderType::Market => "market",
-                _ => match req.time_in_force {
-                    quantlab_core::TimeInForce::Ioc => "ioc",
-                    quantlab_core::TimeInForce::Fok => "fok",
-                    _ => "limit",
-                },
-            }
+        let inst_id = req.symbol.to_uppercase();
+        let td_mode = infer_okx_td_mode(&inst_id, req.td_mode.as_deref());
+        let side_str = match req.side {
+            OrderSide::Buy => "buy",
+            OrderSide::Sell => "sell",
         };
-        let mut payload = json!({
-            "instId": req.symbol.to_uppercase(),
-            "tdMode": "cash",
-            "side": match req.side { OrderSide::Buy => "buy", OrderSide::Sell => "sell" },
-            "ordType": ord_type,
-            "sz": req.quantity.to_string(),
-        });
-        if let Some(px) = req.limit_price {
-            payload["px"] = json!(px.to_string());
-        }
+
+        // Route standalone Stop / StopLimit orders to OKX V5 conditional algo endpoint
+        let (endpoint_path, id_prefix, id_pointer, payload) =
+            if matches!(req.order_type, OrderType::Stop | OrderType::StopLimit) {
+                let mut p = json!({
+                    "instId": inst_id,
+                    "tdMode": td_mode,
+                    "side": side_str,
+                    "ordType": "conditional",
+                    "sz": req.quantity.to_string(),
+                });
+                if let Some(sp) = req.stop_price {
+                    p["triggerPx"] = json!(sp.to_string());
+                }
+                if req.order_type == OrderType::StopLimit {
+                    if let Some(lp) = req.limit_price {
+                        p["orderPx"] = json!(lp.to_string());
+                    }
+                } else {
+                    p["orderPx"] = json!("-1");
+                }
+                ("/api/v5/trade/order-algo", "okx-algo", "/data/0/algoId", p)
+            } else {
+                let ord_type = if req.post_only {
+                    "post_only"
+                } else {
+                    match req.order_type {
+                        OrderType::Market => "market",
+                        _ => match req.time_in_force {
+                            TimeInForce::Ioc => "ioc",
+                            TimeInForce::Fok => "fok",
+                            _ => "limit",
+                        },
+                    }
+                };
+                let mut p = json!({
+                    "instId": inst_id,
+                    "tdMode": td_mode,
+                    "side": side_str,
+                    "ordType": ord_type,
+                    "sz": req.quantity.to_string(),
+                });
+                if let Some(px) = req.limit_price {
+                    p["px"] = json!(px.to_string());
+                }
+                if req.take_profit.is_some() || req.stop_loss.is_some() {
+                    let mut algo = json!({});
+                    if let Some(tp) = req.take_profit {
+                        algo["tpTriggerPx"] = json!(tp.to_string());
+                        algo["tpOrdPx"] = json!("-1");
+                    }
+                    if let Some(sl) = req.stop_loss {
+                        algo["slTriggerPx"] = json!(sl.to_string());
+                        algo["slOrdPx"] = json!("-1");
+                    }
+                    p["attachAlgoOrds"] = json!([algo]);
+                }
+                ("/api/v5/trade/order", "okx", "/data/0/ordId", p)
+            };
+
         let val = self
-            .signed_call("POST", "/api/v5/trade/order", Some(payload))
+            .signed_call("POST", endpoint_path, Some(payload))
             .await?;
         let ex_id = val
-            .pointer("/data/0/ordId")
+            .pointer(id_pointer)
             .and_then(|x| x.as_str())
             .unwrap_or("unknown");
         let ts = now_ns();
         let ord = Order {
-            id: format!("okx-{ex_id}"),
+            id: format!("{id_prefix}-{ex_id}"),
             client_order_id: req.client_order_id.clone().unwrap_or_default(),
-            symbol: req.symbol.to_uppercase(),
+            symbol: inst_id,
             side: req.side,
             order_type: req.order_type,
             quantity: req.quantity,
@@ -309,38 +713,158 @@ impl BrokerAdapter for OkxAdapter {
         ask_size: f64,
         tag: &str,
     ) -> Result<Vec<Order>> {
-        let _ = self.cancel_all(Some(symbol)).await;
-        let mut out = Vec::new();
-        if let Some(bp) = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0) {
-            let mut r =
-                OrderRequest::simple(symbol.into(), OrderSide::Buy, OrderType::Limit, bid_size);
-            r.limit_price = Some(bp);
-            r.post_only = true;
-            r.tag = tag.to_string();
-            out.push(self.submit_order(&r, bp).await?);
+        let sym_u = symbol.to_uppercase();
+        let bid_target = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0);
+        let ask_target = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0);
+        let bid_key = (sym_u.clone(), "buy", tag.to_string());
+        let ask_key = (sym_u.clone(), "sell", tag.to_string());
+        let existing_bid = self.active_quotes.get(&bid_key).cloned();
+        let existing_ask = self.active_quotes.get(&ask_key).cloned();
+
+        if bid_target.is_none() {
+            if let Some(old_id) = existing_bid.as_deref() {
+                let _ = self.cancel_order(old_id).await;
+                self.active_quotes.remove(&bid_key);
+            }
         }
-        if let Some(ap) = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0) {
-            let mut r =
-                OrderRequest::simple(symbol.into(), OrderSide::Sell, OrderType::Limit, ask_size);
-            r.limit_price = Some(ap);
+        if ask_target.is_none() {
+            if let Some(old_id) = existing_ask.as_deref() {
+                let _ = self.cancel_order(old_id).await;
+                self.active_quotes.remove(&ask_key);
+            }
+        }
+
+        let mut amend_reqs = Vec::new();
+        let mut amend_meta: Vec<(OrderSide, f64, f64, String, (String, &'static str, String))> =
+            Vec::new();
+        let mut fresh_reqs = Vec::new();
+
+        for (side, target_px, sz, existing_id, qkey) in [
+            (OrderSide::Buy, bid_target, bid_size, existing_bid, bid_key),
+            (OrderSide::Sell, ask_target, ask_size, existing_ask, ask_key),
+        ] {
+            let Some(px) = target_px else {
+                continue;
+            };
+            if let Some(old_id) = existing_id {
+                let ex_id = old_id.strip_prefix("okx-").unwrap_or(&old_id).to_string();
+                amend_reqs.push(json!({
+                    "instId": sym_u,
+                    "ordId": ex_id,
+                    "newSz": sz.to_string(),
+                    "newPx": px.to_string(),
+                }));
+                amend_meta.push((side, px, sz, old_id, qkey));
+            } else {
+                fresh_reqs.push((side, px, sz, qkey));
+            }
+        }
+
+        let mut out = Vec::new();
+        if !amend_reqs.is_empty() {
+            match self
+                .signed_call(
+                    "POST",
+                    "/api/v5/trade/amend-batch-orders",
+                    Some(Value::Array(amend_reqs)),
+                )
+                .await
+            {
+                Ok(val) => {
+                    let list = val
+                        .get("data")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let ts = now_ns();
+                    for (idx, (side, px, sz, old_id, qkey)) in amend_meta.into_iter().enumerate() {
+                        let new_id = list
+                            .get(idx)
+                            .and_then(|r| r.get("ordId"))
+                            .and_then(|x| x.as_str())
+                            .map(|id| format!("okx-{id}"))
+                            .unwrap_or_else(|| old_id.clone());
+                        if new_id != old_id {
+                            self.open_orders.remove(&old_id);
+                        }
+                        let ord = Order {
+                            id: new_id.clone(),
+                            client_order_id: String::new(),
+                            symbol: sym_u.clone(),
+                            side,
+                            order_type: OrderType::Limit,
+                            quantity: sz,
+                            filled_qty: 0.0,
+                            avg_fill_price: 0.0,
+                            limit_price: Some(px),
+                            stop_price: None,
+                            trailing_amount: None,
+                            trailing_pct: None,
+                            take_profit: None,
+                            stop_loss: None,
+                            oco_group: None,
+                            time_in_force: TimeInForce::Gtc,
+                            post_only: true,
+                            queue_ahead_qty: 0.0,
+                            effective_ts_ns: ts,
+                            pending_cancel_ts_ns: None,
+                            status: OrderStatus::Accepted,
+                            fee: 0.0,
+                            slippage: 0.0,
+                            created_ts_ns: ts,
+                            updated_ts_ns: ts,
+                            reject_reason: None,
+                            tag: tag.to_string(),
+                        };
+                        self.open_orders.insert(new_id.clone(), ord.clone());
+                        self.active_quotes.insert(qkey, new_id);
+                        out.push(ord);
+                    }
+                }
+                Err(_) => {
+                    for (side, px, sz, _, qkey) in amend_meta {
+                        fresh_reqs.push((side, px, sz, qkey));
+                    }
+                }
+            }
+        }
+
+        for (side, px, sz, qkey) in fresh_reqs {
+            let mut r = OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, sz);
+            r.limit_price = Some(px);
             r.post_only = true;
             r.tag = tag.to_string();
-            out.push(self.submit_order(&r, ap).await?);
+            let ord = self.submit_order(&r, px).await?;
+            self.active_quotes.insert(qkey, ord.id.clone());
+            out.push(ord);
         }
         Ok(out)
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
-        let ex_id = order_id.strip_prefix("okx-").unwrap_or(order_id);
+        let ex_id = order_id
+            .strip_prefix("okx-algo-")
+            .or_else(|| order_id.strip_prefix("okx-"))
+            .unwrap_or(order_id);
         let sym = self
             .open_orders
             .get(order_id)
             .map(|o| o.symbol.clone())
             .ok_or_else(|| anyhow!("Unknown OKX order id: {order_id}"))?;
-        let payload = json!({ "instId": sym, "ordId": ex_id });
-        self.signed_call("POST", "/api/v5/trade/cancel-order", Some(payload))
-            .await?;
+        let (path, payload) = if order_id.starts_with("okx-algo-") {
+            (
+                "/api/v5/trade/cancel-algos",
+                json!([{ "instId": sym, "algoId": ex_id }]),
+            )
+        } else {
+            (
+                "/api/v5/trade/cancel-order",
+                json!({ "instId": sym, "ordId": ex_id }),
+            )
+        };
+        self.signed_call("POST", path, Some(payload)).await?;
         self.open_orders.remove(order_id);
+        self.active_quotes.retain(|_, v| v != order_id);
         Ok(())
     }
 
@@ -385,18 +909,60 @@ impl BrokerAdapter for OkxAdapter {
 
     async fn reconcile(&mut self) -> Result<BrokerReconciliation> {
         let acct = self.fetch_account().await?;
+        let mut warnings = Vec::new();
+        let mut open = Vec::new();
+
+        match self
+            .signed_call("GET", "/api/v5/trade/orders-pending", None)
+            .await
+        {
+            Ok(val) => {
+                if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
+                    self.open_orders.clear();
+                    for item in arr {
+                        if let Some(ord) = parse_okx_order_item(item) {
+                            if ord.status.is_open() {
+                                self.open_orders.insert(ord.id.clone(), ord.clone());
+                                open.push(ord);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("OKX open orders reconcile failed: {err}"));
+                open = self.open_orders.values().cloned().collect();
+            }
+        }
+
+        let mut recent_fills = Vec::new();
+        match self
+            .signed_call("GET", "/api/v5/trade/fills?limit=50", None)
+            .await
+        {
+            Ok(val) => {
+                if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        if let Some(f) = parse_okx_fill_item(item) {
+                            recent_fills.push(f);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("OKX fills reconcile failed: {err}"));
+            }
+        }
+
         Ok(BrokerReconciliation {
             account: acct,
-            open_orders: self.open_orders.values().cloned().collect(),
-            recent_fills: Vec::new(),
-            warnings: Vec::new(),
+            open_orders: open,
+            recent_fills,
+            warnings,
         })
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
-        if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-        }
-        Ok(None)
+        Ok(crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await)
     }
 }

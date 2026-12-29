@@ -230,12 +230,17 @@ impl LiveFeedRecorderManager {
         let provenance = match req.feed_source {
             MarketFeedSource::BinanceWs
             | MarketFeedSource::BinanceHftL2
+            | MarketFeedSource::BybitWs
+            | MarketFeedSource::OkxWs
+            | MarketFeedSource::AlpacaWs
             | MarketFeedSource::IbkrTws => DataProvenance::LiveRecorded,
             MarketFeedSource::SimulatedTick => DataProvenance::Synthetic,
         };
 
-        let is_l2 = matches!(req.feed_source, MarketFeedSource::BinanceHftL2)
-            || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2);
+        let is_l2 = matches!(
+            req.feed_source,
+            MarketFeedSource::BinanceHftL2 | MarketFeedSource::BybitWs | MarketFeedSource::OkxWs
+        ) || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2);
         let schema_kind = if is_l2 {
             DatasetSchemaKind::OrderBookL2
         } else {
@@ -244,7 +249,11 @@ impl LiveFeedRecorderManager {
 
         let ibkr_cfg = req.ibkr.unwrap_or(default_ibkr);
         let asset_class = req.asset_class.unwrap_or_else(|| match req.feed_source {
-            MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => AssetClass::Crypto,
+            MarketFeedSource::BinanceWs
+            | MarketFeedSource::BinanceHftL2
+            | MarketFeedSource::BybitWs
+            | MarketFeedSource::OkxWs => AssetClass::Crypto,
+            MarketFeedSource::AlpacaWs => AssetClass::Equity,
             MarketFeedSource::IbkrTws => match ibkr_cfg.sec_type.trim().to_uppercase().as_str() {
                 "FUT" => AssetClass::Futures,
                 "CASH" => AssetClass::Forex,
@@ -257,6 +266,9 @@ impl LiveFeedRecorderManager {
         let feed_tag = match req.feed_source {
             MarketFeedSource::BinanceHftL2 => "live-l2",
             MarketFeedSource::BinanceWs => "live-l1",
+            MarketFeedSource::BybitWs => "bybit-l2",
+            MarketFeedSource::OkxWs => "okx-l2",
+            MarketFeedSource::AlpacaWs => "alpaca-l1",
             MarketFeedSource::IbkrTws => "ibkr-live",
             MarketFeedSource::SimulatedTick => "sim-rec",
         };
@@ -341,6 +353,53 @@ impl LiveFeedRecorderManager {
                         } else {
                             crate::adapters::stream_binance_hft_l2(feed_sym, pkt_tx, feed_stop)
                                 .await
+                        }
+                    }
+                    MarketFeedSource::BybitWs => {
+                        if let Some(url) = ws_override {
+                            let clean = feed_sym.replace('-', "").replace('/', "");
+                            crate::adapters::stream_bybit_public_ws_url(
+                                clean, &url, true, pkt_tx, feed_stop,
+                            )
+                            .await
+                        } else {
+                            crate::adapters::stream_bybit_public_ws(
+                                feed_sym, false, true, pkt_tx, feed_stop,
+                            )
+                            .await
+                        }
+                    }
+                    MarketFeedSource::OkxWs => {
+                        if let Some(url) = ws_override {
+                            crate::adapters::stream_okx_public_ws_url(
+                                feed_sym, &url, true, pkt_tx, feed_stop,
+                            )
+                            .await
+                        } else {
+                            crate::adapters::stream_okx_public_ws(
+                                feed_sym, false, true, pkt_tx, feed_stop,
+                            )
+                            .await
+                        }
+                    }
+                    MarketFeedSource::AlpacaWs => {
+                        let api_key = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
+                        let api_secret = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
+                        if let Some(url) = ws_override {
+                            crate::adapters::stream_alpaca_public_ws_url(
+                                feed_sym,
+                                &url,
+                                &api_key,
+                                &api_secret,
+                                pkt_tx,
+                                feed_stop,
+                            )
+                            .await
+                        } else {
+                            crate::adapters::stream_alpaca_public_ws(
+                                feed_sym, api_key, api_secret, false, pkt_tx, feed_stop,
+                            )
+                            .await
                         }
                     }
                     MarketFeedSource::IbkrTws => {

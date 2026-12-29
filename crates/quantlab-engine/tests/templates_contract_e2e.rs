@@ -27,8 +27,8 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
 
     let templates = store.list_templates().expect("list templates");
     assert!(
-        templates.len() >= 8,
-        "Expected at least 8 starter templates, found {}",
+        templates.len() >= 10,
+        "Expected at least 10 starter templates, found {}",
         templates.len()
     );
 

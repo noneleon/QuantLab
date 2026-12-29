@@ -218,13 +218,14 @@ impl MatchingEngine {
                 raw_qty, symbol, props.lot_size
             ))
         } else {
-            risk.check_order_with_specs(
+            risk.check_order_with_specs_at(
                 &req,
                 ref_price,
                 &snap,
                 &self.config,
                 &self.open_orders,
                 &self.symbols,
+                ts_ns,
             )
         };
         if !decision.approved {
@@ -438,8 +439,9 @@ impl MatchingEngine {
                         }
                         self.record_order(order.clone());
                         self.fills.push(fill.clone());
+                        risk.record_fill();
                         if order.status == OrderStatus::Filled {
-                            self.cancel_oco_siblings(&order, ts_ns);
+                            self.cancel_oco_siblings(&order, ts_ns, risk);
                         }
                         self.spawn_bracket_children(
                             &order,
@@ -471,7 +473,8 @@ impl MatchingEngine {
             let fill = self.execute_fill_qty(&mut order, qty, base_px, false, ts_ns, portfolio);
             self.record_order(order.clone());
             self.fills.push(fill.clone());
-            self.cancel_oco_siblings(&order, ts_ns);
+            risk.record_fill();
+            self.cancel_oco_siblings(&order, ts_ns, risk);
             self.spawn_bracket_children(&order, fill.quantity, fill.price, ts_ns, risk, portfolio);
             return (order, Some(fill));
         }
@@ -497,7 +500,8 @@ impl MatchingEngine {
                         self.execute_fill_qty(&mut order, qty, fill_px, false, ts_ns, portfolio);
                     self.record_order(order.clone());
                     self.fills.push(fill.clone());
-                    self.cancel_oco_siblings(&order, ts_ns);
+                    risk.record_fill();
+                    self.cancel_oco_siblings(&order, ts_ns, risk);
                     self.spawn_bracket_children(
                         &order,
                         fill.quantity,
@@ -593,7 +597,7 @@ impl MatchingEngine {
                     .unwrap_or(false);
                 if !keep {
                     if let Some((old_id, _, _)) = existing_bid {
-                        self.cancel_order(&old_id, ts_ns);
+                        self.cancel_order_tracked(&old_id, ts_ns, risk);
                     }
                     let mut req = OrderRequest::simple(
                         sym.clone(),
@@ -617,7 +621,7 @@ impl MatchingEngine {
             }
             None => {
                 if let Some((old_id, _, _)) = existing_bid {
-                    self.cancel_order(&old_id, ts_ns);
+                    self.cancel_order_tracked(&old_id, ts_ns, risk);
                 }
             }
         }
@@ -651,7 +655,7 @@ impl MatchingEngine {
                     .unwrap_or(false);
                 if !keep {
                     if let Some((old_id, _, _)) = existing_ask {
-                        self.cancel_order(&old_id, ts_ns);
+                        self.cancel_order_tracked(&old_id, ts_ns, risk);
                     }
                     let mut req =
                         OrderRequest::simple(sym, OrderSide::Sell, OrderType::Limit, q_ask_size);
@@ -671,7 +675,7 @@ impl MatchingEngine {
             }
             None => {
                 if let Some((old_id, _, _)) = existing_ask {
-                    self.cancel_order(&old_id, ts_ns);
+                    self.cancel_order_tracked(&old_id, ts_ns, risk);
                 }
             }
         }
@@ -822,7 +826,7 @@ impl MatchingEngine {
         }
     }
 
-    fn cancel_oco_siblings(&mut self, filled_order: &Order, ts_ns: TimestampNs) {
+    fn cancel_oco_siblings(&mut self, filled_order: &Order, ts_ns: TimestampNs, risk: &RiskGate) {
         let Some(ref gid) = filled_order.oco_group else {
             return;
         };
@@ -837,7 +841,21 @@ impl MatchingEngine {
         });
         for cid in cancelled_ids {
             self.cancel_recorded_by_id(&cid, ts_ns);
+            risk.record_cancel();
         }
+    }
+
+    pub fn cancel_order_tracked(
+        &mut self,
+        order_id: &str,
+        ts_ns: TimestampNs,
+        risk: &RiskGate,
+    ) -> Option<Order> {
+        let res = self.cancel_order(order_id, ts_ns);
+        if res.is_some() {
+            risk.record_cancel();
+        }
+        res
     }
 
     pub fn cancel_order(&mut self, order_id: &str, ts_ns: TimestampNs) -> Option<Order> {
@@ -921,6 +939,19 @@ impl MatchingEngine {
             return true;
         }
         false
+    }
+
+    pub fn cancel_all_tracked(
+        &mut self,
+        symbol: Option<&str>,
+        ts_ns: TimestampNs,
+        risk: &RiskGate,
+    ) -> Vec<Order> {
+        let res = self.cancel_all(symbol, ts_ns);
+        for _ in &res {
+            risk.record_cancel();
+        }
+        res
     }
 
     pub fn cancel_all(&mut self, symbol: Option<&str>, ts_ns: TimestampNs) -> Vec<Order> {
@@ -1110,6 +1141,7 @@ impl MatchingEngine {
                     }
                     self.sync_recorded_order(&ord);
                     self.fills.push(fill.clone());
+                    risk.record_fill();
                     executed.push((ord.clone(), fill));
                     if ord.status.is_open() {
                         remaining.push(ord);
@@ -1157,6 +1189,7 @@ impl MatchingEngine {
             });
             for cid in oco_cancelled {
                 self.cancel_recorded_by_id(&cid, ts_ns);
+                risk.record_cancel();
             }
         }
 

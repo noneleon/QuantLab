@@ -952,6 +952,9 @@ export function DataCatalogPage() {
               >
                 <option value="binance_hft_l2">Binance HFT L2 (@depth5 + @aggTrade)</option>
                 <option value="binance_ws">Binance L1 (@bookTicker)</option>
+                <option value="bybit_ws">Bybit V5 Public WS (L2 + Ticker)</option>
+                <option value="okx_ws">OKX V5 Public WS (books5 + Ticker)</option>
+                <option value="alpaca_ws">Alpaca Markets WS (IEX Quotes + Trades)</option>
                 <option value="ibkr_tws">IBKR TWS / Gateway (Socket Stream)</option>
                 <option value="simulated_tick">Synthetic Sim Stream (Tagged Synthetic)</option>
               </select>

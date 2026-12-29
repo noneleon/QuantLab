@@ -161,7 +161,11 @@ impl BrokerAdapter for LocalPaperAdapter {
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
-        if self.matching.cancel_order(order_id, now_ns()).is_some() {
+        if self
+            .matching
+            .cancel_order_tracked(order_id, now_ns(), &self.risk)
+            .is_some()
+        {
             Ok(())
         } else {
             Err(anyhow!("Open order not found: {order_id}"))
@@ -169,7 +173,10 @@ impl BrokerAdapter for LocalPaperAdapter {
     }
 
     async fn cancel_all(&mut self, symbol: Option<&str>) -> Result<usize> {
-        Ok(self.matching.cancel_all(symbol, now_ns()).len())
+        Ok(self
+            .matching
+            .cancel_all_tracked(symbol, now_ns(), &self.risk)
+            .len())
     }
 
     async fn flatten_all(&mut self, symbol: Option<&str>) -> Result<Vec<Order>> {

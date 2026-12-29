@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::adapters::validate_loopback_ws_override;
 use crate::http::validate_loopback_http_override;
 use crate::ibkr::{ExecutionVenue, IbkrConfig};
 
@@ -112,6 +113,25 @@ pub fn validate_venue_arming(
     Ok(validated_override)
 }
 
+/// Validates an optional broker WebSocket override URL (`ws://127.0.0.1:<port>/...` or `ws://localhost:<port>/...`)
+/// strictly gated behind `allow_loopback_overrides`.
+pub fn validate_broker_ws_override(
+    ws_override: Option<&str>,
+    allow_loopback_overrides: bool,
+) -> Result<Option<String>> {
+    match ws_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !allow_loopback_overrides {
+                bail!(
+                    "Broker ws_endpoint_override is disabled unless QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES=1"
+                );
+            }
+            Ok(Some(validate_loopback_ws_override(raw)?))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Resolves the active REST base URL, guaranteeing strict Testnet/Demo/Paper vs. Live isolation.
 pub fn resolve_venue_base_url(
     venue: ExecutionVenue,
@@ -120,6 +140,29 @@ pub fn resolve_venue_base_url(
     validated_loopback_override
         .map(ToString::to_string)
         .unwrap_or_else(|| venue.default_rest_url().to_string())
+}
+
+/// Resolves the active private WebSocket URL, defaulting strictly to `venue.default_ws_url()`.
+pub fn resolve_venue_ws_url(venue: ExecutionVenue, validated_ws_override: Option<&str>) -> String {
+    validated_ws_override
+        .map(ToString::to_string)
+        .unwrap_or_else(|| venue.default_ws_url().to_string())
+}
+
+/// Drains one event from a broker adapter's bounded private event channel.
+/// Returns immediately via `try_recv()` when `wait.is_zero()`, or awaits up to `wait`.
+pub(crate) async fn poll_event_from_rx(
+    rx_opt: &mut Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
+    wait: Duration,
+) -> Option<BrokerEvent> {
+    let rx = rx_opt.as_mut()?;
+    if wait.is_zero() {
+        return rx.try_recv().ok();
+    }
+    match tokio::time::timeout(wait, rx.recv()).await {
+        Ok(Some(ev)) => Some(ev),
+        _ => None,
+    }
 }
 
 /// Unified asynchronous execution & market-data adapter contract shared across
@@ -198,37 +241,59 @@ pub fn build_api_broker_adapter(
     allow_loopback_overrides: bool,
     vault: &Arc<dyn SecretVault>,
 ) -> Result<Box<dyn BrokerAdapter>> {
+    build_api_broker_adapter_with_ws(
+        venue,
+        credential_profile,
+        arm_live_trading,
+        endpoint_override,
+        None,
+        allow_loopback_overrides,
+        vault,
+    )
+}
+
+/// Extended factory also accepting a loopback-validated private WebSocket override URL.
+pub fn build_api_broker_adapter_with_ws(
+    venue: ExecutionVenue,
+    credential_profile: Option<&str>,
+    arm_live_trading: bool,
+    endpoint_override: Option<&str>,
+    ws_endpoint_override: Option<&str>,
+    allow_loopback_overrides: bool,
+    vault: &Arc<dyn SecretVault>,
+) -> Result<Box<dyn BrokerAdapter>> {
     let validated_override = validate_venue_arming(
         venue,
         arm_live_trading,
         endpoint_override,
         allow_loopback_overrides,
     )?;
+    let validated_ws_override =
+        validate_broker_ws_override(ws_endpoint_override, allow_loopback_overrides)?;
     let profile_id = credential_profile
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("{} requires a saved credential_profile", venue.label()))?;
     let creds = vault.load_broker_credentials(profile_id)?;
     let base_url = resolve_venue_base_url(venue, validated_override.as_deref());
+    let ws_url = resolve_venue_ws_url(venue, validated_ws_override.as_deref());
 
     match venue {
         ExecutionVenue::BinanceSpotTestnet | ExecutionVenue::BinanceSpotLive => Ok(Box::new(
-            BinanceSpotAdapter::new(venue, creds, base_url, arm_live_trading),
+            BinanceSpotAdapter::new(venue, creds, base_url, arm_live_trading).with_ws_url(ws_url),
         )),
         ExecutionVenue::BinanceFuturesTestnet | ExecutionVenue::BinanceFuturesLive => Ok(Box::new(
-            BinanceUsdmFuturesAdapter::new(venue, creds, base_url, arm_live_trading),
+            BinanceUsdmFuturesAdapter::new(venue, creds, base_url, arm_live_trading)
+                .with_ws_url(ws_url),
         )),
         ExecutionVenue::BybitTestnet | ExecutionVenue::BybitLive => Ok(Box::new(
-            BybitAdapter::new(venue, creds, base_url, arm_live_trading),
+            BybitAdapter::new(venue, creds, base_url, arm_live_trading).with_ws_url(ws_url),
         )),
-        ExecutionVenue::OkxDemo | ExecutionVenue::OkxLive => Ok(Box::new(OkxAdapter::new(
-            venue,
-            creds,
-            base_url,
-            arm_live_trading,
-        )?)),
+        ExecutionVenue::OkxDemo | ExecutionVenue::OkxLive => Ok(Box::new(
+            OkxAdapter::new(venue, creds, base_url, arm_live_trading)?.with_ws_url(ws_url),
+        )),
         ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => Ok(Box::new(
-            AlpacaAdapter::new(venue, creds, base_url, arm_live_trading),
+            AlpacaAdapter::new(venue, creds, base_url, arm_live_trading).with_ws_url(ws_url),
         )),
         ExecutionVenue::LocalPaper | ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
             bail!(

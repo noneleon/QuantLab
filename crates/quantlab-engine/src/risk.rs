@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use quantlab_core::{
     now_ns, AccountType, ExecutionConfig, Fill, Order, OrderRequest, OrderSide, OrderType,
     PortfolioSnapshot, RiskConfig, SymbolPropertiesRegistry,
@@ -8,6 +9,15 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
 const NS_PER_DAY: i64 = 86_400 * NS_PER_SEC;
 const SLIPPAGE_BREACH_STREAK_LIMIT: u32 = 3;
+
+#[derive(Debug, Default)]
+struct OrderRateState {
+    order_timestamps_ns: VecDeque<i64>,
+    total_orders_submitted: u64,
+    total_cancels: u64,
+    total_fills: u64,
+    consecutive_slippage_breaches: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct RiskDecision {
@@ -29,6 +39,13 @@ impl RiskDecision {
             reason: Some(reason.into()),
         }
     }
+}
+
+pub fn is_flatten_order_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "kill-switch-flatten" | "daily-loss-flatten" | "flatten" | "liquidate"
+    )
 }
 
 #[derive(Default)]
@@ -77,11 +94,7 @@ pub struct RiskGate {
     pub daily_start_equity: f64,
     pub current_utc_day: i64,
     pub daily_loss_triggered: bool,
-    order_timestamps_ns: VecDeque<i64>,
-    total_orders_submitted: u64,
-    total_cancels: u64,
-    total_fills: u64,
-    consecutive_slippage_breaches: u32,
+    rate_state: Mutex<OrderRateState>,
 }
 
 impl RiskGate {
@@ -93,11 +106,7 @@ impl RiskGate {
             daily_start_equity: eq,
             current_utc_day: now_ns().div_euclid(NS_PER_DAY),
             daily_loss_triggered: false,
-            order_timestamps_ns: VecDeque::new(),
-            total_orders_submitted: 0,
-            total_cancels: 0,
-            total_fills: 0,
-            consecutive_slippage_breaches: 0,
+            rate_state: Mutex::new(OrderRateState::default()),
         }
     }
 
@@ -120,11 +129,12 @@ impl RiskGate {
         self.current_utc_day = ts_ns.div_euclid(NS_PER_DAY);
         self.daily_start_equity = equity.max(1.0);
         self.daily_loss_triggered = false;
-        self.order_timestamps_ns.clear();
-        self.total_orders_submitted = 0;
-        self.total_cancels = 0;
-        self.total_fills = 0;
-        self.consecutive_slippage_breaches = 0;
+        let mut st = self.rate_state.lock();
+        st.order_timestamps_ns.clear();
+        st.total_orders_submitted = 0;
+        st.total_cancels = 0;
+        st.total_fills = 0;
+        st.consecutive_slippage_breaches = 0;
     }
 
     pub fn daily_loss_usd(&self, equity: f64) -> f64 {
@@ -160,16 +170,17 @@ impl RiskGate {
     }
 
     /// Sliding-window token-bucket rate limiter guarding against runaway order/cancel loops.
-    pub fn check_and_record_order_rate(&mut self, ts_ns: i64) -> RiskDecision {
-        while let Some(&oldest) = self.order_timestamps_ns.front() {
+    pub fn check_and_record_order_rate(&self, ts_ns: i64) -> RiskDecision {
+        let mut st = self.rate_state.lock();
+        while let Some(&oldest) = st.order_timestamps_ns.front() {
             if ts_ns.saturating_sub(oldest) > NS_PER_MIN {
-                self.order_timestamps_ns.pop_front();
+                st.order_timestamps_ns.pop_front();
             } else {
                 break;
             }
         }
         if self.config.max_orders_per_min > 0
-            && self.order_timestamps_ns.len() >= self.config.max_orders_per_min as usize
+            && st.order_timestamps_ns.len() >= self.config.max_orders_per_min as usize
         {
             return RiskDecision::reject(format!(
                 "Order rate throttle: {} orders/min limit exceeded",
@@ -177,7 +188,7 @@ impl RiskGate {
             ));
         }
         if self.config.max_orders_per_sec > 0 {
-            let in_last_sec = self
+            let in_last_sec = st
                 .order_timestamps_ns
                 .iter()
                 .rev()
@@ -191,32 +202,32 @@ impl RiskGate {
             }
         }
         if self.config.max_cancel_to_fill_ratio > 0.0
-            && self.total_orders_submitted >= self.config.cancel_ratio_min_orders as u64
+            && st.total_orders_submitted >= self.config.cancel_ratio_min_orders as u64
         {
-            let ratio = self.total_cancels as f64 / self.total_fills.max(1) as f64;
+            let ratio = st.total_cancels as f64 / st.total_fills.max(1) as f64;
             if ratio > self.config.max_cancel_to_fill_ratio {
                 return RiskDecision::reject(format!(
                     "Cancel-to-fill throttle: ratio {ratio:.2} exceeds max {:.2} after {} orders",
-                    self.config.max_cancel_to_fill_ratio, self.total_orders_submitted
+                    self.config.max_cancel_to_fill_ratio, st.total_orders_submitted
                 ));
             }
         }
-        self.order_timestamps_ns.push_back(ts_ns);
-        self.total_orders_submitted += 1;
+        st.order_timestamps_ns.push_back(ts_ns);
+        st.total_orders_submitted += 1;
         RiskDecision::allow()
     }
 
-    pub fn record_cancel(&mut self) {
-        self.total_cancels += 1;
+    pub fn record_cancel(&self) {
+        self.rate_state.lock().total_cancels += 1;
     }
 
-    pub fn record_fill(&mut self) {
-        self.total_fills += 1;
+    pub fn record_fill(&self) {
+        self.rate_state.lock().total_fills += 1;
     }
 
     /// Checks realized adverse arrival slippage (bps) on a fill and returns an anomaly message
     /// when `max_realized_slippage_bps` is breached consecutively.
-    pub fn record_arrival_slippage(&mut self, fill: &Fill, arrival_price: f64) -> Option<String> {
+    pub fn record_arrival_slippage(&self, fill: &Fill, arrival_price: f64) -> Option<String> {
         if self.config.max_realized_slippage_bps <= 0.0
             || arrival_price <= 0.0
             || !arrival_price.is_finite()
@@ -227,19 +238,20 @@ impl RiskGate {
             OrderSide::Buy => (fill.price - arrival_price) / arrival_price * 10_000.0,
             OrderSide::Sell => (arrival_price - fill.price) / arrival_price * 10_000.0,
         };
+        let mut st = self.rate_state.lock();
         if adverse_bps > self.config.max_realized_slippage_bps {
-            self.consecutive_slippage_breaches += 1;
-            if self.consecutive_slippage_breaches >= SLIPPAGE_BREACH_STREAK_LIMIT {
+            st.consecutive_slippage_breaches += 1;
+            if st.consecutive_slippage_breaches >= SLIPPAGE_BREACH_STREAK_LIMIT {
                 return Some(format!(
                     "Slippage anomaly: {} consecutive fills exceeded {:.1} bps adverse arrival slippage (latest {:.2} bps on {})",
-                    self.consecutive_slippage_breaches,
+                    st.consecutive_slippage_breaches,
                     self.config.max_realized_slippage_bps,
                     adverse_bps,
                     fill.symbol
                 ));
             }
         } else {
-            self.consecutive_slippage_breaches = 0;
+            st.consecutive_slippage_breaches = 0;
         }
         None
     }
@@ -279,7 +291,54 @@ impl RiskGate {
         open_orders: &[Order],
         symbol_specs: &SymbolPropertiesRegistry,
     ) -> RiskDecision {
-        if self.config.kill_switch_active {
+        self.check_order_with_specs_inner(
+            req,
+            ref_price,
+            portfolio,
+            exec_cfg,
+            open_orders,
+            symbol_specs,
+            None,
+        )
+    }
+
+    /// Full pre-trade risk check that also enforces sliding-window order-rate and cancel-to-fill
+    /// throttling at `ts_ns` for every non-risk-reducing, non-flatten order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_order_with_specs_at(
+        &self,
+        req: &OrderRequest,
+        ref_price: f64,
+        portfolio: &PortfolioSnapshot,
+        exec_cfg: &ExecutionConfig,
+        open_orders: &[Order],
+        symbol_specs: &SymbolPropertiesRegistry,
+        ts_ns: i64,
+    ) -> RiskDecision {
+        self.check_order_with_specs_inner(
+            req,
+            ref_price,
+            portfolio,
+            exec_cfg,
+            open_orders,
+            symbol_specs,
+            Some(ts_ns),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_order_with_specs_inner(
+        &self,
+        req: &OrderRequest,
+        ref_price: f64,
+        portfolio: &PortfolioSnapshot,
+        exec_cfg: &ExecutionConfig,
+        open_orders: &[Order],
+        symbol_specs: &SymbolPropertiesRegistry,
+        rate_ts_ns: Option<i64>,
+    ) -> RiskDecision {
+        let is_flatten_tag = is_flatten_order_tag(&req.tag);
+        if self.config.kill_switch_active && !is_flatten_tag {
             return RiskDecision::reject("KILL SWITCH ACTIVE — all new orders blocked");
         }
         if !req.quantity.is_finite() || req.quantity <= 0.0 {
@@ -634,6 +693,15 @@ impl RiskGate {
                         "Projected gross leverage {projected_leverage:.2}x (exposure ${gross_after:.2} / equity ${:.2}) exceeds max_leverage {max_lev:.2}x",
                         portfolio.equity
                     ));
+                }
+            }
+        }
+
+        if let Some(ts_ns) = rate_ts_ns {
+            if !is_reducing && !is_flatten_tag {
+                let rate_dec = self.check_and_record_order_rate(ts_ns);
+                if !rate_dec.approved {
+                    return rate_dec;
                 }
             }
         }

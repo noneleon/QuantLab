@@ -10,6 +10,9 @@ pub enum MarketFeedSource {
     SimulatedTick,
     BinanceWs,
     BinanceHftL2,
+    BybitWs,
+    OkxWs,
+    AlpacaWs,
     IbkrTws,
 }
 
@@ -428,6 +431,533 @@ pub async fn stream_binance_hft_l2_url(
                             .is_err()
                         {
                             break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams real-time Bybit V5 public `tickers.{sym}` and optional `orderbook.50.{sym}` snapshots/deltas.
+pub async fn stream_bybit_public_ws(
+    symbol: String,
+    is_testnet: bool,
+    depth_l2: bool,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let sym_upper = validate_market_symbol(&symbol)?
+        .replace('-', "")
+        .replace('/', "");
+    let url = if is_testnet {
+        "wss://stream-testnet.bybit.com/v5/public/linear"
+    } else {
+        "wss://stream.bybit.com/v5/public/linear"
+    };
+    stream_bybit_public_ws_url(sym_upper, url, depth_l2, tx, stop_rx).await
+}
+
+pub async fn stream_bybit_public_ws_url(
+    sym_upper: String,
+    url: &str,
+    depth_l2: bool,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use futures_util::SinkExt;
+    use std::collections::BTreeMap;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (ws_stream, _) = connect_async(url).await?;
+    let (mut write, mut read) = ws_stream.split();
+
+    let mut args = vec![format!("tickers.{sym_upper}")];
+    if depth_l2 {
+        args.push(format!("orderbook.50.{sym_upper}"));
+    }
+    let sub = serde_json::json!({ "op": "subscribe", "args": args });
+    write.send(Message::Text(sub.to_string().into())).await?;
+
+    let mut bid_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut ask_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut best_bid = 0.0_f64;
+    let mut best_ask = 0.0_f64;
+    let mut best_bid_sz = 1.0_f64;
+    let mut best_ask_sz = 1.0_f64;
+    let mut latest_book: Option<OrderBookSnapshot> = None;
+    let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(20));
+    ping_iv.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ping_iv.tick() => {
+                if write.send(Message::Text(r#"{"op":"ping"}"#.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = read.next() => {
+                let Some(Ok(frame)) = msg else { break; };
+                let Message::Text(txt) = frame else { continue; };
+                let Ok(root) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                let topic = root.get("topic").and_then(|v| v.as_str()).unwrap_or("");
+                let data = &root["data"];
+                let ts_ns = root
+                    .get("ts")
+                    .and_then(|v| v.as_i64())
+                    .map(|ms| ms.saturating_mul(1_000_000))
+                    .filter(|&ns| ns > 0)
+                    .unwrap_or_else(now_ns);
+
+                if topic.starts_with("orderbook.") {
+                    let is_snapshot = root.get("type").and_then(|v| v.as_str()) == Some("snapshot");
+                    if is_snapshot {
+                        bid_map.clear();
+                        ask_map.clear();
+                    }
+                    if let Some(arr) = data.get("b").and_then(|x| x.as_array()) {
+                        for lvl in arr {
+                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
+                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            if let Ok(px) = px_s.parse::<f64>() {
+                                if sz <= 0.0 {
+                                    bid_map.remove(px_s);
+                                } else {
+                                    bid_map.insert(px_s.to_string(), (px, sz));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(arr) = data.get("a").and_then(|x| x.as_array()) {
+                        for lvl in arr {
+                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
+                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            if let Ok(px) = px_s.parse::<f64>() {
+                                if sz <= 0.0 {
+                                    ask_map.remove(px_s);
+                                } else {
+                                    ask_map.insert(px_s.to_string(), (px, sz));
+                                }
+                            }
+                        }
+                    }
+                    let mut bids: Vec<OrderBookLevel> = bid_map
+                        .values()
+                        .map(|&(price, size)| OrderBookLevel { price, size })
+                        .collect();
+                    bids.sort_by(|a, b| b.price.partial_cmp(&a.price).unwrap_or(std::cmp::Ordering::Equal));
+                    bids.truncate(5);
+                    let mut asks: Vec<OrderBookLevel> = ask_map
+                        .values()
+                        .map(|&(price, size)| OrderBookLevel { price, size })
+                        .collect();
+                    asks.sort_by(|a, b| a.price.partial_cmp(&b.price).unwrap_or(std::cmp::Ordering::Equal));
+                    asks.truncate(5);
+                    if let (Some(b0), Some(a0)) = (bids.first(), asks.first()) {
+                        best_bid = b0.price;
+                        best_bid_sz = b0.size.max(1e-8);
+                        best_ask = a0.price;
+                        best_ask_sz = a0.size.max(1e-8);
+                        let ob = OrderBookSnapshot {
+                            symbol: sym_upper.clone(),
+                            ts_ns,
+                            bids,
+                            asks,
+                        };
+                        latest_book = Some(ob.clone());
+                        let tick = Tick {
+                            symbol: sym_upper.clone(),
+                            ts_ns,
+                            price: (best_bid + best_ask) * 0.5,
+                            size: 0.0,
+                            bid: best_bid,
+                            ask: best_ask,
+                            bid_size: best_bid_sz,
+                            ask_size: best_ask_sz,
+                        };
+                        let seq_id = data.get("seq").and_then(|v| v.as_i64());
+                        let update_id = data.get("u").and_then(|v| v.as_i64());
+                        if tx
+                            .send(LiveMarketPacket {
+                                tick,
+                                orderbook: Some(ob),
+                                seq_id,
+                                book_update_id: update_id,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                } else if topic.starts_with("tickers.") {
+                    let bid = data.get("bid1Price").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_bid);
+                    let ask = data.get("ask1Price").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_ask);
+                    let bid_sz = data.get("bid1Size").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_bid_sz);
+                    let ask_sz = data.get("ask1Size").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_ask_sz);
+                    let last = data
+                        .get("lastPrice")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or_else(|| if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
+                    if last > 0.0 {
+                        if bid > 0.0 { best_bid = bid; }
+                        if ask > 0.0 { best_ask = ask; }
+                        best_bid_sz = bid_sz.max(1e-8);
+                        best_ask_sz = ask_sz.max(1e-8);
+                        let eff_bid = if bid > 0.0 { bid } else { last };
+                        let eff_ask = if ask > 0.0 { ask } else { last };
+                        let tick = Tick {
+                            symbol: sym_upper.clone(),
+                            ts_ns,
+                            price: last,
+                            size: data.get("volume24h").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).map(|_| 0.0).unwrap_or(0.0),
+                            bid: eff_bid,
+                            ask: eff_ask,
+                            bid_size: best_bid_sz,
+                            ask_size: best_ask_sz,
+                        };
+                        let seq_id = root.get("cs").and_then(|v| v.as_i64());
+                        if tx
+                            .send(LiveMarketPacket {
+                                tick,
+                                orderbook: latest_book.clone(),
+                                seq_id,
+                                book_update_id: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams real-time OKX V5 public `tickers` and optional `books5` order-book snapshots.
+pub async fn stream_okx_public_ws(
+    symbol: String,
+    is_demo: bool,
+    depth_l2: bool,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let sym_upper = validate_market_symbol(&symbol)?;
+    let url = if is_demo {
+        "wss://wspap.okx.com:8443/ws/v5/public?brokerId=9999"
+    } else {
+        "wss://ws.okx.com:8443/ws/v5/public"
+    };
+    stream_okx_public_ws_url(sym_upper, url, depth_l2, tx, stop_rx).await
+}
+
+pub async fn stream_okx_public_ws_url(
+    sym_upper: String,
+    url: &str,
+    depth_l2: bool,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (ws_stream, _) = connect_async(url).await?;
+    let (mut write, mut read) = ws_stream.split();
+
+    let mut args = vec![serde_json::json!({ "channel": "tickers", "instId": sym_upper })];
+    if depth_l2 {
+        args.push(serde_json::json!({ "channel": "books5", "instId": sym_upper }));
+    }
+    let sub = serde_json::json!({ "op": "subscribe", "args": args });
+    write.send(Message::Text(sub.to_string().into())).await?;
+
+    let mut best_bid = 0.0_f64;
+    let mut best_ask = 0.0_f64;
+    let mut best_bid_sz = 1.0_f64;
+    let mut best_ask_sz = 1.0_f64;
+    let mut latest_book: Option<OrderBookSnapshot> = None;
+    let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(20));
+    ping_iv.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ping_iv.tick() => {
+                if write.send(Message::Text("ping".into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = read.next() => {
+                let Some(Ok(frame)) = msg else { break; };
+                let Message::Text(txt) = frame else { continue; };
+                if txt == "pong" {
+                    continue;
+                }
+                let Ok(root) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                let channel = root.pointer("/arg/channel").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(arr) = root.get("data").and_then(|v| v.as_array()) else { continue; };
+
+                for item in arr {
+                    let ts_ns = item
+                        .get("ts")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .map(|ms| ms.saturating_mul(1_000_000))
+                        .filter(|&ns| ns > 0)
+                        .unwrap_or_else(now_ns);
+                    if channel == "books5" {
+                        let parse_lvls = |key: &str| -> Vec<OrderBookLevel> {
+                            item.get(key)
+                                .and_then(|v| v.as_array())
+                                .map(|lvls| {
+                                    lvls.iter()
+                                        .take(5)
+                                        .filter_map(|row| {
+                                            let px = row.get(0)?.as_str()?.parse::<f64>().ok()?;
+                                            let sz = row.get(1)?.as_str()?.parse::<f64>().ok()?;
+                                            (px > 0.0).then_some(OrderBookLevel { price: px, size: sz })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let bids = parse_lvls("bids");
+                        let asks = parse_lvls("asks");
+                        if let (Some(b0), Some(a0)) = (bids.first(), asks.first()) {
+                            best_bid = b0.price;
+                            best_bid_sz = b0.size.max(1e-8);
+                            best_ask = a0.price;
+                            best_ask_sz = a0.size.max(1e-8);
+                            let ob = OrderBookSnapshot {
+                                symbol: sym_upper.clone(),
+                                ts_ns,
+                                bids,
+                                asks,
+                            };
+                            latest_book = Some(ob.clone());
+                            let tick = Tick {
+                                symbol: sym_upper.clone(),
+                                ts_ns,
+                                price: (best_bid + best_ask) * 0.5,
+                                size: 0.0,
+                                bid: best_bid,
+                                ask: best_ask,
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            let seq_id = item.get("seqId").and_then(|v| v.as_i64());
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: Some(ob),
+                                    seq_id,
+                                    book_update_id: seq_id,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    } else if channel == "tickers" {
+                        let bid = item.get("bidPx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_bid);
+                        let ask = item.get("askPx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_ask);
+                        let bid_sz = item.get("bidSz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_bid_sz);
+                        let ask_sz = item.get("askSz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(best_ask_sz);
+                        let last = item
+                            .get("last")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or_else(|| if bid > 0.0 && ask > 0.0 { (bid + ask) * 0.5 } else { 0.0 });
+                        let last_sz = item.get("lastSz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                        if last > 0.0 {
+                            if bid > 0.0 { best_bid = bid; }
+                            if ask > 0.0 { best_ask = ask; }
+                            best_bid_sz = bid_sz.max(1e-8);
+                            best_ask_sz = ask_sz.max(1e-8);
+                            let tick = Tick {
+                                symbol: sym_upper.clone(),
+                                ts_ns,
+                                price: last,
+                                size: last_sz,
+                                bid: if bid > 0.0 { bid } else { last },
+                                ask: if ask > 0.0 { ask } else { last },
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: latest_book.clone(),
+                                    seq_id: None,
+                                    book_update_id: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams real-time Alpaca Market Data v2 (`quotes` + `trades`) over IEX (or SIP for live).
+pub async fn stream_alpaca_public_ws(
+    symbol: String,
+    api_key: String,
+    api_secret: String,
+    is_live: bool,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let sym_upper = validate_market_symbol(&symbol)?;
+    let url = if is_live {
+        "wss://stream.data.alpaca.markets/v2/iex"
+    } else {
+        "wss://stream.data.alpaca.markets/v2/iex"
+    };
+    stream_alpaca_public_ws_url(sym_upper, url, &api_key, &api_secret, tx, stop_rx).await
+}
+
+pub async fn stream_alpaca_public_ws_url(
+    sym_upper: String,
+    url: &str,
+    api_key: &str,
+    api_secret: &str,
+    tx: mpsc::Sender<LiveMarketPacket>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (ws_stream, _) = connect_async(url).await?;
+    let (mut write, mut read) = ws_stream.split();
+
+    let auth = serde_json::json!({
+        "action": "auth",
+        "key": api_key,
+        "secret": api_secret,
+    });
+    write.send(Message::Text(auth.to_string().into())).await?;
+    let sub = serde_json::json!({
+        "action": "subscribe",
+        "quotes": [sym_upper],
+        "trades": [sym_upper],
+    });
+    write.send(Message::Text(sub.to_string().into())).await?;
+
+    let mut best_bid = 0.0_f64;
+    let mut best_ask = 0.0_f64;
+    let mut best_bid_sz = 1.0_f64;
+    let mut best_ask_sz = 1.0_f64;
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            msg = read.next() => {
+                let Some(Ok(frame)) = msg else { break; };
+                let Message::Text(txt) = frame else { continue; };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                let items: Vec<&serde_json::Value> = match val.as_array() {
+                    Some(arr) => arr.iter().collect(),
+                    None => vec![&val],
+                };
+                for item in items {
+                    let typ = item.get("T").and_then(|v| v.as_str()).unwrap_or("");
+                    let ts_ns = item
+                        .get("t")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| quantlab_core::parse_timestamp_ns(s))
+                        .unwrap_or_else(now_ns);
+                    let sym = item
+                        .get("S")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&sym_upper)
+                        .to_uppercase();
+                    if typ == "q" {
+                        let bp = item.get("bp").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let ap = item.get("ap").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let bs = item.get("bs").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        let a_s = item.get("as").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        if bp > 0.0 && ap > 0.0 {
+                            best_bid = bp;
+                            best_ask = ap;
+                            best_bid_sz = bs.max(1e-8);
+                            best_ask_sz = a_s.max(1e-8);
+                            let tick = Tick {
+                                symbol: sym,
+                                ts_ns,
+                                price: (bp + ap) * 0.5,
+                                size: 0.0,
+                                bid: bp,
+                                ask: ap,
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: None,
+                                    seq_id: None,
+                                    book_update_id: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    } else if typ == "t" {
+                        let px = item.get("p").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let sz = item.get("s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        if px > 0.0 {
+                            let bid = if best_bid > 0.0 { best_bid } else { px };
+                            let ask = if best_ask > 0.0 { best_ask } else { px };
+                            let tick = Tick {
+                                symbol: sym,
+                                ts_ns,
+                                price: px,
+                                size: sz,
+                                bid,
+                                ask,
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: None,
+                                    seq_id: item.get("i").and_then(|v| v.as_i64()),
+                                    book_update_id: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
                         }
                     }
                 }

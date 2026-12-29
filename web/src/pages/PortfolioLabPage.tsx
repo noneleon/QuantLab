@@ -6,6 +6,9 @@ import {
   fmtUsd,
   type AllocationMode,
   type BacktestSummaryItem,
+  type CredentialProfileMeta,
+  type ExecutionVenue,
+  type MarketFeedSource,
   type MetaPortfolioSpec,
   type PortfolioCombineResult,
 } from "../api";
@@ -30,15 +33,29 @@ export function PortfolioLabPage() {
   const [rebalCostBps, setRebalCostBps] = useState(5);
   const [metaName, setMetaName] = useState("Core Multi-Strategy");
   const [metaSymbol, setMetaSymbol] = useState("SPY");
+  const [sleeveSymbols, setSleeveSymbols] = useState<Record<string, string>>({});
+  const [metaVenue, setMetaVenue] = useState<ExecutionVenue>("local_paper");
+  const [metaFeed, setMetaFeed] = useState<MarketFeedSource>("simulated_tick");
+  const [credentials, setCredentials] = useState<CredentialProfileMeta[]>([]);
+  const [metaCredProfile, setMetaCredProfile] = useState("");
+  const [metaArmLive, setMetaArmLive] = useState(false);
   const [metas, setMetas] = useState<MetaPortfolioSpec[]>([]);
   const [result, setResult] = useState<PortfolioCombineResult | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    Promise.all([api.listBacktests(), api.listMetaPortfolios()])
-      .then(([list, metaList]) => {
+    Promise.all([
+      api.listBacktests(),
+      api.listMetaPortfolios(),
+      api
+        .listCredentials()
+        .then((r) => r.profiles)
+        .catch(() => [] as CredentialProfileMeta[]),
+    ])
+      .then(([list, metaList, creds]) => {
         setRuns(list);
         setMetas(metaList);
+        setCredentials(creds);
         const initIds = list.slice(0, 3).map((x) => x.id);
         setSelectedIds(initIds);
         const wMap: Record<string, number> = {};
@@ -74,6 +91,15 @@ export function PortfolioLabPage() {
         rebalance_cost_bps: rebalCostBps,
       });
       setResult(res);
+      setSleeveSymbols((prev) => {
+        const next: Record<string, string> = { ...prev };
+        for (const a of res.allocations) {
+          if (!next[a.run_id]) {
+            next[a.run_id] = (a.primary_symbol || metaSymbol || "SPY").toUpperCase();
+          }
+        }
+        return next;
+      });
       notify(`Synthesized ${mode.toUpperCase()} multi-strategy portfolio`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
@@ -82,10 +108,19 @@ export function PortfolioLabPage() {
     }
   };
 
+  const isLiveMetaVenue =
+    metaVenue === "binance_spot_live" ||
+    metaVenue === "binance_futures_live" ||
+    metaVenue === "bybit_live" ||
+    metaVenue === "okx_live" ||
+    metaVenue === "alpaca_live" ||
+    metaVenue === "ibkr_live";
+
   const handleSaveMeta = async () => {
     if (!result || result.allocations.length === 0) return;
     try {
       const runMap = new Map(runs.map((r) => [r.id, r]));
+      const fallback = metaSymbol.trim().toUpperCase() || "SPY";
       const spec = await api.createMetaPortfolio({
         id: "",
         name: metaName.trim() || "Meta-Portfolio",
@@ -93,10 +128,16 @@ export function PortfolioLabPage() {
         initial_capital: capital,
         rebalance_every_steps: rebalSteps,
         rebalance_cost_bps: rebalCostBps,
+        execution_venue: metaVenue,
+        feed_source: metaFeed,
+        credential_profile: metaCredProfile || null,
+        arm_live_trading: isLiveMetaVenue ? metaArmLive : false,
         components: result.allocations.map((a) => ({
           project_id: a.project_id || runMap.get(a.run_id)?.project_id || "",
           project_name: a.project_name,
-          symbol: metaSymbol.trim().toUpperCase() || "SPY",
+          symbol: (sleeveSymbols[a.run_id] || a.primary_symbol || fallback)
+            .trim()
+            .toUpperCase(),
           weight: a.weight,
         })),
         created_at: "",
@@ -352,18 +393,83 @@ export function PortfolioLabPage() {
                 </div>
               </div>
 
-              <div className="card" style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
-                <div className="form-row" style={{ flex: 1, minWidth: 160, margin: 0 }}>
-                  <label>Meta-Portfolio Name</label>
-                  <input value={metaName} onChange={(e) => setMetaName(e.target.value)} />
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
+                  <div className="form-row" style={{ flex: 1, minWidth: 160, margin: 0 }}>
+                    <label>Meta-Portfolio Name</label>
+                    <input value={metaName} onChange={(e) => setMetaName(e.target.value)} />
+                  </div>
+                  <div className="form-row" style={{ width: 105, margin: 0 }}>
+                    <label>Fallback Sym</label>
+                    <input value={metaSymbol} onChange={(e) => setMetaSymbol(e.target.value)} />
+                  </div>
+                  <div className="form-row" style={{ minWidth: 175, margin: 0 }}>
+                    <label>Execution Venue</label>
+                    <select
+                      value={metaVenue}
+                      onChange={(e) => {
+                        const v = e.target.value as ExecutionVenue;
+                        setMetaVenue(v);
+                        setMetaArmLive(false);
+                      }}
+                    >
+                      <option value="local_paper">Local Paper (Safe Default)</option>
+                      <option value="binance_spot_testnet">Binance Spot Testnet</option>
+                      <option value="binance_futures_testnet">Binance Futures Testnet</option>
+                      <option value="bybit_testnet">Bybit V5 Testnet</option>
+                      <option value="okx_demo">OKX V5 Demo</option>
+                      <option value="alpaca_paper">Alpaca Paper</option>
+                      <option value="binance_spot_live">Binance Spot Live (ARM)</option>
+                      <option value="binance_futures_live">Binance Futures Live (ARM)</option>
+                      <option value="bybit_live">Bybit V5 Live (ARM)</option>
+                      <option value="okx_live">OKX V5 Live (ARM)</option>
+                      <option value="alpaca_live">Alpaca Live (ARM)</option>
+                    </select>
+                  </div>
+                  <div className="form-row" style={{ minWidth: 165, margin: 0 }}>
+                    <label>Market Feed</label>
+                    <select
+                      value={metaFeed}
+                      onChange={(e) => setMetaFeed(e.target.value as MarketFeedSource)}
+                    >
+                      <option value="simulated_tick">Simulated Tick (Paper)</option>
+                      <option value="binance_ws">Binance L1 WS</option>
+                      <option value="binance_hft_l2">Binance HFT L2 WS</option>
+                      <option value="bybit_ws">Bybit V5 WS</option>
+                      <option value="okx_ws">OKX V5 WS</option>
+                      <option value="alpaca_ws">Alpaca IEX WS</option>
+                    </select>
+                  </div>
+                  {metaVenue !== "local_paper" && (
+                    <div className="form-row" style={{ minWidth: 150, margin: 0 }}>
+                      <label>Credential Profile</label>
+                      <select
+                        value={metaCredProfile}
+                        onChange={(e) => setMetaCredProfile(e.target.value)}
+                      >
+                        <option value="">Select profile...</option>
+                        {credentials.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.label} ({c.provider})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <button className="btn-ok" onClick={handleSaveMeta}>
+                    Save as Executable Meta-Portfolio
+                  </button>
                 </div>
-                <div className="form-row" style={{ width: 110, margin: 0 }}>
-                  <label>Default Symbol</label>
-                  <input value={metaSymbol} onChange={(e) => setMetaSymbol(e.target.value)} />
-                </div>
-                <button className="btn-ok" onClick={handleSaveMeta}>
-                  Save as Executable Meta-Portfolio
-                </button>
+                {isLiveMetaVenue && (
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--bad)", fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={metaArmLive}
+                      onChange={(e) => setMetaArmLive(e.target.checked)}
+                    />
+                    Arm LIVE real-capital execution for this Meta-Portfolio blueprint
+                  </label>
+                )}
               </div>
 
               <div className="card">
@@ -386,6 +492,7 @@ export function PortfolioLabPage() {
                     <thead>
                       <tr>
                         <th>Component Strategy</th>
+                        <th>Sleeve Symbol</th>
                         <th>Weight</th>
                         <th>Standalone Ret</th>
                         <th>Sharpe</th>
@@ -397,6 +504,23 @@ export function PortfolioLabPage() {
                         <tr key={a.run_id}>
                           <td style={{ fontWeight: 600 }}>
                             #{idx + 1} {a.project_name}
+                          </td>
+                          <td>
+                            <input
+                              aria-label={`Symbol for ${a.project_name}`}
+                              value={
+                                sleeveSymbols[a.run_id] ??
+                                a.primary_symbol ??
+                                metaSymbol
+                              }
+                              onChange={(e) =>
+                                setSleeveSymbols((prev) => ({
+                                  ...prev,
+                                  [a.run_id]: e.target.value.toUpperCase(),
+                                }))
+                              }
+                              style={{ width: 82 }}
+                            />
                           </td>
                           <td className="mono" style={{ color: "var(--brand)", fontWeight: 700 }}>
                             {(a.weight * 100).toFixed(1)}%
