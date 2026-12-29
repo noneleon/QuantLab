@@ -268,6 +268,9 @@ class QCAlgorithm:
     def on_tick(self, tick: TickData) -> None:
         pass
 
+    def on_orderbook(self, book: dict[str, Any]) -> None:
+        pass
+
     def on_consolidated_bar(self, period_secs: int, bar: BarData) -> None:
         pass
 
@@ -395,6 +398,9 @@ class QCAlgorithm:
         sym = symbol.upper()
         self._pending_indicators.append({"kind": "vwap", "symbol": sym})
         return IndicatorHandle(f"vwap:{sym}", self)
+
+    def rolling_vwap(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("rolling_vwap", symbol, max(1, int(period)))
 
     def obv(self, symbol: str) -> IndicatorHandle:
         sym = symbol.upper()
@@ -653,14 +659,74 @@ def _load_strategy_instance(project_dir: str, entry_file: str) -> QCAlgorithm:
     return candidates[0]()
 
 
+class _AlgoStdoutRedirector:
+    """Captures user `print()` calls and redirects them to `algo.log(...)` instead of corrupting NDJSON."""
+
+    def __init__(self) -> None:
+        self._algo: QCAlgorithm | None = None
+        self._buf: str = ""
+
+    def attach(self, algo: QCAlgorithm | None) -> None:
+        self._algo = algo
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        self._buf += text
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._emit(line)
+        return len(text)
+
+    def flush(self) -> None:
+        if self._buf:
+            self._emit(self._buf)
+            self._buf = ""
+
+    def _emit(self, line: str) -> None:
+        cleaned = line.rstrip("\r")
+        if not cleaned:
+            return
+        if self._algo is not None:
+            self._algo.log(cleaned, level="INFO")
+        else:
+            sys.stderr.write(cleaned + "\n")
+            sys.stderr.flush()
+
+
 def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
     algo.ts_ns = int(msg.get("ts_ns", 0))
     algo.is_warming_up = bool(msg.get("is_warming_up", False))
-    algo.portfolio = PortfolioView(msg.get("portfolio"))
-    algo._indicators = msg.get("indicators") or {}
-    algo._microstructure = msg.get("microstructure") or {}
-    algo._last_prices = msg.get("last_prices") or {}
-    algo._object_store = dict(msg.get("object_store") or {})
+    if "portfolio" in msg and msg["portfolio"] is not None:
+        algo.portfolio = PortfolioView(msg["portfolio"])
+
+    # Full or incremental indicator sync
+    if "indicators" in msg and msg["indicators"] is not None:
+        algo._indicators = msg["indicators"]
+    elif "indicators_delta" in msg and msg["indicators_delta"]:
+        algo._indicators.update(msg["indicators_delta"])
+
+    # Full or incremental microstructure sync
+    if "microstructure" in msg and msg["microstructure"] is not None:
+        algo._microstructure = msg["microstructure"]
+    elif "microstructure_delta" in msg and msg["microstructure_delta"]:
+        algo._microstructure.update(msg["microstructure_delta"])
+
+    # Full or incremental last_prices sync
+    if "last_prices" in msg and msg["last_prices"] is not None:
+        algo._last_prices = msg["last_prices"]
+    elif "last_prices_delta" in msg and msg["last_prices_delta"]:
+        algo._last_prices.update(msg["last_prices_delta"])
+
+    # Full or incremental ObjectStore sync
+    if "object_store" in msg and msg["object_store"] is not None:
+        algo._object_store = dict(msg["object_store"])
+    else:
+        if "object_store_delta" in msg and msg["object_store_delta"]:
+            algo._object_store.update(msg["object_store_delta"])
+        if "object_store_removed" in msg and msg["object_store_removed"]:
+            for k in msg["object_store_removed"]:
+                algo._object_store.pop(k, None)
 
 
 def main() -> None:
@@ -668,12 +734,28 @@ def main() -> None:
         sys.stderr.write("Usage: python_worker.py <project_dir> <entry_file>\n")
         sys.exit(2)
 
+    # Isolate the NDJSON RPC channel onto a private duplicated fd before loading any user
+    # or third-party code, and redirect fd 1 + sys.stdout so `print()` or C-extension writes
+    # can NEVER corrupt the protocol stream!
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    stdout_catcher = _AlgoStdoutRedirector()
+    sys.stdout = stdout_catcher  # type: ignore[assignment]
+
     _install_sdk_modules()
     try:
         algo = _load_strategy_instance(sys.argv[1], sys.argv[2])
     except Exception:
         sys.stderr.write(traceback.format_exc())
+        sys.stderr.flush()
         sys.exit(1)
+
+    stdout_catcher.attach(algo)
+    algo_cls = type(algo)
+    has_custom_on_bar = algo_cls.on_bar is not QCAlgorithm.on_bar
+    has_custom_on_tick = algo_cls.on_tick is not QCAlgorithm.on_tick
+    has_custom_on_data = algo_cls.on_data is not QCAlgorithm.on_data
 
     for line in sys.stdin:
         line = line.strip()
@@ -686,24 +768,39 @@ def main() -> None:
             algo._pending_indicators = []
 
             if op == "shutdown":
-                sys.stdout.write(json.dumps({"ok": True}) + "\n")
-                sys.stdout.flush()
+                proto_out.write(json.dumps({"ok": True}) + "\n")
+                proto_out.flush()
                 break
 
             if op == "initialize":
                 algo._parameters = msg.get("parameters") or {}
                 algo._object_store = dict(msg.get("object_store") or {})
                 algo.initialize()
+                if (has_custom_on_bar and has_custom_on_data) or (
+                    has_custom_on_tick and has_custom_on_data
+                ):
+                    algo.log(
+                        "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
+                        "QuantLab dispatches only the specific handler to prevent duplicate execution.",
+                        level="INFO",
+                    )
             elif op == "on_bar":
                 _sync(algo, msg)
                 bar = BarData(msg["bar"])
-                algo.on_bar(bar)
-                algo.on_data(SliceData(bar=bar))
+                if has_custom_on_bar:
+                    algo.on_bar(bar)
+                elif has_custom_on_data:
+                    algo.on_data(SliceData(bar=bar))
             elif op == "on_tick":
                 _sync(algo, msg)
                 tick = TickData(msg["tick"])
-                algo.on_tick(tick)
-                algo.on_data(SliceData(tick=tick))
+                if has_custom_on_tick:
+                    algo.on_tick(tick)
+                elif has_custom_on_data:
+                    algo.on_data(SliceData(tick=tick))
+            elif op == "on_orderbook":
+                _sync(algo, msg)
+                algo.on_orderbook(msg.get("orderbook") or {})
             elif op == "on_consolidated_bar":
                 _sync(algo, msg)
                 algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
@@ -717,20 +814,22 @@ def main() -> None:
                 _sync(algo, msg)
                 algo.on_end_of_algorithm()
 
+            stdout_catcher.flush()
             resp = {
                 "ok": True,
                 "actions": algo._actions,
                 "indicators": algo._pending_indicators,
             }
         except Exception as exc:
+            stdout_catcher.flush()
             resp = {
                 "ok": False,
                 "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
                 "actions": [],
                 "indicators": [],
             }
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        proto_out.write(json.dumps(resp) + "\n")
+        proto_out.flush()
 
 
 if __name__ == "__main__":

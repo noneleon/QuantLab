@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// Deduplicates multi-symbol same-timestamp marks and buckets sub-minute/tick curves
 /// into uniform time bars so Sharpe, Sortino, Volatility, Alpha/Beta, and VaR are not
 /// distorted by duplicate timestamps or millisecond tick clustering.
-fn resample_equity_for_returns(equity_curve: &[EquityPoint]) -> (Vec<EquityPoint>, f64) {
+pub(crate) fn resample_equity_for_returns(equity_curve: &[EquityPoint]) -> (Vec<EquityPoint>, f64) {
     if equity_curve.is_empty() {
         return (Vec::new(), 86_400.0);
     }

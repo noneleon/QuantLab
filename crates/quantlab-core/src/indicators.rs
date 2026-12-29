@@ -51,7 +51,8 @@ pub fn list_supported_indicators() -> Vec<IndicatorDescriptor> {
         IndicatorDescriptor { code: "atr".into(), name: "Average True Range (ATR)".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.atr(sym, 14)".into(), python_call: "self.atr(sym, 14)".into(), description: "Wilder smoothed true range volatility.".into() },
         IndicatorDescriptor { code: "adx".into(), name: "Average Directional Index (ADX)".into(), category: "Trend".into(), overlay: false, rhai_call: "ctx.adx(sym, 14)".into(), python_call: "self.adx(sym, 14)".into(), description: "Trend strength [0, 100]. Aux: `plus_di`, `minus_di`.".into() },
         IndicatorDescriptor { code: "stddev".into(), name: "Rolling Standard Deviation".into(), category: "Volatility".into(), overlay: false, rhai_call: "ctx.stddev(sym, 20)".into(), python_call: "self.stddev(sym, 20)".into(), description: "Rolling N-period price standard deviation.".into() },
-        IndicatorDescriptor { code: "vwap".into(), name: "Volume Weighted Average Price (VWAP)".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.vwap(sym)".into(), python_call: "self.vwap(sym)".into(), description: "Cumulative volume-weighted price.".into() },
+        IndicatorDescriptor { code: "vwap".into(), name: "Volume Weighted Average Price (VWAP)".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.vwap(sym)".into(), python_call: "self.vwap(sym)".into(), description: "Session-aware volume-weighted price (auto-resets on trading day boundary).".into() },
+        IndicatorDescriptor { code: "rolling_vwap".into(), name: "Rolling VWAP".into(), category: "Volume".into(), overlay: true, rhai_call: "ctx.rolling_vwap(sym, 20)".into(), python_call: "self.rolling_vwap(sym, 20)".into(), description: "Rolling N-bar volume-weighted average price.".into() },
         IndicatorDescriptor { code: "obv".into(), name: "On-Balance Volume (OBV)".into(), category: "Volume".into(), overlay: false, rhai_call: "ctx.obv(sym)".into(), python_call: "self.obv(sym)".into(), description: "Signed cumulative volume flow.".into() },
         IndicatorDescriptor { code: "zscore".into(), name: "Rolling Z-Score".into(), category: "Stat-Arb".into(), overlay: false, rhai_call: "ctx.zscore(sym, 20)".into(), python_call: "self.zscore(sym, 20)".into(), description: "(Price - RollingMean) / RollingStd for mean reversion.".into() },
     ]
@@ -919,18 +920,48 @@ impl ZScore {
     }
 }
 
+const DAY_NS: i64 = 86_400_000_000_000;
+
+/// Session-aware VWAP that resets automatically on each UTC/exchange trading day boundary
+/// (with optional `session_offset_secs` to align with exchange local day rollover).
 #[derive(Debug, Clone)]
 pub struct Vwap {
     cum_pv: f64,
     cum_vol: f64,
+    session_offset_ns: i64,
+    current_session_day: Option<i64>,
 }
 
 impl Vwap {
     pub fn new() -> Self {
+        Self::with_session_offset_secs(0)
+    }
+
+    pub fn with_session_offset_secs(offset_secs: i64) -> Self {
         Self {
             cum_pv: 0.0,
             cum_vol: 0.0,
+            session_offset_ns: offset_secs.saturating_mul(1_000_000_000),
+            current_session_day: None,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.cum_pv = 0.0;
+        self.cum_vol = 0.0;
+    }
+
+    pub fn update_with_ts(&mut self, ts_ns: i64, price: f64, volume: f64) -> IndicatorValue {
+        if ts_ns > 0 {
+            let day = (ts_ns - self.session_offset_ns).div_euclid(DAY_NS);
+            if let Some(cur) = self.current_session_day {
+                if day != cur {
+                    self.reset();
+                }
+            }
+            self.current_session_day = Some(day);
+        }
+        self.update(price, volume)
     }
 
     pub fn update(&mut self, price: f64, volume: f64) -> IndicatorValue {
@@ -947,6 +978,51 @@ impl Vwap {
             0.0
         };
         IndicatorValue::simple(val, self.cum_vol > 0.0)
+    }
+}
+
+/// Rolling fixed-window VWAP over the last `period` bars/observations.
+#[derive(Debug, Clone)]
+pub struct RollingVwap {
+    period: usize,
+    window: VecDeque<(f64, f64)>,
+    sum_pv: f64,
+    sum_vol: f64,
+}
+
+impl RollingVwap {
+    pub fn new(period: usize) -> Self {
+        let p = period.max(1);
+        Self {
+            period: p,
+            window: VecDeque::with_capacity(p + 1),
+            sum_pv: 0.0,
+            sum_vol: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, price: f64, volume: f64) -> IndicatorValue {
+        let vol = volume.max(0.0);
+        let pv = price * vol;
+        self.window.push_back((pv, vol));
+        self.sum_pv += pv;
+        self.sum_vol += vol;
+        if self.window.len() > self.period {
+            if let Some((old_pv, old_vol)) = self.window.pop_front() {
+                self.sum_pv -= old_pv;
+                self.sum_vol -= old_vol;
+            }
+        }
+        self.current()
+    }
+
+    pub fn current(&self) -> IndicatorValue {
+        let val = if self.sum_vol > 0.0 {
+            self.sum_pv / self.sum_vol
+        } else {
+            0.0
+        };
+        IndicatorValue::simple(val, self.window.len() >= self.period && self.sum_vol > 0.0)
     }
 }
 
@@ -1006,6 +1082,7 @@ enum IndicatorSlot {
     StdDev(StdDev),
     ZScore(ZScore),
     Vwap(Vwap),
+    RollingVwap(RollingVwap),
     Obv(Obv),
 }
 
@@ -1031,7 +1108,12 @@ impl IndicatorSlot {
             IndicatorSlot::Adx(adx) => { adx.update_bar(bar.high, bar.low, bar.close); }
             IndicatorSlot::StdDev(sd) => { sd.update(bar.close); }
             IndicatorSlot::ZScore(zs) => { zs.update(bar.close); }
-            IndicatorSlot::Vwap(v) => { v.update((bar.high + bar.low + bar.close) / 3.0, bar.volume); }
+            IndicatorSlot::Vwap(v) => {
+                v.update_with_ts(bar.ts_ns, (bar.high + bar.low + bar.close) / 3.0, bar.volume);
+            }
+            IndicatorSlot::RollingVwap(rv) => {
+                rv.update((bar.high + bar.low + bar.close) / 3.0, bar.volume);
+            }
             IndicatorSlot::Obv(o) => { o.update(bar.close, bar.volume); }
         }
     }
@@ -1071,6 +1153,7 @@ impl IndicatorSlot {
             IndicatorSlot::StdDev(sd) => sd.current(),
             IndicatorSlot::ZScore(zs) => zs.current(),
             IndicatorSlot::Vwap(v) => v.current(),
+            IndicatorSlot::RollingVwap(rv) => rv.current(),
             IndicatorSlot::Obv(o) => o.current(),
         }
     }
@@ -1085,6 +1168,10 @@ pub struct IndicatorRegistry {
 impl IndicatorRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     fn insert_slot(&mut self, key: String, symbol: &str, slot: IndicatorSlot) -> String {
@@ -1154,6 +1241,20 @@ impl IndicatorRegistry {
     pub fn register_vwap(&mut self, symbol: &str) -> String {
         self.insert_slot(format!("vwap:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Vwap(Vwap::new()))
     }
+    pub fn register_vwap_with_session_offset(&mut self, symbol: &str, offset_secs: i64) -> String {
+        self.insert_slot(
+            format!("vwap:{}", symbol.to_uppercase()),
+            symbol,
+            IndicatorSlot::Vwap(Vwap::with_session_offset_secs(offset_secs)),
+        )
+    }
+    pub fn register_rolling_vwap(&mut self, symbol: &str, period: usize) -> String {
+        self.insert_slot(
+            format!("rolling_vwap:{}:{}", symbol.to_uppercase(), period),
+            symbol,
+            IndicatorSlot::RollingVwap(RollingVwap::new(period)),
+        )
+    }
     pub fn register_obv(&mut self, symbol: &str) -> String {
         self.insert_slot(format!("obv:{}", symbol.to_uppercase()), symbol, IndicatorSlot::Obv(Obv::new()))
     }
@@ -1183,6 +1284,15 @@ impl IndicatorRegistry {
     pub fn snapshot_all(&self) -> HashMap<String, IndicatorValue> {
         self.slots
             .iter()
+            .map(|(k, (_, slot))| (k.clone(), slot.current()))
+            .collect()
+    }
+
+    pub fn snapshot_for_symbol(&self, symbol: &str) -> HashMap<String, IndicatorValue> {
+        let sym = symbol.to_uppercase();
+        self.slots
+            .iter()
+            .filter(|(_, (slot_sym, _))| *slot_sym == sym)
             .map(|(k, (_, slot))| (k.clone(), slot.current()))
             .collect()
     }
@@ -1216,6 +1326,7 @@ pub fn compute_indicator_series(
         "stddev" => IndicatorSlot::StdDev(StdDev::new(period)),
         "zscore" => IndicatorSlot::ZScore(ZScore::new(period)),
         "vwap" => IndicatorSlot::Vwap(Vwap::new()),
+        "rolling_vwap" => IndicatorSlot::RollingVwap(RollingVwap::new(period)),
         "obv" => IndicatorSlot::Obv(Obv::new()),
         _ => IndicatorSlot::Sma(Sma::new(period)),
     };
@@ -1273,5 +1384,38 @@ mod tests {
         assert!(d.ready);
         assert!((d.auxiliary["upper"] - 17.0).abs() < 1e-9);
         assert!((d.auxiliary["lower"] - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vwap_resets_across_trading_day_boundary() {
+        let mut vwap = Vwap::new();
+        let day1_t1 = 1_704_110_400_000_000_000i64; // 2024-01-01 12:00 UTC
+        let day1_t2 = day1_t1 + 3_600_000_000_000;
+        let day2_t1 = day1_t1 + 86_400_000_000_000; // 2024-01-02 12:00 UTC
+
+        let v1 = vwap.update_with_ts(day1_t1, 100.0, 10.0);
+        assert!(v1.ready);
+        assert!((v1.value - 100.0).abs() < 1e-9);
+
+        let v2 = vwap.update_with_ts(day1_t2, 120.0, 30.0);
+        // (100*10 + 120*30) / 40 = 4600 / 40 = 115.0
+        assert!((v2.value - 115.0).abs() < 1e-9);
+
+        // Next UTC day: VWAP must reset and ignore Day 1 volume/price
+        let v3 = vwap.update_with_ts(day2_t1, 200.0, 5.0);
+        assert!((v3.value - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rolling_vwap_expires_old_bars() {
+        let mut rv = RollingVwap::new(2);
+        assert!(!rv.update(100.0, 10.0).ready);
+        let v2 = rv.update(200.0, 10.0);
+        assert!(v2.ready);
+        assert!((v2.value - 150.0).abs() < 1e-9);
+
+        // 3rd bar drops the 100.0 bar -> window is [(200,10), (300,30)] -> (2000+9000)/40 = 275.0
+        let v3 = rv.update(300.0, 30.0);
+        assert!((v3.value - 275.0).abs() < 1e-9);
     }
 }

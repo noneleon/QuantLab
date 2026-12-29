@@ -1,16 +1,27 @@
 use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, Order, StrategyAction, StrategyActionKind,
-    StrategyLanguage, Tick,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
+    OrderBookSnapshot, PortfolioSnapshot, StrategyAction, StrategyActionKind, StrategyLanguage,
+    Tick,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use crate::traits::{RuntimeContextView, StrategyInitContext, StrategyRuntime};
+
+const DEFAULT_INIT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_STEP_TIMEOUT_MS: u64 = 2_000;
+const STDERR_RING_MAX_LINES: usize = 200;
+const STDERR_RING_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct IndicatorRegistration {
@@ -32,6 +43,96 @@ struct WorkerResponse {
     actions: Vec<StrategyAction>,
     #[serde(default)]
     indicators: Vec<IndicatorRegistration>,
+}
+
+#[derive(Serialize)]
+struct InitRequest<'a> {
+    op: &'static str,
+    parameters: &'a HashMap<String, Value>,
+    object_store: &'a HashMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct ShutdownRequest {
+    op: &'static str,
+}
+
+#[derive(Serialize)]
+struct EventRequest<'a, P: Serialize> {
+    op: &'static str,
+    ts_ns: i64,
+    is_warming_up: bool,
+    #[serde(flatten)]
+    payload: P,
+    portfolio: &'a PortfolioSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indicators_delta: Option<&'a HashMap<String, IndicatorValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    microstructure_delta: Option<&'a HashMap<String, MicrostructureSnapshot>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_prices_delta: Option<&'a HashMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_store_delta: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_store_removed: Option<&'a [String]>,
+}
+
+#[derive(Serialize)]
+struct BarPayload<'a> {
+    bar: &'a Bar,
+}
+
+#[derive(Serialize)]
+struct TickPayload<'a> {
+    tick: &'a Tick,
+}
+
+#[derive(Serialize)]
+struct OrderBookPayload<'a> {
+    orderbook: &'a OrderBookSnapshot,
+}
+
+#[derive(Serialize)]
+struct ConsolidatedBarPayload<'a> {
+    period_secs: i64,
+    bar: &'a Bar,
+}
+
+#[derive(Serialize)]
+struct SchedulePayload<'a> {
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct OrderEventPayload<'a> {
+    order: &'a Order,
+}
+
+#[derive(Serialize)]
+struct EmptyPayload {}
+
+#[derive(Default)]
+struct StderrRing {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl StderrRing {
+    fn push(&mut self, line: String) {
+        self.total_bytes += line.len();
+        self.lines.push_back(line);
+        while self.lines.len() > STDERR_RING_MAX_LINES || self.total_bytes > STDERR_RING_MAX_BYTES {
+            if let Some(old) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn dump(&self) -> String {
+        self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
 }
 
 pub fn find_python_executable(repo_root: Option<&Path>) -> Option<PathBuf> {
@@ -88,8 +189,18 @@ pub fn validate_python_file(path: &Path, repo_root: Option<&Path>) -> Result<Opt
 pub struct PythonStrategyRuntime {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    line_buf: String,
+    resp_rx: Receiver<std::io::Result<Option<String>>>,
+    stderr_ring: Arc<Mutex<StderrRing>>,
+    init_timeout: Duration,
+    step_timeout: Duration,
+    /// Tracks ObjectStore state already synchronized to the worker to send deltas only.
+    synced_object_store: HashMap<String, String>,
+    /// Tracks last-sent prices to send only changed prices per event.
+    synced_last_prices: HashMap<String, f64>,
+    /// Tracks whether an initial full indicator/microstructure sync has been sent.
+    full_sync_done: bool,
+    /// Dynamic indicators registered during runtime callbacks (flushed into engine registry).
+    pending_dynamic_indicators: Vec<IndicatorRegistration>,
 }
 
 impl PythonStrategyRuntime {
@@ -122,36 +233,158 @@ impl PythonStrategyRuntime {
             .spawn()
             .with_context(|| format!("spawn python worker via {}", python.display()))?;
 
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing worker stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing worker stdout"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("missing worker stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing worker stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("missing worker stderr"))?;
+
+        // Background thread continuously drains stderr into a bounded ring buffer so the
+        // 64KB OS pipe buffer can NEVER fill and deadlock the worker!
+        let stderr_ring = Arc::new(Mutex::new(StderrRing::default()));
+        let stderr_ring_bg = Arc::clone(&stderr_ring);
+        thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(16 * 1024, stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        if !trimmed.is_empty() {
+                            stderr_ring_bg.lock().push(trimmed);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Dedicated stdout reader thread enables exact per-RPC watchdog timeouts via recv_timeout.
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<std::io::Result<Option<String>>>(4);
+        thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+            loop {
+                let mut line = String::with_capacity(1024);
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = resp_tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if resp_tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = resp_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let init_ms = std::env::var("QUANTLAB_PY_INIT_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_INIT_TIMEOUT_MS);
+        let step_ms = std::env::var("QUANTLAB_PY_STEP_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
 
         Ok(Self {
             child,
             stdin: BufWriter::with_capacity(64 * 1024, stdin),
-            stdout: BufReader::with_capacity(64 * 1024, stdout),
-            line_buf: String::with_capacity(8192),
+            resp_rx,
+            stderr_ring,
+            init_timeout: Duration::from_millis(init_ms),
+            step_timeout: Duration::from_millis(step_ms),
+            synced_object_store: HashMap::new(),
+            synced_last_prices: HashMap::new(),
+            full_sync_done: false,
+            pending_dynamic_indicators: Vec::new(),
         })
     }
 
-    fn rpc<T: Serialize>(&mut self, payload: &T) -> Result<WorkerResponse> {
-        serde_json::to_writer(&mut self.stdin, payload)?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
+    pub fn set_timeouts(&mut self, init_timeout: Duration, step_timeout: Duration) {
+        self.init_timeout = init_timeout;
+        self.step_timeout = step_timeout;
+    }
 
-        self.line_buf.clear();
-        let n = self.stdout.read_line(&mut self.line_buf)?;
-        if n == 0 {
-            let mut err_msg = String::new();
-            if let Some(mut stderr) = self.child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut stderr, &mut err_msg);
-            }
+    pub fn stderr_tail(&self) -> String {
+        self.stderr_ring.lock().dump()
+    }
+
+    fn kill_worker(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn rpc_with_timeout<T: Serialize>(
+        &mut self,
+        payload: &T,
+        timeout: Duration,
+    ) -> Result<WorkerResponse> {
+        if let Err(err) = serde_json::to_writer(&mut self.stdin, payload)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| {
+                self.stdin.write_all(b"\n")?;
+                self.stdin.flush()?;
+                Ok(())
+            })
+        {
+            let tail = self.stderr_tail();
             return Err(anyhow!(
-                "Python strategy worker terminated unexpectedly: {}",
-                err_msg.trim()
+                "Failed writing RPC to Python worker ({err}). stderr: {}",
+                tail.trim()
             ));
         }
-        let resp: WorkerResponse = serde_json::from_str(&self.line_buf)
-            .with_context(|| format!("decode python worker response: {}", self.line_buf.trim()))?;
+
+        let line = match self.resp_rx.recv_timeout(timeout) {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                // Give stderr drain thread a tiny moment to flush final traceback bytes.
+                thread::sleep(Duration::from_millis(15));
+                let tail = self.stderr_tail();
+                return Err(anyhow!(
+                    "Python strategy worker terminated unexpectedly: {}",
+                    tail.trim()
+                ));
+            }
+            Ok(Err(io_err)) => {
+                let tail = self.stderr_tail();
+                return Err(anyhow!(
+                    "Python strategy worker stdout read error ({io_err}): {}",
+                    tail.trim()
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill_worker();
+                let tail = self.stderr_tail();
+                return Err(anyhow!(
+                    "Python strategy RPC timed out after {}ms — worker killed (possible infinite loop or blocking call).{}",
+                    timeout.as_millis(),
+                    if tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" stderr tail:\n{}", tail.trim())
+                    }
+                ));
+            }
+        };
+
+        let resp: WorkerResponse = serde_json::from_str(&line)
+            .with_context(|| format!("decode python worker response: {}", line.trim()))?;
         if !resp.ok {
             return Err(anyhow!(
                 "{}",
@@ -160,6 +393,157 @@ impl PythonStrategyRuntime {
             ));
         }
         Ok(resp)
+    }
+
+    fn compute_object_store_delta(
+        &mut self,
+        current: &HashMap<String, String>,
+    ) -> (Option<HashMap<String, String>>, Option<Vec<String>>) {
+        let mut delta = HashMap::new();
+        for (k, v) in current {
+            if self.synced_object_store.get(k) != Some(v) {
+                delta.insert(k.clone(), v.clone());
+            }
+        }
+        let mut removed = Vec::new();
+        for k in self.synced_object_store.keys() {
+            if !current.contains_key(k) {
+                removed.push(k.clone());
+            }
+        }
+        for (k, v) in &delta {
+            self.synced_object_store.insert(k.clone(), v.clone());
+        }
+        for k in &removed {
+            self.synced_object_store.remove(k);
+        }
+        (
+            if delta.is_empty() { None } else { Some(delta) },
+            if removed.is_empty() {
+                None
+            } else {
+                Some(removed)
+            },
+        )
+    }
+
+    fn compute_last_prices_delta(
+        &mut self,
+        current: &HashMap<String, f64>,
+        focus_symbol: Option<&str>,
+    ) -> Option<HashMap<String, f64>> {
+        let mut delta = HashMap::new();
+        if self.full_sync_done {
+            if let Some(sym) = focus_symbol {
+                let up = sym.to_uppercase();
+                if let Some(&px) = current.get(&up) {
+                    let unchanged = self
+                        .synced_last_prices
+                        .get(&up)
+                        .map(|&old| (old - px).abs() <= 1e-12)
+                        .unwrap_or(false);
+                    if !unchanged {
+                        self.synced_last_prices.insert(up.clone(), px);
+                        delta.insert(up, px);
+                    }
+                }
+                // Also sync any newly added symbols not yet seen
+                if current.len() > self.synced_last_prices.len() {
+                    for (k, &px) in current {
+                        if !self.synced_last_prices.contains_key(k) {
+                            self.synced_last_prices.insert(k.clone(), px);
+                            delta.insert(k.clone(), px);
+                        }
+                    }
+                }
+            } else {
+                for (k, &px) in current {
+                    let unchanged = self
+                        .synced_last_prices
+                        .get(k)
+                        .map(|&old| (old - px).abs() <= 1e-12)
+                        .unwrap_or(false);
+                    if !unchanged {
+                        self.synced_last_prices.insert(k.clone(), px);
+                        delta.insert(k.clone(), px);
+                    }
+                }
+            }
+        } else {
+            for (k, &px) in current {
+                self.synced_last_prices.insert(k.clone(), px);
+                delta.insert(k.clone(), px);
+            }
+        }
+        if delta.is_empty() {
+            None
+        } else {
+            Some(delta)
+        }
+    }
+
+    fn send_event<P: Serialize>(
+        &mut self,
+        op: &'static str,
+        payload: P,
+        view: &RuntimeContextView<'_>,
+        focus_symbol: Option<&str>,
+    ) -> Result<Vec<StrategyAction>> {
+        let ind_map = if !self.full_sync_done || focus_symbol.is_none() {
+            view.indicators.snapshot_all()
+        } else {
+            view.indicators.snapshot_for_symbol(focus_symbol.unwrap())
+        };
+        let ind_delta = if ind_map.is_empty() {
+            None
+        } else {
+            Some(ind_map)
+        };
+
+        let micro_map = if !self.full_sync_done || focus_symbol.is_none() {
+            view.microstructure.snapshot_all()
+        } else {
+            let mut m = HashMap::new();
+            let up = focus_symbol.unwrap().to_uppercase();
+            if let Some(snap) = view.microstructure.get(&up) {
+                m.insert(up, snap.clone());
+            }
+            m
+        };
+        let micro_delta = if micro_map.is_empty() {
+            None
+        } else {
+            Some(micro_map)
+        };
+
+        let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
+        let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
+        self.full_sync_done = true;
+
+        let req = EventRequest {
+            op,
+            ts_ns: view.ts_ns,
+            is_warming_up: view.is_warming_up,
+            payload,
+            portfolio: view.portfolio,
+            indicators_delta: ind_delta.as_ref(),
+            microstructure_delta: micro_delta.as_ref(),
+            last_prices_delta: lp_delta.as_ref(),
+            object_store_delta: os_delta.as_ref(),
+            object_store_removed: os_removed.as_deref(),
+        };
+
+        let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
+        if !resp.indicators.is_empty() {
+            self.pending_dynamic_indicators.extend(resp.indicators);
+        }
+        // Keep synced_object_store aligned with any StoreSet the worker itself just emitted.
+        for act in &resp.actions {
+            if let StrategyActionKind::StoreSet { key, value } = &act.kind {
+                self.synced_object_store.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(resp.actions)
     }
 
     fn apply_indicators(reg: &mut IndicatorRegistry, items: Vec<IndicatorRegistration>) {
@@ -193,6 +577,7 @@ impl PythonStrategyRuntime {
                 "stddev" => { reg.register_stddev(&item.symbol, p); }
                 "zscore" => { reg.register_zscore(&item.symbol, p); }
                 "vwap" => { reg.register_vwap(&item.symbol); }
+                "rolling_vwap" => { reg.register_rolling_vwap(&item.symbol, p); }
                 "obv" => { reg.register_obv(&item.symbol); }
                 _ => {}
             }
@@ -227,30 +612,25 @@ impl StrategyRuntime for PythonStrategyRuntime {
     }
 
     fn initialize(&mut self, ctx: &mut StrategyInitContext<'_>) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "initialize",
-            "parameters": ctx.parameters,
-            "object_store": ctx.object_store,
-        });
-        let resp = self.rpc(&req)?;
+        let req = InitRequest {
+            op: "initialize",
+            parameters: ctx.parameters,
+            object_store: ctx.object_store,
+        };
+        let resp = self.rpc_with_timeout(&req, self.init_timeout)?;
+        self.synced_object_store = ctx.object_store.clone();
+        for act in &resp.actions {
+            if let StrategyActionKind::StoreSet { key, value } = &act.kind {
+                self.synced_object_store.insert(key.clone(), value.clone());
+            }
+        }
         Self::apply_indicators(ctx.indicators, resp.indicators);
         Self::apply_init_actions(&resp.actions, ctx.consolidators, ctx.schedules);
         Ok(resp.actions)
     }
 
     fn on_bar(&mut self, bar: &Bar, view: &RuntimeContextView<'_>) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_bar",
-            "ts_ns": view.ts_ns,
-            "is_warming_up": view.is_warming_up,
-            "bar": bar,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "microstructure": view.microstructure.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event("on_bar", BarPayload { bar }, view, Some(&bar.symbol))
     }
 
     fn on_tick(
@@ -258,18 +638,20 @@ impl StrategyRuntime for PythonStrategyRuntime {
         tick: &Tick,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_tick",
-            "ts_ns": view.ts_ns,
-            "is_warming_up": view.is_warming_up,
-            "tick": tick,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "microstructure": view.microstructure.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event("on_tick", TickPayload { tick }, view, Some(&tick.symbol))
+    }
+
+    fn on_orderbook(
+        &mut self,
+        book: &OrderBookSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        self.send_event(
+            "on_orderbook",
+            OrderBookPayload { orderbook: book },
+            view,
+            Some(&book.symbol),
+        )
     }
 
     fn on_consolidated_bar(
@@ -278,19 +660,12 @@ impl StrategyRuntime for PythonStrategyRuntime {
         bar: &Bar,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_consolidated_bar",
-            "ts_ns": view.ts_ns,
-            "is_warming_up": view.is_warming_up,
-            "period_secs": period_secs,
-            "bar": bar,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "microstructure": view.microstructure.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event(
+            "on_consolidated_bar",
+            ConsolidatedBarPayload { period_secs, bar },
+            view,
+            Some(&bar.symbol),
+        )
     }
 
     fn on_schedule(
@@ -298,18 +673,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
         name: &str,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_schedule",
-            "ts_ns": view.ts_ns,
-            "is_warming_up": view.is_warming_up,
-            "name": name,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "microstructure": view.microstructure.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event("on_schedule", SchedulePayload { name }, view, None)
     }
 
     fn on_order_event(
@@ -317,45 +681,248 @@ impl StrategyRuntime for PythonStrategyRuntime {
         order: &Order,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_order_event",
-            "ts_ns": view.ts_ns,
-            "order": order,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "microstructure": view.microstructure.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event(
+            "on_order_event",
+            OrderEventPayload { order },
+            view,
+            Some(&order.symbol),
+        )
     }
 
     fn on_end_of_algorithm(
         &mut self,
         view: &RuntimeContextView<'_>,
     ) -> Result<Vec<StrategyAction>> {
-        let req = json!({
-            "op": "on_end",
-            "ts_ns": view.ts_ns,
-            "portfolio": view.portfolio,
-            "indicators": view.indicators.snapshot_all(),
-            "last_prices": view.last_prices,
-            "object_store": view.object_store,
-        });
-        Ok(self.rpc(&req)?.actions)
+        self.send_event("on_end", EmptyPayload {}, view, None)
+    }
+
+    fn flush_dynamic_indicators(&mut self, indicators: &mut IndicatorRegistry) {
+        if !self.pending_dynamic_indicators.is_empty() {
+            let items = std::mem::take(&mut self.pending_dynamic_indicators);
+            Self::apply_indicators(indicators, items);
+            // Force a fresh sync on the next event so newly registered indicators appear immediately.
+            self.full_sync_done = false;
+        }
     }
 
     fn shutdown(&mut self) -> Result<()> {
-        let _ = self.rpc(&json!({ "op": "shutdown" }));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.rpc_with_timeout(&ShutdownRequest { op: "shutdown" }, Duration::from_millis(500));
+        self.kill_worker();
         Ok(())
     }
 }
 
 impl Drop for PythonStrategyRuntime {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_worker();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quantlab_core::{MicrostructureRegistry, PortfolioSnapshot};
+    use std::collections::BTreeMap;
+
+    fn repo_runtime_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("runtime")
+    }
+
+    fn empty_snap() -> PortfolioSnapshot {
+        PortfolioSnapshot {
+            ts_ns: 0,
+            cash: 100_000.0,
+            equity: 100_000.0,
+            holdings_value: 0.0,
+            unrealized_pnl: 0.0,
+            realized_pnl: 0.0,
+            total_fees: 0.0,
+            positions: BTreeMap::new(),
+        }
+    }
+
+    fn make_bar(ts_ns: i64, close: f64) -> Bar {
+        Bar {
+            symbol: "AAPL".into(),
+            ts_ns,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 100.0,
+        }
+    }
+
+    fn unique_tmp(prefix: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn python_worker_survives_stderr_flood_captures_print_dedups_callbacks_and_registers_dynamic_indicators() {
+        let tmp = unique_tmp("ql_py_ipc");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let code = r#"
+import sys
+from quantlab import QCAlgorithm
+
+class StressAlgo(QCAlgorithm):
+    def initialize(self):
+        self.bar_calls = 0
+        self.data_calls = 0
+        self.dyn_sma = None
+        # Emit > 128 KB to stderr (> OS 64KB pipe buffer) to verify background drain prevents deadlock!
+        sys.stderr.write(("W" * 1024 + "\n") * 150)
+        sys.stderr.flush()
+        print("hello from print() during initialize")
+
+    def on_bar(self, bar):
+        self.bar_calls += 1
+        print(f"bar #{self.bar_calls} close={bar.close}")
+        if self.bar_calls == 1:
+            # Dynamically register an indicator at runtime!
+            self.dyn_sma = self.sma("AAPL", 2)
+        if self.dyn_sma is not None and self.dyn_sma.is_ready:
+            self.log(f"dyn_sma_ready={self.dyn_sma.value:.2f}")
+
+    def on_data(self, data):
+        # Must NOT be called when on_bar is overridden!
+        self.data_calls += 1
+        self.log("DUPLICATE_ON_DATA_FIRED")
+"#;
+        std::fs::write(tmp.join("main.py"), code).unwrap();
+
+        let mut rt = PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
+            .expect("spawn python worker");
+        let mut indicators = IndicatorRegistry::new();
+        let mut consolidators = ConsolidatorRegistry::new();
+        let mut schedules = Vec::new();
+        let object_store = HashMap::new();
+        let params = HashMap::new();
+
+        let init_acts = rt
+            .initialize(&mut StrategyInitContext {
+                parameters: &params,
+                indicators: &mut indicators,
+                consolidators: &mut consolidators,
+                schedules: &mut schedules,
+                object_store: &object_store,
+            })
+            .expect("initialize must not deadlock on >128KB stderr or fail on print()");
+
+        assert!(
+            init_acts.iter().any(|a| matches!(
+                &a.kind,
+                StrategyActionKind::Log { message, .. } if message.contains("hello from print()")
+            )),
+            "print() must be captured as Log action without breaking NDJSON"
+        );
+
+        let snap = empty_snap();
+        let micro = MicrostructureRegistry::new();
+        let last_prices = HashMap::from([("AAPL".to_string(), 100.0)]);
+
+        let mut saw_dyn_ready = false;
+        let mut saw_dup_on_data = false;
+
+        for (i, px) in [100.0, 110.0, 130.0].into_iter().enumerate() {
+            let bar = make_bar((i as i64 + 1) * 60_000_000_000, px);
+            indicators.update_bar(&bar);
+            let view = RuntimeContextView {
+                ts_ns: bar.ts_ns,
+                is_warming_up: false,
+                portfolio: &snap,
+                indicators: &indicators,
+                microstructure: &micro,
+                last_prices: &last_prices,
+                object_store: &object_store,
+            };
+            let acts = rt.on_bar(&bar, &view).expect("on_bar succeeded");
+            rt.flush_dynamic_indicators(&mut indicators);
+            for a in acts {
+                if let StrategyActionKind::Log { message, .. } = a.kind {
+                    if message.contains("dyn_sma_ready=120.00") {
+                        saw_dyn_ready = true;
+                    }
+                    if message.contains("DUPLICATE_ON_DATA_FIRED") {
+                        saw_dup_on_data = true;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            saw_dyn_ready,
+            "Dynamically registered runtime SMA(2) must become ready with (110+130)/2 = 120.00"
+        );
+        assert!(
+            !saw_dup_on_data,
+            "on_data() must not duplicate-fire when on_bar() is overridden"
+        );
+
+        let _ = rt.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn python_worker_rpc_watchdog_kills_infinite_loop_on_timeout() {
+        let tmp = unique_tmp("ql_py_timeout");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let code = r#"
+from quantlab import QCAlgorithm
+
+class HangAlgo(QCAlgorithm):
+    def on_bar(self, bar):
+        while True:
+            pass
+"#;
+        std::fs::write(tmp.join("main.py"), code).unwrap();
+
+        let mut rt = PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
+            .expect("spawn python worker");
+        rt.set_timeouts(Duration::from_secs(5), Duration::from_millis(250));
+
+        let mut indicators = IndicatorRegistry::new();
+        let mut consolidators = ConsolidatorRegistry::new();
+        let mut schedules = Vec::new();
+        let object_store = HashMap::new();
+        let params = HashMap::new();
+        rt.initialize(&mut StrategyInitContext {
+            parameters: &params,
+            indicators: &mut indicators,
+            consolidators: &mut consolidators,
+            schedules: &mut schedules,
+            object_store: &object_store,
+        })
+        .unwrap();
+
+        let snap = empty_snap();
+        let micro = MicrostructureRegistry::new();
+        let last_prices = HashMap::from([("AAPL".to_string(), 100.0)]);
+        let bar = make_bar(60_000_000_000, 100.0);
+        let view = RuntimeContextView {
+            ts_ns: bar.ts_ns,
+            is_warming_up: false,
+            portfolio: &snap,
+            indicators: &indicators,
+            microstructure: &micro,
+            last_prices: &last_prices,
+            object_store: &object_store,
+        };
+        let err = rt.on_bar(&bar, &view).unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "Expected timeout error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use quantlab_core::{BacktestMetrics, EquityPoint};
+use quantlab_core::{BacktestMetrics, EquityPoint, TimestampNs};
 use serde::{Deserialize, Serialize};
 
 use crate::analytics::compute_metrics;
@@ -57,37 +57,90 @@ pub struct PortfolioCombineResult {
     pub drawdown_reduction_pct: f64,
 }
 
-/// Combines multiple recorded strategy backtest runs into an aligned multi-strategy portfolio book.
+/// Forward-fill lookup on a sorted equity curve at timestamp `ts_ns`.
+fn forward_fill_equity(curve: &[EquityPoint], ts_ns: TimestampNs) -> f64 {
+    let idx = curve.partition_point(|p| p.ts_ns <= ts_ns);
+    if idx == 0 {
+        curve[0].equity
+    } else {
+        curve[idx - 1].equity
+    }
+}
+
+/// Combines multiple recorded strategy backtest runs into an aligned multi-strategy portfolio book
+/// strictly over the real intersecting timestamp interval `[overlap_start, overlap_end]` with
+/// forward-fill alignment on a uniform clock grid.
 pub fn combine_backtest_portfolios(
     runs: &[BacktestRunRecord],
     req: &PortfolioCombineRequest,
 ) -> Result<PortfolioCombineResult> {
     if runs.len() < 2 {
-        return Err(anyhow!("Select at least 2 backtest runs to build a combined portfolio"));
+        return Err(anyhow!(
+            "Select at least 2 backtest runs to build a combined portfolio"
+        ));
     }
 
-    let steps = runs
+    // 1. Validate every curve and compute the true overlapping timestamp interval.
+    let mut overlap_start = i64::MIN;
+    let mut overlap_end = i64::MAX;
+    for r in runs {
+        if r.equity_curve.len() < 2 {
+            return Err(anyhow!(
+                "Backtest '{}' ({}) has insufficient equity curve points",
+                r.project_name,
+                r.id
+            ));
+        }
+        let s = r.equity_curve.first().unwrap().ts_ns;
+        let e = r.equity_curve.last().unwrap().ts_ns;
+        if s >= e {
+            return Err(anyhow!(
+                "Backtest '{}' ({}) has non-increasing timestamps",
+                r.project_name,
+                r.id
+            ));
+        }
+        overlap_start = overlap_start.max(s);
+        overlap_end = overlap_end.min(e);
+    }
+
+    if overlap_start >= overlap_end {
+        return Err(anyhow!(
+            "Cannot combine backtests with non-overlapping historical date ranges (intersection is empty)"
+        ));
+    }
+
+    // 2. Build a uniform clock grid spanning [overlap_start, overlap_end].
+    let min_overlap_pts = runs
         .iter()
-        .map(|r| r.equity_curve.len())
+        .map(|r| {
+            r.equity_curve
+                .iter()
+                .filter(|p| p.ts_ns >= overlap_start && p.ts_ns <= overlap_end)
+                .count()
+        })
         .min()
-        .unwrap_or(0)
-        .clamp(2, 1_000);
-    if steps < 2 {
-        return Err(anyhow!("Backtest equity curves have insufficient data points"));
-    }
+        .unwrap_or(0);
+    let steps = min_overlap_pts.clamp(2, 1_000);
+    let span_ns = (overlap_end - overlap_start) as i128;
+    let grid_ts: Vec<TimestampNs> = (0..steps)
+        .map(|i| {
+            let offset = (span_ns * (i as i128)) / ((steps - 1) as i128);
+            (overlap_start as i128 + offset) as TimestampNs
+        })
+        .collect();
 
-    // Resample each run's normalized wealth index (1.0 at start) onto `steps` uniform grid points
+    // 3. Forward-fill each run's wealth index normalized to 1.0 at `overlap_start`.
     let mut wealth_curves: Vec<Vec<f64>> = Vec::with_capacity(runs.len());
     let mut step_returns: Vec<Vec<f64>> = Vec::with_capacity(runs.len());
     let mut vols: Vec<f64> = Vec::with_capacity(runs.len());
 
     for r in runs {
-        let base = r.equity_curve.first().map(|p| p.equity).unwrap_or(1.0).max(1e-9);
-        let len = r.equity_curve.len();
+        let base = forward_fill_equity(&r.equity_curve, overlap_start).max(1e-9);
         let mut w = Vec::with_capacity(steps);
-        for i in 0..steps {
-            let idx = ((i as f64 / (steps - 1) as f64) * (len - 1) as f64).round() as usize;
-            w.push(r.equity_curve[idx.min(len - 1)].equity / base);
+        for &ts in &grid_ts {
+            let eq = forward_fill_equity(&r.equity_curve, ts);
+            w.push(eq / base);
         }
         let mut rets = Vec::with_capacity(steps - 1);
         for i in 1..steps {
@@ -101,7 +154,7 @@ pub fn combine_backtest_portfolios(
         step_returns.push(rets);
     }
 
-    // Compute normalized portfolio weights
+    // 4. Compute normalized portfolio weights.
     let raw_weights: Vec<f64> = match req.mode {
         AllocationMode::EqualWeight => vec![1.0 / runs.len() as f64; runs.len()],
         AllocationMode::InverseVolatility => {
@@ -125,16 +178,11 @@ pub fn combine_backtest_portfolios(
         }
     };
 
-    // Build combined equity curve using first run's time axis
-    let ref_curve = &runs[0].equity_curve;
-    let ref_len = ref_curve.len();
+    // 5. Build combined equity curve over the true intersecting clock grid.
     let mut combined_equity = Vec::with_capacity(steps);
     let mut peak = req.initial_capital;
 
-    for s in 0..steps {
-        let ref_idx = ((s as f64 / (steps - 1) as f64) * (ref_len - 1) as f64).round() as usize;
-        let ts_ns = ref_curve[ref_idx.min(ref_len - 1)].ts_ns;
-
+    for (s, &ts_ns) in grid_ts.iter().enumerate() {
         let mut port_wealth = 0.0;
         for (r_idx, w) in raw_weights.iter().enumerate() {
             port_wealth += *w * wealth_curves[r_idx][s];
@@ -157,7 +205,7 @@ pub fn combine_backtest_portfolios(
         });
     }
 
-    // Correlation matrix
+    // 6. Correlation matrix over strictly aligned returns.
     let n = runs.len();
     let mut corr = vec![vec![1.0; n]; n];
     for i in 0..n {
@@ -210,4 +258,96 @@ pub fn combine_backtest_portfolios(
         avg_standalone_dd_pct: avg_standalone_dd,
         drawdown_reduction_pct,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backtest::BacktestStatus;
+    use quantlab_core::{DataProvenance, ExecutionConfig, LatencyReport, StrategyLanguage};
+    use std::collections::HashMap;
+
+    fn mock_run(id: &str, pts: Vec<(i64, f64)>) -> BacktestRunRecord {
+        BacktestRunRecord {
+            id: id.into(),
+            project_id: id.into(),
+            project_name: id.into(),
+            language: StrategyLanguage::Rhai,
+            strategy_hash: String::new(),
+            dataset_name: "ds".into(),
+            dataset_hash: String::new(),
+            provenance: DataProvenance::Synthetic,
+            status: BacktestStatus::Completed,
+            error: None,
+            parameters: HashMap::new(),
+            execution: ExecutionConfig::default(),
+            created_at: String::new(),
+            metrics: BacktestMetrics::default(),
+            latency: LatencyReport::default(),
+            equity_curve: pts
+                .into_iter()
+                .map(|(ts_ns, equity)| EquityPoint {
+                    ts_ns,
+                    equity,
+                    cash: equity,
+                    drawdown_pct: 0.0,
+                    benchmark: None,
+                })
+                .collect(),
+            chart_bars: Vec::new(),
+            orders: Vec::new(),
+            fills: Vec::new(),
+            round_trips: Vec::new(),
+            monthly_returns: Vec::new(),
+            rolling_metrics: Vec::new(),
+            logs: Vec::new(),
+            plots: Vec::new(),
+            dirty_object_store_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_non_overlapping_backtest_date_ranges() {
+        let day = 86_400_000_000_000i64;
+        let r1 = mock_run("r2023", vec![(day, 100.0), (10 * day, 110.0)]);
+        let r2 = mock_run("r2026", vec![(1000 * day, 100.0), (1010 * day, 120.0)]);
+        let err = combine_backtest_portfolios(
+            &[r1, r2],
+            &PortfolioCombineRequest {
+                run_ids: vec!["r2023".into(), "r2026".into()],
+                mode: AllocationMode::EqualWeight,
+                custom_weights: Vec::new(),
+                initial_capital: 100_000.0,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-overlapping"));
+    }
+
+    #[test]
+    fn aligns_overlapping_runs_by_timestamp_with_forward_fill() {
+        let day = 86_400_000_000_000i64;
+        // Run 1 covers days 0..=10, Run 2 covers days 4..=14 -> overlap is [4, 10]
+        let r1 = mock_run(
+            "r1",
+            (0..=10).map(|d| (d * day, 100.0 + d as f64 * 10.0)).collect(),
+        );
+        let r2 = mock_run(
+            "r2",
+            (4..=14).map(|d| (d * day, 200.0 + (d - 4) as f64 * 20.0)).collect(),
+        );
+        let res = combine_backtest_portfolios(
+            &[r1, r2],
+            &PortfolioCombineRequest {
+                run_ids: vec!["r1".into(), "r2".into()],
+                mode: AllocationMode::EqualWeight,
+                custom_weights: Vec::new(),
+                initial_capital: 100_000.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.combined_equity.first().unwrap().ts_ns, 4 * day);
+        assert_eq!(res.combined_equity.last().unwrap().ts_ns, 10 * day);
+        assert!(res.correlation_matrix[0][1] > 0.99);
+    }
 }

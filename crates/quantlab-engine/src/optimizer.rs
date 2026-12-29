@@ -85,9 +85,76 @@ pub struct OptimizationResult {
     pub objective: String,
     pub elapsed_ms: f64,
     pub trial_count: usize,
+    #[serde(default)]
+    pub total_grid_size: usize,
+    #[serde(default)]
+    pub grid_truncated: bool,
     pub created_at: String,
     pub best_trial: Option<OptimizationTrial>,
     pub trials: Vec<OptimizationTrial>,
+}
+
+/// Computes timestamp-aligned IS and OOS slices, carrying a warm-up prefix from the tail of IS
+/// into OOS (`oos_warmup_events`) so indicators start warm at the exact OOS boundary without
+/// splitting multi-symbol events that share the same timestamp.
+fn split_walk_forward_events<'a>(
+    events: &'a [MarketEvent],
+    split_ratio: f64,
+    min_warmup_events: usize,
+) -> (&'a [MarketEvent], Option<(&'a [MarketEvent], usize)>) {
+    let ratio = split_ratio.clamp(0.4, 0.9);
+    let raw_cut = ((events.len() as f64) * ratio) as usize;
+    if raw_cut <= 10 || events.len().saturating_sub(raw_cut) <= 10 {
+        return (events, None);
+    }
+
+    // Align cut to a timestamp boundary so symbols sharing `split_ts` are never split across IS/OOS.
+    let split_ts = events[raw_cut].ts_ns();
+    let mut cut = raw_cut;
+    while cut > 0 && events[cut - 1].ts_ns() == split_ts {
+        cut -= 1;
+    }
+    if cut <= 10 || events.len().saturating_sub(cut) <= 10 {
+        // Fallback: move forward past the tie group
+        cut = raw_cut;
+        while cut < events.len() && events[cut].ts_ns() == split_ts {
+            cut += 1;
+        }
+    }
+    if cut <= 10 || events.len().saturating_sub(cut) <= 10 {
+        return (events, None);
+    }
+
+    let is_slice = &events[..cut];
+    let warmup_n = min_warmup_events.min(cut / 2);
+    let oos_start = cut.saturating_sub(warmup_n);
+    let actual_warmup = cut - oos_start;
+    (is_slice, Some((&events[oos_start..], actual_warmup)))
+}
+
+fn infer_oos_warmup_events(req: &OptimizationRequest, dataset_info: &DatasetInfo) -> usize {
+    let sym_count = dataset_info.symbols.len().max(1);
+    let mut max_period = 20usize;
+    for r in &req.param_ranges {
+        let low = r.name.to_lowercase();
+        if low.contains("slow")
+            || low.contains("period")
+            || low.contains("window")
+            || low.contains("lookback")
+            || low.contains("len")
+        {
+            max_period = max_period.max((r.max.ceil().max(1.0) as usize).min(500));
+        }
+    }
+    for (k, v) in &req.base_parameters {
+        let low = k.to_lowercase();
+        if low.contains("slow") || low.contains("period") || low.contains("window") {
+            if let Some(n) = v.as_u64() {
+                max_period = max_period.max((n as usize).min(500));
+            }
+        }
+    }
+    req.execution.warmup_bars.max(max_period.saturating_mul(sym_count))
 }
 
 pub fn run_optimization(
@@ -102,23 +169,18 @@ pub fn run_optimization(
         return Err(anyhow!("Provide at least one parameter range to optimize"));
     }
     let started = Instant::now();
-    let combos = build_parameter_grid(req);
+    let (combos, total_grid_size) = build_parameter_grid(req);
     if combos.is_empty() {
         return Err(anyhow!("No parameter combinations generated"));
     }
+    let grid_truncated = total_grid_size > combos.len();
 
-    let (is_events, oos_events): (&[MarketEvent], Option<&[MarketEvent]>) =
-        if let Some(split) = req.walk_forward_split {
-            let ratio = split.clamp(0.4, 0.9);
-            let cut = ((events.len() as f64) * ratio) as usize;
-            if cut > 10 && events.len() - cut > 10 {
-                (&events[..cut], Some(&events[cut..]))
-            } else {
-                (events, None)
-            }
-        } else {
-            (events, None)
-        };
+    let (is_events, oos_plan) = if let Some(split) = req.walk_forward_split {
+        let warmup_hint = infer_oos_warmup_events(req, dataset_info);
+        split_walk_forward_events(events, split, warmup_hint)
+    } else {
+        (events, None)
+    };
 
     // Execute optimization trials in parallel across CPU cores with Rayon!
     let mut trials: Vec<OptimizationTrial> = combos
@@ -151,7 +213,9 @@ pub fn run_optimization(
             )
             .ok()?;
 
-            let (oos_ret, oos_sh) = if let Some(oos) = oos_events {
+            let (oos_ret, oos_sh) = if let Some((oos_slice, oos_warmup)) = oos_plan {
+                let mut oos_req = bt_req.clone();
+                oos_req.execution.warmup_bars = oos_warmup;
                 let mut oos_store = HashMap::new();
                 match run_backtest(
                     None,
@@ -159,8 +223,8 @@ pub fn run_optimization(
                     project_dir,
                     runtime_dir,
                     dataset_info,
-                    oos,
-                    &bt_req,
+                    oos_slice,
+                    &oos_req,
                     &mut oos_store,
                     None,
                 ) {
@@ -212,13 +276,18 @@ pub fn run_optimization(
         objective: req.objective.clone(),
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         trial_count: trials.len(),
+        total_grid_size,
+        grid_truncated,
         created_at: chrono::Utc::now().to_rfc3339(),
         best_trial,
         trials,
     })
 }
 
-fn build_parameter_grid(req: &OptimizationRequest) -> Vec<HashMap<String, Value>> {
+/// Builds parameter combinations; when a multi-dimensional Grid's Cartesian product exceeds
+/// `max_trials`, performs uniform strided sampling across the entire Cartesian space so
+/// early parameter axes are never frozen at their `min` value.
+fn build_parameter_grid(req: &OptimizationRequest) -> (Vec<HashMap<String, Value>>, usize) {
     let limit = req.max_trials.clamp(1, 200);
     match req.method {
         OptimizationMethod::Grid => {
@@ -240,25 +309,39 @@ fn build_parameter_grid(req: &OptimizationRequest) -> Vec<HashMap<String, Value>
                 }
                 axes.push((r.name.clone(), vals));
             }
-            let mut combos = vec![HashMap::new()];
-            for (name, vals) in axes {
-                let mut next = Vec::new();
-                for c in &combos {
-                    for v in &vals {
-                        let mut m = c.clone();
-                        m.insert(name.clone(), v.clone());
-                        next.push(m);
-                        if next.len() >= limit {
-                            break;
-                        }
-                    }
-                    if next.len() >= limit {
-                        break;
-                    }
-                }
-                combos = next;
+
+            let total: usize = axes
+                .iter()
+                .fold(1usize, |acc, (_, vals)| acc.saturating_mul(vals.len().max(1)));
+            if total == 0 {
+                return (Vec::new(), 0);
             }
-            combos
+
+            let decode_index = |mut linear_idx: usize| -> HashMap<String, Value> {
+                let mut m = HashMap::with_capacity(axes.len());
+                for (name, vals) in axes.iter().rev() {
+                    let base = vals.len().max(1);
+                    let pos = linear_idx % base;
+                    linear_idx /= base;
+                    m.insert(name.clone(), vals[pos].clone());
+                }
+                m
+            };
+
+            let combos = if total <= limit {
+                (0..total).map(decode_index).collect()
+            } else if limit == 1 {
+                vec![decode_index(total / 2)]
+            } else {
+                // Uniform strided sampling spanning [0, total - 1] covers all axes evenly!
+                (0..limit)
+                    .map(|k| {
+                        let idx = ((k as u128) * ((total - 1) as u128)) / ((limit - 1) as u128);
+                        decode_index(idx as usize)
+                    })
+                    .collect()
+            };
+            (combos, total)
         }
         OptimizationMethod::Random => {
             let mut rng = ChaCha8Rng::seed_from_u64(1337);
@@ -284,7 +367,69 @@ fn build_parameter_grid(req: &OptimizationRequest) -> Vec<HashMap<String, Value>
                 }
                 combos.push(m);
             }
-            combos
+            (combos, limit)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quantlab_core::Bar;
+
+    #[test]
+    fn grid_over_limit_samples_uniformly_across_first_axis_instead_of_freezing_at_min() {
+        let req = OptimizationRequest {
+            project_id: "p".into(),
+            dataset: "d".into(),
+            method: OptimizationMethod::Grid,
+            param_ranges: vec![
+                ParamRange { name: "a".into(), min: 1.0, max: 10.0, step: 1.0, is_int: true },
+                ParamRange { name: "b".into(), min: 1.0, max: 10.0, step: 1.0, is_int: true },
+            ],
+            max_trials: 10,
+            objective: "sharpe_ratio".into(),
+            walk_forward_split: None,
+            base_parameters: HashMap::new(),
+            execution: ExecutionConfig::default(),
+            risk: RiskConfig::default(),
+        };
+        let (combos, total) = build_parameter_grid(&req);
+        assert_eq!(total, 100);
+        assert_eq!(combos.len(), 10);
+        let first_axis_vals: std::collections::HashSet<i64> = combos
+            .iter()
+            .filter_map(|c| c.get("a").and_then(|v| v.as_i64()))
+            .collect();
+        assert!(
+            first_axis_vals.len() >= 8,
+            "Uniform strided grid must cover first axis across [1..10], got {:?}",
+            first_axis_vals
+        );
+    }
+
+    #[test]
+    fn walk_forward_split_preserves_timestamp_groups_and_attaches_oos_warmup() {
+        let mut events = Vec::new();
+        for i in 0..100i64 {
+            let ts = (i + 1) * 60_000_000_000;
+            for sym in ["SPY", "QQQ"] {
+                events.push(MarketEvent::Bar(Bar {
+                    symbol: sym.into(),
+                    ts_ns: ts,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.5,
+                    volume: 10.0,
+                }));
+            }
+        }
+        let (is_slice, oos_opt) = split_walk_forward_events(&events, 0.7, 40);
+        let (oos_slice, warmup) = oos_opt.expect("expected OOS slice");
+        // Last IS timestamp must be strictly less than first post-warmup OOS timestamp (no split ties!)
+        assert!(is_slice.last().unwrap().ts_ns() < oos_slice[warmup].ts_ns());
+        assert_eq!(warmup, 40);
+        assert_eq!(oos_slice.len(), events.len() - is_slice.len() + warmup);
     }
 }

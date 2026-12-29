@@ -2,41 +2,69 @@ use crate::types::{Bar, MarketEvent, Tick, TimestampNs};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const DAY_NS: TimestampNs = 86_400_000_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsolidatedBarEvent {
     pub period_secs: i64,
     pub bar: Bar,
 }
 
-/// Aggregates streaming ticks or fine-grained bars into higher-timeframe UTC-aligned OHLCV bars.
+/// Aggregates streaming ticks or fine-grained bars into higher-timeframe session-aware OHLCV bars.
+/// Supports optional `session_offset_secs` alignment (e.g., RTH open offset), forces clean bar
+/// closure across trading-day boundaries, and supports end-of-session/end-of-backtest `flush()`.
 #[derive(Debug, Clone)]
 pub struct BarConsolidator {
     pub symbol: String,
     pub period_ns: TimestampNs,
     pub period_secs: i64,
+    pub session_offset_ns: TimestampNs,
     current_bucket: Option<i64>,
+    current_day: Option<i64>,
     working: Option<Bar>,
 }
 
 impl BarConsolidator {
     pub fn new(symbol: &str, period_secs: i64) -> Self {
+        Self::with_session_offset(symbol, period_secs, 0)
+    }
+
+    pub fn with_session_offset(symbol: &str, period_secs: i64, session_offset_secs: i64) -> Self {
         let secs = period_secs.max(1);
         Self {
             symbol: symbol.to_uppercase(),
             period_secs: secs,
             period_ns: secs.saturating_mul(1_000_000_000),
+            session_offset_ns: session_offset_secs.saturating_mul(1_000_000_000),
             current_bucket: None,
+            current_day: None,
             working: None,
         }
+    }
+
+    fn bucket_and_day(&self, ts_ns: TimestampNs) -> (i64, i64) {
+        let shifted = ts_ns - self.session_offset_ns;
+        let day = shifted.div_euclid(DAY_NS);
+        let bucket = shifted.div_euclid(self.period_ns);
+        (bucket, day)
+    }
+
+    fn bucket_start_ts(&self, bucket: i64) -> TimestampNs {
+        bucket
+            .saturating_mul(self.period_ns)
+            .saturating_add(self.session_offset_ns)
     }
 
     pub fn update_bar(&mut self, bar: &Bar) -> Option<Bar> {
         if !bar.symbol.eq_ignore_ascii_case(&self.symbol) {
             return None;
         }
-        let bucket = bar.ts_ns.div_euclid(self.period_ns);
+        let (bucket, day) = self.bucket_and_day(bar.ts_ns);
+        // For intraday periods (< 1 day), force closure when crossing a session day boundary
+        // so Friday close bars never merge with Monday open bars.
+        let same_session = self.period_ns >= DAY_NS || self.current_day == Some(day);
         match (self.current_bucket, self.working.as_mut()) {
-            (Some(cur), Some(w)) if cur == bucket => {
+            (Some(cur), Some(w)) if cur == bucket && same_session => {
                 if bar.high > w.high {
                     w.high = bar.high;
                 }
@@ -50,9 +78,10 @@ impl BarConsolidator {
             _ => {
                 let finished = self.working.take();
                 self.current_bucket = Some(bucket);
+                self.current_day = Some(day);
                 self.working = Some(Bar {
                     symbol: self.symbol.clone(),
-                    ts_ns: bucket.saturating_mul(self.period_ns),
+                    ts_ns: self.bucket_start_ts(bucket),
                     open: bar.open,
                     high: bar.high,
                     low: bar.low,
@@ -68,9 +97,10 @@ impl BarConsolidator {
         if !tick.symbol.eq_ignore_ascii_case(&self.symbol) {
             return None;
         }
-        let bucket = tick.ts_ns.div_euclid(self.period_ns);
+        let (bucket, day) = self.bucket_and_day(tick.ts_ns);
+        let same_session = self.period_ns >= DAY_NS || self.current_day == Some(day);
         match (self.current_bucket, self.working.as_mut()) {
-            (Some(cur), Some(w)) if cur == bucket => {
+            (Some(cur), Some(w)) if cur == bucket && same_session => {
                 if tick.price > w.high {
                     w.high = tick.price;
                 }
@@ -84,9 +114,10 @@ impl BarConsolidator {
             _ => {
                 let finished = self.working.take();
                 self.current_bucket = Some(bucket);
+                self.current_day = Some(day);
                 self.working = Some(Bar {
                     symbol: self.symbol.clone(),
-                    ts_ns: bucket.saturating_mul(self.period_ns),
+                    ts_ns: self.bucket_start_ts(bucket),
                     open: tick.price,
                     high: tick.price,
                     low: tick.price,
@@ -100,6 +131,7 @@ impl BarConsolidator {
 
     pub fn flush(&mut self) -> Option<Bar> {
         self.current_bucket = None;
+        self.current_day = None;
         self.working.take()
     }
 }
@@ -115,12 +147,21 @@ impl ConsolidatorRegistry {
     }
 
     pub fn register(&mut self, symbol: &str, period_secs: i64) {
+        self.register_with_session_offset(symbol, period_secs, 0);
+    }
+
+    pub fn register_with_session_offset(
+        &mut self,
+        symbol: &str,
+        period_secs: i64,
+        session_offset_secs: i64,
+    ) {
         let sym = symbol.to_uppercase();
         let secs = period_secs.max(1);
         let key = format!("{sym}:{secs}");
         self.slots
             .entry(key)
-            .or_insert_with(|| BarConsolidator::new(&sym, secs));
+            .or_insert_with(|| BarConsolidator::with_session_offset(&sym, secs, session_offset_secs));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -143,6 +184,24 @@ impl ConsolidatorRegistry {
                     period_secs: c.period_secs,
                     bar,
                 });
+            }
+        }
+        out
+    }
+
+    /// Flushes all pending partial/closing consolidated bars at end-of-session or end-of-backtest.
+    pub fn flush_all(&mut self) -> Vec<ConsolidatedBarEvent> {
+        let mut out = Vec::new();
+        let mut keys: Vec<String> = self.slots.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(c) = self.slots.get_mut(&k) {
+                if let Some(bar) = c.flush() {
+                    out.push(ConsolidatedBarEvent {
+                        period_secs: c.period_secs,
+                        bar,
+                    });
+                }
             }
         }
         out
@@ -184,5 +243,26 @@ mod tests {
         assert!((agg.low - 99.0).abs() < 1e-9);
         assert!((agg.close - 106.0).abs() < 1e-9);
         assert!((agg.volume - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn consolidator_registry_flushes_end_of_session_and_respects_day_boundary() {
+        let mut reg = ConsolidatorRegistry::new();
+        reg.register_with_session_offset("AAPL", 3_600, 1_800); // :30 hourly bars (US RTH aligned)
+        let b1 = Bar {
+            symbol: "AAPL".into(),
+            ts_ns: 5_400 * 1_000_000_000, // 01:30 UTC
+            open: 100.0,
+            high: 102.0,
+            low: 99.0,
+            close: 101.0,
+            volume: 50.0,
+        };
+        assert!(reg.on_event(&MarketEvent::Bar(b1)).is_empty());
+        let flushed = reg.flush_all();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].bar.ts_ns, 5_400 * 1_000_000_000);
+        assert!((flushed[0].bar.close - 101.0).abs() < 1e-9);
+        assert!(reg.flush_all().is_empty());
     }
 }

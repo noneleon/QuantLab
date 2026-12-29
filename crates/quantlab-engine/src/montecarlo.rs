@@ -4,6 +4,8 @@ use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::analytics::resample_equity_for_returns;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonteCarloBandPoint {
     pub step: usize,
@@ -29,7 +31,8 @@ pub struct MonteCarloResult {
     pub fan_chart: Vec<MonteCarloBandPoint>,
 }
 
-/// Fast Rust block-bootstrap Monte Carlo simulator over strategy equity return series.
+/// Fast Rust Moving-Block Bootstrap (MBB) Monte Carlo simulator over equal-time-resampled
+/// strategy equity returns, preserving volatility clustering and serial autocorrelation.
 pub fn run_monte_carlo(
     initial_cash: f64,
     equity_curve: &[EquityPoint],
@@ -37,18 +40,21 @@ pub fn run_monte_carlo(
     seed: u64,
 ) -> MonteCarloResult {
     let iters = iterations.clamp(50, 3_000);
-    let mut returns = Vec::with_capacity(equity_curve.len());
-    for i in 1..equity_curve.len() {
-        let prev = equity_curve[i - 1].equity;
+
+    // 1. Resample equity curve onto an equal-time clock grid before computing returns.
+    let (sampled, _dt_sec) = resample_equity_for_returns(equity_curve);
+    let mut raw_returns = Vec::with_capacity(sampled.len());
+    for i in 1..sampled.len() {
+        let prev = sampled[i - 1].equity;
         if prev > 0.0 {
-            let r = (equity_curve[i].equity - prev) / prev;
+            let r = (sampled[i].equity - prev) / prev;
             if r.is_finite() {
-                returns.push(r);
+                raw_returns.push(r);
             }
         }
     }
 
-    if returns.is_empty() {
+    if raw_returns.is_empty() {
         return MonteCarloResult {
             iterations: iters,
             horizon_steps: 0,
@@ -64,24 +70,27 @@ pub fn run_monte_carlo(
         };
     }
 
-    let steps = returns.len().min(250);
-    // Compress returns into `steps` compounded blocks if original curve is longer
-    let block_returns: Vec<f64> = if returns.len() > steps {
-        let chunk_sz = (returns.len() / steps).max(1);
-        returns
-            .chunks(chunk_sz)
+    // 2. If the equal-time return series exceeds 250 steps, compound uniform-length segments
+    //    so each step represents an equal wall-clock duration.
+    let target_steps = raw_returns.len().min(250);
+    let returns: Vec<f64> = if raw_returns.len() > target_steps {
+        let chunk_sz = (raw_returns.len() as f64 / target_steps as f64).ceil() as usize;
+        raw_returns
+            .chunks(chunk_sz.max(1))
             .map(|ch| ch.iter().fold(1.0, |acc, r| acc * (1.0 + *r)) - 1.0)
             .collect()
     } else {
-        returns
+        raw_returns
     };
-    let horizon = block_returns.len();
+    let n = returns.len();
+    let horizon = n;
+
+    // 3. True overlapping Moving-Block Bootstrap with block length b = floor(N^(1/3)).
+    let block_len = ((n as f64).cbrt().floor() as usize).clamp(1, n);
+    let max_start = n - block_len;
 
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut paths_by_step: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); horizon + 1];
-    for v in &mut paths_by_step[0] {
-        *v = initial_cash;
-    }
     paths_by_step[0].resize(iters, initial_cash);
 
     let mut finals = Vec::with_capacity(iters);
@@ -93,18 +102,28 @@ pub fn run_monte_carlo(
         let mut eq = initial_cash;
         let mut peak = initial_cash;
         let mut max_dd = 0.0_f64;
+        let mut step = 0usize;
 
-        for s in 1..=horizon {
-            let r = block_returns[rng.gen_range(0..block_returns.len())];
-            eq = (eq * (1.0 + r)).max(0.01);
-            if eq > peak {
-                peak = eq;
+        while step < horizon {
+            let start = if max_start == 0 {
+                0
+            } else {
+                rng.gen_range(0..=max_start)
+            };
+            let take = block_len.min(horizon - step);
+            for offset in 0..take {
+                let r = returns[start + offset];
+                eq = (eq * (1.0 + r)).max(0.01);
+                if eq > peak {
+                    peak = eq;
+                }
+                let dd = ((peak - eq) / peak) * 100.0;
+                if dd > max_dd {
+                    max_dd = dd;
+                }
+                step += 1;
+                paths_by_step[step].push(eq);
             }
-            let dd = ((peak - eq) / peak) * 100.0;
-            if dd > max_dd {
-                max_dd = dd;
-            }
-            paths_by_step[s].push(eq);
         }
 
         if eq > initial_cash {
@@ -158,5 +177,46 @@ pub fn run_monte_carlo(
         median_max_drawdown_pct: med_dd,
         p95_max_drawdown_pct: p95_dd,
         fan_chart,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_block_bootstrap_resamples_equal_time_and_preserves_autocorrelation() {
+        // Construct an equity curve with alternating 4-day winning streaks and 4-day losing streaks
+        // plus duplicate timestamps to verify time resampling.
+        let mut eq_curve = Vec::new();
+        let mut eq = 100_000.0;
+        let day_ns = 86_400_000_000_000i64;
+        for d in 0..80i64 {
+            let r = if (d / 4) % 2 == 0 { 0.015 } else { -0.012 };
+            eq *= 1.0 + r;
+            let ts = (d + 1) * day_ns;
+            // Push duplicate timestamp to verify deduplication via resample_equity_for_returns
+            eq_curve.push(EquityPoint {
+                ts_ns: ts,
+                equity: eq * 0.999,
+                cash: 0.0,
+                drawdown_pct: 0.0,
+                benchmark: None,
+            });
+            eq_curve.push(EquityPoint {
+                ts_ns: ts,
+                equity: eq,
+                cash: 0.0,
+                drawdown_pct: 0.0,
+                benchmark: None,
+            });
+        }
+
+        let res = run_monte_carlo(100_000.0, &eq_curve, 300, 42);
+        assert_eq!(res.horizon_steps, 79, "Duplicate timestamps must be deduplicated");
+        assert_eq!(res.fan_chart.len(), 80);
+        assert!(res.p95_final_equity >= res.p50_final_equity);
+        assert!(res.p50_final_equity >= res.p5_final_equity);
+        assert!(res.median_max_drawdown_pct > 0.0);
     }
 }

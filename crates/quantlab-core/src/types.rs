@@ -78,6 +78,30 @@ impl Default for Resolution {
     }
 }
 
+impl Resolution {
+    /// Bar consolidation period in seconds for bar-driven resolutions, or `None` for `Tick`.
+    pub fn bar_period_secs(self) -> Option<i64> {
+        match self {
+            Resolution::Tick => None,
+            Resolution::Second => Some(1),
+            Resolution::Minute => Some(60),
+            Resolution::Hour => Some(3_600),
+            Resolution::Daily => Some(86_400),
+        }
+    }
+
+    /// Matching IBKR `(duration_str, bar_size)` for live indicator warm-up at this resolution.
+    pub fn ibkr_warmup_spec(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Resolution::Tick => None,
+            Resolution::Second => Some(("1800 S", "1 secs")),
+            Resolution::Minute => Some(("2 D", "1 min")),
+            Resolution::Hour => Some(("1 M", "1 hour")),
+            Resolution::Daily => Some(("1 Y", "1 day")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetClass {
@@ -319,6 +343,10 @@ pub struct Order {
     #[serde(default)]
     pub trailing_pct: Option<f64>,
     #[serde(default)]
+    pub take_profit: Option<f64>,
+    #[serde(default)]
+    pub stop_loss: Option<f64>,
+    #[serde(default)]
     pub oco_group: Option<String>,
     pub time_in_force: TimeInForce,
     #[serde(default)]
@@ -327,6 +355,8 @@ pub struct Order {
     pub queue_ahead_qty: f64,
     #[serde(default)]
     pub effective_ts_ns: TimestampNs,
+    #[serde(default)]
+    pub pending_cancel_ts_ns: Option<TimestampNs>,
     pub status: OrderStatus,
     pub fee: f64,
     pub slippage: f64,
@@ -405,6 +435,22 @@ impl Default for AccountType {
     }
 }
 
+/// Controls when orders submitted from a bar event are eligible to fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarFillMode {
+    /// Causal default: orders placed on bar N fill on bar N+1 open (zero look-ahead bias).
+    NextBarOpen,
+    /// Explicit closing-auction simulation: marketable orders on bar N may fill at bar N close.
+    SameBarClose,
+}
+
+impl Default for BarFillMode {
+    fn default() -> Self {
+        Self::NextBarOpen
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionConfig {
@@ -419,6 +465,7 @@ pub struct ExecutionConfig {
     pub max_leverage: f64,
     pub brokerage_preset: BrokeragePreset,
     pub account_type: AccountType,
+    pub bar_fill_mode: BarFillMode,
     pub warmup_bars: usize,
     /// Simulated gateway/exchange round-trip order-entry & cancel latency in microseconds.
     pub simulated_latency_us: u64,
@@ -465,6 +512,7 @@ impl Default for ExecutionConfig {
             max_leverage: default_max_leverage(),
             brokerage_preset: BrokeragePreset::Custom,
             account_type: AccountType::Margin,
+            bar_fill_mode: BarFillMode::NextBarOpen,
             warmup_bars: 0,
             simulated_latency_us: 0,
             queue_position_model: false,

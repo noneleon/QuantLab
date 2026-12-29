@@ -2,11 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::RiskConfig;
 use quantlab_engine::{BacktestRunRecord, IbkrConfig, OptimizationResult};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacktestSummaryItem {
@@ -34,8 +35,15 @@ pub struct ObjectStoreItem {
     pub updated_at: String,
 }
 
+const READ_POOL_SIZE: usize = 4;
+
+/// WAL-backed SQLite platform database with a single writer connection and a
+/// round-robin pool of read-only connections so concurrent reads never contend
+/// with backtest/optimization/object-store writes.
 pub struct PlatformDb {
-    conn: Mutex<Connection>,
+    write_conn: Mutex<Connection>,
+    read_pool: Vec<Mutex<Connection>>,
+    read_idx: AtomicUsize,
 }
 
 impl PlatformDb {
@@ -46,6 +54,8 @@ impl PlatformDb {
             .with_context(|| format!("open platform db {}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS backtests (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -64,12 +74,14 @@ impl PlatformDb {
                 events_per_sec REAL NOT NULL,
                 payload_json TEXT NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_backtests_created_at ON backtests(created_at DESC);
              CREATE TABLE IF NOT EXISTS optimizations (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_optimizations_created_at ON optimizations(created_at DESC);
              CREATE TABLE IF NOT EXISTS object_store (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -80,13 +92,31 @@ impl PlatformDb {
                 value_json TEXT NOT NULL
              );",
         )?;
+
+        let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("open platform read db {}", db_path.display()))?;
+            let _ = rconn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;");
+            read_pool.push(Mutex::new(rconn));
+        }
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(conn),
+            read_pool,
+            read_idx: AtomicUsize::new(0),
         })
     }
 
+    fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+        self.read_pool[idx].lock()
+    }
+
     pub fn save_backtest(&self, rec: &BacktestRunRecord) -> Result<()> {
-        let conn = self.conn.lock();
         let payload = serde_json::to_string(rec)?;
         let lang = rec.language.as_str();
         let prov = serde_json::to_string(&rec.provenance)?
@@ -95,6 +125,7 @@ impl PlatformDb {
         let status = serde_json::to_string(&rec.status)?
             .trim_matches('"')
             .to_string();
+        let conn = self.write_conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO backtests (
                 id, project_id, project_name, language, dataset_name, provenance, status,
@@ -124,7 +155,7 @@ impl PlatformDb {
     }
 
     pub fn list_backtests(&self, limit: usize) -> Result<Vec<BacktestSummaryItem>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, project_name, language, dataset_name, provenance, status,
                     created_at, total_return_pct, sharpe_ratio, max_drawdown_pct, total_trades,
@@ -158,14 +189,15 @@ impl PlatformDb {
     }
 
     pub fn get_backtest(&self, id: &str) -> Result<BacktestRunRecord> {
-        let conn = self.conn.lock();
-        let payload: String = conn
-            .query_row(
+        let payload: String = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT payload_json FROM backtests WHERE id = ?1",
                 params![id],
                 |r| r.get(0),
             )
-            .map_err(|_| anyhow!("Backtest not found: {id}"))?;
+            .map_err(|_| anyhow!("Backtest not found: {id}"))?
+        };
         let mut rec: BacktestRunRecord = serde_json::from_str(&payload)?;
         // Auto-backfill derived analytics on legacy backtest records from earlier schema versions
         if rec.round_trips.is_empty() && !rec.fills.is_empty() {
@@ -184,14 +216,14 @@ impl PlatformDb {
     }
 
     pub fn delete_backtest(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write_conn.lock();
         conn.execute("DELETE FROM backtests WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn save_optimization(&self, res: &OptimizationResult) -> Result<()> {
-        let conn = self.conn.lock();
         let payload = serde_json::to_string(res)?;
+        let conn = self.write_conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO optimizations (id, project_id, created_at, payload_json)
              VALUES (?1, ?2, ?3, ?4)",
@@ -201,14 +233,21 @@ impl PlatformDb {
     }
 
     pub fn list_optimizations(&self) -> Result<Vec<OptimizationResult>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM optimizations ORDER BY created_at DESC LIMIT 50",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let Ok(parsed) = serde_json::from_str::<OptimizationResult>(&row?) {
+        let raw_payloads: Vec<String> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM optimizations ORDER BY created_at DESC LIMIT 50",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let mut out = Vec::with_capacity(raw_payloads.len());
+        for raw in raw_payloads {
+            if let Ok(parsed) = serde_json::from_str::<OptimizationResult>(&raw) {
                 out.push(parsed);
             }
         }
@@ -216,7 +255,7 @@ impl PlatformDb {
     }
 
     pub fn load_object_store_map(&self) -> Result<HashMap<String, String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT key, value FROM object_store")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut map = HashMap::new();
@@ -228,7 +267,7 @@ impl PlatformDb {
     }
 
     pub fn list_object_store(&self) -> Result<Vec<ObjectStoreItem>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT key, value, updated_at FROM object_store ORDER BY updated_at DESC",
         )?;
@@ -247,10 +286,11 @@ impl PlatformDb {
     }
 
     pub fn set_object_store(&self, key: &str, value: &str) -> Result<ObjectStoreItem> {
-        let conn = self.conn.lock();
         let updated_at = chrono::Utc::now().to_rfc3339();
+        let conn = self.write_conn.lock();
         conn.execute(
-            "INSERT OR REPLACE INTO object_store (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO object_store (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
             params![key, value, updated_at],
         )?;
         Ok(ObjectStoreItem {
@@ -260,14 +300,36 @@ impl PlatformDb {
         })
     }
 
+    /// Atomically upserts only the dirty keys modified by a backtest/session inside a single
+    /// transaction, leaving all untouched keys unaffected by concurrent runs.
+    pub fn upsert_object_store_keys(&self, entries: &[(String, String)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let updated_at = chrono::Utc::now().to_rfc3339();
+        let mut conn = self.write_conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO object_store (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            )?;
+            for (k, v) in entries {
+                stmt.execute(params![k, v, updated_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_object_store(&self, key: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write_conn.lock();
         conn.execute("DELETE FROM object_store WHERE key = ?1", params![key])?;
         Ok(())
     }
 
     pub fn get_default_risk(&self) -> RiskConfig {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT value_json FROM settings WHERE key = 'default_risk'",
             [],
@@ -279,8 +341,8 @@ impl PlatformDb {
     }
 
     pub fn set_default_risk(&self, cfg: &RiskConfig) -> Result<()> {
-        let conn = self.conn.lock();
         let json = serde_json::to_string(cfg)?;
+        let conn = self.write_conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('default_risk', ?1)",
             params![json],
@@ -289,7 +351,7 @@ impl PlatformDb {
     }
 
     pub fn get_default_ibkr(&self) -> IbkrConfig {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut cfg: IbkrConfig = conn
             .query_row(
                 "SELECT value_json FROM settings WHERE key = 'default_ibkr'",
@@ -307,12 +369,38 @@ impl PlatformDb {
     pub fn set_default_ibkr(&self, cfg: &IbkrConfig) -> Result<IbkrConfig> {
         let mut sanitized = cfg.clone();
         sanitized.arm_live_trading = false;
-        let conn = self.conn.lock();
         let json = serde_json::to_string(&sanitized)?;
+        let conn = self.write_conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('default_ibkr', ?1)",
             params![json],
         )?;
         Ok(sanitized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_key_upsert_preserves_concurrent_unrelated_keys() {
+        let tmp = std::env::temp_dir().join(format!("ql_db_test_{}", uuid::Uuid::new_v4()));
+        let db = PlatformDb::open(&tmp).unwrap();
+        db.set_object_store("k_a", "v0").unwrap();
+        db.set_object_store("k_b", "v0").unwrap();
+
+        // Simulate concurrent run B updating k_b after run A read the initial snapshot.
+        db.set_object_store("k_b", "v_from_b").unwrap();
+
+        // Run A only mutated k_a, so it upserts only k_a (no lost update on k_b!).
+        db.upsert_object_store_keys(&[("k_a".into(), "v_from_a".into())])
+            .unwrap();
+
+        let final_map = db.load_object_store_map().unwrap();
+        assert_eq!(final_map.get("k_a").map(|s| s.as_str()), Some("v_from_a"));
+        assert_eq!(final_map.get("k_b").map(|s| s.as_str()), Some("v_from_b"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

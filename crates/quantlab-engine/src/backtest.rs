@@ -11,7 +11,7 @@ use quantlab_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -76,6 +76,10 @@ pub struct BacktestRunRecord {
     pub rolling_metrics: Vec<RollingMetricPoint>,
     pub logs: Vec<LogEntry>,
     pub plots: Vec<PlotPoint>,
+    /// Keys actually mutated via `StoreSet` during this run, so callers only UPSERT dirty keys
+    /// instead of overwriting unrelated ObjectStore entries modified concurrently.
+    #[serde(skip)]
+    pub dirty_object_store_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,9 +195,19 @@ pub fn run_backtest(
         };
         runtime.initialize(&mut init_ctx)?
     };
+    let mut dirty_store_keys: BTreeSet<String> = BTreeSet::new();
     let start_ts = active_events.first().map(|e| e.ts_ns()).unwrap_or(0);
     for act in init_actions {
-        handle_non_order_action(&act, start_ts, &mut logs, &mut plots, object_store, stream_tx, &id);
+        handle_non_order_action(
+            &act,
+            start_ts,
+            &mut logs,
+            &mut plots,
+            object_store,
+            &mut dirty_store_keys,
+            stream_tx,
+            &id,
+        );
     }
 
     let total_events = active_events.len();
@@ -234,24 +248,50 @@ pub fn run_backtest(
             }
         };
 
-        let resting_fills = matcher.match_resting_orders(event, &mut portfolio);
+        let is_bar_event = matches!(event, MarketEvent::Bar(_));
+        let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
         portfolio.mark_to_market(&last_prices);
 
         for (ord, _) in resting_fills {
             let snap = portfolio.snapshot(ts_ns);
-            let view = RuntimeContextView {
-                ts_ns,
-                is_warming_up,
-                portfolio: &snap,
-                indicators: &indicators,
-                microstructure: &microstructure,
-                last_prices: &last_prices,
-                object_store,
+            let evt_actions = {
+                let view = RuntimeContextView {
+                    ts_ns,
+                    is_warming_up,
+                    portfolio: &snap,
+                    indicators: &indicators,
+                    microstructure: &microstructure,
+                    last_prices: &last_prices,
+                    object_store,
+                };
+                runtime.on_order_event(&ord, &view)?
             };
-            if let Ok(evt_actions) = runtime.on_order_event(&ord, &view) {
-                for a in evt_actions {
-                    handle_non_order_action(&a, ts_ns, &mut logs, &mut plots, object_store, stream_tx, &id);
-                }
+            if !evt_actions.is_empty() {
+                process_actions(
+                    evt_actions,
+                    is_warming_up,
+                    is_bar_event,
+                    1,
+                    ts_ns,
+                    &sym,
+                    px,
+                    bid_ask,
+                    runtime.as_mut(),
+                    &indicators,
+                    &microstructure,
+                    &mut consolidators,
+                    &mut schedules,
+                    &risk,
+                    &mut matcher,
+                    &mut portfolio,
+                    &last_prices,
+                    object_store,
+                    &mut dirty_store_keys,
+                    &mut logs,
+                    &mut plots,
+                    stream_tx,
+                    &id,
+                )?;
             }
         }
 
@@ -272,7 +312,7 @@ pub fn run_backtest(
             match event {
                 MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
                 MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
-                MarketEvent::OrderBook(_) => {}
+                MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
             }
 
             // Dispatch multi-timeframe consolidated bars if any completed
@@ -293,11 +333,14 @@ pub fn run_backtest(
                 }
             }
         }
+        runtime.flush_dynamic_indicators(&mut indicators);
 
         // During warm-up period, ignore order placement actions while allowing indicator/log/plot updates.
         process_actions(
             actions,
             is_warming_up,
+            is_bar_event,
+            0,
             ts_ns,
             &sym,
             px,
@@ -312,11 +355,12 @@ pub fn run_backtest(
             &mut portfolio,
             &last_prices,
             object_store,
+            &mut dirty_store_keys,
             &mut logs,
             &mut plots,
             stream_tx,
             &id,
-        );
+        )?;
 
         portfolio.mark_to_market(&last_prices);
         let end_snap = portfolio.snapshot(ts_ns);
@@ -368,6 +412,65 @@ pub fn run_backtest(
         }
     }
 
+    // Flush any final partial/closing consolidated bars before end-of-algorithm hook.
+    if !consolidators.is_empty() {
+        if let Some(last_evt) = active_events.last() {
+            let last_ts = last_evt.ts_ns();
+            let last_sym = last_evt.symbol().to_uppercase();
+            let last_px = last_evt.last_price();
+            let flushed = consolidators.flush_all();
+            if !flushed.is_empty() {
+                let snap = portfolio.snapshot(last_ts);
+                let mut flush_actions = Vec::new();
+                {
+                    let view = RuntimeContextView {
+                        ts_ns: last_ts,
+                        is_warming_up: false,
+                        portfolio: &snap,
+                        indicators: &indicators,
+                        microstructure: &microstructure,
+                        last_prices: &last_prices,
+                        object_store,
+                    };
+                    for c_evt in flushed {
+                        flush_actions.extend(runtime.on_consolidated_bar(
+                            c_evt.period_secs,
+                            &c_evt.bar,
+                            &view,
+                        )?);
+                    }
+                }
+                if !flush_actions.is_empty() {
+                    process_actions(
+                        flush_actions,
+                        false,
+                        matches!(last_evt, MarketEvent::Bar(_)),
+                        0,
+                        last_ts,
+                        &last_sym,
+                        last_px,
+                        None,
+                        runtime.as_mut(),
+                        &indicators,
+                        &microstructure,
+                        &mut consolidators,
+                        &mut schedules,
+                        &risk,
+                        &mut matcher,
+                        &mut portfolio,
+                        &last_prices,
+                        object_store,
+                        &mut dirty_store_keys,
+                        &mut logs,
+                        &mut plots,
+                        stream_tx,
+                        &id,
+                    )?;
+                }
+            }
+        }
+    }
+
     // End-of-algorithm hook
     if let Some(last_evt) = active_events.last() {
         let final_snap = portfolio.snapshot(last_evt.ts_ns());
@@ -388,6 +491,7 @@ pub fn run_backtest(
                     &mut logs,
                     &mut plots,
                     object_store,
+                    &mut dirty_store_keys,
                     stream_tx,
                     &id,
                 );
@@ -451,6 +555,7 @@ pub fn run_backtest(
             logs
         },
         plots: downsample_slice(&plots, 3_000),
+        dirty_object_store_keys: dirty_store_keys.into_iter().collect(),
     };
 
     if let Some(tx) = stream_tx {
@@ -464,10 +569,14 @@ pub fn run_backtest(
     Ok(record)
 }
 
+const MAX_EVENT_CHAIN_DEPTH: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 fn process_actions(
     actions: Vec<StrategyAction>,
     is_warming_up: bool,
+    is_bar_event: bool,
+    depth: usize,
     ts_ns: TimestampNs,
     cur_sym: &str,
     cur_px: f64,
@@ -482,16 +591,21 @@ fn process_actions(
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
-) {
+) -> Result<()> {
+    let allow_orders = !is_warming_up && depth <= MAX_EVENT_CHAIN_DEPTH;
     for action in actions {
         match &action.kind {
-            StrategyActionKind::SubmitOrder { request } if !is_warming_up => {
+            StrategyActionKind::SubmitOrder { request } if allow_orders => {
                 submit_and_notify(
                     request.clone(),
+                    is_warming_up,
+                    is_bar_event,
+                    depth,
                     ts_ns,
                     cur_sym,
                     cur_px,
@@ -499,16 +613,19 @@ fn process_actions(
                     runtime,
                     indicators,
                     microstructure,
+                    consolidators,
+                    schedules,
                     risk,
                     matcher,
                     portfolio,
                     last_prices,
                     object_store,
+                    dirty_store_keys,
                     logs,
                     plots,
                     stream_tx,
                     run_id,
-                );
+                )?;
             }
             StrategyActionKind::QuoteTwoSided {
                 symbol,
@@ -518,7 +635,7 @@ fn process_actions(
                 ask_size,
                 price_tolerance_bps,
                 tag,
-            } if !is_warming_up => {
+            } if allow_orders => {
                 let rpx = last_prices
                     .get(&symbol.to_uppercase())
                     .copied()
@@ -539,6 +656,7 @@ fn process_actions(
                     ts_ns,
                     rpx,
                     ba,
+                    is_bar_event,
                     risk,
                     portfolio,
                 );
@@ -547,7 +665,7 @@ fn process_actions(
                 symbol,
                 target_weight,
                 tag,
-            } if !is_warming_up => {
+            } if allow_orders => {
                 if let Some(order_req) = MatchingEngine::build_target_weight_order(
                     symbol,
                     *target_weight,
@@ -557,6 +675,9 @@ fn process_actions(
                 ) {
                     submit_and_notify(
                         order_req,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
                         ts_ns,
                         cur_sym,
                         cur_px,
@@ -564,19 +685,22 @@ fn process_actions(
                         runtime,
                         indicators,
                         microstructure,
+                        consolidators,
+                        schedules,
                         risk,
                         matcher,
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
                         run_id,
-                    );
+                    )?;
                 }
             }
-            StrategyActionKind::RebalancePortfolio { targets, tag } if !is_warming_up => {
+            StrategyActionKind::RebalancePortfolio { targets, tag } if allow_orders => {
                 let orders = MatchingEngine::build_portfolio_rebalance_orders(
                     targets,
                     tag,
@@ -586,6 +710,9 @@ fn process_actions(
                 for oreq in orders {
                     submit_and_notify(
                         oreq,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
                         ts_ns,
                         cur_sym,
                         cur_px,
@@ -593,19 +720,22 @@ fn process_actions(
                         runtime,
                         indicators,
                         microstructure,
+                        consolidators,
+                        schedules,
                         risk,
                         matcher,
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
                         run_id,
-                    );
+                    )?;
                 }
             }
-            StrategyActionKind::Liquidate { symbol, tag } if !is_warming_up => {
+            StrategyActionKind::Liquidate { symbol, tag } if allow_orders => {
                 let targets: Vec<(String, f64)> = match symbol {
                     Some(s) => {
                         let u = s.to_uppercase();
@@ -638,6 +768,9 @@ fn process_actions(
                     req_ord.tag = tag.clone();
                     submit_and_notify(
                         req_ord,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
                         ts_ns,
                         cur_sym,
                         cur_px,
@@ -645,17 +778,38 @@ fn process_actions(
                         runtime,
                         indicators,
                         microstructure,
+                        consolidators,
+                        schedules,
                         risk,
                         matcher,
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
                         run_id,
-                    );
+                    )?;
                 }
+            }
+            StrategyActionKind::SubmitOrder { .. }
+            | StrategyActionKind::QuoteTwoSided { .. }
+            | StrategyActionKind::SetHoldings { .. }
+            | StrategyActionKind::RebalancePortfolio { .. }
+            | StrategyActionKind::Liquidate { .. }
+                if depth > MAX_EVENT_CHAIN_DEPTH =>
+            {
+                push_log(
+                    logs,
+                    ts_ns,
+                    "WARN",
+                    format!(
+                        "Ignored chained order action in on_order_event: exceeded MAX_EVENT_CHAIN_DEPTH ({MAX_EVENT_CHAIN_DEPTH})"
+                    ),
+                    stream_tx,
+                    run_id,
+                );
             }
             StrategyActionKind::CancelOrder { order_id } => {
                 matcher.cancel_order(order_id, ts_ns);
@@ -681,15 +835,28 @@ fn process_actions(
                 schedules.push((*every_n_bars, name.clone()));
             }
             _ => {
-                handle_non_order_action(&action, ts_ns, logs, plots, object_store, stream_tx, run_id);
+                handle_non_order_action(
+                    &action,
+                    ts_ns,
+                    logs,
+                    plots,
+                    object_store,
+                    dirty_store_keys,
+                    stream_tx,
+                    run_id,
+                );
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn submit_and_notify(
     order_req: quantlab_core::OrderRequest,
+    is_warming_up: bool,
+    is_bar_event: bool,
+    depth: usize,
     ts_ns: TimestampNs,
     cur_sym: &str,
     cur_px: f64,
@@ -697,16 +864,19 @@ fn submit_and_notify(
     runtime: &mut dyn StrategyRuntime,
     indicators: &IndicatorRegistry,
     microstructure: &MicrostructureRegistry,
+    consolidators: &mut ConsolidatorRegistry,
+    schedules: &mut Vec<(usize, String)>,
     risk: &RiskGate,
     matcher: &mut MatchingEngine,
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
-) {
+) -> Result<()> {
     let ref_px = last_prices
         .get(&order_req.symbol.to_uppercase())
         .copied()
@@ -716,7 +886,15 @@ fn submit_and_notify(
     } else {
         None
     };
-    let (ord, fill_opt) = matcher.submit_order(order_req, ts_ns, ref_px, ba, risk, portfolio);
+    let (ord, fill_opt) = matcher.submit_order(
+        order_req,
+        ts_ns,
+        ref_px,
+        ba,
+        is_bar_event,
+        risk,
+        portfolio,
+    );
     if let Some(reason) = &ord.reject_reason {
         push_log(
             logs,
@@ -727,32 +905,60 @@ fn submit_and_notify(
             run_id,
         );
     }
-    if fill_opt.is_some() {
+    if fill_opt.is_some() || ord.status == quantlab_core::OrderStatus::RiskRejected {
         portfolio.mark_to_market(last_prices);
         let after = portfolio.snapshot(ts_ns);
-        let view = RuntimeContextView {
-            ts_ns,
-            is_warming_up: false,
-            portfolio: &after,
-            indicators,
-            microstructure,
-            last_prices,
-            object_store,
+        let evt_actions = {
+            let view = RuntimeContextView {
+                ts_ns,
+                is_warming_up,
+                portfolio: &after,
+                indicators,
+                microstructure,
+                last_prices,
+                object_store,
+            };
+            runtime.on_order_event(&ord, &view)?
         };
-        if let Ok(evt_actions) = runtime.on_order_event(&ord, &view) {
-            for a in evt_actions {
-                handle_non_order_action(&a, ts_ns, logs, plots, object_store, stream_tx, run_id);
-            }
+        if !evt_actions.is_empty() {
+            process_actions(
+                evt_actions,
+                is_warming_up,
+                is_bar_event,
+                depth + 1,
+                ts_ns,
+                cur_sym,
+                cur_px,
+                bid_ask,
+                runtime,
+                indicators,
+                microstructure,
+                consolidators,
+                schedules,
+                risk,
+                matcher,
+                portfolio,
+                last_prices,
+                object_store,
+                dirty_store_keys,
+                logs,
+                plots,
+                stream_tx,
+                run_id,
+            )?;
         }
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_non_order_action(
     action: &StrategyAction,
     ts_ns: TimestampNs,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
 ) {
@@ -774,6 +980,7 @@ fn handle_non_order_action(
         }
         StrategyActionKind::StoreSet { key, value } => {
             object_store.insert(key.clone(), value.clone());
+            dirty_store_keys.insert(key.clone());
         }
         _ => {}
     }

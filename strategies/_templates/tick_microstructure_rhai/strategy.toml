@@ -3,6 +3,7 @@ description = "Sub-millisecond tick-level order book imbalance & micro-EMA momen
 language = "rhai"
 entry_file = "main.rhai"
 default_dataset = "synth-btcusdt-ticks"
+resolution = "tick"
 tags = ["hft", "tick", "microstructure", "rhai"]
 updated_at = "2026-12-20T00:00:00Z"
 

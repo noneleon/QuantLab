@@ -22,6 +22,9 @@ csv = "1"
 dashmap = "6"
 futures-util = "0.3"
 hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 parking_lot = "0.12"
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
 rand = "0.8"
@@ -29,17 +32,20 @@ rand_chacha = "0.3"
 rayon = "1"
 rhai = { version = "1", features = ["sync", "serde"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "0.26"
 
 [profile.release]
 opt-level = 3

@@ -1,4 +1,5 @@
 mod db;
+mod http_client;
 mod routes;
 mod security;
 
@@ -9,7 +10,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use quantlab_data::DataCatalog;
-use quantlab_engine::{EngineStreamEvent, PaperEngineManager};
+use quantlab_engine::{EngineStreamEvent, ObjectStorePersistFn, PaperEngineManager};
 use quantlab_runtime::StrategyProjectStore;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -58,8 +59,23 @@ async fn main() -> Result<()> {
 
     let projects = StrategyProjectStore::open(&repo_root)?;
     let catalog = DataCatalog::open(&data_root)?;
-    let db = PlatformDb::open(&data_root)?;
-    let paper = PaperEngineManager::new();
+    let db = Arc::new(PlatformDb::open(&data_root)?);
+    let db_for_paper = db.clone();
+    let store_sink: ObjectStorePersistFn = Arc::new(move |k: &str, v: &str| {
+        let db_bg = db_for_paper.clone();
+        let key = k.to_string();
+        let val = v.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Err(err) = db_bg.set_object_store(&key, &val) {
+                    tracing::warn!("Failed persisting live ObjectStore key '{key}': {err}");
+                }
+            });
+        } else if let Err(err) = db_bg.set_object_store(&key, &val) {
+            tracing::warn!("Failed persisting live ObjectStore key '{key}': {err}");
+        }
+    });
+    let paper = PaperEngineManager::new().with_object_store_sink(store_sink);
     let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
     let state = Arc::new(AppState {
