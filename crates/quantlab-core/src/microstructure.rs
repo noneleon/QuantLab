@@ -237,8 +237,7 @@ impl SymbolMicrostructureTracker {
             self.ewma_ofi = (1.0 - alpha_fast) * self.ewma_ofi + alpha_fast * e_n;
             let diff = self.ewma_ofi - self.ewma_ofi_mean;
             self.ewma_ofi_mean += alpha_slow * diff;
-            self.ewma_ofi_var =
-                (1.0 - alpha_slow) * (self.ewma_ofi_var + alpha_slow * diff * diff);
+            self.ewma_ofi_var = (1.0 - alpha_slow) * (self.ewma_ofi_var + alpha_slow * diff * diff);
         }
         let ofi_std = self.ewma_ofi_var.max(1e-9).sqrt();
         let ofi_zscore = ((self.ewma_ofi - self.ewma_ofi_mean) / ofi_std).clamp(-6.0, 6.0);
@@ -468,9 +467,18 @@ mod tests {
             reg.update_tick(&t);
         }
         let s_end = reg.get("BTCUSDT").unwrap();
-        assert!(s_end.ofi > 0.0, "Expected positive OFI on upward bid shifts");
-        assert!(s_end.tfi > 0.5, "Expected positive TFI on ask-lifting trades");
-        assert!(s_end.vpin > 0.5, "Expected elevated VPIN on one-sided toxic flow");
+        assert!(
+            s_end.ofi > 0.0,
+            "Expected positive OFI on upward bid shifts"
+        );
+        assert!(
+            s_end.tfi > 0.5,
+            "Expected positive TFI on ask-lifting trades"
+        );
+        assert!(
+            s_end.vpin > 0.5,
+            "Expected elevated VPIN on one-sided toxic flow"
+        );
         assert!(s_end.tick_rate_hz > 100.0);
     }
 }

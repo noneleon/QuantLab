@@ -550,20 +550,48 @@ impl PythonStrategyRuntime {
         for item in items {
             let p = item.period.unwrap_or(14);
             match item.kind.as_str() {
-                "sma" => { reg.register_sma(&item.symbol, p); }
-                "ema" => { reg.register_ema(&item.symbol, p); }
-                "dema" => { reg.register_dema(&item.symbol, p); }
-                "tema" => { reg.register_tema(&item.symbol, p); }
-                "wma" => { reg.register_wma(&item.symbol, p); }
-                "rsi" => { reg.register_rsi(&item.symbol, p); }
-                "stoch" => { reg.register_stoch(&item.symbol, p, item.d_period.unwrap_or(3)); }
-                "willr" => { reg.register_willr(&item.symbol, p); }
-                "cci" => { reg.register_cci(&item.symbol, p); }
-                "roc" => { reg.register_roc(&item.symbol, p); }
-                "mom" => { reg.register_mom(&item.symbol, p); }
-                "bb" => { reg.register_bb(&item.symbol, p, item.k.unwrap_or(2.0)); }
-                "keltner" => { reg.register_keltner(&item.symbol, p, item.k.unwrap_or(1.5)); }
-                "donchian" => { reg.register_donchian(&item.symbol, p); }
+                "sma" => {
+                    reg.register_sma(&item.symbol, p);
+                }
+                "ema" => {
+                    reg.register_ema(&item.symbol, p);
+                }
+                "dema" => {
+                    reg.register_dema(&item.symbol, p);
+                }
+                "tema" => {
+                    reg.register_tema(&item.symbol, p);
+                }
+                "wma" => {
+                    reg.register_wma(&item.symbol, p);
+                }
+                "rsi" => {
+                    reg.register_rsi(&item.symbol, p);
+                }
+                "stoch" => {
+                    reg.register_stoch(&item.symbol, p, item.d_period.unwrap_or(3));
+                }
+                "willr" => {
+                    reg.register_willr(&item.symbol, p);
+                }
+                "cci" => {
+                    reg.register_cci(&item.symbol, p);
+                }
+                "roc" => {
+                    reg.register_roc(&item.symbol, p);
+                }
+                "mom" => {
+                    reg.register_mom(&item.symbol, p);
+                }
+                "bb" => {
+                    reg.register_bb(&item.symbol, p, item.k.unwrap_or(2.0));
+                }
+                "keltner" => {
+                    reg.register_keltner(&item.symbol, p, item.k.unwrap_or(1.5));
+                }
+                "donchian" => {
+                    reg.register_donchian(&item.symbol, p);
+                }
                 "macd" => {
                     reg.register_macd(
                         &item.symbol,
@@ -572,13 +600,27 @@ impl PythonStrategyRuntime {
                         item.signal.unwrap_or(9),
                     );
                 }
-                "atr" => { reg.register_atr(&item.symbol, p); }
-                "adx" => { reg.register_adx(&item.symbol, p); }
-                "stddev" => { reg.register_stddev(&item.symbol, p); }
-                "zscore" => { reg.register_zscore(&item.symbol, p); }
-                "vwap" => { reg.register_vwap(&item.symbol); }
-                "rolling_vwap" => { reg.register_rolling_vwap(&item.symbol, p); }
-                "obv" => { reg.register_obv(&item.symbol); }
+                "atr" => {
+                    reg.register_atr(&item.symbol, p);
+                }
+                "adx" => {
+                    reg.register_adx(&item.symbol, p);
+                }
+                "stddev" => {
+                    reg.register_stddev(&item.symbol, p);
+                }
+                "zscore" => {
+                    reg.register_zscore(&item.symbol, p);
+                }
+                "vwap" => {
+                    reg.register_vwap(&item.symbol);
+                }
+                "rolling_vwap" => {
+                    reg.register_rolling_vwap(&item.symbol, p);
+                }
+                "obv" => {
+                    reg.register_obv(&item.symbol);
+                }
                 _ => {}
             }
         }
@@ -706,7 +748,10 @@ impl StrategyRuntime for PythonStrategyRuntime {
     }
 
     fn shutdown(&mut self) -> Result<()> {
-        let _ = self.rpc_with_timeout(&ShutdownRequest { op: "shutdown" }, Duration::from_millis(500));
+        let _ = self.rpc_with_timeout(
+            &ShutdownRequest { op: "shutdown" },
+            Duration::from_millis(500),
+        );
         self.kill_worker();
         Ok(())
     }
@@ -768,7 +813,8 @@ mod tests {
     }
 
     #[test]
-    fn python_worker_survives_stderr_flood_captures_print_dedups_callbacks_and_registers_dynamic_indicators() {
+    fn python_worker_survives_stderr_flood_captures_print_dedups_callbacks_and_registers_dynamic_indicators(
+    ) {
         let tmp = unique_tmp("ql_py_ipc");
         std::fs::create_dir_all(&tmp).unwrap();
         let code = r#"
@@ -801,8 +847,9 @@ class StressAlgo(QCAlgorithm):
 "#;
         std::fs::write(tmp.join("main.py"), code).unwrap();
 
-        let mut rt = PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
-            .expect("spawn python worker");
+        let mut rt =
+            PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
+                .expect("spawn python worker");
         let mut indicators = IndicatorRegistry::new();
         let mut consolidators = ConsolidatorRegistry::new();
         let mut schedules = Vec::new();
@@ -887,8 +934,9 @@ class HangAlgo(QCAlgorithm):
 "#;
         std::fs::write(tmp.join("main.py"), code).unwrap();
 
-        let mut rt = PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
-            .expect("spawn python worker");
+        let mut rt =
+            PythonStrategyRuntime::spawn(&tmp, "main.py", &repo_runtime_dir(), HashMap::new())
+                .expect("spawn python worker");
         rt.set_timeouts(Duration::from_secs(5), Duration::from_millis(250));
 
         let mut indicators = IndicatorRegistry::new();

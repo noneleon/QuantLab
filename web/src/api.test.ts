@@ -190,5 +190,70 @@ describe("API security headers, CSRF meta token & CSV/JSONL/v2.6 endpoints", () 
     expect((seenCalls[1]?.body as { append_to_existing?: boolean }).append_to_existing).toBe(true);
     expect(seenCalls[2]?.url).toBe("/api/datasets/es-1m/metadata");
   });
+
+  it("triggers onAuthRequired on 401 and exchanges pasted token via POST /api/auth/session", async () => {
+    const { onAuthRequired } = await import("./api");
+    const states: boolean[] = [];
+    const off = onAuthRequired((reqd) => states.push(reqd));
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/auth/session" && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ error: "disabled" }), { status: 403 });
+      }
+      if (url === "/api/auth/session" && init?.method === "POST") {
+        const hdrs = new Headers(init.headers);
+        expect(hdrs.get("X-QuantLab-Token")).toBe("pasted-boot-token-xyz");
+        expect(hdrs.get("X-Requested-With")).toBe("QuantLabWorkstation");
+        return new Response(
+          JSON.stringify({ authenticated: true, token: "pasted-boot-token-xyz" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+    }) as typeof fetch;
+
+    await expect(api.listProjects()).rejects.toThrow("unauthorized");
+    expect(states).toContain(true);
+
+    const verified = await api.exchangeSessionToken("pasted-boot-token-xyz");
+    expect(verified).toBe("pasted-boot-token-xyz");
+    expect(states[states.length - 1]).toBe(false);
+    off();
+  });
+
+  it("formats v2.7 broker venues and calls credentials, alerts, and reconcile endpoints", async () => {
+    expect(fmtExecutionVenue("binance_spot_testnet").label).toBe("BINANCE SPOT TESTNET");
+    expect(fmtExecutionVenue("binance_futures_live").badgeClass).toBe("badge-bad");
+    expect(fmtExecutionVenue("okx_demo").label).toBe("OKX DEMO");
+    expect(fmtExecutionVenue("alpaca_paper").label).toBe("ALPACA PAPER");
+
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "v27-tok");
+    document.head.appendChild(meta);
+
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ ok: true, results: [], profiles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await api.listBrokerVenues();
+    await api.listCredentials();
+    await api.sendTestAlert();
+    await api.reconcilePaperSession("sess-42");
+
+    expect(urls).toEqual([
+      "/api/brokers/venues",
+      "/api/credentials",
+      "/api/alerts/test",
+      "/api/paper/sess-42/reconcile",
+    ]);
+  });
 });
+
 

@@ -9,6 +9,4 @@ pub use project_store::{
 };
 pub use python_runtime::PythonStrategyRuntime;
 pub use rhai_runtime::RhaiStrategyRuntime;
-pub use traits::{
-    build_runtime, RuntimeContextView, StrategyInitContext, StrategyRuntime,
-};
+pub use traits::{build_runtime, RuntimeContextView, StrategyInitContext, StrategyRuntime};

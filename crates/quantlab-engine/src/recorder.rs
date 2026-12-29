@@ -2,9 +2,7 @@ use anyhow::{anyhow, Result};
 use chrono::{TimeZone, Utc};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use quantlab_core::{
-    now_ns, AssetClass, DataProvenance, DatasetSchemaKind, MarketEvent, Tick,
-};
+use quantlab_core::{now_ns, AssetClass, DataProvenance, DatasetSchemaKind, MarketEvent, Tick};
 use quantlab_data::{sanitize_dataset_filename, DataCatalog};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -100,6 +98,7 @@ pub struct LiveFeedRecorderManager {
     sessions: DashMap<String, RecorderHandle>,
     max_active: usize,
     max_stopped: usize,
+    allow_loopback_overrides: bool,
 }
 
 impl Default for LiveFeedRecorderManager {
@@ -126,7 +125,13 @@ impl LiveFeedRecorderManager {
             sessions: DashMap::new(),
             max_active: DEFAULT_MAX_ACTIVE_RECORDERS,
             max_stopped: DEFAULT_MAX_STOPPED_RECORDERS,
+            allow_loopback_overrides: false,
         }
+    }
+
+    pub fn with_loopback_overrides(mut self, allowed: bool) -> Self {
+        self.allow_loopback_overrides = allowed;
+        self
     }
 
     fn prune_stopped(&self) {
@@ -208,7 +213,14 @@ impl LiveFeedRecorderManager {
         };
 
         let ws_override = match req.ws_endpoint_override.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_loopback_ws_override(raw)?),
+            Some(raw) if !raw.trim().is_empty() => {
+                if !self.allow_loopback_overrides {
+                    return Err(anyhow!(
+                        "ws_endpoint_override is disabled; set QUANTLAB_ALLOW_LOOPBACK_TEST_OVERRIDES=1 for local test overrides"
+                    ));
+                }
+                Some(validate_loopback_ws_override(raw)?)
+            }
             _ => None,
         };
 
@@ -363,47 +375,55 @@ impl LiveFeedRecorderManager {
             let mut flush_timer = tokio::time::interval(Duration::from_secs(5));
             flush_timer.tick().await; // consume initial immediate tick
 
-            let flush_partition = |cat: &Arc<DataCatalog>,
-                                   ds_name: &str,
-                                   sym: &str,
-                                   feed: MarketFeedSource,
-                                   ac: AssetClass,
-                                   prov: DataProvenance,
-                                   l2_mode: bool,
-                                   t_buf: &mut Vec<Tick>,
-                                   e_buf: &mut Vec<MarketEvent>,
-                                   warns: &[String],
-                                   snap_lock: &Arc<RwLock<RecorderSessionSnapshot>>| {
-                if (l2_mode && e_buf.is_empty()) || (!l2_mode && t_buf.is_empty()) {
-                    return;
-                }
-                let desc = format!(
-                    "LiveFeedRecorder archive for {sym} ({feed:?}, schema={}, seq_gaps={})",
-                    if l2_mode { "order_book_l2" } else { "ticks" },
-                    snap_lock.read().sequence_gaps
-                );
-                let res = if l2_mode {
-                    let batch = std::mem::take(e_buf);
-                    cat.append_recorded_l2_events(ds_name, &desc, ac, prov, batch, warns.to_vec())
-                } else {
-                    let batch = std::mem::take(t_buf);
-                    cat.append_recorded_ticks(ds_name, &desc, ac, prov, batch, warns.to_vec())
+            let flush_partition =
+                |cat: &Arc<DataCatalog>,
+                 ds_name: &str,
+                 sym: &str,
+                 feed: MarketFeedSource,
+                 ac: AssetClass,
+                 prov: DataProvenance,
+                 l2_mode: bool,
+                 t_buf: &mut Vec<Tick>,
+                 e_buf: &mut Vec<MarketEvent>,
+                 warns: &[String],
+                 snap_lock: &Arc<RwLock<RecorderSessionSnapshot>>| {
+                    if (l2_mode && e_buf.is_empty()) || (!l2_mode && t_buf.is_empty()) {
+                        return;
+                    }
+                    let desc = format!(
+                        "LiveFeedRecorder archive for {sym} ({feed:?}, schema={}, seq_gaps={})",
+                        if l2_mode { "order_book_l2" } else { "ticks" },
+                        snap_lock.read().sequence_gaps
+                    );
+                    let res = if l2_mode {
+                        let batch = std::mem::take(e_buf);
+                        cat.append_recorded_l2_events(
+                            ds_name,
+                            &desc,
+                            ac,
+                            prov,
+                            batch,
+                            warns.to_vec(),
+                        )
+                    } else {
+                        let batch = std::mem::take(t_buf);
+                        cat.append_recorded_ticks(ds_name, &desc, ac, prov, batch, warns.to_vec())
+                    };
+                    match res {
+                        Ok(info) => {
+                            let mut w = snap_lock.write();
+                            let total_bytes: u64 = w
+                                .rotated_datasets
+                                .iter()
+                                .filter_map(|d| cat.get(d).ok().map(|i| i.file_size_bytes))
+                                .sum();
+                            w.bytes_on_disk = total_bytes.max(info.file_size_bytes);
+                        }
+                        Err(e) => {
+                            snap_lock.write().error = Some(format!("Parquet flush failed: {e}"));
+                        }
+                    }
                 };
-                match res {
-                    Ok(info) => {
-                        let mut w = snap_lock.write();
-                        let total_bytes: u64 = w
-                            .rotated_datasets
-                            .iter()
-                            .filter_map(|d| cat.get(d).ok().map(|i| i.file_size_bytes))
-                            .sum();
-                        w.bytes_on_disk = total_bytes.max(info.file_size_bytes);
-                    }
-                    Err(e) => {
-                        snap_lock.write().error = Some(format!("Parquet flush failed: {e}"));
-                    }
-                }
-            };
 
             loop {
                 tokio::select! {

@@ -12,28 +12,34 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use parking_lot::Mutex;
 use quantlab_engine::REPORT_INLINE_SCRIPT;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 pub const TOKEN_HEADER: &str = "x-quantlab-token";
 pub const REQUESTED_WITH_HEADER: &str = "x-requested-with";
 pub const SESSION_COOKIE_NAME: &str = "ql_session";
+pub const BOOTSTRAP_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub struct SecurityConfig {
     pub api_token: String,
     pub server_port: u16,
-    /// When false (default production mode), `/api/auth/session` refuses unauthenticated callers
-    /// so local multi-user credential isolation remains bounded by `0600` / user-only ACLs on
-    /// `data/.api_token`. Can be enabled explicitly via `QUANTLAB_DEV_BOOTSTRAP=1` if needed.
+    /// When false (default production mode), `GET /api/auth/session` refuses unauthenticated
+    /// callers so local multi-user credential isolation remains bounded by `0600` / user-only ACLs
+    /// on `data/.api_token`. Can be enabled explicitly via `QUANTLAB_DEV_BOOTSTRAP=1` if needed.
     pub allow_dev_session_bootstrap: bool,
+    /// Single-use, short-TTL startup launch ticket redeemed once via
+    /// `GET /api/auth/bootstrap?ticket=<secret>` to establish an `HttpOnly; SameSite=Strict` cookie.
+    bootstrap_ticket: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl SecurityConfig {
@@ -45,14 +51,14 @@ impl SecurityConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| s.len() >= 16)
-            .unwrap_or_else(|| {
-                format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-            });
+            .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
 
         let allow_dev_session_bootstrap = std::env::var("QUANTLAB_DEV_BOOTSTRAP")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+
+        let ticket = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
         fs::create_dir_all(data_root)?;
         let token_file = data_root.join(".api_token");
@@ -67,7 +73,71 @@ impl SecurityConfig {
             api_token: token,
             server_port,
             allow_dev_session_bootstrap,
+            bootstrap_ticket: Arc::new(Mutex::new(Some((
+                ticket,
+                Instant::now() + BOOTSTRAP_TICKET_TTL,
+            )))),
         })
+    }
+
+    /// Returns the current unconsumed startup bootstrap ticket (if still unexpired).
+    pub fn current_bootstrap_ticket(&self) -> Option<String> {
+        let guard = self.bootstrap_ticket.lock();
+        guard
+            .as_ref()
+            .filter(|(_, exp)| Instant::now() < *exp)
+            .map(|(t, _)| t.clone())
+    }
+
+    /// Rotates and returns a fresh single-use bootstrap ticket with `ttl`.
+    pub fn issue_bootstrap_ticket_with_ttl(&self, ttl: Duration) -> String {
+        let ticket = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        *self.bootstrap_ticket.lock() = Some((ticket.clone(), Instant::now() + ttl));
+        ticket
+    }
+
+    /// Validates and atomically consumes the one-time startup bootstrap ticket.
+    pub fn consume_bootstrap_ticket(&self, candidate: &str) -> bool {
+        let mut guard = self.bootstrap_ticket.lock();
+        let Some((expected, expires_at)) = guard.as_ref() else {
+            return false;
+        };
+        if Instant::now() >= *expires_at {
+            *guard = None;
+            return false;
+        }
+        if constant_time_eq(candidate.trim().as_bytes(), expected.as_bytes()) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns true when the request headers carry a valid capability token via
+    /// `X-QuantLab-Token`, `Authorization: Bearer`, or `ql_session` cookie.
+    pub fn is_authenticated_headers(&self, headers: &HeaderMap) -> bool {
+        let expected = self.api_token.as_bytes();
+        let header_token_ok = headers
+            .get(TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
+            .unwrap_or(false)
+            || headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|a| {
+                    a.strip_prefix("Bearer ")
+                        .or_else(|| a.strip_prefix("bearer "))
+                })
+                .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
+                .unwrap_or(false);
+
+        let cookie_token_ok = extract_cookie_token(headers, SESSION_COOKIE_NAME)
+            .map(|t| constant_time_eq(t.as_bytes(), expected))
+            .unwrap_or(false);
+
+        header_token_ok || cookie_token_ok
     }
 
     pub fn session_cookie_header(&self) -> String {
@@ -382,7 +452,10 @@ pub async fn localhost_security_gate(
         || headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+            .and_then(|a| {
+                a.strip_prefix("Bearer ")
+                    .or_else(|| a.strip_prefix("bearer "))
+            })
             .map(|t| constant_time_eq(t.trim().as_bytes(), expected))
             .unwrap_or(false);
 
@@ -390,15 +463,51 @@ pub async fn localhost_security_gate(
         .map(|t| constant_time_eq(t.as_bytes(), expected))
         .unwrap_or(false);
 
-    // Session bootstrap (`GET /api/auth/session`):
+    // Single-use startup launch URL redemption (`GET /api/auth/bootstrap?ticket=<secret>`):
+    // Exchanges the short-TTL ticket printed at server startup for an HttpOnly; SameSite=Strict
+    // `ql_session` cookie and redirects (303) to `/` so the browser URL bar never retains the secret.
+    if method == Method::GET && path == "/api/auth/bootstrap" {
+        let ticket = req.uri().query().and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k == "ticket" {
+                    Some(v.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+        let Some(candidate) = ticket else {
+            return reject_json(StatusCode::FORBIDDEN, "Missing startup bootstrap ticket");
+        };
+        if !sec.consume_bootstrap_ticket(&candidate) {
+            return reject_json(
+                StatusCode::FORBIDDEN,
+                "Invalid, expired, or already-used startup bootstrap ticket",
+            );
+        }
+        let mut resp = Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(axum::http::header::LOCATION, "/")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::SEE_OTHER.into_response());
+        if let Ok(cookie_val) = HeaderValue::from_str(&sec.session_cookie_header()) {
+            resp.headers_mut().insert(SET_COOKIE, cookie_val);
+        }
+        attach_hardening_headers(resp.headers_mut());
+        return resp;
+    }
+
+    // Session bootstrap & token exchange (`GET / POST /api/auth/session`):
     // By default in production mode, unauthenticated plaintext token bootstrap is DISABLED so
     // local OS multi-user isolation rests strictly on `0600` `data/.api_token` permissions.
     // Callers must either:
     //   a) already hold a valid token (e.g., Vite local dev proxy reading `data/.api_token` and
-    //      injecting `X-QuantLab-Token`, or an active `ql_session` cookie), OR
+    //      injecting `X-QuantLab-Token`, an active `ql_session` cookie, or pasting the token into
+    //      the Web UI prompt which posts to `POST /api/auth/session`), OR
     //   b) explicitly opt into dev bootstrap (`QUANTLAB_DEV_BOOTSTRAP=1`) with a verified loopback
-    //      `Origin` and `X-Requested-With` header.
-    if method == Method::GET && path == "/api/auth/session" {
+    //      `Origin` and `X-Requested-With` header (GET only).
+    if (method == Method::GET || method == Method::POST) && path == "/api/auth/session" {
         let rwith_ok = headers
             .get(REQUESTED_WITH_HEADER)
             .and_then(|v| v.to_str().ok())
@@ -411,16 +520,16 @@ pub async fn localhost_security_gate(
             );
         }
         let dev_bootstrap_allowed =
-            sec.allow_dev_session_bootstrap && has_valid_loopback_origin;
+            method == Method::GET && sec.allow_dev_session_bootstrap && has_valid_loopback_origin;
         if !(header_token_ok || cookie_token_ok || dev_bootstrap_allowed) {
             return reject_json(
                 StatusCode::FORBIDDEN,
-                "Unauthenticated /api/auth/session bootstrap is disabled; open the workstation via GET / or configure dev proxy X-QuantLab-Token from data/.api_token",
+                "Unauthenticated /api/auth/session bootstrap is disabled; open the startup bootstrap URL or enter the token from data/.api_token",
             );
         }
         let mut resp = (
             StatusCode::OK,
-            Json(json!({ "token": sec.api_token })),
+            Json(json!({ "authenticated": true, "token": sec.api_token })),
         )
             .into_response();
         if let Ok(cookie_val) = HeaderValue::from_str(&sec.session_cookie_header()) {
@@ -437,13 +546,11 @@ pub async fn localhost_security_gate(
     if (is_api || is_ws) && !is_health_probe {
         // Reject query-string `?token=...` on WebSockets and enforce a verified loopback `Origin`
         // whenever authenticating a WebSocket upgrade via the `ql_session` browser cookie.
-        if is_ws && !header_token_ok {
-            if !has_valid_loopback_origin {
-                return reject_json(
-                    StatusCode::FORBIDDEN,
-                    "WebSocket upgrade using session cookie requires a verified loopback Origin header",
-                );
-            }
+        if is_ws && !header_token_ok && !has_valid_loopback_origin {
+            return reject_json(
+                StatusCode::FORBIDDEN,
+                "WebSocket upgrade using session cookie requires a verified loopback Origin header",
+            );
         }
 
         let is_safe_read = matches!(method, Method::GET | Method::HEAD);
@@ -461,7 +568,7 @@ pub async fn localhost_security_gate(
         if !authorized {
             return reject_json(
                 StatusCode::UNAUTHORIZED,
-                "Missing or invalid QuantLab local session token (open http://127.0.0.1:8765 in browser or pass X-QuantLab-Token from data/.api_token)",
+                "Missing or invalid QuantLab local session token (open the startup bootstrap URL or paste the token from data/.api_token)",
             );
         }
     }
@@ -469,6 +576,67 @@ pub async fn localhost_security_gate(
     let mut resp = next.run(req).await;
     attach_hardening_headers(resp.headers_mut());
     resp
+}
+
+/// Serves static SPA assets and `index.html`.
+/// Security invariant: `<meta name="quantlab-csrf-token">` and `Set-Cookie: ql_session=...` are
+/// injected ONLY when the caller already presents a valid `ql_session` cookie, `X-QuantLab-Token`,
+/// or `Authorization: Bearer` token. Unauthenticated `GET /` receives plain HTML with no secrets.
+pub async fn serve_spa_or_static(
+    web_dist: PathBuf,
+    sec: Arc<SecurityConfig>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let rel = uri.path().trim_start_matches('/');
+    if rel.starts_with("api/") || rel.starts_with("ws/") {
+        return (StatusCode::NOT_FOUND, "API route not found").into_response();
+    }
+    if !rel.is_empty() && !rel.contains("..") {
+        let candidate = web_dist.join(rel);
+        if candidate.is_file()
+            && candidate.file_name().and_then(|n| n.to_str()) != Some("index.html")
+        {
+            if let Ok(bytes) = tokio::fs::read(&candidate).await {
+                let mime = match candidate.extension().and_then(|e| e.to_str()) {
+                    Some("js") => "application/javascript; charset=utf-8",
+                    Some("css") => "text/css; charset=utf-8",
+                    Some("svg") => "image/svg+xml",
+                    Some("png") => "image/png",
+                    Some("ico") => "image/x-icon",
+                    Some("json") => "application/json",
+                    _ => "application/octet-stream",
+                };
+                let mut resp = ([("content-type", mime)], bytes).into_response();
+                attach_hardening_headers(resp.headers_mut());
+                return resp;
+            }
+        }
+    }
+    let index_path = web_dist.join("index.html");
+    match tokio::fs::read_to_string(&index_path).await {
+        Ok(raw_html) => {
+            if sec.is_authenticated_headers(&headers) {
+                let injected_html = sec.inject_token_meta(&raw_html);
+                let mut resp =
+                    (StatusCode::OK, axum::response::Html(injected_html)).into_response();
+                if let Ok(cookie_val) = HeaderValue::from_str(&sec.session_cookie_header()) {
+                    resp.headers_mut().insert(SET_COOKIE, cookie_val);
+                }
+                attach_hardening_headers(resp.headers_mut());
+                resp
+            } else {
+                let mut resp = (StatusCode::OK, axum::response::Html(raw_html)).into_response();
+                attach_hardening_headers(resp.headers_mut());
+                resp
+            }
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Missing web/dist/index.html",
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -482,16 +650,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn spawn_test_server_with_cfg(token: &str, allow_dev_bootstrap: bool) -> u16 {
+    async fn spawn_test_server_with_cfg(
+        token: &str,
+        allow_dev_bootstrap: bool,
+    ) -> (u16, Arc<SecurityConfig>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let sec = Arc::new(SecurityConfig {
             api_token: token.to_string(),
             server_port: port,
             allow_dev_session_bootstrap: allow_dev_bootstrap,
+            bootstrap_ticket: Arc::new(Mutex::new(Some((
+                "boot_ticket_once_123456".to_string(),
+                Instant::now() + BOOTSTRAP_TICKET_TTL,
+            )))),
         });
+        let sec_ret = sec.clone();
         let app = Router::new()
-            .route("/api/health", get(|| async { Json(json!({ "status": "ok" })) }))
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "status": "ok" })) }),
+            )
             .route(
                 "/api/projects",
                 get(|| async { Json(json!({ "projects": [] })) })
@@ -516,11 +695,11 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        port
+        (port, sec_ret)
     }
 
     async fn spawn_test_server(token: &str) -> u16 {
-        spawn_test_server_with_cfg(token, false).await
+        spawn_test_server_with_cfg(token, false).await.0
     }
 
     async fn send_raw_http(port: u16, raw_req: &str) -> String {
@@ -542,7 +721,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "Expected 0600 permissions on .api_token, got {mode:o}");
+            assert_eq!(
+                mode, 0o600,
+                "Expected 0600 permissions on .api_token, got {mode:o}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -554,9 +736,14 @@ mod tests {
             "OPTIONS /api/projects HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil-attacker.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
         );
         let resp = send_raw_http(port, &raw).await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "Expected 403, got: {resp}");
         assert!(
-            !resp.to_ascii_lowercase().contains("access-control-allow-origin: *"),
+            resp.starts_with("HTTP/1.1 403"),
+            "Expected 403, got: {resp}"
+        );
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin: *"),
             "Must never emit wildcard CORS header"
         );
     }
@@ -569,7 +756,10 @@ mod tests {
             "POST /api/projects HTTP/1.1\r\nHost: rebind.attacker.example:{port}\r\nX-QuantLab-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         );
         let resp = send_raw_http(port, &raw).await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "Expected 403 on DNS rebinding Host, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Expected 403 on DNS rebinding Host, got: {resp}"
+        );
     }
 
     #[tokio::test]
@@ -625,7 +815,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(r5.starts_with("HTTP/1.1 403"), "Expected 403 on unauthenticated /api/auth/session, got: {r5}");
+        assert!(
+            r5.starts_with("HTTP/1.1 403"),
+            "Expected 403 on unauthenticated /api/auth/session, got: {r5}"
+        );
     }
 
     #[tokio::test]
@@ -667,7 +860,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(r3_proxy.starts_with("HTTP/1.1 200"), "Expected 200 with proxy-injected token, got: {r3_proxy}");
+        assert!(
+            r3_proxy.starts_with("HTTP/1.1 200"),
+            "Expected 200 with proxy-injected token, got: {r3_proxy}"
+        );
 
         // 4. WebSocket query token `?token=` is rejected, and cookie-authenticated WS requires loopback Origin
         let r4_query = send_raw_http(
@@ -677,7 +873,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(r4_query.starts_with("HTTP/1.1 401"), "WS query token must be rejected, got: {r4_query}");
+        assert!(
+            r4_query.starts_with("HTTP/1.1 401"),
+            "WS query token must be rejected, got: {r4_query}"
+        );
 
         let r4_no_origin = send_raw_http(
             port,
@@ -686,7 +885,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(r4_no_origin.starts_with("HTTP/1.1 403"), "Cookie WS without Origin must be 403, got: {r4_no_origin}");
+        assert!(
+            r4_no_origin.starts_with("HTTP/1.1 403"),
+            "Cookie WS without Origin must be 403, got: {r4_no_origin}"
+        );
 
         let r4_valid_ws = send_raw_http(
             port,
@@ -695,6 +897,9 @@ mod tests {
             ),
         )
         .await;
-        assert!(r4_valid_ws.starts_with("HTTP/1.1 200"), "Cookie WS with loopback Origin must pass, got: {r4_valid_ws}");
+        assert!(
+            r4_valid_ws.starts_with("HTTP/1.1 200"),
+            "Cookie WS with loopback Origin must pass, got: {r4_valid_ws}"
+        );
     }
 }

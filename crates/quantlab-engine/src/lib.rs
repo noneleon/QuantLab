@@ -1,7 +1,10 @@
 pub mod adapters;
+pub mod alerting;
 pub mod analytics;
 pub mod backtest;
+pub mod brokers;
 pub mod hft_lab;
+pub mod http;
 pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;
@@ -9,6 +12,7 @@ pub mod optimizer;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;
+pub mod reconcile;
 pub mod recorder;
 pub mod report;
 pub mod research;
@@ -43,4 +47,3 @@ pub use portfolio_lab::{
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
 pub use research::{run_quantbook_research, ResearchIndicatorReq, ResearchReport, ResearchRequest};
-

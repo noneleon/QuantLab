@@ -261,23 +261,23 @@ impl MatchingEngine {
             return (rejected, None);
         }
 
-        let initial_stop =
-            if req.order_type == OrderType::TrailingStop && req.stop_price.is_none() {
-                let dist = if let Some(amt) = req.trailing_amount {
-                    amt.abs()
-                } else if let Some(pct) = req.trailing_pct {
-                    ref_price * (pct.abs() / 100.0)
-                } else {
-                    ref_price * 0.02
-                };
-                let raw_stp = match req.side {
-                    OrderSide::Sell => (ref_price - dist).max(1e-8),
-                    OrderSide::Buy => ref_price + dist,
-                };
-                Some(props.quantize_price_nearest(raw_stp))
+        let initial_stop = if req.order_type == OrderType::TrailingStop && req.stop_price.is_none()
+        {
+            let dist = if let Some(amt) = req.trailing_amount {
+                amt.abs()
+            } else if let Some(pct) = req.trailing_pct {
+                ref_price * (pct.abs() / 100.0)
             } else {
-                req.stop_price
+                ref_price * 0.02
             };
+            let raw_stp = match req.side {
+                OrderSide::Sell => (ref_price - dist).max(1e-8),
+                OrderSide::Buy => ref_price + dist,
+            };
+            Some(props.quantize_price_nearest(raw_stp))
+        } else {
+            req.stop_price
+        };
 
         let init_queue = if self.config.queue_position_model && req.order_type == OrderType::Limit {
             -1.0 // Sentinel: capture live book queue depth when order reaches book at effective_ts_ns
@@ -345,6 +345,34 @@ impl MatchingEngine {
 
         // Immediate 0us execution against active multi-level L2 OrderBook when available!
         if !is_bar_event && matches!(order.order_type, OrderType::Market | OrderType::Limit) {
+            if order.order_type == OrderType::Limit && order.post_only {
+                if let Some(lim) = order.limit_price {
+                    let crosses_l2 = self
+                        .last_books
+                        .get(&symbol)
+                        .map(|book| match order.side {
+                            OrderSide::Buy => book
+                                .asks
+                                .first()
+                                .map(|a| a.price > 0.0 && lim >= a.price - 1e-12)
+                                .unwrap_or(false),
+                            OrderSide::Sell => book
+                                .bids
+                                .first()
+                                .map(|b| b.price > 0.0 && lim <= b.price + 1e-12)
+                                .unwrap_or(false),
+                        })
+                        .unwrap_or(false);
+                    if crosses_l2 {
+                        order.status = OrderStatus::Cancelled;
+                        order.reject_reason =
+                            Some("Post-Only order cancelled: quote crossed".into());
+                        self.record_order(order.clone());
+                        return (order, None);
+                    }
+                }
+            }
+
             let sweep_opt = self.last_books.get_mut(&symbol).and_then(|book| {
                 let has_side = match order.side {
                     OrderSide::Buy => !book.asks.is_empty(),
@@ -1253,11 +1281,7 @@ impl MatchingEngine {
 
         let snap = portfolio.snapshot(0);
         let target_value = snap.equity * target_weight;
-        let current_qty = snap
-            .positions
-            .get(&sym)
-            .map(|p| p.quantity)
-            .unwrap_or(0.0);
+        let current_qty = snap.positions.get(&sym).map(|p| p.quantity).unwrap_or(0.0);
         let target_qty = target_value / unit_notional;
         let raw_delta = target_qty - current_qty;
         let is_full_exit = target_weight.abs() <= 1e-12 && current_qty.abs() > 1e-12;
@@ -1319,13 +1343,9 @@ impl MatchingEngine {
         // Liquidate positions not present in target map
         for (sym, pos) in &portfolio.positions {
             if !upper_targets.contains_key(sym) && pos.quantity.abs() > 1e-12 {
-                if let Some(req) = Self::build_target_weight_order(
-                    sym,
-                    0.0,
-                    tag.to_string(),
-                    portfolio,
-                    prices,
-                ) {
+                if let Some(req) =
+                    Self::build_target_weight_order(sym, 0.0, tag.to_string(), portfolio, prices)
+                {
                     sells.push(req);
                 }
             }
@@ -1461,7 +1481,12 @@ fn sweep_l2_depth(
     }
 }
 
-fn find_l2_level_size(book: &OrderBookSnapshot, side: OrderSide, price: f64, tol: f64) -> Option<f64> {
+fn find_l2_level_size(
+    book: &OrderBookSnapshot,
+    side: OrderSide,
+    price: f64,
+    tol: f64,
+) -> Option<f64> {
     let levels = match side {
         OrderSide::Buy => &book.bids,
         OrderSide::Sell => &book.asks,
@@ -1513,23 +1538,25 @@ fn check_and_ratchet_orderbook(
     };
 
     match ord.order_type {
-        OrderType::Market => match sweep_l2_depth(ord.side, rem_qty, None, ord.time_in_force, book, lot_size) {
-            L2SweepResult::Filled {
-                qty,
-                vwap_price,
-                impact_per_unit,
-            } => MatchOutcome::Fill {
-                price: vwap_price,
-                qty,
-                is_maker: false,
-                l2_impact_per_unit: Some(impact_per_unit),
-            },
-            L2SweepResult::FokInsufficient => MatchOutcome::ExpireOrReject {
-                status: OrderStatus::Expired,
-                reason: Some("FOK order expired: insufficient L2 depth".into()),
-            },
-            L2SweepResult::NoFill => MatchOutcome::Resting,
-        },
+        OrderType::Market => {
+            match sweep_l2_depth(ord.side, rem_qty, None, ord.time_in_force, book, lot_size) {
+                L2SweepResult::Filled {
+                    qty,
+                    vwap_price,
+                    impact_per_unit,
+                } => MatchOutcome::Fill {
+                    price: vwap_price,
+                    qty,
+                    is_maker: false,
+                    l2_impact_per_unit: Some(impact_per_unit),
+                },
+                L2SweepResult::FokInsufficient => MatchOutcome::ExpireOrReject {
+                    status: OrderStatus::Expired,
+                    reason: Some("FOK order expired: insufficient L2 depth".into()),
+                },
+                L2SweepResult::NoFill => MatchOutcome::Resting,
+            }
+        }
         OrderType::Limit => {
             let Some(lim) = ord.limit_price else {
                 return MatchOutcome::Resting;
@@ -1584,9 +1611,7 @@ fn check_and_ratchet_orderbook(
                         match ord.side {
                             OrderSide::Buy if best_bid > 0.0 && lim > best_bid => 0.0,
                             OrderSide::Sell if best_ask > 0.0 && lim < best_ask => 0.0,
-                            OrderSide::Buy => {
-                                book.bids.last().map(|l| l.size * 0.5).unwrap_or(0.0)
-                            }
+                            OrderSide::Buy => book.bids.last().map(|l| l.size * 0.5).unwrap_or(0.0),
                             OrderSide::Sell => {
                                 book.asks.last().map(|l| l.size * 0.5).unwrap_or(0.0)
                             }
@@ -2353,16 +2378,12 @@ mod tests {
         let mut req = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 10.0);
         req.take_profit = Some(110.0);
         req.stop_loss = Some(95.0);
-        let (ord, imm_fill) = engine.submit_order(
-            req,
-            1_000_000_000,
-            100.0,
-            None,
-            true,
-            &risk,
-            &mut portfolio,
+        let (ord, imm_fill) =
+            engine.submit_order(req, 1_000_000_000, 100.0, None, true, &risk, &mut portfolio);
+        assert!(
+            imm_fill.is_none(),
+            "NextBarOpen must not fill on signal bar"
         );
-        assert!(imm_fill.is_none(), "NextBarOpen must not fill on signal bar");
         assert_eq!(ord.take_profit, Some(110.0));
         assert_eq!(ord.stop_loss, Some(95.0));
 
@@ -2402,7 +2423,10 @@ mod tests {
             "Dual-touch bar must trigger SL pessimistically before TP"
         );
         assert!((fills3[0].1.price - 95.0).abs() < 1e-9);
-        assert!(engine.open_orders.is_empty(), "OCO sibling TP must be cancelled");
+        assert!(
+            engine.open_orders.is_empty(),
+            "OCO sibling TP must be cancelled"
+        );
     }
 
     #[test]
@@ -2722,5 +2746,84 @@ mod tests {
         assert_eq!(nvda_ord.limit_price, Some(90.0));
         assert_eq!(nvda_ord.take_profit, Some(110.0));
         assert_eq!(nvda_ord.stop_loss, Some(85.0));
+    }
+
+    #[test]
+    fn post_only_crossing_cancelled_on_l2_under_zero_and_nonzero_latency() {
+        let book_event = MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT".into(),
+            ts_ns: 1_000,
+            bids: vec![OrderBookLevel {
+                price: 50_000.0,
+                size: 2.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 50_010.0,
+                size: 2.0,
+            }],
+        });
+
+        for latency_us in [0_u64, 50_u64] {
+            let mut exec = ExecutionConfig::default();
+            exec.simulated_latency_us = latency_us;
+            exec.queue_position_model = true;
+            let mut engine = MatchingEngine::new(exec);
+            let risk = RiskGate::new(RiskConfig::default(), 200_000.0);
+            let mut portfolio = PortfolioAccountant::new(200_000.0);
+
+            // Seed active L2 book
+            engine.match_resting_orders(&book_event, &risk, &mut portfolio);
+
+            // Pass a crossing Post-Only BUY limit (50_010 >= best_ask 50_010) even with stale/wider bid_ask
+            let mut buy_po =
+                OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 0.5);
+            buy_po.limit_price = Some(50_010.0);
+            buy_po.post_only = true;
+            let (ord, fill) = engine.submit_order(
+                buy_po,
+                2_000,
+                50_005.0,
+                Some((49_990.0, 50_050.0)),
+                false,
+                &risk,
+                &mut portfolio,
+            );
+            if latency_us == 0 {
+                assert!(
+                    fill.is_none(),
+                    "0us Post-Only crossing L2 ask must never fill as Taker"
+                );
+                assert_eq!(ord.status, OrderStatus::Cancelled);
+                assert!(
+                    ord.reject_reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Post-Only"),
+                    "Expected Post-Only cancel reason, got {:?}",
+                    ord.reject_reason
+                );
+            } else {
+                // On >0us latency, order arrives at the next book update and cancels on arrival
+                let arrive = MarketEvent::OrderBook(OrderBookSnapshot {
+                    symbol: "BTCUSDT".into(),
+                    ts_ns: 60_000,
+                    bids: vec![OrderBookLevel {
+                        price: 50_000.0,
+                        size: 2.0,
+                    }],
+                    asks: vec![OrderBookLevel {
+                        price: 50_010.0,
+                        size: 2.0,
+                    }],
+                });
+                let fills = engine.match_resting_orders(&arrive, &risk, &mut portfolio);
+                assert!(
+                    fills.is_empty(),
+                    ">0us Post-Only crossing L2 ask must cancel on arrival"
+                );
+                let stored = engine.all_orders.iter().find(|o| o.id == ord.id).unwrap();
+                assert_eq!(stored.status, OrderStatus::Cancelled);
+            }
+        }
     }
 }

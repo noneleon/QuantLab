@@ -21,6 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Check Rust formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
       - name: Run Rust workspace tests (Rhai + Python dynamic runtimes)
         run: cargo test --workspace -- --nocapture
       - name: Build release server binary

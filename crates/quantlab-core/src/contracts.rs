@@ -125,7 +125,8 @@ impl SymbolProperties {
             out.initial_margin_rate = 0.25;
         }
         if !out.maintenance_margin_rate.is_finite() || out.maintenance_margin_rate <= 0.0 {
-            out.maintenance_margin_rate = (out.initial_margin_rate * 0.8).min(out.initial_margin_rate);
+            out.maintenance_margin_rate =
+                (out.initial_margin_rate * 0.8).min(out.initial_margin_rate);
         }
         out
     }
@@ -144,7 +145,11 @@ impl SymbolProperties {
 
     /// Rounds a trigger/stop price to the nearest valid `tick_size` increment.
     pub fn quantize_price_nearest(&self, price: f64) -> f64 {
-        if !price.is_finite() || price <= 0.0 || self.tick_size <= 0.0 || !self.tick_size.is_finite() {
+        if !price.is_finite()
+            || price <= 0.0
+            || self.tick_size <= 0.0
+            || !self.tick_size.is_finite()
+        {
             return price;
         }
         let steps = (price / self.tick_size).round().max(1.0);
@@ -155,7 +160,11 @@ impl SymbolProperties {
     /// - `OrderSide::Buy` (Bid): floors to `tick_size` so rounding never pays above limit or crosses ask.
     /// - `OrderSide::Sell` (Ask): ceils to `tick_size` so rounding never sells below limit or crosses bid.
     pub fn quantize_passive_quote_price(&self, price: f64, side: OrderSide) -> f64 {
-        if !price.is_finite() || price <= 0.0 || self.tick_size <= 0.0 || !self.tick_size.is_finite() {
+        if !price.is_finite()
+            || price <= 0.0
+            || self.tick_size <= 0.0
+            || !self.tick_size.is_finite()
+        {
             return price;
         }
         let steps = match side {
@@ -507,14 +516,16 @@ impl SymbolPropertiesRegistry {
             p.fx_rate_to_base = self.fx_rate_for(&p);
             return p;
         }
-        let mut preset = SymbolProperties::preset_for_with_asset_hint(&key, self.default_asset_class);
+        let mut preset =
+            SymbolProperties::preset_for_with_asset_hint(&key, self.default_asset_class);
         preset.fx_rate_to_base = self.fx_rate_for(&preset);
         preset
     }
 
     pub fn fx_rate_for(&self, props: &SymbolProperties) -> f64 {
         let q = props.quote_currency.trim().to_uppercase();
-        if q == self.base_currency || (self.base_currency == "USD" && (q == "USDT" || q == "USDC")) {
+        if q == self.base_currency || (self.base_currency == "USD" && (q == "USDT" || q == "USDC"))
+        {
             return 1.0;
         }
         self.fx_rates_to_base

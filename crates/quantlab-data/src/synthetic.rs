@@ -56,9 +56,7 @@ impl SyntheticBarSpec {
         if !self.start_price.is_finite() || self.start_price <= 0.0 || self.start_price > 1e9 {
             bail!("start_price must be a finite number in (0, 1e9]");
         }
-        if !self.annual_volatility.is_finite()
-            || !(0.0..=10.0).contains(&self.annual_volatility)
-        {
+        if !self.annual_volatility.is_finite() || !(0.0..=10.0).contains(&self.annual_volatility) {
             bail!("annual_volatility must be finite and within [0.0, 10.0]");
         }
         if !self.annual_drift.is_finite() || !(-5.0..=10.0).contains(&self.annual_drift) {
@@ -139,7 +137,8 @@ fn box_muller(rng: &mut ChaCha8Rng) -> f64 {
 pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
     let sym_cap = spec.symbols.len().min(MAX_SYNTHETIC_SYMBOLS);
     let per_sym_cap = if sym_cap > 0 {
-        spec.count_per_symbol.min(MAX_SYNTHETIC_TOTAL_BARS / sym_cap)
+        spec.count_per_symbol
+            .min(MAX_SYNTHETIC_TOTAL_BARS / sym_cap)
     } else {
         0
     };
@@ -162,7 +161,8 @@ pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
 
     for (sym_idx, raw_sym) in spec.symbols.iter().take(sym_cap).enumerate() {
         let symbol = raw_sym.trim().to_uppercase();
-        let mut rng = ChaCha8Rng::seed_from_u64(spec.seed.wrapping_add((sym_idx as u64 + 1) * 7919));
+        let mut rng =
+            ChaCha8Rng::seed_from_u64(spec.seed.wrapping_add((sym_idx as u64 + 1) * 7919));
         let mut price = spec.start_price.clamp(0.01, 1e9) * (1.0 + (sym_idx as f64) * 0.15);
         let mut regime_vol = spec.annual_volatility.clamp(0.0, 10.0);
 
@@ -173,7 +173,9 @@ pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
                 regime_vol = spec.annual_volatility.clamp(0.0, 10.0) * rng.gen_range(0.7..1.45);
             }
             let z = box_muller(&mut rng);
-            let drift = (spec.annual_drift.clamp(-5.0, 10.0) + cycle - 0.5 * regime_vol * regime_vol) * dt_years;
+            let drift = (spec.annual_drift.clamp(-5.0, 10.0) + cycle
+                - 0.5 * regime_vol * regime_vol)
+                * dt_years;
             let shock = regime_vol * dt_years.sqrt() * z;
             let open = price;
             let close = (open * (drift + shock).exp()).max(0.01);

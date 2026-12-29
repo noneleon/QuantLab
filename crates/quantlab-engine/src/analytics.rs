@@ -30,7 +30,11 @@ pub(crate) fn resample_equity_for_returns(equity_curve: &[EquityPoint]) -> (Vec<
         .windows(2)
         .filter_map(|w| {
             let dt = w[1].ts_ns - w[0].ts_ns;
-            if dt > 0 { Some(dt) } else { None }
+            if dt > 0 {
+                Some(dt)
+            } else {
+                None
+            }
         })
         .collect();
     if deltas.is_empty() {
@@ -158,9 +162,8 @@ pub fn compute_metrics(
     };
 
     let span_days = if sampled_curve.len() >= 2 {
-        let span_ns =
-            (sampled_curve.last().unwrap().ts_ns - sampled_curve.first().unwrap().ts_ns).max(0)
-                as f64;
+        let span_ns = (sampled_curve.last().unwrap().ts_ns - sampled_curve.first().unwrap().ts_ns)
+            .max(0) as f64;
         span_ns / (86_400.0 * 1e9)
     } else {
         0.0
@@ -176,61 +179,82 @@ pub fn compute_metrics(
 
     let periods_per_year = infer_periods_per_year(sampled_curve.len(), span_days, dt_sec);
 
-    let (sharpe_ratio, sortino_ratio, ann_vol_pct, skewness, kurtosis, var_95_pct, cvar_95_pct, tail_ratio) =
-        if returns.len() >= 4 {
-            let n = returns.len() as f64;
-            let mean = returns.iter().sum::<f64>() / n;
-            let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
-            let std = var.sqrt();
-            let down_var = returns.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / n;
-            let down_std = down_var.sqrt();
-            let scale = periods_per_year.sqrt();
-            let sharpe = if std > 1e-12 { (mean / std) * scale } else { 0.0 };
-            let sortino = if down_std > 1e-12 {
-                (mean / down_std) * scale
-            } else {
-                0.0
-            };
-            let ann_vol = std * scale * 100.0;
-
-            let (skew, kurt) = if std > 1e-12 {
-                let m3 = returns.iter().map(|r| ((r - mean) / std).powi(3)).sum::<f64>() / n;
-                let m4 = returns.iter().map(|r| ((r - mean) / std).powi(4)).sum::<f64>() / n - 3.0;
-                (clamp_finite(m3), clamp_finite(m4))
-            } else {
-                (0.0, 0.0)
-            };
-
-            let mut sorted_r = returns.clone();
-            sorted_r.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx5 = ((sorted_r.len() as f64 - 1.0) * 0.05).round() as usize;
-            let idx95 = ((sorted_r.len() as f64 - 1.0) * 0.95).round() as usize;
-            let p5 = sorted_r[idx5.min(sorted_r.len() - 1)];
-            let p95 = sorted_r[idx95.min(sorted_r.len() - 1)];
-            let tail_slice = &sorted_r[..=idx5.min(sorted_r.len() - 1)];
-            let cvar = if !tail_slice.is_empty() {
-                tail_slice.iter().sum::<f64>() / tail_slice.len() as f64
-            } else {
-                p5
-            };
-            let tr = if p5.abs() > 1e-12 {
-                clamp_finite(p95.abs() / p5.abs())
-            } else {
-                1.0
-            };
-            (
-                clamp_finite(sharpe),
-                clamp_finite(sortino),
-                clamp_finite(ann_vol),
-                skew,
-                kurt,
-                clamp_finite(p5 * 100.0),
-                clamp_finite(cvar * 100.0),
-                tr,
-            )
+    let (
+        sharpe_ratio,
+        sortino_ratio,
+        ann_vol_pct,
+        skewness,
+        kurtosis,
+        var_95_pct,
+        cvar_95_pct,
+        tail_ratio,
+    ) = if returns.len() >= 4 {
+        let n = returns.len() as f64;
+        let mean = returns.iter().sum::<f64>() / n;
+        let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        let std = var.sqrt();
+        let down_var = returns.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / n;
+        let down_std = down_var.sqrt();
+        let scale = periods_per_year.sqrt();
+        let sharpe = if std > 1e-12 {
+            (mean / std) * scale
         } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            0.0
         };
+        let sortino = if down_std > 1e-12 {
+            (mean / down_std) * scale
+        } else {
+            0.0
+        };
+        let ann_vol = std * scale * 100.0;
+
+        let (skew, kurt) = if std > 1e-12 {
+            let m3 = returns
+                .iter()
+                .map(|r| ((r - mean) / std).powi(3))
+                .sum::<f64>()
+                / n;
+            let m4 = returns
+                .iter()
+                .map(|r| ((r - mean) / std).powi(4))
+                .sum::<f64>()
+                / n
+                - 3.0;
+            (clamp_finite(m3), clamp_finite(m4))
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut sorted_r = returns.clone();
+        sorted_r.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx5 = ((sorted_r.len() as f64 - 1.0) * 0.05).round() as usize;
+        let idx95 = ((sorted_r.len() as f64 - 1.0) * 0.95).round() as usize;
+        let p5 = sorted_r[idx5.min(sorted_r.len() - 1)];
+        let p95 = sorted_r[idx95.min(sorted_r.len() - 1)];
+        let tail_slice = &sorted_r[..=idx5.min(sorted_r.len() - 1)];
+        let cvar = if !tail_slice.is_empty() {
+            tail_slice.iter().sum::<f64>() / tail_slice.len() as f64
+        } else {
+            p5
+        };
+        let tr = if p5.abs() > 1e-12 {
+            clamp_finite(p95.abs() / p5.abs())
+        } else {
+            1.0
+        };
+        (
+            clamp_finite(sharpe),
+            clamp_finite(sortino),
+            clamp_finite(ann_vol),
+            skew,
+            kurt,
+            clamp_finite(p5 * 100.0),
+            clamp_finite(cvar * 100.0),
+            tr,
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
 
     // Alpha, Beta, Information Ratio vs Benchmark (lockstep paired observations)
     let (alpha_pct, beta, information_ratio) = if paired_rb.len() >= 4 {
@@ -603,7 +627,8 @@ pub fn compute_rolling_metrics(
         return Vec::new();
     }
     let span_days = {
-        let span_ns = (sampled.last().unwrap().ts_ns - sampled.first().unwrap().ts_ns).max(0) as f64;
+        let span_ns =
+            (sampled.last().unwrap().ts_ns - sampled.first().unwrap().ts_ns).max(0) as f64;
         span_ns / (86_400.0 * 1e9)
     };
     let scale = infer_periods_per_year(sampled.len(), span_days, dt_sec).sqrt();
@@ -698,7 +723,15 @@ mod tests {
         let fills = vec![
             mk_fill("1", "SPY", OrderSide::Buy, 6.0, 100.0, 0.60, 1_000_000_000),
             mk_fill("2", "SPY", OrderSide::Buy, 4.0, 105.0, 0.40, 2_000_000_000),
-            mk_fill("3", "SPY", OrderSide::Sell, 15.0, 110.0, 1.50, 5_000_000_000),
+            mk_fill(
+                "3",
+                "SPY",
+                OrderSide::Sell,
+                15.0,
+                110.0,
+                1.50,
+                5_000_000_000,
+            ),
             mk_fill("4", "SPY", OrderSide::Buy, 5.0, 104.0, 0.50, 9_000_000_000),
         ];
 
@@ -733,7 +766,9 @@ mod tests {
         let t0 = 1_704_067_200_000_000_000_i64;
         // Benchmark daily returns: +1%, -0.5%, +1.5%, -1%, +2%, +0.5%, -0.8%, +1.2%, +0.9%, -0.4%
         // Strategy daily return = 2.0 * benchmark_return + 0.001 (exact Beta = 2.0, positive Alpha!)
-        let bench_rets = [0.01, -0.005, 0.015, -0.01, 0.02, 0.005, -0.008, 0.012, 0.009, -0.004];
+        let bench_rets = [
+            0.01, -0.005, 0.015, -0.01, 0.02, 0.005, -0.008, 0.012, 0.009, -0.004,
+        ];
         let mut eq = 100_000.0;
         let mut bench = 100_000.0;
         let mut peak = eq;
@@ -762,8 +797,22 @@ mod tests {
             });
         }
 
-        let m = compute_metrics(100_000.0, &curve, &[], &[], 0.0, 0.0, 0.0, curve.len(), curve.len());
-        assert!((m.beta - 2.0).abs() < 1e-6, "Expected Beta = 2.0, got {}", m.beta);
+        let m = compute_metrics(
+            100_000.0,
+            &curve,
+            &[],
+            &[],
+            0.0,
+            0.0,
+            0.0,
+            curve.len(),
+            curve.len(),
+        );
+        assert!(
+            (m.beta - 2.0).abs() < 1e-6,
+            "Expected Beta = 2.0, got {}",
+            m.beta
+        );
         // Alpha per period = 0.001 -> annualized over 252 days = 25.2%
         assert!(
             (m.alpha_pct - 25.2).abs() < 1e-4,

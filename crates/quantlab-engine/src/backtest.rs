@@ -133,7 +133,9 @@ pub fn run_backtest(
         let start_bound = exec_cfg.start_ts_ns.unwrap_or(i64::MIN);
         let end_bound = exec_cfg.end_ts_ns.unwrap_or(i64::MAX);
         if start_bound > end_bound {
-            anyhow::bail!("Backtest start timestamp cannot be after end timestamp (start_ts_ns > end_ts_ns)");
+            anyhow::bail!(
+                "Backtest start timestamp cannot be after end timestamp (start_ts_ns > end_ts_ns)"
+            );
         }
         let max_n = exec_cfg.max_events.filter(|&n| n > 0).unwrap_or(usize::MAX);
         filtered_storage = events
@@ -582,11 +584,8 @@ pub fn run_backtest(
 
     let _ = runtime.shutdown();
     let latency = tracker.report();
-    let round_trips = extract_round_trips_with_specs(
-        &matcher.fills,
-        &portfolio.symbols,
-        &corporate_actions,
-    );
+    let round_trips =
+        extract_round_trips_with_specs(&matcher.fills, &portfolio.symbols, &corporate_actions);
     let monthly_returns = compute_monthly_returns(&raw_equity);
     let rolling_metrics = compute_rolling_metrics(&raw_equity, 40);
 
@@ -974,15 +973,8 @@ fn submit_and_notify(
     } else {
         None
     };
-    let (ord, fill_opt) = matcher.submit_order(
-        order_req,
-        ts_ns,
-        ref_px,
-        ba,
-        is_bar_event,
-        risk,
-        portfolio,
-    );
+    let (ord, fill_opt) =
+        matcher.submit_order(order_req, ts_ns, ref_px, ba, is_bar_event, risk, portfolio);
     if let Some(reason) = &ord.reject_reason {
         push_log(
             logs,

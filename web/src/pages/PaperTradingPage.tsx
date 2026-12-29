@@ -11,10 +11,12 @@ import {
   fmtUsd,
   type ExecutionVenue,
   type BrokeragePreset,
+  type CredentialProfileMeta,
   type IbkrConfig,
   type IbkrConnectionStatus,
   type PaperSessionSnapshot,
   type Position,
+  type ReconciliationReport,
   type RiskConfig,
   type StrategyProject,
 } from "../api";
@@ -35,6 +37,22 @@ export function PaperTradingPage() {
     { ts_sec: number; price: number; equity: number }[]
   >([]);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [reconcileReport, setReconcileReport] = useState<ReconciliationReport | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+
+  const handleReconcile = async () => {
+    if (!activeId) return;
+    setReconciling(true);
+    try {
+      const rep = await api.reconcilePaperSession(activeId);
+      setReconcileReport(rep);
+      notify(`Reconciled ${rep.ticks_replayed} live ticks (${rep.signal_match_rate_pct.toFixed(1)}% match).`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   const [projectId, setProjectId] = useState("");
   const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
@@ -46,6 +64,9 @@ export function PaperTradingPage() {
   const [startPx, setStartPx] = useState(68500);
   const [paperPreset, setPaperPreset] = useState<BrokeragePreset>("hft_maker_rebate");
   const [fifoQueue, setFifoQueue] = useState<boolean>(true);
+  const [credentials, setCredentials] = useState<CredentialProfileMeta[]>([]);
+  const [credentialProfile, setCredentialProfile] = useState<string>("");
+  const [apiArmLive, setApiArmLive] = useState<boolean>(false);
 
   const [ibkrCfg, setIbkrCfg] = useState<IbkrConfig>(DEFAULT_IBKR_CONFIG);
   const [ibkrProbe, setIbkrProbe] = useState<IbkrConnectionStatus | null>(null);
@@ -67,13 +88,15 @@ export function PaperTradingPage() {
   const [riskDraft, setRiskDraft] = useState<RiskConfig | null>(null);
 
   const refreshSessions = async () => {
-    const [projs, sess, savedIbkr] = await Promise.all([
+    const [projs, sess, savedIbkr, credResp] = await Promise.all([
       api.listProjects(),
       api.listPaperSessions(),
       api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
+      api.listCredentials().catch(() => ({ profiles: [] })),
     ]);
     setProjects(projs);
     setSessions(sess);
+    setCredentials(credResp.profiles);
     setIbkrCfg((prev) =>
       prev === DEFAULT_IBKR_CONFIG ? { ...savedIbkr, arm_live_trading: false } : prev
     );
@@ -147,10 +170,20 @@ export function PaperTradingPage() {
     handlePaperWsMessage
   );
 
+  const isApiBrokerVenue =
+    venue !== "local_paper" && venue !== "ibkr_paper" && venue !== "ibkr_live";
+  const isApiLiveVenue =
+    venue === "binance_spot_live" ||
+    venue === "binance_futures_live" ||
+    venue === "bybit_live" ||
+    venue === "okx_live" ||
+    venue === "alpaca_live";
+
   const handleVenueChange = (nextVenue: ExecutionVenue) => {
     setVenue(nextVenue);
     setIbkrProbe(null);
     setIbkrProbeErr("");
+    setApiArmLive(false);
     if (nextVenue === "ibkr_paper") {
       if (symbol === "BTCUSDT" && ibkrCfg.sec_type === "STK") {
         setSymbol("AAPL");
@@ -175,6 +208,11 @@ export function PaperTradingPage() {
         arm_live_trading: false,
         port: prev.port === 7497 || prev.port === 4002 ? 7496 : prev.port,
       }));
+    } else if (nextVenue === "alpaca_paper" || nextVenue === "alpaca_live") {
+      if (symbol === "BTCUSDT") {
+        setSymbol("SPY");
+        setStartPx(590);
+      }
     }
   };
 
@@ -214,6 +252,14 @@ export function PaperTradingPage() {
         return;
       }
     }
+    if (isApiBrokerVenue && !credentialProfile.trim()) {
+      notify("Select a saved OS Keyring credential profile (create one under Settings).", "err");
+      return;
+    }
+    if (isApiLiveVenue && !apiArmLive) {
+      notify("Explicitly arm the Live Trading Safety Lock before deploying to a live exchange.", "err");
+      return;
+    }
     try {
       const validation = await api.validateProject(projectId);
       if (!validation.ok) {
@@ -230,7 +276,8 @@ export function PaperTradingPage() {
         project_id: projectId,
         symbol: symbol.trim().toUpperCase(),
         execution_venue: venue,
-        feed_source: venue === "local_paper" ? feedSource : "ibkr_tws",
+        feed_source:
+          venue === "ibkr_paper" || venue === "ibkr_live" ? "ibkr_tws" : feedSource,
         tick_interval_ms: tickMs,
         start_price: startPx,
         parameters: proj?.manifest.parameters ?? {},
@@ -243,6 +290,13 @@ export function PaperTradingPage() {
             venue === "local_paper" && paperPreset === "hft_maker_rebate" ? 25 : 0,
         },
         ibkr: effectiveIbkr,
+        credential_profile: isApiBrokerVenue ? credentialProfile.trim() : null,
+        arm_live_trading:
+          venue === "ibkr_live"
+            ? ibkrCfg.arm_live_trading
+            : isApiLiveVenue
+              ? apiArmLive
+              : false,
       });
       setActiveId(snap.id);
       setLive(snap);
@@ -432,6 +486,16 @@ export function PaperTradingPage() {
             </button>
           )}
           {live?.running && <button onClick={() => void handleStop()}>Stop Session</button>}
+          {live && (
+            <button
+              type="button"
+              onClick={() => void handleReconcile()}
+              disabled={reconciling}
+              aria-label="Reconcile Against Backtest"
+            >
+              {reconciling ? "Reconciling..." : "Reconcile Against Backtest"}
+            </button>
+          )}
           {live && !live.running && (
             <button
               className="btn-danger"
@@ -443,6 +507,86 @@ export function PaperTradingPage() {
           )}
         </div>
       </div>
+
+      {reconcileReport && (
+        <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="card-title">
+            <span>Live-vs-Backtest Reconciliation &amp; Implementation Shortfall</span>
+            <button
+              type="button"
+              className="btn-sm btn-ghost"
+              onClick={() => setReconcileReport(null)}
+            >
+              Close
+            </button>
+          </div>
+          <div className="kpi-grid">
+            <div className="kpi-box">
+              <div className="kpi-label">Ticks Replayed</div>
+              <div className="kpi-val">{reconcileReport.ticks_replayed}</div>
+              <div className="kpi-sub">
+                Live {reconcileReport.live_fill_count} fills vs BT {reconcileReport.backtest_fill_count}
+              </div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Signal Match Rate</div>
+              <div className="kpi-val">{reconcileReport.signal_match_rate_pct.toFixed(1)}%</div>
+              <div className="kpi-sub">{reconcileReport.matched_fill_count} paired fills</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Avg Implementation Shortfall</div>
+              <div className={`kpi-val ${reconcileReport.avg_implementation_shortfall_bps <= 1 ? "num-pos" : "num-neg"}`}>
+                {reconcileReport.avg_implementation_shortfall_bps.toFixed(2)} bps
+              </div>
+              <div className="kpi-sub">Fee Δ {fmtUsd(reconcileReport.fee_variance_usd)}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">PnL Drift (Live - BT)</div>
+              <div className={`kpi-val ${reconcileReport.pnl_drift_usd >= 0 ? "num-pos" : "num-neg"}`}>
+                {fmtUsd(reconcileReport.pnl_drift_usd)}
+              </div>
+              <div className="kpi-sub">
+                Live {fmtUsd(reconcileReport.live_pnl)} · BT {fmtUsd(reconcileReport.backtest_pnl)}
+              </div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Latency Delta P50</div>
+              <div className="kpi-val">{fmtLatencyUs(Math.abs(reconcileReport.latency_delta_p50_us))}</div>
+              <div className="kpi-sub">
+                Live {fmtLatencyUs(reconcileReport.live_p50_us)} vs BT {fmtLatencyUs(reconcileReport.backtest_p50_us)}
+              </div>
+            </div>
+          </div>
+          {reconcileReport.matched_trades.length > 0 && (
+            <table className="table" style={{ fontSize: 11 }}>
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th>Qty</th>
+                  <th>Live Fill</th>
+                  <th>BT Fill</th>
+                  <th>Shortfall (bps)</th>
+                  <th>Fee Diff</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reconcileReport.matched_trades.slice(0, 12).map((t, idx) => (
+                  <tr key={idx}>
+                    <td className="mono">{t.symbol}</td>
+                    <td className="mono">{t.side.toUpperCase()}</td>
+                    <td className="mono">{t.quantity.toFixed(4)}</td>
+                    <td className="mono">{t.live_price.toFixed(4)}</td>
+                    <td className="mono">{t.backtest_price.toFixed(4)}</td>
+                    <td className="mono">{t.shortfall_bps.toFixed(2)}</td>
+                    <td className="mono">{fmtUsd(t.fee_diff)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
 
       {live?.kill_switch_active && (
         <div className="kill-banner" style={{ marginBottom: 12 }}>
@@ -466,8 +610,57 @@ export function PaperTradingPage() {
               <option value="local_paper">Local Rust Paper Matcher (Sim / Binance WS)</option>
               <option value="ibkr_paper">IBKR TWS / Gateway — Paper (7497 / 4002 · DU* Safe)</option>
               <option value="ibkr_live">IBKR TWS / Gateway — LIVE Real-Money (7496 / 4001)</option>
+              <option value="binance_spot_testnet">Binance Spot — Testnet (Safe Default)</option>
+              <option value="binance_spot_live">Binance Spot — LIVE Mainnet</option>
+              <option value="binance_futures_testnet">Binance USD-M Futures — Testnet</option>
+              <option value="binance_futures_live">Binance USD-M Futures — LIVE Mainnet</option>
+              <option value="bybit_testnet">Bybit V5 — Testnet</option>
+              <option value="bybit_live">Bybit V5 — LIVE Mainnet</option>
+              <option value="okx_demo">OKX V5 — Demo Simulated</option>
+              <option value="okx_live">OKX V5 — LIVE Mainnet</option>
+              <option value="alpaca_paper">Alpaca US Equities — Paper</option>
+              <option value="alpaca_live">Alpaca US Equities — LIVE Real-Money</option>
             </select>
           </div>
+
+          {isApiBrokerVenue && (
+            <>
+              <div className="form-row" style={{ minWidth: 190 }}>
+                <label>OS Keyring Profile</label>
+                <select
+                  value={credentialProfile}
+                  onChange={(e) => setCredentialProfile(e.target.value)}
+                >
+                  <option value="">Select saved profile...</option>
+                  {credentials.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label} ({c.provider} · {c.is_testnet ? "TESTNET" : "LIVE"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {isApiLiveVenue && (
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--bad)",
+                    paddingBottom: 6,
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={apiArmLive}
+                    onChange={(e) => setApiArmLive(e.target.checked)}
+                  />
+                  Arm Live Trading
+                </label>
+              )}
+            </>
+          )}
 
           <div className="form-row" style={{ minWidth: 190 }}>
             <label>Dynamic Strategy</label>

@@ -70,7 +70,9 @@ pub fn validate_and_sort_bars(raw: Vec<Bar>) -> (Vec<Bar>, ValidationReport) {
         warnings.push(format!("Dropped {dropped} invalid rows during import."));
     }
     if duplicates > 0 {
-        warnings.push(format!("Deduplicated {duplicates} duplicate (timestamp, symbol) rows."));
+        warnings.push(format!(
+            "Deduplicated {duplicates} duplicate (timestamp, symbol) rows."
+        ));
     }
 
     let report = ValidationReport {
@@ -116,7 +118,9 @@ pub fn validate_and_sort_ticks(raw: Vec<Tick>) -> (Vec<Tick>, ValidationReport) 
         symbols.insert(t.symbol.clone());
     }
     if dropped > 0 {
-        warnings.push(format!("Dropped {dropped} invalid tick rows during import."));
+        warnings.push(format!(
+            "Dropped {dropped} invalid tick rows during import."
+        ));
     }
     let report = ValidationReport {
         valid_rows: cleaned.len(),
@@ -154,7 +158,10 @@ pub fn sanitize_orderbook_snapshot(mut ob: OrderBookSnapshot) -> Option<(OrderBo
     });
 
     let mut repaired_cross = false;
-    if let (Some(b0), Some(a0)) = (ob.bids.first().map(|l| l.price), ob.asks.first().map(|l| l.price)) {
+    if let (Some(b0), Some(a0)) = (
+        ob.bids.first().map(|l| l.price),
+        ob.asks.first().map(|l| l.price),
+    ) {
         if b0 > a0 {
             // Trim crossed levels against mid so top-of-book remains non-inverted
             let mid = (b0 + a0) * 0.5;
@@ -260,7 +267,11 @@ pub fn validate_and_sort_l2_events(raw: Vec<MarketEvent>) -> (Vec<MarketEvent>, 
         }
     }
 
-    cleaned.sort_by(|a, b| a.ts_ns().cmp(&b.ts_ns()).then_with(|| a.symbol().cmp(b.symbol())));
+    cleaned.sort_by(|a, b| {
+        a.ts_ns()
+            .cmp(&b.ts_ns())
+            .then_with(|| a.symbol().cmp(b.symbol()))
+    });
     let mut symbols = BTreeSet::new();
     for ev in &cleaned {
         symbols.insert(ev.symbol().to_string());

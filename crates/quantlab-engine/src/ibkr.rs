@@ -24,11 +24,134 @@ pub enum ExecutionVenue {
     LocalPaper,
     IbkrPaper,
     IbkrLive,
+    BinanceSpotTestnet,
+    BinanceSpotLive,
+    BinanceFuturesTestnet,
+    BinanceFuturesLive,
+    BybitTestnet,
+    BybitLive,
+    OkxDemo,
+    OkxLive,
+    AlpacaPaper,
+    AlpacaLive,
 }
 
 impl Default for ExecutionVenue {
     fn default() -> Self {
         Self::LocalPaper
+    }
+}
+
+impl ExecutionVenue {
+    pub fn all() -> &'static [ExecutionVenue] {
+        &[
+            Self::LocalPaper,
+            Self::IbkrPaper,
+            Self::IbkrLive,
+            Self::BinanceSpotTestnet,
+            Self::BinanceSpotLive,
+            Self::BinanceFuturesTestnet,
+            Self::BinanceFuturesLive,
+            Self::BybitTestnet,
+            Self::BybitLive,
+            Self::OkxDemo,
+            Self::OkxLive,
+            Self::AlpacaPaper,
+            Self::AlpacaLive,
+        ]
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::IbkrLive
+                | Self::BinanceSpotLive
+                | Self::BinanceFuturesLive
+                | Self::BybitLive
+                | Self::OkxLive
+                | Self::AlpacaLive
+        )
+    }
+
+    pub fn is_local_paper(self) -> bool {
+        matches!(self, Self::LocalPaper)
+    }
+
+    pub fn is_ibkr(self) -> bool {
+        matches!(self, Self::IbkrPaper | Self::IbkrLive)
+    }
+
+    pub fn requires_credentials(self) -> bool {
+        !self.is_local_paper() && !self.is_ibkr()
+    }
+
+    pub fn requires_passphrase(self) -> bool {
+        matches!(self, Self::OkxDemo | Self::OkxLive)
+    }
+
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local_paper",
+            Self::IbkrPaper | Self::IbkrLive => "ibkr",
+            Self::BinanceSpotTestnet | Self::BinanceSpotLive => "binance_spot",
+            Self::BinanceFuturesTestnet | Self::BinanceFuturesLive => "binance_futures",
+            Self::BybitTestnet | Self::BybitLive => "bybit",
+            Self::OkxDemo | Self::OkxLive => "okx",
+            Self::AlpacaPaper | Self::AlpacaLive => "alpaca",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "Local Paper",
+            Self::IbkrPaper => "IBKR Paper",
+            Self::IbkrLive => "IBKR Live",
+            Self::BinanceSpotTestnet => "Binance Spot Testnet",
+            Self::BinanceSpotLive => "Binance Spot Live",
+            Self::BinanceFuturesTestnet => "Binance Futures Testnet",
+            Self::BinanceFuturesLive => "Binance Futures Live",
+            Self::BybitTestnet => "Bybit V5 Testnet",
+            Self::BybitLive => "Bybit V5 Live",
+            Self::OkxDemo => "OKX V5 Demo",
+            Self::OkxLive => "OKX V5 Live",
+            Self::AlpacaPaper => "Alpaca Paper",
+            Self::AlpacaLive => "Alpaca Live",
+        }
+    }
+
+    pub fn default_rest_url(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local://paper",
+            Self::IbkrPaper => "tcp://127.0.0.1:7497",
+            Self::IbkrLive => "tcp://127.0.0.1:7496",
+            Self::BinanceSpotTestnet => "https://testnet.binance.vision",
+            Self::BinanceSpotLive => "https://api.binance.com",
+            Self::BinanceFuturesTestnet => "https://testnet.binancefuture.com",
+            Self::BinanceFuturesLive => "https://fapi.binance.com",
+            Self::BybitTestnet => "https://api-testnet.bybit.com",
+            Self::BybitLive => "https://api.bybit.com",
+            Self::OkxDemo | Self::OkxLive => "https://www.okx.com",
+            Self::AlpacaPaper => "https://paper-api.alpaca.markets",
+            Self::AlpacaLive => "https://api.alpaca.markets",
+        }
+    }
+
+    pub fn default_ws_url(self) -> &'static str {
+        match self {
+            Self::LocalPaper => "local://paper-ws",
+            Self::IbkrPaper => "tcp://127.0.0.1:7497",
+            Self::IbkrLive => "tcp://127.0.0.1:7496",
+            Self::BinanceSpotTestnet => "wss://stream.testnet.binance.vision/ws",
+            Self::BinanceSpotLive => "wss://stream.binance.com:9443/ws",
+            Self::BinanceFuturesTestnet => "wss://stream.binancefuture.com/ws",
+            Self::BinanceFuturesLive => "wss://fstream.binance.com/ws",
+            Self::BybitTestnet => "wss://stream-testnet.bybit.com/v5/private",
+            Self::BybitLive => "wss://stream.bybit.com/v5/private",
+            Self::OkxDemo => "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999",
+            Self::OkxLive => "wss://ws.okx.com:8443/ws/v5/private",
+            Self::AlpacaPaper => "wss://paper-api.alpaca.markets/stream",
+            Self::AlpacaLive => "wss://api.alpaca.markets/stream",
+        }
     }
 }
 
@@ -207,7 +330,10 @@ impl IbkrContractSpec {
         let (parsed_sym, comp_exchange, comp_sec_type, comp_month, comp_currency) =
             if let Some((left, right)) = trimmed.split_once('@') {
                 let (venue_part, cur_opt) = match right.split_once(':') {
-                    Some((v, c)) => (v.trim(), Some(c.trim().to_string()).filter(|s| !s.is_empty())),
+                    Some((v, c)) => (
+                        v.trim(),
+                        Some(c.trim().to_string()).filter(|s| !s.is_empty()),
+                    ),
                     None => (right.trim(), None),
                 };
                 let mut parts = venue_part.split('/');
@@ -247,7 +373,11 @@ impl IbkrContractSpec {
             .or(comp_sec_type)
             .unwrap_or_else(|| {
                 let g = cfg.sec_type.trim().to_uppercase();
-                if g.is_empty() { "STK".into() } else { g }
+                if g.is_empty() {
+                    "STK".into()
+                } else {
+                    g
+                }
             });
 
         let mut symbol = override_cfg
@@ -332,7 +462,9 @@ impl IbkrContractSpec {
             }
         } else if sec_type == "STK" {
             // Avoid accidentally leaking global futures contract_month onto equity legs
-            if override_cfg.and_then(|o| o.contract_month.as_ref()).is_none()
+            if override_cfg
+                .and_then(|o| o.contract_month.as_ref())
+                .is_none()
                 && !cfg.sec_type.eq_ignore_ascii_case("STK")
             {
                 contract_month.clear();
@@ -777,7 +909,10 @@ pub struct IbkrSocket {
 }
 
 impl IbkrSocket {
-    pub async fn connect_and_handshake(cfg: &IbkrConfig, connect_timeout: Duration) -> Result<Self> {
+    pub async fn connect_and_handshake(
+        cfg: &IbkrConfig,
+        connect_timeout: Duration,
+    ) -> Result<Self> {
         validate_pre_connect_safety(cfg)?;
 
         let addr = format!("{}:{}", cfg.host.trim(), cfg.port);
@@ -1268,7 +1403,12 @@ pub fn build_ibkr_wire_orders(
             if let Some(pct) = trailing_pct.filter(|p| *p > 0.0) {
                 ("TRAIL".to_string(), None, None, Some(pct))
             } else {
-                ("TRAIL".to_string(), None, trailing_amount.or(stop_price), None)
+                (
+                    "TRAIL".to_string(),
+                    None,
+                    trailing_amount.or(stop_price),
+                    None,
+                )
             }
         }
     };
@@ -1378,7 +1518,7 @@ pub async fn check_ibkr_connection(cfg: &IbkrConfig) -> Result<IbkrConnectionSta
         if rem.is_zero() {
             break;
         }
-        let Ok( evt_res ) = timeout(rem, sock.recv_event()).await else {
+        let Ok(evt_res) = timeout(rem, sock.recv_event()).await else {
             break;
         };
         let Ok(evt) = evt_res else {
@@ -1461,11 +1601,8 @@ pub async fn check_ibkr_connection(cfg: &IbkrConfig) -> Result<IbkrConnectionSta
     let _ = sock.req_account_updates(false, &acct).await;
     let _ = sock.cancel_positions().await;
 
-    let parse_tag = |k: &str| -> Option<f64> {
-        account_values
-            .get(k)
-            .and_then(|v| v.parse::<f64>().ok())
-    };
+    let parse_tag =
+        |k: &str| -> Option<f64> { account_values.get(k).and_then(|v| v.parse::<f64>().ok()) };
 
     let mut positions: Vec<IbkrPositionSummary> = positions_map.into_values().collect();
     positions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
@@ -1639,7 +1776,10 @@ where
     all_bars.sort_by_key(|b| b.ts_ns);
     all_bars.dedup_by_key(|b| b.ts_ns);
     if all_bars.is_empty() {
-        bail!("IBKR returned 0 parseable historical bars for {}", req.symbol);
+        bail!(
+            "IBKR returned 0 parseable historical bars for {}",
+            req.symbol
+        );
     }
     Ok(all_bars)
 }
@@ -1868,11 +2008,7 @@ pub fn parse_ibkr_bar_timestamp_ns(raw: &str) -> Option<i64> {
         return Some(epoch_sec.saturating_mul(1_000_000_000));
     }
     // "YYYYMMDD  HH:MM:SS" or "YYYYMMDD HH:MM:SS US/Eastern"
-    let token_part: String = t
-        .split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let token_part: String = t.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     if let Ok(ndt) = NaiveDateTime::parse_from_str(&token_part, "%Y%m%d %H:%M:%S") {
         return Utc.from_utc_datetime(&ndt).timestamp_nanos_opt();
     }
@@ -2066,9 +2202,7 @@ pub fn decode_ibkr_frame(fields: &[String], _server_version: i32) -> Option<Ibkr
         54 => IbkrInboundEvent::AccountDownloadEnd {
             account: get(2).to_string(),
         },
-        55 => IbkrInboundEvent::ExecutionDataEnd {
-            req_id: get_i32(2),
-        },
+        55 => IbkrInboundEvent::ExecutionDataEnd { req_id: get_i32(2) },
         58 => IbkrInboundEvent::MarketDataType {
             req_id: get_i32(2),
             data_type: get_i32(3),

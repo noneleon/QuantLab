@@ -24,13 +24,12 @@ fn tls_connector() -> &'static TlsConnector {
     CONNECTOR.get_or_init(|| {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("valid default TLS versions")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("valid default TLS versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         TlsConnector::from(Arc::new(cfg))
     })
 }
@@ -45,9 +44,10 @@ pub fn validate_public_symbol(raw: &str) -> Result<String> {
     if trimmed.contains("..") || trimmed.starts_with('-') {
         bail!("Invalid symbol syntax: '{trimmed}'");
     }
-    if !trimmed.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '^' | '/' | '=')
-    }) {
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '^' | '/' | '='))
+    {
         bail!(
             "Invalid character in symbol '{trimmed}': only A-Z, 0-9, '.', '-', '_', '^', '/', '=' are permitted"
         );
@@ -90,11 +90,9 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
             "http" => 80,
             other => bail!("Unsupported URL scheme '{other}'"),
         });
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-        let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+        let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+        {
             host.clone()
         } else {
             format!("{host}:{port}")
@@ -116,7 +114,9 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
             execute_single_request(scheme, &host, port, req),
         )
         .await
-        .map_err(|_| anyhow!("HTTP request timed out after {REQUEST_TIMEOUT_SECS}s: {current_url}"))??;
+        .map_err(|_| {
+            anyhow!("HTTP request timed out after {REQUEST_TIMEOUT_SECS}s: {current_url}")
+        })??;
 
         if matches!(
             status,
@@ -225,7 +225,14 @@ async fn execute_single_request(
 /// (`aapl.us`, `^spx`, `eurusd`, `btc.v`) are preserved as lowercase.
 pub fn normalize_stooq_symbol(validated_sym: &str) -> String {
     let lower = validated_sym.to_ascii_lowercase().replace('/', "");
-    if lower.contains('.') || lower.starts_with('^') || lower.len() == 6 && matches!(lower.as_str(), "eurusd" | "gbpusd" | "usdjpy" | "usdchf" | "audusd" | "usdcad") {
+    if lower.contains('.')
+        || lower.starts_with('^')
+        || lower.len() == 6
+            && matches!(
+                lower.as_str(),
+                "eurusd" | "gbpusd" | "usdjpy" | "usdchf" | "audusd" | "usdcad"
+            )
+    {
         lower
     } else {
         format!("{lower}.us")
@@ -239,7 +246,9 @@ pub fn parse_stooq_csv(display_symbol: &str, csv_bytes: &[u8]) -> Result<Vec<Bar
         .trim();
     if text.is_empty()
         || text.eq_ignore_ascii_case("no data")
-        || text.to_ascii_lowercase().contains("exceeded the daily hits limit")
+        || text
+            .to_ascii_lowercase()
+            .contains("exceeded the daily hits limit")
     {
         bail!(
             "Stooq returned no market data for {} ({})",
@@ -274,11 +283,15 @@ pub fn parse_stooq_csv(display_symbol: &str, csv_bytes: &[u8]) -> Result<Vec<Bar
     let mut bars = Vec::new();
     for rec in reader.records() {
         let Ok(r) = rec else { continue };
-        let Some(date_s) = r.get(idx_date) else { continue };
+        let Some(date_s) = r.get(idx_date) else {
+            continue;
+        };
         let Ok(d) = NaiveDate::parse_from_str(date_s.trim(), "%Y-%m-%d") else {
             continue;
         };
-        let Some(dt) = d.and_hms_opt(0, 0, 0) else { continue };
+        let Some(dt) = d.and_hms_opt(0, 0, 0) else {
+            continue;
+        };
         let Some(ts_ns) = Utc.from_utc_datetime(&dt).timestamp_nanos_opt() else {
             continue;
         };

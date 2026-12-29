@@ -11,8 +11,44 @@ export type BrokeragePreset =
   | "zero_commission";
 export type AccountType = "margin" | "cash";
 export type BarFillMode = "next_bar_open" | "same_bar_close";
-export type ExecutionVenue = "local_paper" | "ibkr_paper" | "ibkr_live";
+export type ExecutionVenue =
+  | "local_paper"
+  | "ibkr_paper"
+  | "ibkr_live"
+  | "binance_spot_testnet"
+  | "binance_spot_live"
+  | "binance_futures_testnet"
+  | "binance_futures_live"
+  | "bybit_testnet"
+  | "bybit_live"
+  | "okx_demo"
+  | "okx_live"
+  | "alpaca_paper"
+  | "alpaca_live";
 export type IbkrTradingMode = "paper" | "live";
+
+export interface BrokerVenueDescriptor {
+  venue: ExecutionVenue;
+  label: string;
+  provider_id: string;
+  is_live: boolean;
+  requires_credentials: boolean;
+  requires_passphrase: boolean;
+  default_rest_url: string;
+  default_ws_url: string;
+}
+
+export interface CredentialProfileMeta {
+  id: string;
+  label: string;
+  provider: string;
+  is_testnet: boolean;
+  account_hint: string;
+  has_api_key: boolean;
+  has_api_secret: boolean;
+  has_passphrase: boolean;
+  updated_at: string;
+}
 
 export interface IbkrContractOverride {
   symbol?: string | null;
@@ -314,6 +350,76 @@ export interface RiskConfig {
   max_drawdown_pct: number;
   fat_finger_bps: number;
   kill_switch_active: boolean;
+  max_daily_loss_usd?: number;
+  max_daily_loss_pct?: number;
+  auto_flatten_on_daily_loss?: boolean;
+  max_orders_per_sec?: number;
+  max_orders_per_min?: number;
+  max_cancel_to_fill_ratio?: number;
+  cancel_ratio_min_orders?: number;
+  max_realized_slippage_bps?: number;
+}
+
+export type AlertChannelKind = "webhook" | "telegram" | "discord" | "slack";
+
+export interface AlertChannelConfig {
+  id: string;
+  kind: AlertChannelKind;
+  label: string;
+  enabled: boolean;
+  secret_profile_id: string;
+  telegram_chat_id: string;
+}
+
+export interface AlertConfig {
+  enabled: boolean;
+  dedup_window_secs: number;
+  eod_summary_hour_utc: number;
+  channels: AlertChannelConfig[];
+}
+
+export interface AlertDeliveryResult {
+  channel_id: string;
+  kind: AlertChannelKind;
+  ok: boolean;
+  detail: string;
+}
+
+export interface MatchedTradeComparison {
+  live_ts_ns: number;
+  backtest_ts_ns: number;
+  symbol: string;
+  side: string;
+  quantity: number;
+  live_price: number;
+  backtest_price: number;
+  shortfall_bps: number;
+  fee_diff: number;
+}
+
+export interface ReconciliationReport {
+  session_id: string;
+  project_id: string;
+  symbol: string;
+  ticks_replayed: number;
+  live_order_count: number;
+  backtest_order_count: number;
+  live_fill_count: number;
+  backtest_fill_count: number;
+  matched_fill_count: number;
+  signal_match_rate_pct: number;
+  avg_implementation_shortfall_bps: number;
+  fee_variance_usd: number;
+  live_pnl: number;
+  backtest_pnl: number;
+  pnl_drift_usd: number;
+  live_p50_us: number;
+  backtest_p50_us: number;
+  latency_delta_p50_us: number;
+  live_p99_us: number;
+  backtest_p99_us: number;
+  matched_trades: MatchedTradeComparison[];
+  generated_at: string;
 }
 
 export interface LatencyBucket {
@@ -854,10 +960,31 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
 
 let cachedSessionToken = "";
 let bootstrapPromise: Promise<string> | null = null;
+const authRequiredListeners = new Set<(required: boolean) => void>();
+
+export function onAuthRequired(listener: (required: boolean) => void): () => void {
+  authRequiredListeners.add(listener);
+  return () => {
+    authRequiredListeners.delete(listener);
+  };
+}
+
+function notifyAuthRequired(required: boolean): void {
+  for (const fn of authRequiredListeners) {
+    fn(required);
+  }
+}
 
 export function resetSessionTokenCache(): void {
   cachedSessionToken = "";
   bootstrapPromise = null;
+}
+
+export function setSessionToken(token: string): void {
+  cachedSessionToken = token.trim();
+  if (cachedSessionToken) {
+    notifyAuthRequired(false);
+  }
 }
 
 function getLocalSessionToken(): string {
@@ -882,6 +1009,7 @@ async function ensureLocalSessionToken(): Promise<string> {
         if (!r.ok) return "";
         const data = (await r.json()) as { token?: string };
         cachedSessionToken = data.token?.trim() ?? "";
+        if (cachedSessionToken) notifyAuthRequired(false);
         return cachedSessionToken;
       })
       .catch(() => "")
@@ -890,6 +1018,36 @@ async function ensureLocalSessionToken(): Promise<string> {
       });
   }
   return bootstrapPromise;
+}
+
+async function exchangeSessionToken(rawToken: string): Promise<string> {
+  const trimmed = rawToken.trim();
+  if (!trimmed) {
+    throw new Error("Please enter the session token from data/.api_token.");
+  }
+  const res = await fetch("/api/auth/session", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "X-QuantLab-Token": trimmed,
+      "X-Requested-With": "QuantLabWorkstation",
+    },
+  });
+  if (!res.ok) {
+    let msg = `Authentication failed (HTTP ${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // keep default message
+    }
+    throw new Error(msg);
+  }
+  const data = (await res.json()) as { token?: string };
+  const verified = data.token?.trim() || trimmed;
+  cachedSessionToken = verified;
+  notifyAuthRequired(false);
+  return verified;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -906,6 +1064,9 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     headers,
   });
   if (!res.ok) {
+    if (res.status === 401) {
+      notifyAuthRequired(true);
+    }
     let msg = `HTTP ${res.status}`;
     try {
       const data = (await res.json()) as { error?: string };
@@ -920,6 +1081,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  exchangeSessionToken,
   health: () => req<HealthInfo>("/api/health"),
   adapters: () => req<{ adapters: AdapterDescriptor[] }>("/api/adapters"),
   indicators: () => req<IndicatorDescriptor[]>("/api/indicators"),
@@ -943,6 +1105,44 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: cfg ? JSON.stringify(cfg) : undefined,
+    }),
+  listBrokerVenues: () => req<{ venues: BrokerVenueDescriptor[] }>("/api/brokers/venues"),
+  listCredentials: () => req<{ profiles: CredentialProfileMeta[] }>("/api/credentials"),
+  upsertCredential: (body: {
+    id: string;
+    label: string;
+    provider: string;
+    is_testnet: boolean;
+    account_hint?: string;
+    api_key?: string;
+    api_secret?: string;
+    passphrase?: string;
+    webhook_url?: string;
+    bot_token?: string;
+  }) =>
+    req<CredentialProfileMeta>("/api/credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCredential: (id: string) =>
+    req<{ deleted: string }>(`/api/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  getAlertSettings: () => req<AlertConfig>("/api/settings/alerts"),
+  putAlertSettings: (cfg: AlertConfig) =>
+    req<AlertConfig>("/api/settings/alerts", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+  sendTestAlert: () =>
+    req<{ results: AlertDeliveryResult[] }>("/api/alerts/test", {
+      method: "POST",
+    }),
+  reconcilePaperSession: (id: string) =>
+    req<ReconciliationReport>(`/api/paper/${encodeURIComponent(id)}/reconcile`, {
+      method: "POST",
     }),
 
   listTemplates: () => req<StrategyProject[]>("/api/templates"),
@@ -1242,6 +1442,8 @@ export const api = {
     execution: ExecutionConfig;
     risk?: RiskConfig | null;
     ibkr?: IbkrConfig;
+    credential_profile?: string | null;
+    arm_live_trading?: boolean;
   }) =>
     req<PaperSessionSnapshot>("/api/paper", {
       method: "POST",
@@ -1429,6 +1631,26 @@ export function fmtExecutionVenue(venue?: ExecutionVenue): {
       return { label: "IBKR LIVE", badgeClass: "badge-bad" };
     case "ibkr_paper":
       return { label: "IBKR PAPER", badgeClass: "badge-python" };
+    case "binance_spot_testnet":
+      return { label: "BINANCE SPOT TESTNET", badgeClass: "badge-rhai" };
+    case "binance_spot_live":
+      return { label: "BINANCE SPOT LIVE", badgeClass: "badge-bad" };
+    case "binance_futures_testnet":
+      return { label: "BINANCE FUT TESTNET", badgeClass: "badge-rhai" };
+    case "binance_futures_live":
+      return { label: "BINANCE FUT LIVE", badgeClass: "badge-bad" };
+    case "bybit_testnet":
+      return { label: "BYBIT TESTNET", badgeClass: "badge-rhai" };
+    case "bybit_live":
+      return { label: "BYBIT LIVE", badgeClass: "badge-bad" };
+    case "okx_demo":
+      return { label: "OKX DEMO", badgeClass: "badge-rhai" };
+    case "okx_live":
+      return { label: "OKX LIVE", badgeClass: "badge-bad" };
+    case "alpaca_paper":
+      return { label: "ALPACA PAPER", badgeClass: "badge-python" };
+    case "alpaca_live":
+      return { label: "ALPACA LIVE", badgeClass: "badge-bad" };
     default:
       return { label: "LOCAL PAPER", badgeClass: "badge-ok" };
   }
