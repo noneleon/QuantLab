@@ -2403,6 +2403,22 @@ async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
         AccountType::Margin,
         SymbolPropertiesRegistry::new("USD", None),
     );
+    // Bind an ephemeral loopback listener that answers HTTP 404 immediately so Windows
+    // never hits ~2s WSAECONNREFUSED SYN backoff against closed port 9.
+    let dummy_ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dummy_ws_port = dummy_ws_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = dummy_ws_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
     let deploy_req = PaperDeployRequest {
         project_id: proj.id.clone(),
         symbol: "BTCUSDT".into(),
@@ -2416,7 +2432,7 @@ async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
         risk: Some(risk_cfg.clone()),
         credential_profile: Some("bn-crash-dedup".into()),
         broker_endpoint_override: Some(format!("http://127.0.0.1:{sport}")),
-        ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
+        ws_endpoint_override: Some(format!("ws://127.0.0.1:{dummy_ws_port}")),
         ..Default::default()
     };
     let cfg_json = serde_json::to_string(&PersistedSessionConfig {
@@ -2475,7 +2491,7 @@ async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
         .unwrap();
 
     let mut matched = false;
-    for _ in 0..60 {
+    for _ in 0..150 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         if let Ok(cur) = mgr.get(&snap.id) {
             if !cur.recent_fills.is_empty()

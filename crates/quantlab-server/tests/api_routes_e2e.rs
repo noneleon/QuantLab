@@ -2677,29 +2677,31 @@ async fn v330_round2_yahoo_quotesummary_fundamentals_and_fallback_warning_e2e() 
 
 #[tokio::test]
 async fn v340_option_chain_fetcher_and_wal_crash_recovery_e2e() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
     use tokio::net::TcpListener;
+
+    let mock_app = AxumRouter::new().route(
+        "/api/v2/public/get_book_summary_by_currency",
+        get(|| async {
+            AxumJson(json!({
+                "result": [{
+                    "instrument_name": "BTC-26DEC26-95000-C",
+                    "underlying_price": 96000.0,
+                    "bid_price": 0.025,
+                    "ask_price": 0.027,
+                    "volume": 12.0,
+                    "open_interest": 300.0,
+                    "mark_iv": 52.0
+                }]
+            }))
+        }),
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
     tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let body = if req.contains("/api/v2/public/get_book_summary_by_currency") {
-                r#"{"result":[{"instrument_name":"BTC-26DEC26-95000-C","underlying_price":96000.0,"bid_price":0.025,"ask_price":0.027,"volume":12.0,"open_interest":300.0,"mark_iv":52.0}]}"#
-            } else {
-                r#"{"result":[]}"#
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
+        let _ = axum::serve(listener, mock_app).await;
     });
 
     let srv = TestServer::spawn_with_options(true).await;
@@ -2862,4 +2864,54 @@ async fn v340_continuous_futures_and_auxiliary_datasets_backtest_e2e() {
         .await;
     assert_eq!(st_bt, StatusCode::OK, "aux backtest failed: {bt}");
     assert_eq!(bt["status"], "completed");
+
+    // Verify primary `dataset@ALIAS` + auxiliary `dataset@ALIAS` qualify both legs end-to-end.
+    let (st_bt_alias, bt_alias) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "es-h26-e2e@BINANCE_SPOT",
+                "auxiliary_datasets": ["es-m26-e2e@BINANCE_USDM_FUTURES"],
+                "execution": {
+                    "initial_cash": 1_000_000.0
+                },
+                "risk": {
+                    "max_order_notional": 500_000.0,
+                    "max_position_weight": 2.0,
+                    "max_leverage": 4.0
+                },
+                "parameters": {
+                    "spot_symbol": "ESH26",
+                    "perp_symbol": "ESM26",
+                    "entry_basis_bps": 10.0,
+                    "exit_basis_bps": 1.0,
+                    "trade_qty": 1.0
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_bt_alias,
+        StatusCode::OK,
+        "aliased primary+aux backtest failed: {bt_alias}"
+    );
+    assert_eq!(bt_alias["status"], "completed");
+    let fills = bt_alias["fills"]
+        .as_array()
+        .expect("expected fills array on aliased backtest");
+    let logs = &bt_alias["logs"];
+    assert!(
+        fills
+            .iter()
+            .any(|f| f["symbol"].as_str() == Some("ESH26@BINANCE_SPOT")),
+        "expected fill on ESH26@BINANCE_SPOT, got fills: {fills:?}, logs: {logs}"
+    );
+    assert!(
+        fills
+            .iter()
+            .any(|f| f["symbol"].as_str() == Some("ESM26@BINANCE_USDM_FUTURES")),
+        "expected fill on ESM26@BINANCE_USDM_FUTURES, got fills: {fills:?}, logs: {logs}"
+    );
 }

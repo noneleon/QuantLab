@@ -2794,7 +2794,8 @@ async fn execute_backtest(
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
-        let primary_meta = st_bg.catalog.get(&req.dataset)?;
+        let (primary_name, primary_alias) = quantlab_data::parse_dataset_spec(&req.dataset);
+        let primary_meta = st_bg.catalog.get(primary_name)?;
         let mut aux_specs: Vec<(String, Option<String>)> =
             Vec::with_capacity(req.auxiliary_datasets.len());
         let mut aux_metas = Vec::with_capacity(req.auxiliary_datasets.len());
@@ -2816,25 +2817,49 @@ async fn execute_backtest(
         let use_streaming = total_rows > req.execution.streaming_threshold_rows;
 
         let rec = if use_streaming {
-            let (p_info, p_stream) = st_bg.catalog.open_event_stream(&req.dataset)?;
+            let (p_info, p_stream) = st_bg.catalog.open_event_stream(primary_name)?;
+            let p_info = if let Some(alias) = primary_alias {
+                quantlab_data::qualify_dataset_meta(p_info, alias)
+            } else {
+                p_info
+            };
             if aux_specs.is_empty() {
-                quantlab_engine::run_backtest_stream(
-                    req.run_id.clone(),
-                    &project,
-                    &project_dir,
-                    &runtime_dir,
-                    &p_info,
-                    p_stream,
-                    Some(total_rows),
-                    &req,
-                    &mut object_store,
-                    Some(&tx),
-                )?
+                if let Some(alias) = primary_alias {
+                    let aliased_stream = quantlab_data::KWayStreamingEventIter::new_with_aliases(
+                        vec![p_stream],
+                        vec![Some(alias.to_string())],
+                    );
+                    quantlab_engine::run_backtest_stream(
+                        req.run_id.clone(),
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &p_info,
+                        aliased_stream,
+                        Some(total_rows),
+                        &req,
+                        &mut object_store,
+                        Some(&tx),
+                    )?
+                } else {
+                    quantlab_engine::run_backtest_stream(
+                        req.run_id.clone(),
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &p_info,
+                        p_stream,
+                        Some(total_rows),
+                        &req,
+                        &mut object_store,
+                        Some(&tx),
+                    )?
+                }
             } else {
                 let mut streams = Vec::with_capacity(aux_specs.len() + 1);
                 let mut aliases = Vec::with_capacity(aux_specs.len() + 1);
                 streams.push(p_stream);
-                aliases.push(None);
+                aliases.push(primary_alias.map(str::to_string));
                 for (aux_name, alias_opt) in &aux_specs {
                     let (_, s) = st_bg.catalog.open_event_stream(aux_name)?;
                     streams.push(s);
@@ -2857,7 +2882,12 @@ async fn execute_backtest(
                 )?
             }
         } else {
-            let (primary_info, primary_events) = st_bg.catalog.load_events(&req.dataset)?;
+            let (primary_info, primary_events) = st_bg.catalog.load_events(primary_name)?;
+            let (primary_info, primary_events) = if let Some(alias) = primary_alias {
+                quantlab_data::qualify_dataset_events_and_meta(primary_info, primary_events, alias)
+            } else {
+                (primary_info, primary_events)
+            };
             let (dataset_info, events) = if aux_specs.is_empty() {
                 (primary_info, primary_events)
             } else {

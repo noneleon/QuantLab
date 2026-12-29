@@ -16,6 +16,24 @@ use crate::portfolio::PortfolioAccountant;
 use crate::primitives::SessionPrimitives;
 use crate::risk::RiskGate;
 
+pub(crate) fn resolve_venue_symbol(
+    symbol: &str,
+    venue: Option<&str>,
+    last_prices: &HashMap<String, f64>,
+    portfolio: &PortfolioAccountant,
+) -> String {
+    let trimmed = symbol.trim().to_uppercase();
+    if !trimmed.contains('@') {
+        if let Some(v) = venue.map(str::trim).filter(|s| !s.is_empty()) {
+            let qual = format!("{trimmed}@{}", v.to_uppercase());
+            if last_prices.contains_key(&qual) || portfolio.positions.contains_key(&qual) {
+                return qual;
+            }
+        }
+    }
+    trimmed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn route_broker_order(
     session_id: &str,
@@ -169,9 +187,15 @@ pub async fn execute_broker_action_queue(
             continue;
         }
         match act.kind {
-            StrategyActionKind::SubmitOrder { request } if allow_orders => {
+            StrategyActionKind::SubmitOrder { mut request } if allow_orders => {
+                request.symbol = resolve_venue_symbol(
+                    &request.symbol,
+                    request.venue.as_deref(),
+                    last_prices,
+                    portfolio,
+                );
                 let rpx = last_prices
-                    .get(&request.symbol.to_uppercase())
+                    .get(&request.symbol)
                     .copied()
                     .unwrap_or(default_ref_price);
                 if let Some(approved) = route_broker_order(
@@ -209,8 +233,14 @@ pub async fn execute_broker_action_queue(
                     }
                 }
             }
-            StrategyActionKind::SubmitAlgoOrder { spec } if allow_orders => {
-                let sym_u = spec.symbol.to_uppercase();
+            StrategyActionKind::SubmitAlgoOrder { mut spec } if allow_orders => {
+                spec.symbol = resolve_venue_symbol(
+                    &spec.symbol,
+                    spec.venue.as_deref(),
+                    last_prices,
+                    portfolio,
+                );
+                let sym_u = spec.symbol.clone();
                 let rpx = last_prices
                     .get(&sym_u)
                     .copied()
@@ -347,6 +377,7 @@ pub async fn execute_broker_action_queue(
                 ..
             } if allow_orders => {
                 if !risk.config.kill_switch_active {
+                    let qsym = resolve_venue_symbol(&qsym, None, last_prices, portfolio);
                     let props = portfolio.symbols.resolve(&qsym);
                     let q_bid_px =
                         bid_price.map(|p| props.quantize_passive_quote_price(p, OrderSide::Buy));
@@ -805,4 +836,102 @@ pub fn evaluate_strategy_on_tick(
 
     runtime.flush_dynamic_indicators(indicators);
     all_actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quantlab_core::{AccountType, AssetClass, Position, RiskConfig, SymbolPropertiesRegistry};
+
+    #[test]
+    fn venue_alias_resolution_approves_risk_reducing_close_against_qualified_position() {
+        let mut syms = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Crypto));
+        syms.set_fx_rate_to_base("USD", 1.0);
+        let mut portfolio = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, syms);
+        portfolio.positions.insert(
+            "BTCUSDT@SPOT".into(),
+            Position {
+                symbol: "BTCUSDT@SPOT".into(),
+                quantity: 0.5,
+                avg_cost: 60_000.0,
+                market_price: 62_000.0,
+                market_value: 31_000.0,
+                unrealized_pnl: 1_000.0,
+                realized_pnl: 0.0,
+            },
+        );
+        // Intentionally verify position-based resolution works even when last_prices lacks BTCUSDT@SPOT
+        // and price-based resolution works when last_prices holds BTCUSDT@PERP.
+        let mut last_prices = HashMap::new();
+        last_prices.insert("BTCUSDT@PERP".into(), 62_100.0);
+
+        let resolved_spot = resolve_venue_symbol("BTCUSDT", Some("spot"), &last_prices, &portfolio);
+        assert_eq!(resolved_spot, "BTCUSDT@SPOT");
+        let resolved_perp = resolve_venue_symbol("BTCUSDT", Some("perp"), &last_prices, &portfolio);
+        assert_eq!(resolved_perp, "BTCUSDT@PERP");
+
+        // Tight RiskGate (`max_position_weight` = 10%, below $31k / $131k = 23.7% weight)
+        // must still approve a risk-reducing sell close submitted with unqualified
+        // `symbol: "BTCUSDT"` and `venue: Some("spot")`, while rejecting the same order on `@PERP`
+        // (where no long position exists).
+        let risk = RiskGate::new(
+            RiskConfig {
+                max_order_notional: 50_000.0,
+                max_position_weight: 0.1,
+                ..RiskConfig::default()
+            },
+            100_000.0,
+        );
+        let mut req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Sell, OrderType::Market, 0.5);
+        req.venue = Some("spot".into());
+        req.symbol =
+            resolve_venue_symbol(&req.symbol, req.venue.as_deref(), &last_prices, &portfolio);
+
+        let open_orders = BTreeMap::new();
+        let mut logs = Vec::new();
+        let approved = route_broker_order(
+            "sess-alias-test",
+            req,
+            62_000.0,
+            1_735_689_600_000_000_000,
+            &risk,
+            &portfolio,
+            &open_orders,
+            &ExecutionConfig::default(),
+            &mut logs,
+            None,
+        );
+        assert!(
+            approved.is_some(),
+            "expected RiskGate to approve risk-reducing close against BTCUSDT@SPOT, logs: {logs:?}"
+        );
+        assert_eq!(approved.unwrap().symbol, "BTCUSDT@SPOT");
+
+        let mut perp_req =
+            OrderRequest::simple("BTCUSDT".into(), OrderSide::Sell, OrderType::Market, 0.5);
+        perp_req.venue = Some("perp".into());
+        perp_req.symbol = resolve_venue_symbol(
+            &perp_req.symbol,
+            perp_req.venue.as_deref(),
+            &last_prices,
+            &portfolio,
+        );
+        let rejected = route_broker_order(
+            "sess-alias-test",
+            perp_req,
+            62_100.0,
+            1_735_689_600_000_000_000,
+            &risk,
+            &portfolio,
+            &open_orders,
+            &ExecutionConfig::default(),
+            &mut logs,
+            None,
+        );
+        assert!(
+            rejected.is_none(),
+            "expected RiskGate to reject non-reducing sell on BTCUSDT@PERP"
+        );
+    }
 }

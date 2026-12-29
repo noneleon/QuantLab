@@ -748,11 +748,11 @@ impl PaperEngineManager {
             _ => {}
         }
 
-        let effective_feed = resolve_effective_feed(
-            venue,
-            req.feed_source,
-            req.feed_source != MarketFeedSource::SimulatedTick,
-        )?;
+        let explicit_feed = req.feed_source != MarketFeedSource::SimulatedTick
+            || (!venue.is_live()
+                && self.allow_loopback_overrides
+                && (req.broker_endpoint_override.is_some() || req.ws_endpoint_override.is_some()));
+        let effective_feed = resolve_effective_feed(venue, req.feed_source, explicit_feed)?;
 
         let mut merged_params: HashMap<String, Value> = project
             .manifest
@@ -1075,8 +1075,13 @@ impl PaperEngineManager {
                         symbol_specs.clone(),
                     )),
                 };
+                let b_explicit_feed = explicit_feed
+                    || (!b.venue.is_live()
+                        && self.allow_loopback_overrides
+                        && (b.broker_endpoint_override.is_some()
+                            || b.ws_endpoint_override.is_some()));
                 if let Ok(b_feed) =
-                    resolve_effective_feed(b.venue, MarketFeedSource::SimulatedTick, false)
+                    resolve_effective_feed(b.venue, effective_feed, b_explicit_feed)
                 {
                     if !b.venue.is_ibkr() {
                         extra_feed_specs.push(ExtraVenueFeedSpec {
