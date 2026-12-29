@@ -1,3 +1,4 @@
+import type { EditorState } from "@codemirror/state";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -10,7 +11,6 @@ import {
   fmtTimeShort,
   fmtUsd,
   parseDiagnosticLine,
-  wsUrl,
   type AccountType,
   type BacktestRunRecord,
   type BrokeragePreset,
@@ -20,6 +20,7 @@ import {
   type LogEntry,
   type MonteCarloResult,
   type PlotPoint,
+  type RiskConfig,
   type StrategyLanguage,
   type StrategyProject,
   type ValidationOutcome,
@@ -46,7 +47,10 @@ import {
   IconTrash,
   IconZap,
 } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
+import { setIdeHasDirtyTabs } from "../dirtyGuard";
+import { useReconnectingWebSocket } from "../hooks/useReconnectingWebSocket";
 
 interface OpenTab {
   path: string;
@@ -63,6 +67,24 @@ type ResultTab =
   | "latency"
   | "plots"
   | "logs";
+
+type IdeDialogState =
+  | { kind: "clone"; defaultName: string }
+  | { kind: "delete_project" }
+  | { kind: "reset_template" }
+  | { kind: "rename_file"; oldPath: string }
+  | { kind: "delete_file"; path: string }
+  | { kind: "switch_project"; targetProjectId: string }
+  | { kind: "close_tab"; path: string };
+
+const FALLBACK_RISK: RiskConfig = {
+  max_order_qty: 10000,
+  max_order_notional: 500000,
+  max_position_weight: 1.5,
+  max_drawdown_pct: 35,
+  fat_finger_bps: 500,
+  kill_switch_active: false,
+};
 
 const ORDER_SNIPPETS: { title: string; rhai: string; py: string; desc: string }[] = [
   {
@@ -125,12 +147,31 @@ export function IdeWorkspace() {
   );
   const [hideSidebar, setHideSidebar] = useState(false);
   const [showApiDocs, setShowApiDocs] = useState(false);
+  const [isCompactIde, setIsCompactIde] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 1100 : false
+  );
+  const [compactPane, setCompactPane] = useState<"explorer" | "editor" | "results">("editor");
+  const [draggingSide, setDraggingSide] = useState<"left" | "right" | null>(null);
+  const dragOriginRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsCompactIde(window.innerWidth <= 1100);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string>("");
   const [jumpToLine, setJumpToLine] = useState<{ line: number; seq: number } | null>(null);
+  const editorStateCacheRef = useRef<Map<string, EditorState>>(new Map());
+  const [cacheEpoch, setCacheEpoch] = useState(0);
 
   const [selectedDataset, setSelectedDataset] = useState<string>("synth-spy-1m");
+  const [benchmarkSymbol, setBenchmarkSymbol] = useState<string>("");
+  const [overrideRisk, setOverrideRisk] = useState<boolean>(false);
+  const [riskCfg, setRiskCfg] = useState<RiskConfig>(FALLBACK_RISK);
   const [params, setParams] = useState<Record<string, string>>({});
   const [newParamKey, setNewParamKey] = useState("");
   const [newParamVal, setNewParamVal] = useState("");
@@ -162,28 +203,73 @@ export function IdeWorkspace() {
 
   const [newFileName, setNewFileName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
+  const [dialog, setDialog] = useState<IdeDialogState | null>(null);
 
   const runningRef = useRef(false);
   runningRef.current = running;
+  const activeRunIdRef = useRef<string | null>(null);
+
+  const hasDirtyTabs = useMemo(
+    () => tabs.some((t) => t.content !== t.savedContent),
+    [tabs]
+  );
+
+  useEffect(() => {
+    setIdeHasDirtyTabs(hasDirtyTabs);
+  }, [hasDirtyTabs]);
+
+  useEffect(() => {
+    return () => {
+      setIdeHasDirtyTabs(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasDirtyTabs) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasDirtyTabs]);
+
+  const requestSwitchProject = useCallback(
+    (nextId: string) => {
+      if (!nextId || nextId === activeProjectId) return;
+      if (hasDirtyTabs) {
+        setDialog({ kind: "switch_project", targetProjectId: nextId });
+        return;
+      }
+      setActiveProjectId(nextId);
+    },
+    [activeProjectId, hasDirtyTabs]
+  );
 
   useEffect(() => {
     const qp = searchParams.get("project");
     if (qp && qp !== activeProjectId) {
-      setActiveProjectId(qp);
+      if (activeProjectId && hasDirtyTabs) {
+        setDialog({ kind: "switch_project", targetProjectId: qp });
+      } else {
+        setActiveProjectId(qp);
+      }
     }
-  }, [searchParams, activeProjectId]);
+  }, [searchParams, activeProjectId, hasDirtyTabs]);
 
   const refreshCatalog = useCallback(async () => {
-    const [projs, tmpls, dsets, inds] = await Promise.all([
+    const [projs, tmpls, dsets, inds, savedRisk] = await Promise.all([
       api.listProjects(),
       api.listTemplates(),
       api.listDatasets(),
       api.indicators(),
+      api.getRiskDefaults().catch(() => FALLBACK_RISK),
     ]);
     setProjects(projs);
     setTemplates(tmpls);
     setDatasets(dsets);
     setIndicatorsCatalog(inds);
+    setRiskCfg((prev) => (prev === FALLBACK_RISK ? savedRisk : prev));
     if (!activeProjectId && projs[0]) {
       setActiveProjectId(projs[0].id);
     }
@@ -193,69 +279,101 @@ export function IdeWorkspace() {
     refreshCatalog().catch((e: Error) => setErrorMsg(e.message));
   }, [refreshCatalog]);
 
-  const startDragLeft = (e: React.MouseEvent) => {
+  const handleLeftPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const startX = e.clientX;
-    const startW = sidebarWidth;
-    const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.max(195, Math.min(390, startW + (ev.clientX - startX))));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSide("left");
+    dragOriginRef.current = { startX: e.clientX, startW: sidebarWidth };
   };
 
-  const startDragRight = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = resultsWidth;
-    const onMove = (ev: MouseEvent) => {
-      setResultsWidth(Math.max(350, Math.min(860, startW - (ev.clientX - startX))));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+  const handleLeftPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== "left" || !dragOriginRef.current) return;
+    const { startX, startW } = dragOriginRef.current;
+    setSidebarWidth(Math.max(195, Math.min(390, startW + (e.clientX - startX))));
   };
 
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl("/ws/engine"));
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data as string) as
-            | { type: "progress"; pct: number; p99_us: number; equity: number }
-            | { type: "log"; entry: LogEntry };
-          if (msg.type === "progress") {
-            setProgress({ pct: msg.pct, p99_us: msg.p99_us, equity: msg.equity });
-          } else if (msg.type === "log") {
-            setLiveLogs((prev) => [...prev.slice(-300), msg.entry]);
-          }
-        } catch {
-          // ignore
-        }
-      };
-    } catch {
-      // ignore
+  const handleRightPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSide("right");
+    dragOriginRef.current = { startX: e.clientX, startW: resultsWidth };
+  };
+
+  const handleRightPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== "right" || !dragOriginRef.current) return;
+    const { startX, startW } = dragOriginRef.current;
+    setResultsWidth(Math.max(340, Math.min(860, startW - (e.clientX - startX))));
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    return () => ws?.close();
+    setDraggingSide(null);
+    dragOriginRef.current = null;
+  };
+
+  const handleLeftKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setSidebarWidth((w) => Math.max(195, w - step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setSidebarWidth((w) => Math.min(390, w + step));
+    }
+  };
+
+  const handleRightKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setResultsWidth((w) => Math.min(860, w + step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setResultsWidth((w) => Math.max(340, w - step));
+    }
+  };
+
+  const handleEngineWsMessage = useCallback((rawData: string) => {
+    try {
+      const msg = JSON.parse(rawData) as
+        | { type: "progress"; run_id?: string; pct: number; p99_us: number; equity: number }
+        | { type: "log"; run_id?: string; entry: LogEntry };
+      if (!activeRunIdRef.current || msg.run_id !== activeRunIdRef.current) {
+        return;
+      }
+      if (msg.type === "progress") {
+        setProgress({ pct: msg.pct, p99_us: msg.p99_us, equity: msg.equity });
+      } else if (msg.type === "log") {
+        setLiveLogs((prev) => [...prev.slice(-300), msg.entry]);
+      }
+    } catch {
+      // ignore malformed frames
+    }
   }, []);
 
+  const { status: engineWsStatus } = useReconnectingWebSocket(
+    "/ws/engine",
+    handleEngineWsMessage
+  );
+
   const openFile = useCallback(async (projectId: string, path: string) => {
+    let foundExisting = false;
+    setTabs((prev) => {
+      if (prev.some((t) => t.path === path)) {
+        foundExisting = true;
+        return prev;
+      }
+      return prev;
+    });
+    if (foundExisting) {
+      setActiveTabPath(path);
+      return;
+    }
     const f = await api.readFile(projectId, path);
     setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.path === f.path);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { path: f.path, content: f.content, savedContent: f.content };
-        return next;
-      }
+      if (prev.some((t) => t.path === f.path)) return prev;
       return [...prev, { path: f.path, content: f.content, savedContent: f.content }];
     });
     setActiveTabPath(f.path);
@@ -277,6 +395,7 @@ export function IdeWorkspace() {
         if (proj.manifest.default_dataset) {
           setSelectedDataset(proj.manifest.default_dataset);
         }
+        setBenchmarkSymbol("");
         const isHft =
           proj.manifest.tags?.some((t) => t.toLowerCase() === "hft") ?? false;
         setExecCfg((prev) =>
@@ -302,7 +421,11 @@ export function IdeWorkspace() {
         }
         setParams(pMap);
         setTabs([]);
-        await openFile(proj.id, proj.manifest.entry_file);
+        const entry = await api.readFile(proj.id, proj.manifest.entry_file);
+        if (!cancelled) {
+          setTabs([{ path: entry.path, content: entry.content, savedContent: entry.content }]);
+          setActiveTabPath(entry.path);
+        }
       })
       .catch((e: Error) => {
         if (!cancelled) setErrorMsg(e.message);
@@ -310,14 +433,43 @@ export function IdeWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId, openFile]);
+  }, [activeProjectId]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activeTabPath) ?? null,
     [tabs, activeTabPath]
   );
 
+  const selectedDatasetInfo = useMemo(
+    () => datasets.find((d) => d.name === selectedDataset) ?? null,
+    [datasets, selectedDataset]
+  );
+
   const isDirty = (t: OpenTab) => t.content !== t.savedContent;
+
+  const closeTabImmediate = useCallback(
+    (path: string) => {
+      if (activeProject) {
+        editorStateCacheRef.current.delete(`${activeProject.id}:${path}:${cacheEpoch}`);
+      }
+      setTabs((prev) => {
+        const rest = prev.filter((x) => x.path !== path);
+        if (activeTabPath === path && rest[0]) {
+          setActiveTabPath(rest[0].path);
+        }
+        return rest;
+      });
+    },
+    [activeProject, activeTabPath, cacheEpoch]
+  );
+
+  const handleRequestCloseTab = (tab: OpenTab) => {
+    if (isDirty(tab)) {
+      setDialog({ kind: "close_tab", path: tab.path });
+      return;
+    }
+    closeTabImmediate(tab.path);
+  };
 
   const updateActiveContent = useCallback(
     (next: string) => {
@@ -413,6 +565,11 @@ export function IdeWorkspace() {
 
   const handleRunBacktest = useCallback(async () => {
     if (!activeProject || runningRef.current) return;
+    const runId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeRunIdRef.current = runId;
     setErrorMsg("");
     setStatusMsg("");
     setRunning(true);
@@ -432,10 +589,15 @@ export function IdeWorkspace() {
         return;
       }
       const rec = await api.runBacktest({
+        run_id: runId,
         project_id: activeProject.id,
         dataset: selectedDataset,
         parameters: parsedParams(),
         execution: buildEffectiveExecCfg(),
+        risk: overrideRisk ? riskCfg : undefined,
+        benchmark_symbol: benchmarkSymbol.trim()
+          ? benchmarkSymbol.trim().toUpperCase()
+          : null,
       });
       setResult(rec);
       setLiveLogs(rec.logs);
@@ -448,16 +610,20 @@ export function IdeWorkspace() {
       setErrorMsg((e as Error).message);
       notify((e as Error).message, "err");
     } finally {
+      activeRunIdRef.current = null;
       setProgress(null);
       setRunning(false);
     }
   }, [
     activeProject,
+    benchmarkSymbol,
     buildEffectiveExecCfg,
     execCfg.initial_cash,
     focusDiagnostic,
     notify,
+    overrideRisk,
     parsedParams,
+    riskCfg,
     saveAllDirty,
     selectedDataset,
   ]);
@@ -505,6 +671,7 @@ export function IdeWorkspace() {
         start_price: sym.includes("BTC") ? 68500 : 485,
         parameters: p,
         execution: execCfg,
+        risk: overrideRisk ? riskCfg : undefined,
       });
       notify(`Deployed ${activeProject.manifest.name} to Live Paper Engine`, "ok");
       navigate(`/paper?session=${encodeURIComponent(snap.id)}`);
@@ -534,10 +701,13 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleCloneProject = async () => {
+  const handleCloneProject = () => {
     if (!activeProject) return;
-    const nextName = window.prompt("Enter cloned project name:", `${activeProject.id}-copy`);
-    if (!nextName?.trim()) return;
+    setDialog({ kind: "clone", defaultName: `${activeProject.id}-copy` });
+  };
+
+  const executeCloneProject = async (nextName: string) => {
+    if (!activeProject || !nextName.trim()) return;
     try {
       const cloned = await api.cloneProject(activeProject.id, nextName.trim());
       await refreshCatalog();
@@ -548,13 +718,18 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleDeleteProject = async () => {
+  const handleDeleteProject = () => {
     if (!activeProject) return;
-    if (!window.confirm(`Delete strategy project "${activeProject.manifest.name}"?`)) return;
+    setDialog({ kind: "delete_project" });
+  };
+
+  const executeDeleteProject = async () => {
+    if (!activeProject) return;
     try {
       await api.deleteProject(activeProject.id);
       const list = await api.listProjects();
       setProjects(list);
+      setTabs([]);
       setActiveProjectId(list[0]?.id ?? "");
       notify("Strategy project deleted", "info");
     } catch (e) {
@@ -586,17 +761,17 @@ export function IdeWorkspace() {
     [activeProject, templates]
   );
 
-  const handleResetTemplate = async () => {
+  const handleResetTemplate = () => {
     if (!activeProject || !hasMatchingTemplate) return;
-    if (
-      !window.confirm(
-        `Reset "${activeProject.manifest.name}" back to its original starter template? Unsaved changes will be overwritten.`
-      )
-    ) {
-      return;
-    }
+    setDialog({ kind: "reset_template" });
+  };
+
+  const executeResetTemplate = async () => {
+    if (!activeProject || !hasMatchingTemplate) return;
     try {
       const restored = await api.resetProject(activeProject.id, activeProject.id);
+      editorStateCacheRef.current.clear();
+      setCacheEpoch((n) => n + 1);
       setActiveProject(restored);
       setErrorMsg("");
       setValidation(null);
@@ -606,21 +781,32 @@ export function IdeWorkspace() {
         pMap[k] = String(v);
       }
       setParams(pMap);
-      setTabs([]);
-      await openFile(restored.id, restored.manifest.entry_file);
+      const entry = await api.readFile(restored.id, restored.manifest.entry_file);
+      setTabs([{ path: entry.path, content: entry.content, savedContent: entry.content }]);
+      setActiveTabPath(entry.path);
       notify(`Restored ${restored.manifest.name} to starter template`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     }
   };
 
-  const handleRenameFile = async (oldPath: string) => {
+  const handleRenameFile = (oldPath: string) => {
     if (!activeProject || oldPath === "strategy.toml") return;
-    const nextPath = window.prompt("Enter new filename:", oldPath);
-    if (!nextPath?.trim() || nextPath.trim() === oldPath) return;
+    setDialog({ kind: "rename_file", oldPath });
+  };
+
+  const executeRenameFile = async (oldPath: string, nextPath: string) => {
+    if (!activeProject || !nextPath.trim() || nextPath.trim() === oldPath) return;
     try {
       await saveAllDirty();
       const info = await api.renameFile(activeProject.id, oldPath, nextPath.trim());
+      const oldCacheKey = `${activeProject.id}:${oldPath}:${cacheEpoch}`;
+      const newCacheKey = `${activeProject.id}:${info.path}:${cacheEpoch}`;
+      const cachedState = editorStateCacheRef.current.get(oldCacheKey);
+      if (cachedState) {
+        editorStateCacheRef.current.delete(oldCacheKey);
+        editorStateCacheRef.current.set(newCacheKey, cachedState);
+      }
       let nextManifest = activeProject.manifest;
       if (activeProject.manifest.entry_file === oldPath) {
         const updatedProj = await api.updateManifest(activeProject.id, {
@@ -641,11 +827,16 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleDeleteFile = async (path: string) => {
+  const handleDeleteFile = (path: string) => {
     if (!activeProject || path === "strategy.toml") return;
-    if (!window.confirm(`Delete file ${path}?`)) return;
+    setDialog({ kind: "delete_file", path });
+  };
+
+  const executeDeleteFile = async (path: string) => {
+    if (!activeProject || path === "strategy.toml") return;
     try {
       await api.deleteFile(activeProject.id, path);
+      editorStateCacheRef.current.delete(`${activeProject.id}:${path}:${cacheEpoch}`);
       setTabs((prev) => prev.filter((t) => t.path !== path));
       const refreshed = await api.getProject(activeProject.id);
       setActiveProject(refreshed);
@@ -698,10 +889,50 @@ export function IdeWorkspace() {
     return null;
   }, [activeTabPath, errorMsg, validation]);
 
+  const showExplorerPane = isCompactIde ? compactPane === "explorer" : !hideSidebar;
+  const showEditorPane = !isCompactIde || compactPane === "editor";
+  const showResultsPane = !isCompactIde || compactPane === "results";
+
   return (
-    <div className="ide-root">
+    <div className={`ide-root ${isCompactIde ? "ide-compact" : ""}`}>
+      {isCompactIde && (
+        <div className="ide-compact-switcher" role="tablist" aria-label="Compact IDE Workspace Panes">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "explorer"}
+            className={`ide-compact-tab ${compactPane === "explorer" ? "active" : ""}`}
+            onClick={() => setCompactPane("explorer")}
+          >
+            Explorer &amp; Params
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "editor"}
+            className={`ide-compact-tab ${compactPane === "editor" ? "active" : ""}`}
+            onClick={() => setCompactPane("editor")}
+          >
+            Code Editor{hasDirtyTabs ? " •" : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "results"}
+            className={`ide-compact-tab ${compactPane === "results" ? "active" : ""}`}
+            onClick={() => setCompactPane("results")}
+          >
+            {running
+              ? `Running${progress ? ` ${progress.pct.toFixed(0)}%` : "..."}`
+              : result
+                ? `Tearsheet (${fmtPct(result.metrics.total_return_pct)})`
+                : "Results & Tearsheet"}
+          </button>
+        </div>
+      )}
+
       {/* Left Resizable Explorer */}
-      {!hideSidebar && (
+      {showExplorerPane && (
         <>
           <aside className="ide-sidebar" style={{ width: sidebarWidth }}>
             <div
@@ -718,8 +949,16 @@ export function IdeWorkspace() {
                 {projects.map((p) => (
                   <div
                     key={p.id}
+                    role="button"
+                    tabIndex={0}
                     className={`tree-item ${p.id === activeProjectId ? "active" : ""}`}
-                    onClick={() => setActiveProjectId(p.id)}
+                    onClick={() => requestSwitchProject(p.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        requestSwitchProject(p.id);
+                      }
+                    }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {p.manifest.name}
@@ -748,7 +987,12 @@ export function IdeWorkspace() {
                       Reset
                     </button>
                   )}
-                  <button className="btn-sm" onClick={handleDeleteProject} title="Delete Project">
+                  <button
+                    className="btn-sm"
+                    onClick={handleDeleteProject}
+                    title="Delete Project"
+                    aria-label="Delete Project"
+                  >
                     <IconTrash size={12} />
                   </button>
                 </div>
@@ -783,8 +1027,21 @@ export function IdeWorkspace() {
                 {activeProject?.files.map((f) => (
                   <div
                     key={f.path}
+                    role="button"
+                    tabIndex={0}
                     className={`tree-item ${f.path === activeTabPath ? "active" : ""}`}
-                    onClick={() => openFile(activeProject.id, f.path)}
+                    onClick={() => {
+                      void openFile(activeProject.id, f.path);
+                      if (isCompactIde) setCompactPane("editor");
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        void openFile(activeProject.id, f.path);
+                        if (isCompactIde) setCompactPane("editor");
+                      }
+                    }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                       <IconFile size={12} />
@@ -800,6 +1057,7 @@ export function IdeWorkspace() {
                         <button
                           className="btn-ghost btn-sm"
                           title="Rename file"
+                          aria-label={`Rename ${f.path}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleRenameFile(f.path);
@@ -811,6 +1069,7 @@ export function IdeWorkspace() {
                           <button
                             className="btn-ghost btn-sm"
                             title="Delete file"
+                            aria-label={`Delete ${f.path}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleDeleteFile(f.path);
@@ -863,6 +1122,7 @@ export function IdeWorkspace() {
                     <button
                       className="btn-ghost btn-sm"
                       style={{ padding: 1 }}
+                      aria-label={`Remove parameter ${k}`}
                       onClick={() =>
                         setParams((prev) => {
                           const cp = { ...prev };
@@ -890,6 +1150,7 @@ export function IdeWorkspace() {
                   />
                   <button
                     className="btn-sm"
+                    aria-label="Add parameter"
                     onClick={() => {
                       if (!newParamKey.trim()) return;
                       setParams((p) => ({ ...p, [newParamKey.trim()]: newParamVal.trim() }));
@@ -903,406 +1164,563 @@ export function IdeWorkspace() {
               </div>
             </div>
           </aside>
-          <div className="pane-resizer" onMouseDown={startDragLeft} title="Drag to resize explorer" />
+          {!isCompactIde && (
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize explorer pane"
+              aria-valuemin={195}
+              aria-valuemax={390}
+              aria-valuenow={sidebarWidth}
+              className={`pane-resizer ${draggingSide === "left" ? "dragging" : ""}`}
+              onPointerDown={handleLeftPointerDown}
+              onPointerMove={handleLeftPointerMove}
+              onPointerUp={handlePointerEnd}
+              onPointerCancel={handlePointerEnd}
+              onKeyDown={handleLeftKeyDown}
+              title="Drag or use Left/Right arrows to resize explorer"
+            />
+          )}
         </>
       )}
 
       {/* Center Code Editor */}
-      <section className="ide-editor-col">
-        <div className="ide-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button
-              className="btn-sm"
-              onClick={() => setHideSidebar((v) => !v)}
-              title="Toggle Explorer (Focus Mode)"
-            >
-              {hideSidebar ? "Explorer" : "Focus"}
-            </button>
-            <select
-              value={selectedDataset}
-              onChange={(e) => setSelectedDataset(e.target.value)}
-              style={{ maxWidth: 205 }}
-            >
-              {datasets.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name} ({d.is_tick ? "TICK" : d.resolution.toUpperCase()} · {d.row_count.toLocaleString()})
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn-sm"
-              onClick={() => setShowExecPopover((v) => !v)}
-              title="Configure brokerage preset, account type, warm-up, and date range"
-            >
-              {execCfg.brokerage_preset === "custom"
-                ? `$${Math.round(execCfg.initial_cash / 1000)}k · ${execCfg.fee_bps}bps`
-                : execCfg.brokerage_preset.toUpperCase()}
-            </button>
-            <button
-              className={`btn-sm ${showApiDocs ? "btn-accent" : ""}`}
-              onClick={() => setShowApiDocs((v) => !v)}
-            >
-              <IconBook size={12} /> API Docs
-            </button>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button className="btn-sm" onClick={saveAllDirty} title="Ctrl+S">
-              Save
-            </button>
-            <button className="btn-sm btn-accent" onClick={handleValidate}>
-              <IconCheck size={12} /> Validate
-            </button>
-            <button
-              className="btn-sm btn-primary"
-              onClick={handleRunBacktest}
-              disabled={running || !activeProject}
-              title="F5 or Ctrl+Enter"
-            >
-              <IconPlay size={12} /> {running ? "Running..." : "Backtest"}
-            </button>
-            <button className="btn-sm btn-ok" onClick={handleDeployPaper} disabled={!activeProject}>
-              <IconZap size={12} /> Paper
-            </button>
-          </div>
-        </div>
-
-        {/* QuantConnect-style Brokerage Model, Warmup & Date Range Drawer */}
-        {showExecPopover && (
-          <div
-            style={{
-              padding: "9px 12px",
-              background: "var(--panel)",
-              borderBottom: "1px solid var(--border)",
-              display: "flex",
-              gap: 10,
-              flexWrap: "wrap",
-              alignItems: "center",
-            }}
-          >
-            <label style={{ fontSize: 11 }}>
-              Brokerage
+      {showEditorPane && (
+        <section className="ide-editor-col">
+          <div className="ide-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {!isCompactIde && (
+                <button
+                  className="btn-sm"
+                  onClick={() => setHideSidebar((v) => !v)}
+                  title="Toggle Explorer (Focus Mode)"
+                >
+                  {hideSidebar ? "Explorer" : "Focus"}
+                </button>
+              )}
               <select
-                value={execCfg.brokerage_preset}
-                onChange={(e) =>
-                  setExecCfg({
-                    ...execCfg,
-                    brokerage_preset: e.target.value as BrokeragePreset,
-                  })
-                }
-                style={{ marginLeft: 5 }}
+                value={selectedDataset}
+                onChange={(e) => setSelectedDataset(e.target.value)}
+                style={{ maxWidth: 205 }}
+                aria-label="Backtest dataset"
               >
-                <option value="custom">Custom Fee Model</option>
-                <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
-                <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
-                <option value="binance_spot">Binance Spot</option>
-                <option value="binance_futures">Binance Futures</option>
-                <option value="zero_commission">Zero Commission</option>
+                {datasets.map((d) => (
+                  <option key={d.name} value={d.name}>
+                    {d.name} ({d.is_tick ? "TICK" : d.resolution.toUpperCase()} · {d.row_count.toLocaleString()})
+                  </option>
+                ))}
               </select>
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Latency(μs)
-              <input
-                type="number"
-                min={0}
-                step={25}
-                value={execCfg.simulated_latency_us ?? 0}
-                onChange={(e) =>
-                  setExecCfg({
-                    ...execCfg,
-                    simulated_latency_us: Math.max(0, Math.round(Number(e.target.value))),
-                  })
-                }
-                style={{ width: 66, marginLeft: 4 }}
-                title="Simulated gateway order-arrival latency in microseconds"
-              />
-            </label>
-            <label
-              style={{
-                fontSize: 11,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                cursor: "pointer",
-              }}
-              title="Enable FIFO top-of-book queue-ahead depletion modeling for passive limit orders"
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(execCfg.queue_position_model)}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, queue_position_model: e.target.checked })
-                }
-              />
-              FIFO Queue
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Account
-              <select
-                value={execCfg.account_type}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, account_type: e.target.value as AccountType })
-                }
-                style={{ marginLeft: 5 }}
-              >
-                <option value="margin">Margin</option>
-                <option value="cash">Cash (Long-Only)</option>
-              </select>
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Capital($)
-              <input
-                type="number"
-                value={execCfg.initial_cash}
-                onChange={(e) => setExecCfg({ ...execCfg, initial_cash: Number(e.target.value) })}
-                style={{ width: 88, marginLeft: 5 }}
-              />
-            </label>
-            {execCfg.brokerage_preset === "custom" && (
-              <>
-                <label style={{ fontSize: 11 }}>
-                  Fee(bps)
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={execCfg.fee_bps}
-                    onChange={(e) => setExecCfg({ ...execCfg, fee_bps: Number(e.target.value) })}
-                    style={{ width: 58, marginLeft: 4 }}
-                  />
-                </label>
-                <label style={{ fontSize: 11 }}>
-                  Slippage(bps)
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={execCfg.slippage_bps}
-                    onChange={(e) =>
-                      setExecCfg({ ...execCfg, slippage_bps: Number(e.target.value) })
-                    }
-                    style={{ width: 58, marginLeft: 4 }}
-                  />
-                </label>
-              </>
-            )}
-            <label style={{ fontSize: 11 }}>
-              Warmup(Bars)
-              <input
-                type="number"
-                min={0}
-                value={execCfg.warmup_bars}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, warmup_bars: Math.max(0, Number(e.target.value)) })
-                }
-                style={{ width: 62, marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Start Date
-              <input
-                type="date"
-                value={startDateInput}
-                onChange={(e) => setStartDateInput(e.target.value)}
-                style={{ marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              End Date
-              <input
-                type="date"
-                value={endDateInput}
-                onChange={(e) => setEndDateInput(e.target.value)}
-                style={{ marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Max Events
-              <input
-                type="number"
-                min={0}
-                placeholder="All"
-                value={maxEventsInput}
-                onChange={(e) => setMaxEventsInput(e.target.value)}
-                style={{ width: 74, marginLeft: 5 }}
-              />
-            </label>
-            {(startDateInput || endDateInput || maxEventsInput) && (
               <button
-                className="btn-ghost btn-sm"
-                onClick={() => {
-                  setStartDateInput("");
-                  setEndDateInput("");
-                  setMaxEventsInput("");
-                }}
+                className="btn-sm"
+                onClick={() => setShowExecPopover((v) => !v)}
+                title="Configure brokerage preset, account type, warm-up, benchmark, risk override, and date range"
               >
-                Clear Range
+                {execCfg.brokerage_preset === "custom"
+                  ? `$${Math.round(execCfg.initial_cash / 1000)}k · ${execCfg.fee_bps}bps`
+                  : execCfg.brokerage_preset.toUpperCase()}
+                {overrideRisk ? " · RISK*" : ""}
               </button>
-            )}
-          </div>
-        )}
-
-        {/* Built-in API & 21 Indicators Quick-Insert Drawer */}
-        {showApiDocs && (
-          <div
-            style={{
-              maxHeight: 240,
-              overflowY: "auto",
-              background: "var(--panel)",
-              borderBottom: "1px solid var(--border-strong)",
-              padding: "10px 12px",
-            }}
-          >
-            <div className="card-title">
-              <span>
-                Advanced Orders, Consolidators &amp; 21 Native Rust Indicators ({isPython ? "Python QCAlgorithm" : "Rhai"})
-              </span>
-              <button className="btn-ghost btn-sm" onClick={() => setShowApiDocs(false)}>
-                Close
+              <button
+                className={`btn-sm ${showApiDocs ? "btn-accent" : ""}`}
+                onClick={() => setShowApiDocs((v) => !v)}
+              >
+                <IconBook size={12} /> API Docs
               </button>
             </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button className="btn-sm" onClick={saveAllDirty} title="Ctrl+S">
+                Save
+              </button>
+              <button className="btn-sm btn-accent" onClick={handleValidate}>
+                <IconCheck size={12} /> Validate
+              </button>
+              <button
+                className="btn-sm btn-primary"
+                onClick={async () => {
+                  await handleRunBacktest();
+                  if (isCompactIde) setCompactPane("results");
+                }}
+                disabled={running || !activeProject}
+                title="F5 or Ctrl+Enter"
+              >
+                <IconPlay size={12} /> {running ? "Running..." : "Backtest"}
+              </button>
+              <button className="btn-sm btn-ok" onClick={handleDeployPaper} disabled={!activeProject}>
+                <IconZap size={12} /> Paper
+              </button>
+            </div>
+          </div>
+
+          {/* QuantConnect-style Brokerage Model, Warmup, Benchmark, Risk & Date Range Drawer */}
+          {showExecPopover && (
             <div
               style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                gap: 8,
-                marginBottom: 10,
+                padding: "9px 12px",
+                background: "var(--panel)",
+                borderBottom: "1px solid var(--border)",
+                display: "flex",
+                gap: 10,
+                flexWrap: "wrap",
+                alignItems: "center",
               }}
             >
-              {ORDER_SNIPPETS.map((sn) => (
-                <div
-                  key={sn.title}
-                  style={{
-                    padding: 8,
-                    borderRadius: 7,
-                    border: "1px solid var(--border)",
-                    background: "var(--bg-elevated)",
+              <label style={{ fontSize: 11 }}>
+                Brokerage
+                <select
+                  value={execCfg.brokerage_preset}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      brokerage_preset: e.target.value as BrokeragePreset,
+                    })
+                  }
+                  style={{ marginLeft: 5 }}
+                >
+                  <option value="custom">Custom Fee Model</option>
+                  <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
+                  <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
+                  <option value="binance_spot">Binance Spot</option>
+                  <option value="binance_futures">Binance Futures</option>
+                  <option value="zero_commission">Zero Commission</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Latency(μs)
+                <input
+                  type="number"
+                  min={0}
+                  step={25}
+                  value={execCfg.simulated_latency_us ?? 0}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      simulated_latency_us: Math.max(0, Math.round(Number(e.target.value))),
+                    })
+                  }
+                  style={{ width: 66, marginLeft: 4 }}
+                  title="Simulated gateway order-arrival latency in microseconds"
+                />
+              </label>
+              <label
+                style={{
+                  fontSize: 11,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  cursor: "pointer",
+                }}
+                title="Enable FIFO top-of-book queue-ahead depletion modeling for passive limit orders"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.queue_position_model)}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, queue_position_model: e.target.checked })
+                  }
+                />
+                FIFO Queue
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Account
+                <select
+                  value={execCfg.account_type}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, account_type: e.target.value as AccountType })
+                  }
+                  style={{ marginLeft: 5 }}
+                >
+                  <option value="margin">Margin</option>
+                  <option value="cash">Cash (Long-Only)</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Capital($)
+                <input
+                  type="number"
+                  value={execCfg.initial_cash}
+                  onChange={(e) => setExecCfg({ ...execCfg, initial_cash: Number(e.target.value) })}
+                  style={{ width: 88, marginLeft: 5 }}
+                />
+              </label>
+              {execCfg.brokerage_preset === "custom" && (
+                <>
+                  <label style={{ fontSize: 11 }}>
+                    Fee(bps)
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={execCfg.fee_bps}
+                      onChange={(e) => setExecCfg({ ...execCfg, fee_bps: Number(e.target.value) })}
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Slippage(bps)
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={execCfg.slippage_bps}
+                      onChange={(e) =>
+                        setExecCfg({ ...execCfg, slippage_bps: Number(e.target.value) })
+                      }
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                </>
+              )}
+              <label style={{ fontSize: 11 }}>
+                Warmup(Bars)
+                <input
+                  type="number"
+                  min={0}
+                  value={execCfg.warmup_bars}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, warmup_bars: Math.max(0, Number(e.target.value)) })
+                  }
+                  style={{ width: 62, marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Benchmark
+                <input
+                  list="ide-benchmark-symbols"
+                  value={benchmarkSymbol}
+                  onChange={(e) => setBenchmarkSymbol(e.target.value.toUpperCase())}
+                  placeholder={selectedDatasetInfo?.symbols[0] ?? "Auto"}
+                  style={{ width: 82, marginLeft: 5 }}
+                  title="Benchmark symbol for Alpha, Beta, and Information Ratio"
+                />
+                <datalist id="ide-benchmark-symbols">
+                  {(selectedDatasetInfo?.symbols ?? []).map((sym) => (
+                    <option key={sym} value={sym} />
+                  ))}
+                </datalist>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Start Date
+                <input
+                  type="date"
+                  value={startDateInput}
+                  onChange={(e) => setStartDateInput(e.target.value)}
+                  style={{ marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                End Date
+                <input
+                  type="date"
+                  value={endDateInput}
+                  onChange={(e) => setEndDateInput(e.target.value)}
+                  style={{ marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Max Events
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="All"
+                  value={maxEventsInput}
+                  onChange={(e) => setMaxEventsInput(e.target.value)}
+                  style={{ width: 74, marginLeft: 5 }}
+                />
+              </label>
+              {(startDateInput || endDateInput || maxEventsInput) && (
+                <button
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    setStartDateInput("");
+                    setEndDateInput("");
+                    setMaxEventsInput("");
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                    <strong style={{ fontSize: 11.5 }}>{sn.title}</strong>
-                    <button
-                      className="btn-sm btn-accent"
-                      onClick={() => insertSnippet(isPython ? sn.py : sn.rhai)}
-                    >
-                      Insert
-                    </button>
-                  </div>
-                  <div className="muted" style={{ fontSize: 11 }}>{sn.desc}</div>
-                </div>
-              ))}
-            </div>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Indicator</th>
-                  <th>Category</th>
-                  <th>Call Syntax</th>
-                  <th>Description</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {indicatorsCatalog.map((ind) => {
-                  const call = isPython ? ind.python_call : ind.rhai_call;
-                  return (
-                    <tr key={ind.code}>
-                      <td style={{ fontWeight: 600 }}>{ind.name}</td>
-                      <td><span className="badge badge-muted">{ind.category}</span></td>
-                      <td className="mono" style={{ fontSize: 11, color: "var(--accent)" }}>{call}</td>
-                      <td className="muted" style={{ fontSize: 11 }}>{ind.description}</td>
-                      <td>
-                        <button className="btn-sm" onClick={() => insertSnippet(call)}>
-                          Insert
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        <div className="ide-tabs">
-          {tabs.map((t) => (
-            <div
-              key={t.path}
-              className={`ide-tab ${t.path === activeTabPath ? "active" : ""}`}
-              onClick={() => setActiveTabPath(t.path)}
-            >
-              <span>
-                {t.path}
-                {isDirty(t) ? " •" : ""}
-              </span>
-              {tabs.length > 1 && (
-                <span
-                  style={{ opacity: 0.6 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const rest = tabs.filter((x) => x.path !== t.path);
-                    setTabs(rest);
-                    if (activeTabPath === t.path && rest[0]) setActiveTabPath(rest[0].path);
-                  }}
-                >
-                  ×
-                </span>
+                  Clear Range
+                </button>
+              )}
+              <label
+                style={{
+                  fontSize: 11,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  cursor: "pointer",
+                }}
+                title="Override global Pre-Trade Risk Gate defaults from Engine & Settings for this run"
+              >
+                <input
+                  type="checkbox"
+                  checked={overrideRisk}
+                  onChange={(e) => setOverrideRisk(e.target.checked)}
+                />
+                Override Risk Gate
+              </label>
+              {overrideRisk && (
+                <>
+                  <label style={{ fontSize: 11 }}>
+                    Max Qty
+                    <input
+                      type="number"
+                      min={0.001}
+                      value={riskCfg.max_order_qty}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_order_qty: Number(e.target.value) })
+                      }
+                      style={{ width: 72, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max Notional($)
+                    <input
+                      type="number"
+                      min={1}
+                      value={riskCfg.max_order_notional}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_order_notional: Number(e.target.value) })
+                      }
+                      style={{ width: 88, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max Lev(x)
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0.1}
+                      value={riskCfg.max_position_weight}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_position_weight: Number(e.target.value) })
+                      }
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max DD(%)
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={100}
+                      value={riskCfg.max_drawdown_pct}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_drawdown_pct: Number(e.target.value) })
+                      }
+                      style={{ width: 56, marginLeft: 4 }}
+                    />
+                  </label>
+                </>
               )}
             </div>
-          ))}
-        </div>
-
-        {activeTab ? (
-          <CodeEditor
-            value={activeTab.content}
-            filename={activeTab.path}
-            onChange={updateActiveContent}
-            onSave={saveAllDirty}
-            onRun={handleRunBacktest}
-            errorLine={activeErrorLine}
-            jumpToLine={jumpToLine}
-          />
-        ) : (
-          <div
-            style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}
-            className="muted"
-          >
-            Select a file from the explorer to start coding
-          </div>
-        )}
-
-        <div className="ide-diag-bar">
-          <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-            {errorMsg ? (
-              <span
-                style={{ color: "var(--bad)", cursor: activeErrorLine ? "pointer" : "default" }}
-                onClick={() =>
-                  activeErrorLine && setJumpToLine({ line: activeErrorLine, seq: Date.now() })
-                }
-                title={activeErrorLine ? `Click to jump to line ${activeErrorLine}` : errorMsg}
-              >
-                ✖ {errorMsg}
-              </span>
-            ) : validation && !validation.ok ? (
-              <span
-                style={{ color: "var(--bad)", cursor: "pointer" }}
-                onClick={() => void focusDiagnostic(validation)}
-                title="Click to jump to diagnostic line"
-              >
-                ✖ {validation.diagnostics[0]?.file}: {validation.diagnostics[0]?.message}
-              </span>
-            ) : statusMsg ? (
-              <span style={{ color: "var(--ok)" }}>● {statusMsg}</span>
-            ) : (
-              <span className="muted">Ctrl+S Save · F5 Backtest · Ctrl+K Command Palette</span>
-            )}
-          </div>
-          {activeProject && (
-            <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
           )}
-        </div>
-      </section>
 
-      <div className="pane-resizer" onMouseDown={startDragRight} title="Drag to resize results dock" />
+          {/* Built-in API & 21 Indicators Quick-Insert Drawer */}
+          {showApiDocs && (
+            <div
+              style={{
+                maxHeight: 240,
+                overflowY: "auto",
+                background: "var(--panel)",
+                borderBottom: "1px solid var(--border-strong)",
+                padding: "10px 12px",
+              }}
+            >
+              <div className="card-title">
+                <span>
+                  Advanced Orders, Consolidators &amp; Native Rust Indicators ({isPython ? "Python QCAlgorithm" : "Rhai"})
+                </span>
+                <button className="btn-ghost btn-sm" onClick={() => setShowApiDocs(false)}>
+                  Close
+                </button>
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
+                  gap: 8,
+                  marginBottom: 10,
+                }}
+              >
+                {ORDER_SNIPPETS.map((sn) => (
+                  <div
+                    key={sn.title}
+                    style={{
+                      padding: 8,
+                      borderRadius: 7,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                      <strong style={{ fontSize: 11.5 }}>{sn.title}</strong>
+                      <button
+                        className="btn-sm btn-accent"
+                        onClick={() => insertSnippet(isPython ? sn.py : sn.rhai)}
+                      >
+                        Insert
+                      </button>
+                    </div>
+                    <div className="muted" style={{ fontSize: 11 }}>{sn.desc}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Indicator</th>
+                      <th>Category</th>
+                      <th>Call Syntax</th>
+                      <th>Description</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {indicatorsCatalog.map((ind) => {
+                      const call = isPython ? ind.python_call : ind.rhai_call;
+                      return (
+                        <tr key={ind.code}>
+                          <td style={{ fontWeight: 600 }}>{ind.name}</td>
+                          <td><span className="badge badge-muted">{ind.category}</span></td>
+                          <td className="mono" style={{ fontSize: 11, color: "var(--accent)" }}>{call}</td>
+                          <td className="muted" style={{ fontSize: 11 }}>{ind.description}</td>
+                          <td>
+                            <button className="btn-sm" onClick={() => insertSnippet(call)}>
+                              Insert
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="ide-tabs">
+            {tabs.map((t) => (
+              <div
+                key={t.path}
+                className={`ide-tab ${t.path === activeTabPath ? "active" : ""}`}
+                onClick={() => setActiveTabPath(t.path)}
+              >
+                <span>
+                  {t.path}
+                  {isDirty(t) ? " •" : ""}
+                </span>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ opacity: 0.7, padding: "0 3px", lineHeight: 1 }}
+                    aria-label={`Close tab ${t.path}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleRequestCloseTab(t);
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {activeTab ? (
+            <CodeEditor
+              value={activeTab.content}
+              filename={activeTab.path}
+              docKey={`${activeProject?.id ?? ""}:${activeTab.path}:${cacheEpoch}`}
+              stateCacheRef={editorStateCacheRef}
+              onChange={updateActiveContent}
+              onSave={saveAllDirty}
+              onRun={handleRunBacktest}
+              errorLine={activeErrorLine}
+              jumpToLine={jumpToLine}
+            />
+          ) : (
+            <div
+              style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}
+              className="muted"
+            >
+              Select a file from the explorer to start coding
+            </div>
+          )}
+
+          <div className="ide-diag-bar">
+            <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+              {errorMsg ? (
+                <span
+                  style={{ color: "var(--bad)", cursor: activeErrorLine ? "pointer" : "default" }}
+                  onClick={() =>
+                    activeErrorLine && setJumpToLine({ line: activeErrorLine, seq: Date.now() })
+                  }
+                  title={activeErrorLine ? `Click to jump to line ${activeErrorLine}` : errorMsg}
+                >
+                  ✖ {errorMsg}
+                </span>
+              ) : validation && !validation.ok ? (
+                <span
+                  style={{ color: "var(--bad)", cursor: "pointer" }}
+                  onClick={() => void focusDiagnostic(validation)}
+                  title="Click to jump to diagnostic line"
+                >
+                  ✖ {validation.diagnostics[0]?.file}: {validation.diagnostics[0]?.message}
+                </span>
+              ) : statusMsg ? (
+                <span style={{ color: "var(--ok)" }}>● {statusMsg}</span>
+              ) : (
+                <span className="muted">Ctrl+S Save · F5 Backtest · Ctrl+K Command Palette</span>
+              )}
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+              <span
+                className="muted mono"
+                style={{
+                  fontSize: 10.5,
+                  color:
+                    engineWsStatus === "connected"
+                      ? "var(--ok)"
+                      : engineWsStatus === "reconnecting"
+                        ? "var(--warn)"
+                        : undefined,
+                }}
+                title="Engine telemetry WebSocket status"
+              >
+                {engineWsStatus === "connected"
+                  ? "● WS LIVE"
+                  : engineWsStatus === "reconnecting"
+                    ? "↻ WS RECONNECTING"
+                    : "○ WS CONNECTING"}
+              </span>
+              {activeProject && (
+                <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!isCompactIde && (
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize results dock"
+          aria-valuemin={340}
+          aria-valuemax={860}
+          aria-valuenow={resultsWidth}
+          className={`pane-resizer ${draggingSide === "right" ? "dragging" : ""}`}
+          onPointerDown={handleRightPointerDown}
+          onPointerMove={handleRightPointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onKeyDown={handleRightKeyDown}
+          title="Drag or use Left/Right arrows to resize results dock"
+        />
+      )}
 
       {/* Right Institutional Results Dock */}
+      {showResultsPane && (
       <section className="ide-results-col" style={{ width: resultsWidth }}>
         {progress && (
           <div
@@ -1654,12 +2072,30 @@ export function IdeWorkspace() {
           )}
         </div>
       </section>
+      )}
 
       {/* New Dynamic Strategy Project Modal */}
       {showNewModal && (
-        <div className="modal-backdrop" onClick={() => setShowNewModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: "0 0 12px" }}>Create Dynamic Strategy Project</h3>
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowNewModal(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setShowNewModal(false);
+            }
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ide-new-proj-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="ide-new-proj-title" style={{ margin: "0 0 12px" }}>
+              Create Dynamic Strategy Project
+            </h3>
             <div className="form-grid">
               <div className="form-row">
                 <label>Project Name</label>
@@ -1717,6 +2153,89 @@ export function IdeWorkspace() {
           </div>
         </div>
       )}
+
+      <ModalDialog
+        open={dialog !== null}
+        mode={
+          dialog?.kind === "clone" || dialog?.kind === "rename_file"
+            ? "prompt"
+            : "confirm"
+        }
+        title={
+          dialog?.kind === "clone"
+            ? "Clone strategy project"
+            : dialog?.kind === "delete_project"
+              ? "Delete strategy project?"
+              : dialog?.kind === "reset_template"
+                ? "Reset to starter template?"
+                : dialog?.kind === "rename_file"
+                  ? "Rename project file"
+                  : dialog?.kind === "delete_file"
+                    ? "Delete project file?"
+                    : dialog?.kind === "switch_project"
+                      ? "Discard unsaved edits?"
+                      : dialog?.kind === "close_tab"
+                        ? "Close unsaved file tab?"
+                        : ""
+        }
+        description={
+          dialog?.kind === "clone"
+            ? "Enter a name for the cloned strategy project:"
+            : dialog?.kind === "delete_project"
+              ? `Permanently delete strategy project "${activeProject?.manifest.name ?? ""}" and all of its workspace files?`
+              : dialog?.kind === "reset_template"
+                ? `Restore "${activeProject?.manifest.name ?? ""}" back to its original starter template? Unsaved changes will be overwritten.`
+                : dialog?.kind === "rename_file"
+                  ? `Enter the new filename for "${dialog.oldPath}":`
+                  : dialog?.kind === "delete_file"
+                    ? `Delete file "${dialog.path}" from "${activeProject?.manifest.name ?? ""}"?`
+                    : dialog?.kind === "switch_project"
+                      ? "You have unsaved edits in open tabs. Switching projects will discard unsaved file changes."
+                      : dialog?.kind === "close_tab"
+                        ? `Tab "${dialog.path}" has unsaved edits. Close and discard changes?`
+                        : undefined
+        }
+        defaultValue={
+          dialog?.kind === "clone"
+            ? dialog.defaultName
+            : dialog?.kind === "rename_file"
+              ? dialog.oldPath
+              : ""
+        }
+        confirmLabel={
+          dialog?.kind === "clone"
+            ? "Clone Project"
+            : dialog?.kind === "delete_project"
+              ? "Delete Project"
+              : dialog?.kind === "reset_template"
+                ? "Reset Template"
+                : dialog?.kind === "rename_file"
+                  ? "Rename File"
+                  : dialog?.kind === "delete_file"
+                    ? "Delete File"
+                    : dialog?.kind === "switch_project"
+                      ? "Discard & Switch"
+                      : "Discard & Close"
+        }
+        danger={dialog?.kind !== "clone" && dialog?.kind !== "rename_file"}
+        onConfirm={(val) => {
+          const cur = dialog;
+          setDialog(null);
+          if (!cur) return;
+          if (cur.kind === "clone") void executeCloneProject(val);
+          else if (cur.kind === "delete_project") void executeDeleteProject();
+          else if (cur.kind === "reset_template") void executeResetTemplate();
+          else if (cur.kind === "rename_file") void executeRenameFile(cur.oldPath, val);
+          else if (cur.kind === "delete_file") void executeDeleteFile(cur.path);
+          else if (cur.kind === "switch_project") {
+            setIdeHasDirtyTabs(false);
+            setActiveProjectId(cur.targetProjectId);
+          } else if (cur.kind === "close_tab") {
+            closeTabImmediate(cur.path);
+          }
+        }}
+        onCancel={() => setDialog(null)}
+      />
     </div>
   );
 }

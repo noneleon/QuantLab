@@ -76,14 +76,17 @@ pub struct StrategyProjectStore {
 
 impl StrategyProjectStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
-        let strategies_root = repo_root.join("strategies");
-        let workspace_dir = strategies_root.join("workspace");
-        let templates_dir = strategies_root.join("_templates");
-        fs::create_dir_all(&workspace_dir)?;
+        let workspace_dir = repo_root.join("strategies").join("workspace");
+        Self::open_with_workspace(repo_root, &workspace_dir)
+    }
+
+    pub fn open_with_workspace(repo_root: &Path, workspace_dir: &Path) -> Result<Self> {
+        let templates_dir = repo_root.join("strategies").join("_templates");
+        fs::create_dir_all(workspace_dir)?;
         fs::create_dir_all(&templates_dir)?;
 
         let store = Self {
-            workspace_dir,
+            workspace_dir: workspace_dir.to_path_buf(),
             templates_dir,
             repo_root: repo_root.to_path_buf(),
         };
@@ -468,7 +471,16 @@ fn normalize_rel_path(p: &str) -> String {
 }
 
 fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
-    let rel_path = Path::new(rel);
+    if rel.contains(':') || rel.contains('\0') {
+        return Err(anyhow!(
+            "Invalid file path (forbidden drive or NUL character rejected): {rel}"
+        ));
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(anyhow!("Invalid file path (absolute path rejected): {rel}"));
+    }
+    let rel_path = Path::new(&normalized);
     let mut clean = PathBuf::new();
     for comp in rel_path.components() {
         match comp {
@@ -530,4 +542,63 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_join_blocks_path_traversal_and_absolute_paths() {
+        let base = std::env::temp_dir().join("quantlab_project");
+        assert!(safe_join(&base, "../secret.txt").is_err());
+        assert!(safe_join(&base, "..\\secret.txt").is_err());
+        assert!(safe_join(&base, "helpers/../../etc/passwd").is_err());
+        assert!(safe_join(&base, "helpers\\..\\..\\secret.txt").is_err());
+        assert!(safe_join(&base, "/etc/passwd").is_err());
+        assert!(safe_join(&base, "\\Windows\\System32\\cmd.exe").is_err());
+        assert!(safe_join(&base, "C:\\Windows\\win.ini").is_err());
+        assert!(safe_join(&base, "").is_err());
+        assert!(safe_join(&base, ".").is_err());
+
+        let ok = safe_join(&base, "./helpers/signals.rhai").unwrap();
+        assert_eq!(ok, base.join("helpers").join("signals.rhai"));
+        let ok_win = safe_join(&base, "helpers\\signals.rhai").unwrap();
+        assert_eq!(ok_win, base.join("helpers").join("signals.rhai"));
+    }
+
+    #[test]
+    fn project_store_enforces_manifest_protection_and_path_isolation() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let tmp_ws = std::env::temp_dir().join(format!(
+            "ql_proj_store_test_{}_{}",
+            std::process::id(),
+            quantlab_core::now_ns()
+        ));
+        let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+
+        let proj = store
+            .create_project("unit-safe-proj", "test", StrategyLanguage::Rhai, None)
+            .unwrap();
+        assert!(store.write_file(&proj.id, "../escape.rhai", "// bad").is_err());
+        assert!(store.read_file(&proj.id, "../../Cargo.toml").is_err());
+        assert!(store.delete_file(&proj.id, "strategy.toml").is_err());
+
+        store
+            .write_file(&proj.id, "helpers/alpha.rhai", "fn boost(x) { x * 2.0 }\n")
+            .unwrap();
+        let read_back = store.read_file(&proj.id, "helpers/alpha.rhai").unwrap();
+        assert!(read_back.content.contains("boost"));
+        store
+            .rename_file(&proj.id, "helpers/alpha.rhai", "helpers/beta.rhai")
+            .unwrap();
+        store.delete_file(&proj.id, "helpers/beta.rhai").unwrap();
+
+        let _ = fs::remove_dir_all(&tmp_ws);
+    }
 }

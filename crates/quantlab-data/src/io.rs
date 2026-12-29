@@ -209,9 +209,21 @@ pub fn read_ticks_parquet(path: &Path) -> Result<Vec<Tick>> {
 }
 
 pub fn parse_bars_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Bar>> {
+    parse_bars_csv_reader(Cursor::new(bytes), default_symbol)
+}
+
+pub fn parse_bars_csv_file(path: &Path, default_symbol: &str) -> Result<Vec<Bar>> {
+    let file = File::open(path).with_context(|| format!("open bar CSV {}", path.display()))?;
+    parse_bars_csv_reader(std::io::BufReader::new(file), default_symbol)
+}
+
+pub fn parse_bars_csv_reader<R: std::io::Read>(
+    reader: R,
+    default_symbol: &str,
+) -> Result<Vec<Bar>> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
-        .from_reader(Cursor::new(bytes));
+        .from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -273,9 +285,21 @@ pub fn parse_bars_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Bar>> {
 }
 
 pub fn parse_ticks_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Tick>> {
+    parse_ticks_csv_reader(Cursor::new(bytes), default_symbol)
+}
+
+pub fn parse_ticks_csv_file(path: &Path, default_symbol: &str) -> Result<Vec<Tick>> {
+    let file = File::open(path).with_context(|| format!("open tick CSV {}", path.display()))?;
+    parse_ticks_csv_reader(std::io::BufReader::new(file), default_symbol)
+}
+
+pub fn parse_ticks_csv_reader<R: std::io::Read>(
+    reader: R,
+    default_symbol: &str,
+) -> Result<Vec<Tick>> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
-        .from_reader(Cursor::new(bytes));
+        .from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -329,13 +353,26 @@ pub fn parse_ticks_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Tick>> 
     Ok(ticks)
 }
 
+/// Neutralizes spreadsheet formula execution (CSV Injection / DDE) on string cells
+/// starting with `=`, `+`, `-`, `@`, `\t`, or `\r`.
+pub fn sanitize_csv_cell(val: &str) -> String {
+    let trimmed_start = val.trim_start_matches(' ');
+    if val.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || trimmed_start.starts_with(['=', '+', '-', '@', '\t', '\r'])
+    {
+        format!("'{val}")
+    } else {
+        val.to_string()
+    }
+}
+
 pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record(["timestamp", "symbol", "open", "high", "low", "close", "volume"])?;
     for b in bars {
         wtr.write_record([
             b.ts_ns.to_string(),
-            b.symbol.clone(),
+            sanitize_csv_cell(&b.symbol),
             format!("{:.6}", b.open),
             format!("{:.6}", b.high),
             format!("{:.6}", b.low),
@@ -345,4 +382,76 @@ pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     }
     let bytes = wtr.into_inner()?;
     Ok(String::from_utf8(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_csv_missing_required_headers_and_skips_bad_rows() {
+        let missing_open = b"timestamp,high,low,close\n2024-01-01,10,9,9.5\n";
+        assert!(parse_bars_csv(missing_open, "SPY").is_err());
+
+        let missing_ts = b"open,high,low,close\n10,11,9,10.5\n";
+        assert!(parse_bars_csv(missing_ts, "SPY").is_err());
+
+        let missing_tick_px = b"timestamp,size\n1700000000,5\n";
+        assert!(parse_ticks_csv(missing_tick_px, "BTCUSDT").is_err());
+
+        let mixed_rows = b"timestamp,symbol,open,high,low,close,volume\n\
+            2024-01-02 09:30:00,spy,100,102,99,101,1500\n\
+            not-a-date,spy,100,102,99,101,1500\n\
+            2024-01-02 09:31:00,,101,bad_num,100,102,900\n\
+            2024-01-02 09:32:00,  ,101,103,100,102.5,2500\n";
+        let bars = parse_bars_csv(mixed_rows, "QQQ").unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].symbol, "SPY");
+        assert_eq!(bars[1].symbol, "QQQ");
+        assert!((bars[1].close - 102.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_corrupt_parquet_files_gracefully() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "ql_corrupt_pq_{}.parquet",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_path, b"NOT_A_VALID_PARQUET_MAGIC_PAYLOAD").unwrap();
+        assert!(read_bars_parquet(&tmp_path).is_err());
+        assert!(read_ticks_parquet(&tmp_path).is_err());
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn sanitizes_csv_formula_injection_prefixes() {
+        for dangerous in [
+            "=CMD|' /C calc'!A0",
+            "+SUM(A1:A2)",
+            "-2+3",
+            "@IMPORTXML()",
+            "  =HYPERLINK(\"http://evil\")",
+            "\t=1+1",
+            "\r=1+1",
+        ] {
+            let safe = sanitize_csv_cell(dangerous);
+            assert!(
+                safe.starts_with('\''),
+                "Expected leading apostrophe escape for {dangerous:?}, got {safe:?}"
+            );
+        }
+        assert_eq!(sanitize_csv_cell("BTCUSDT"), "BTCUSDT");
+
+        let csv_out = bars_to_csv(&[Bar {
+            symbol: "=EVIL()".into(),
+            ts_ns: 1_700_000_000_000_000_000,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+            volume: 100.0,
+        }])
+        .unwrap();
+        assert!(csv_out.contains("'=EVIL()"));
+    }
 }

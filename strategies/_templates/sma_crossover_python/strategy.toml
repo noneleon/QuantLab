@@ -3,6 +3,7 @@ description = "QuantConnect-style QCAlgorithm written in Python backed by native
 language = "python"
 entry_file = "main.py"
 default_dataset = "synth-spy-1m"
+resolution = "minute"
 tags = ["python", "quantconnect", "trend"]
 updated_at = "2026-12-20T00:00:00Z"
 

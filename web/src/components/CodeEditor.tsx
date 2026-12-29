@@ -9,9 +9,11 @@ import { useEffect, useRef } from "react";
 
 import { useTheme, type ThemeMode } from "../theme";
 
-interface CodeEditorProps {
+export interface CodeEditorProps {
   value: string;
   filename: string;
+  docKey?: string;
+  stateCacheRef?: React.MutableRefObject<Map<string, EditorState>>;
   onChange: (next: string) => void;
   onSave?: () => void;
   onRun?: () => void;
@@ -289,6 +291,8 @@ function buildErrorLineExtensions(errorLine?: number | null) {
 export function CodeEditor({
   value,
   filename,
+  docKey,
+  stateCacheRef,
   onChange,
   onSave,
   onRun,
@@ -298,6 +302,8 @@ export function CodeEditor({
   const { theme } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const localCacheRef = useRef<Map<string, EditorState>>(new Map());
+  const scrollCacheRef = useRef<Map<string, number>>(new Map());
   const themeCompRef = useRef(new Compartment());
   const errLineCompRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
@@ -307,23 +313,22 @@ export function CodeEditor({
   onSaveRef.current = onSave;
   onRunRef.current = onRun;
 
+  const effectiveKey = docKey ?? filename;
+  const activeKeyRef = useRef<string>(effectiveKey);
   const ext = filename.toLowerCase().split(".").pop() ?? "";
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-
+  const createFileState = (docText: string, fileExt: string) => {
     const langExt =
-      ext === "py" ? python() : ext === "toml" ? tomlLanguage : rhaiLanguage;
+      fileExt === "py" ? python() : fileExt === "toml" ? tomlLanguage : rhaiLanguage;
 
-    const state = EditorState.create({
-      doc: value,
+    return EditorState.create({
+      doc: docText,
       extensions: [
         basicSetup,
         langExt,
         themeCompRef.current.of(buildThemeExtensions(theme)),
         errLineCompRef.current.of(buildErrorLineExtensions(errorLine)),
-        autocompletion({ override: [quantCompletions(ext === "py")] }),
+        autocompletion({ override: [quantCompletions(fileExt === "py")] }),
         keymap.of([
           {
             key: "Mod-s",
@@ -357,15 +362,56 @@ export function CodeEditor({
         }),
       ],
     });
+  };
 
-    const view = new EditorView({ state, parent: el });
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const cache = stateCacheRef?.current ?? localCacheRef.current;
+    const cached = cache.get(effectiveKey);
+    const initialState =
+      cached && cached.doc.toString() === value ? cached : createFileState(value, ext);
+
+    const view = new EditorView({ state: initialState, parent: el });
+    view.scrollDOM.scrollTop = scrollCacheRef.current.get(effectiveKey) ?? 0;
     viewRef.current = view;
+    activeKeyRef.current = effectiveKey;
+
     return () => {
+      const currentCache = stateCacheRef?.current ?? localCacheRef.current;
+      currentCache.set(activeKeyRef.current, view.state);
+      scrollCacheRef.current.set(activeKeyRef.current, view.scrollDOM.scrollTop);
       view.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ext]);
+  }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const prevKey = activeKeyRef.current;
+    if (prevKey === effectiveKey) return;
+
+    const cache = stateCacheRef?.current ?? localCacheRef.current;
+    cache.set(prevKey, view.state);
+    scrollCacheRef.current.set(prevKey, view.scrollDOM.scrollTop);
+    activeKeyRef.current = effectiveKey;
+
+    const cached = cache.get(effectiveKey);
+    const nextState =
+      cached && cached.doc.toString() === value ? cached : createFileState(value, ext);
+    view.setState(nextState);
+    view.dispatch({
+      effects: [
+        themeCompRef.current.reconfigure(buildThemeExtensions(theme)),
+        errLineCompRef.current.reconfigure(buildErrorLineExtensions(errorLine)),
+      ],
+    });
+    view.scrollDOM.scrollTop = scrollCacheRef.current.get(effectiveKey) ?? 0;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveKey]);
 
   useEffect(() => {
     const view = viewRef.current;

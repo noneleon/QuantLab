@@ -119,7 +119,12 @@ export function ObjectStorePage() {
                     </td>
                     <td className="mono muted" style={{ fontSize: 11 }}>{it.updated_at.slice(0, 19)}</td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <button className="btn-ghost btn-sm" onClick={() => void handleDelete(it.key)}>
+                      <button
+                        className="btn-ghost btn-sm"
+                        title={`Delete key ${it.key}`}
+                        aria-label={`Delete key ${it.key}`}
+                        onClick={() => void handleDelete(it.key)}
+                      >
                         <IconTrash size={12} />
                       </button>
                     </td>

@@ -10,8 +10,10 @@ import {
   type ParamRange,
   type StrategyProject,
 } from "../api";
+import { heatmapCellStyle } from "../components/Charts";
 import { IconPlay, IconPlus, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
+import { useTheme } from "../theme";
 
 function inferParamRanges(parameters: Record<string, unknown>): ParamRange[] {
   const numericEntries: { name: string; val: number }[] = [];
@@ -65,6 +67,7 @@ function inferParamRanges(parameters: Record<string, unknown>): ParamRange[] {
 
 export function OptimizerPage() {
   const { notify } = useToast();
+  const { theme } = useTheme();
   const [projects, setProjects] = useState<StrategyProject[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [history, setHistory] = useState<OptimizationResult[]>([]);
@@ -206,7 +209,7 @@ export function OptimizerPage() {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(340px, 380px) minmax(0, 1fr)", gap: 14 }}>
+      <div className="split-workspace">
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="card-title">Optimization Job Setup</div>
           <div className="form-row">
@@ -310,15 +313,7 @@ export function OptimizerPage() {
             </div>
           </div>
           {ranges.map((r, idx) => (
-            <div
-              key={`${r.name}-${idx}`}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "86px 54px 54px 52px auto auto",
-                gap: 4,
-                alignItems: "center",
-              }}
-            >
+            <div key={`${r.name}-${idx}`} className="param-range-row">
               <input
                 value={r.name}
                 onChange={(e) =>
@@ -377,6 +372,7 @@ export function OptimizerPage() {
               <button
                 className="btn-ghost btn-sm"
                 onClick={() => setRanges((prev) => prev.filter((_, i) => i !== idx))}
+                aria-label={`Remove parameter ${r.name}`}
               >
                 <IconTrash size={11} />
               </button>
@@ -504,7 +500,7 @@ export function OptimizerPage() {
                     </span>
                     <span className="mono muted">{activeResult.objective}</span>
                   </div>
-                  <div style={{ overflowX: "auto" }}>
+                  <div className="table-scroll">
                     <table className="heatmap-table">
                       <thead>
                         <tr>
@@ -535,15 +531,15 @@ export function OptimizerPage() {
                                 val === undefined
                                   ? 0
                                   : (val - heatmap2D.minObj) / span;
-                              const bg =
+                              const cellStyle =
                                 val === undefined
-                                  ? "var(--bg-subtle)"
-                                  : `rgba(16, 185, 129, ${(0.1 + norm * 0.5).toFixed(2)})`;
+                                  ? heatmapCellStyle("neutral", 0, theme)
+                                  : heatmapCellStyle("pos", norm, theme);
                               return (
                                 <td
                                   key={xv}
                                   className="heatmap-cell"
-                                  style={{ background: bg }}
+                                  style={cellStyle}
                                 >
                                   {val === undefined ? "—" : val.toFixed(2)}
                                 </td>
@@ -557,7 +553,7 @@ export function OptimizerPage() {
                 </div>
               )}
 
-              <div className="card" style={{ padding: 0, overflow: "auto", maxHeight: 440 }}>
+              <div className="card table-scroll" style={{ padding: 0, overflowY: "auto", maxHeight: 440 }}>
                 <table className="data-table">
                   <thead>
                     <tr>

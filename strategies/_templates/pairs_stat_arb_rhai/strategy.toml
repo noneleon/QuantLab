@@ -3,6 +3,7 @@ description = "Multi-asset SPY vs QQQ statistical arbitrage using rolling Z-Scor
 language = "rhai"
 entry_file = "main.rhai"
 default_dataset = "synth-spy-1m"
+resolution = "minute"
 tags = ["stat-arb", "pairs", "multi-asset", "rhai"]
 updated_at = "2026-12-20T00:00:00Z"
 

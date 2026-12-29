@@ -55,7 +55,7 @@ pub struct PaperDeployRequest {
     #[serde(default)]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: Option<RiskConfig>,
     #[serde(default)]
     pub ibkr: IbkrConfig,
 }
@@ -146,11 +146,16 @@ struct LiveSessionHandle {
     ws_tx: broadcast::Sender<PaperWsEvent>,
 }
 
+pub const DEFAULT_MAX_ACTIVE_PAPER_SESSIONS: usize = 8;
+pub const DEFAULT_MAX_RETAINED_STOPPED_SESSIONS: usize = 24;
+
 pub type ObjectStorePersistFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct PaperEngineManager {
     sessions: DashMap<String, LiveSessionHandle>,
     persist_store: Option<ObjectStorePersistFn>,
+    max_active_sessions: usize,
+    max_retained_stopped: usize,
 }
 
 impl Default for PaperEngineManager {
@@ -161,15 +166,50 @@ impl Default for PaperEngineManager {
 
 impl PaperEngineManager {
     pub fn new() -> Self {
+        let max_active = std::env::var("QUANTLAB_MAX_PAPER_SESSIONS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or(DEFAULT_MAX_ACTIVE_PAPER_SESSIONS);
         Self {
             sessions: DashMap::new(),
             persist_store: None,
+            max_active_sessions: max_active,
+            max_retained_stopped: DEFAULT_MAX_RETAINED_STOPPED_SESSIONS,
         }
     }
 
     pub fn with_object_store_sink(mut self, sink: ObjectStorePersistFn) -> Self {
         self.persist_store = Some(sink);
         self
+    }
+
+    pub fn with_max_active_sessions(mut self, max_active: usize) -> Self {
+        self.max_active_sessions = max_active.max(1);
+        self
+    }
+
+    fn prune_stopped_history(&self) {
+        let mut stopped: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let snap = e.value().snapshot.read();
+                if !snap.running {
+                    Some((e.key().clone(), snap.created_at.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if stopped.len() <= self.max_retained_stopped {
+            return;
+        }
+        stopped.sort_by(|a, b| a.1.cmp(&b.1)); // oldest first
+        let excess = stopped.len() - self.max_retained_stopped;
+        for (old_id, _) in stopped.into_iter().take(excess) {
+            self.sessions.remove(&old_id);
+        }
     }
 
     pub fn list(&self) -> Vec<PaperSessionSnapshot> {
@@ -204,13 +244,40 @@ impl PaperEngineManager {
         req: PaperDeployRequest,
         initial_object_store: HashMap<String, String>,
     ) -> Result<PaperSessionSnapshot> {
+        self.prune_stopped_history();
+        let active_count = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().snapshot.read().running)
+            .count();
+        if active_count >= self.max_active_sessions {
+            return Err(anyhow!(
+                "Maximum concurrent active paper/live sessions ({}) reached; stop an existing session before deploying a new one",
+                self.max_active_sessions
+            ));
+        }
+
         let id = Uuid::new_v4().to_string();
         let symbol = req.symbol.trim().to_uppercase();
         if symbol.is_empty() {
             return Err(anyhow!("Target symbol cannot be empty"));
         }
-
         let venue = req.execution_venue;
+        for part in symbol.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match venue {
+                ExecutionVenue::LocalPaper => {
+                    crate::adapters::validate_market_symbol(token)?;
+                }
+                ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
+                    crate::ibkr::validate_ibkr_symbol_spec(token)?;
+                }
+            }
+        }
+
         let mut ibkr_cfg = req.ibkr.clone();
         match venue {
             ExecutionVenue::LocalPaper => {}
@@ -379,6 +446,12 @@ impl PaperEngineManager {
                 (false, None, None, None)
             };
 
+        let min_tick_ms = match project.manifest.language {
+            StrategyLanguage::Python => 5,
+            StrategyLanguage::Rhai => 1,
+        };
+        let effective_tick_ms = req.tick_interval_ms.clamp(min_tick_ms, 5_000);
+        let risk_cfg = req.risk.unwrap_or_default();
         let exec_cfg = req.execution.normalized();
         let portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
         let init_snap = PaperSessionSnapshot {
@@ -390,14 +463,14 @@ impl PaperEngineManager {
             execution_venue: venue,
             feed_source: effective_feed,
             resolution,
-            tick_interval_ms: req.tick_interval_ms.clamp(1, 5_000),
+            tick_interval_ms: effective_tick_ms,
             running: true,
-            kill_switch_active: req.risk.kill_switch_active,
+            kill_switch_active: risk_cfg.kill_switch_active,
             broker_connected,
             broker_account,
             broker_endpoint,
             broker_server_version,
-            risk_config: req.risk.clone(),
+            risk_config: risk_cfg.clone(),
             portfolio: portfolio.snapshot(now_ns()),
             last_tick: None,
             orderbook: None,
@@ -443,7 +516,7 @@ impl PaperEngineManager {
                 persist_store,
                 portfolio,
                 exec_cfg,
-                req.risk,
+                risk_cfg,
                 req.start_price.max(0.01),
                 logs,
                 shared_snap,
@@ -458,7 +531,7 @@ impl PaperEngineManager {
                 effective_feed,
                 resolution,
                 schedules,
-                req.tick_interval_ms.clamp(1, 5_000),
+                effective_tick_ms,
                 req.start_price.max(0.01),
                 runtime,
                 indicators,
@@ -467,7 +540,7 @@ impl PaperEngineManager {
                 persist_store,
                 portfolio,
                 exec_cfg,
-                req.risk,
+                risk_cfg,
                 logs,
                 shared_snap,
                 cmd_rx,
@@ -536,13 +609,42 @@ impl PaperEngineManager {
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        if let Some(entry) = self.sessions.get(id) {
-            let _ = entry.value().stop_tx.send(true);
-            let _ = entry.value().cmd_tx.send(SessionCommand::Stop).await;
-            Ok(())
-        } else {
-            Err(anyhow!("Execution session not found: {id}"))
+        let (stop_tx, cmd_tx, snap_arc) = {
+            let entry = self
+                .sessions
+                .get(id)
+                .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+            (
+                entry.value().stop_tx.clone(),
+                entry.value().cmd_tx.clone(),
+                entry.value().snapshot.clone(),
+            )
+        };
+        let _ = stop_tx.send(true);
+        let _ = cmd_tx.send(SessionCommand::Stop).await;
+        for _ in 0..25 {
+            if !snap_arc.read().running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        Ok(())
+    }
+
+    pub fn delete_stopped(&self, id: &str) -> Result<()> {
+        {
+            let entry = self
+                .sessions
+                .get(id)
+                .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+            if entry.value().snapshot.read().running {
+                return Err(anyhow!(
+                    "Cannot delete active execution session {id}; stop the session first"
+                ));
+            }
+        }
+        self.sessions.remove(id);
+        Ok(())
     }
 }
 
@@ -3378,6 +3480,73 @@ mod tests {
                 .any(|l| l.level == "WARN" && l.message.contains("reconciliation drift")),
             "Expected reconciliation drift warning when broker_qty != shadow_qty"
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_active_session_quota_and_delete_stopped() {
+        use quantlab_runtime::StrategyProjectStore;
+
+        let tmp = std::env::temp_dir().join(format!("quantlab_paper_quota_{}", Uuid::new_v4()));
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store =
+            StrategyProjectStore::open_with_workspace(&repo_root, &tmp.join("workspace")).unwrap();
+        let proj = store.get_project("sma_crossover_rhai").unwrap();
+        let proj_dir = store.project_dir(&proj.id).unwrap();
+        let runtime_dir = repo_root.join("runtime");
+
+        let mgr = PaperEngineManager::new().with_max_active_sessions(2);
+        let mk_req = || PaperDeployRequest {
+            project_id: proj.id.clone(),
+            symbol: "SPY".into(),
+            execution_venue: ExecutionVenue::LocalPaper,
+            feed_source: MarketFeedSource::SimulatedTick,
+            resolution: Some(Resolution::Second),
+            tick_interval_ms: 250,
+            start_price: 480.0,
+            parameters: HashMap::new(),
+            execution: ExecutionConfig::default(),
+            risk: Some(RiskConfig::default()),
+            ibkr: IbkrConfig::default(),
+        };
+
+        let s1 = mgr
+            .deploy(proj.clone(), proj_dir.clone(), runtime_dir.clone(), mk_req(), HashMap::new())
+            .await
+            .unwrap();
+        let s2 = mgr
+            .deploy(proj.clone(), proj_dir.clone(), runtime_dir.clone(), mk_req(), HashMap::new())
+            .await
+            .unwrap();
+
+        // 3rd active session must be rejected by the quota guard
+        let third_err = mgr
+            .deploy(proj.clone(), proj_dir.clone(), runtime_dir.clone(), mk_req(), HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(third_err.to_string().contains("Maximum concurrent active"));
+
+        // Active session cannot be deleted before stopping
+        assert!(mgr.delete_stopped(&s1.id).is_err());
+
+        // Stopping s1 frees quota and enables deletion
+        mgr.stop(&s1.id).await.unwrap();
+        mgr.delete_stopped(&s1.id).unwrap();
+        assert!(mgr.get(&s1.id).is_err());
+
+        let s3 = mgr
+            .deploy(proj.clone(), proj_dir.clone(), runtime_dir.clone(), mk_req(), HashMap::new())
+            .await
+            .unwrap();
+        mgr.stop(&s2.id).await.unwrap();
+        mgr.stop(&s3.id).await.unwrap();
+        mgr.delete_stopped(&s2.id).unwrap();
+        mgr.delete_stopped(&s3.id).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

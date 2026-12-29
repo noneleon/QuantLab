@@ -619,3 +619,118 @@ pub fn downsample_slice<T: Clone>(items: &[T], max_points: usize) -> Vec<T> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_fill(
+        id: &str,
+        symbol: &str,
+        side: OrderSide,
+        quantity: f64,
+        price: f64,
+        fee: f64,
+        ts_ns: i64,
+    ) -> Fill {
+        Fill {
+            fill_id: id.into(),
+            order_id: format!("ord-{id}"),
+            symbol: symbol.into(),
+            side,
+            quantity,
+            price,
+            fee,
+            slippage: 0.0,
+            ts_ns,
+            realized_pnl: 0.0,
+            is_maker: false,
+        }
+    }
+
+    #[test]
+    fn extract_round_trips_handles_partial_fills_and_long_to_short_flips() {
+        // Partial Long buildup: Buy 6 @ 100 (fee 0.60), Buy 4 @ 105 (fee 0.40) -> 10 long
+        // Position flip: Sell 15 @ 110 (fee 1.50, $0.10/sh) -> closes 6 + 4 Long, opens 5 Short @ 110
+        // Close Short: Buy 5 @ 104 (fee 0.50, $0.10/sh) -> closes 5 Short
+        let fills = vec![
+            mk_fill("1", "SPY", OrderSide::Buy, 6.0, 100.0, 0.60, 1_000_000_000),
+            mk_fill("2", "SPY", OrderSide::Buy, 4.0, 105.0, 0.40, 2_000_000_000),
+            mk_fill("3", "SPY", OrderSide::Sell, 15.0, 110.0, 1.50, 5_000_000_000),
+            mk_fill("4", "SPY", OrderSide::Buy, 5.0, 104.0, 0.50, 9_000_000_000),
+        ];
+
+        let rts = extract_round_trips(&fills);
+        assert_eq!(rts.len(), 3);
+
+        // Lot 1: Long 6 from 100 -> 110: gross = +60, fees = 6*(0.10 + 0.10) = 1.20, net = 58.80
+        assert_eq!(rts[0].direction, "Long");
+        assert!((rts[0].quantity - 6.0).abs() < 1e-9);
+        assert!((rts[0].gross_pnl - 60.0).abs() < 1e-9);
+        assert!((rts[0].fees - 1.20).abs() < 1e-9);
+        assert!((rts[0].net_pnl - 58.80).abs() < 1e-9);
+        assert!((rts[0].duration_secs - 4.0).abs() < 1e-9);
+
+        // Lot 2: Long 4 from 105 -> 110: gross = +20, fees = 4*(0.10 + 0.10) = 0.80, net = 19.20
+        assert_eq!(rts[1].direction, "Long");
+        assert!((rts[1].quantity - 4.0).abs() < 1e-9);
+        assert!((rts[1].gross_pnl - 20.0).abs() < 1e-9);
+        assert!((rts[1].net_pnl - 19.20).abs() < 1e-9);
+
+        // Flipped Short 5 from 110 -> 104: gross = (110 - 104)*5 = +30, fees = 5*(0.10 + 0.10) = 1.00, net = 29.00
+        assert_eq!(rts[2].direction, "Short");
+        assert!((rts[2].quantity - 5.0).abs() < 1e-9);
+        assert!((rts[2].gross_pnl - 30.0).abs() < 1e-9);
+        assert!((rts[2].fees - 1.00).abs() < 1e-9);
+        assert!((rts[2].net_pnl - 29.00).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_metrics_matches_analytical_beta_alpha_sharpe_and_var() {
+        let day_ns = 86_400_000_000_000_i64;
+        let t0 = 1_704_067_200_000_000_000_i64;
+        // Benchmark daily returns: +1%, -0.5%, +1.5%, -1%, +2%, +0.5%, -0.8%, +1.2%, +0.9%, -0.4%
+        // Strategy daily return = 2.0 * benchmark_return + 0.001 (exact Beta = 2.0, positive Alpha!)
+        let bench_rets = [0.01, -0.005, 0.015, -0.01, 0.02, 0.005, -0.008, 0.012, 0.009, -0.004];
+        let mut eq = 100_000.0;
+        let mut bench = 100_000.0;
+        let mut peak = eq;
+        let mut curve = vec![EquityPoint {
+            ts_ns: t0,
+            equity: eq,
+            cash: eq,
+            drawdown_pct: 0.0,
+            benchmark: Some(bench),
+        }];
+
+        for (i, &br) in bench_rets.iter().enumerate() {
+            let sr = 2.0 * br + 0.001;
+            eq *= 1.0 + sr;
+            bench *= 1.0 + br;
+            if eq > peak {
+                peak = eq;
+            }
+            let dd = ((peak - eq) / peak) * 100.0;
+            curve.push(EquityPoint {
+                ts_ns: t0 + ((i as i64) + 1) * day_ns,
+                equity: eq,
+                cash: eq,
+                drawdown_pct: dd,
+                benchmark: Some(bench),
+            });
+        }
+
+        let m = compute_metrics(100_000.0, &curve, &[], &[], 0.0, 0.0, 0.0, curve.len(), curve.len());
+        assert!((m.beta - 2.0).abs() < 1e-6, "Expected Beta = 2.0, got {}", m.beta);
+        // Alpha per period = 0.001 -> annualized over 252 days = 25.2%
+        assert!(
+            (m.alpha_pct - 25.2).abs() < 1e-4,
+            "Expected annualized Alpha = 25.2%, got {}",
+            m.alpha_pct
+        );
+        assert!(m.sharpe_ratio > 3.0);
+        assert!(m.sortino_ratio > m.sharpe_ratio);
+        assert!(m.var_95_pct < 0.0);
+        assert!(m.cvar_95_pct <= m.var_95_pct);
+    }
+}

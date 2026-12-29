@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
 import { api, type HealthInfo } from "./api";
@@ -21,20 +21,47 @@ import {
   IconSunMoon,
   IconZap,
 } from "./components/Icons";
+import { ModalDialog } from "./components/ModalDialog";
 import { ToastProvider } from "./components/Toast";
-import { BacktestsPage } from "./pages/BacktestsPage";
-import { DashboardPage } from "./pages/DashboardPage";
-import { DataCatalogPage } from "./pages/DataCatalogPage";
-import { HftLabPage } from "./pages/HftLabPage";
-import { IdeWorkspace } from "./pages/IdeWorkspace";
-import { ManualPage } from "./pages/ManualPage";
-import { ObjectStorePage } from "./pages/ObjectStorePage";
-import { OptimizerPage } from "./pages/OptimizerPage";
-import { PaperTradingPage } from "./pages/PaperTradingPage";
-import { PortfolioLabPage } from "./pages/PortfolioLabPage";
-import { ResearchPage } from "./pages/ResearchPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { getIdeHasDirtyTabs, setIdeHasDirtyTabs } from "./dirtyGuard";
 import { ThemeProvider, useTheme } from "./theme";
+
+const IdeWorkspace = lazy(() =>
+  import("./pages/IdeWorkspace").then((m) => ({ default: m.IdeWorkspace }))
+);
+const DashboardPage = lazy(() =>
+  import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage }))
+);
+const HftLabPage = lazy(() =>
+  import("./pages/HftLabPage").then((m) => ({ default: m.HftLabPage }))
+);
+const ResearchPage = lazy(() =>
+  import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPage }))
+);
+const BacktestsPage = lazy(() =>
+  import("./pages/BacktestsPage").then((m) => ({ default: m.BacktestsPage }))
+);
+const OptimizerPage = lazy(() =>
+  import("./pages/OptimizerPage").then((m) => ({ default: m.OptimizerPage }))
+);
+const PortfolioLabPage = lazy(() =>
+  import("./pages/PortfolioLabPage").then((m) => ({ default: m.PortfolioLabPage }))
+);
+const PaperTradingPage = lazy(() =>
+  import("./pages/PaperTradingPage").then((m) => ({ default: m.PaperTradingPage }))
+);
+const DataCatalogPage = lazy(() =>
+  import("./pages/DataCatalogPage").then((m) => ({ default: m.DataCatalogPage }))
+);
+const ObjectStorePage = lazy(() =>
+  import("./pages/ObjectStorePage").then((m) => ({ default: m.ObjectStorePage }))
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
+const ManualPage = lazy(() =>
+  import("./pages/ManualPage").then((m) => ({ default: m.ManualPage }))
+);
 
 const NAV_GROUPS = [
   {
@@ -77,6 +104,24 @@ function AppInner() {
     typeof window !== "undefined" ? window.innerWidth >= 1180 : true
   );
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [pendingNavTo, setPendingNavTo] = useState<string | null>(null);
+
+  const requestNavigate = useCallback(
+    (to: string) => {
+      const currentFull = `${location.pathname}${location.search}`;
+      if (to === currentFull) return;
+      const leavingIdeWithDirty =
+        location.pathname === "/" &&
+        to !== "/" &&
+        getIdeHasDirtyTabs();
+      if (leavingIdeWithDirty) {
+        setPendingNavTo(to);
+        return;
+      }
+      navigate(to);
+    },
+    [location.pathname, location.search, navigate]
+  );
 
   useEffect(() => {
     const loadHealth = () => {
@@ -131,6 +176,17 @@ function AppInner() {
                     end={item.to === "/"}
                     className={({ isActive }) => `rail-link ${isActive ? "active" : ""}`}
                     title={item.title}
+                    aria-label={item.title}
+                    onClick={(e) => {
+                      if (
+                        location.pathname === "/" &&
+                        item.to !== "/" &&
+                        getIdeHasDirtyTabs()
+                      ) {
+                        e.preventDefault();
+                        setPendingNavTo(item.to);
+                      }
+                    }}
                   >
                     <Icon size={17} />
                     {expanded && <span>{item.title}</span>}
@@ -157,6 +213,7 @@ function AppInner() {
               className="btn-ghost"
               onClick={() => setExpanded((v) => !v)}
               title={expanded ? "Collapse sidebar" : "Expand sidebar"}
+              aria-label={expanded ? "Collapse sidebar" : "Expand sidebar"}
             >
               <IconSidebar size={16} />
             </button>
@@ -164,6 +221,7 @@ function AppInner() {
               className="btn-ghost"
               onClick={toggleTheme}
               title={`Switch to ${theme === "dark" ? "Light" : "Dark"} theme`}
+              aria-label={`Switch to ${theme === "dark" ? "Light" : "Dark"} theme`}
               style={{ fontSize: 11, gap: 5 }}
             >
               {theme === "dark" ? <IconSunMoon size={15} /> : <IconMoon size={14} />}
@@ -178,23 +236,32 @@ function AppInner() {
               <span style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap" }}>
                 {activeNav?.title ?? "QuantLab Workstation"}
               </span>
-              <span className="badge badge-muted">QUANTCONNECT PARITY</span>
+              <span className="badge badge-muted topbar-badge-secondary">
+                QUANTCONNECT PARITY
+              </span>
             </div>
 
-            <div className="cmd-trigger" onClick={() => setCmdOpen(true)}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                <IconSearch size={13} /> Search strategies, datasets, pages, or actions...
+            <button
+              type="button"
+              className="cmd-trigger"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open command palette (Ctrl+K)"
+            >
+              <span className="cmd-trigger-text">
+                <IconSearch size={13} />
+                <span>Search strategies, datasets, pages, or actions...</span>
               </span>
               <span className="kbd">Ctrl K</span>
-            </div>
+            </button>
 
             <div className="topbar-right">
               <button
-                className="btn-sm"
-                onClick={() => navigate("/manual")}
+                className="btn-sm topbar-manual-btn"
+                onClick={() => requestNavigate("/manual")}
                 title="Open Interactive User Manual"
+                aria-label="Open Interactive User Manual"
               >
-                <IconBook size={13} /> Manual
+                <IconBook size={13} /> <span className="topbar-btn-label">Manual</span>
               </button>
 
               <div className="theme-switch" role="group" aria-label="Color Theme">
@@ -218,11 +285,13 @@ function AppInner() {
 
               {health ? (
                 <>
-                  <span className="badge badge-rhai">
+                  <span className="badge badge-rhai topbar-badge-secondary">
                     <IconZap size={11} /> RHAI μs
                   </span>
                   {health.runtimes.python.available && (
-                    <span className="badge badge-python">PYTHON QCAlgorithm</span>
+                    <span className="badge badge-python topbar-badge-secondary">
+                      PYTHON QCAlgorithm
+                    </span>
                   )}
                   <span className="badge badge-ok">HFT + IBKR</span>
                 </>
@@ -233,21 +302,29 @@ function AppInner() {
           </header>
 
           <main className={`content-area ${isIde ? "ide-mode" : ""}`}>
-            <Routes>
-              <Route path="/" element={<IdeWorkspace />} />
-              <Route path="/dashboard" element={<DashboardPage />} />
-              <Route path="/hft" element={<HftLabPage />} />
-              <Route path="/research" element={<ResearchPage />} />
-              <Route path="/backtests" element={<BacktestsPage />} />
-              <Route path="/optimizer" element={<OptimizerPage />} />
-              <Route path="/portfolio" element={<PortfolioLabPage />} />
-              <Route path="/paper" element={<PaperTradingPage />} />
-              <Route path="/data" element={<DataCatalogPage />} />
-              <Route path="/object-store" element={<ObjectStorePage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/manual" element={<ManualPage />} />
-              <Route path="*" element={<IdeWorkspace />} />
-            </Routes>
+            <Suspense
+              fallback={
+                <div className="route-loading muted mono">
+                  Loading workstation module...
+                </div>
+              }
+            >
+              <Routes>
+                <Route path="/" element={<IdeWorkspace />} />
+                <Route path="/dashboard" element={<DashboardPage />} />
+                <Route path="/hft" element={<HftLabPage />} />
+                <Route path="/research" element={<ResearchPage />} />
+                <Route path="/backtests" element={<BacktestsPage />} />
+                <Route path="/optimizer" element={<OptimizerPage />} />
+                <Route path="/portfolio" element={<PortfolioLabPage />} />
+                <Route path="/paper" element={<PaperTradingPage />} />
+                <Route path="/data" element={<DataCatalogPage />} />
+                <Route path="/object-store" element={<ObjectStorePage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/manual" element={<ManualPage />} />
+                <Route path="*" element={<IdeWorkspace />} />
+              </Routes>
+            </Suspense>
           </main>
 
           <footer className="statusbar">
@@ -256,14 +333,20 @@ function AppInner() {
                 <span className="status-dot" />
                 {health ? "RUST ENGINE ONLINE" : "RECONNECTING"}
               </span>
-              <span>{health?.counts.indicators ?? 21} Rust Indicators</span>
-              <span>{health?.counts.projects ?? 0} Dynamic Strategies</span>
-              <span>{health?.counts.datasets ?? 0} Parquet Datasets</span>
+              <span className="statusbar-secondary">
+                {health?.counts.indicators ?? 22} Rust Indicators
+              </span>
+              <span className="statusbar-secondary">
+                {health?.counts.projects ?? 0} Dynamic Strategies
+              </span>
+              <span className="statusbar-secondary">
+                {health?.counts.datasets ?? 0} Parquet Datasets
+              </span>
             </div>
             <div className="statusbar-group">
-              <span>Theme: {theme.toUpperCase()}</span>
+              <span className="statusbar-secondary">Theme: {theme.toUpperCase()}</span>
               <span>{health?.cpu_cores ?? "—"} CPU Cores (Rayon)</span>
-              <span>127.0.0.1:8765</span>
+              <span className="statusbar-secondary">127.0.0.1:8765</span>
             </div>
           </footer>
         </div>
@@ -273,6 +356,25 @@ function AppInner() {
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
         onToggleTheme={toggleTheme}
+        onNavigateRequest={requestNavigate}
+      />
+
+      <ModalDialog
+        open={pendingNavTo !== null}
+        title="Discard unsaved strategy changes?"
+        description="You have unsaved edits in the Strategy IDE. Leaving or switching projects will discard unsaved file changes."
+        confirmLabel="Discard & Continue"
+        cancelLabel="Stay in Editor"
+        danger
+        onConfirm={() => {
+          const target = pendingNavTo;
+          setPendingNavTo(null);
+          if (target) {
+            setIdeHasDirtyTabs(false);
+            navigate(target);
+          }
+        }}
+        onCancel={() => setPendingNavTo(null)}
       />
     </ToastProvider>
   );

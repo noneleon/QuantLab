@@ -6,10 +6,11 @@ import {
   createSeriesMarkers,
   LineSeries,
   type IChartApi,
+  type ISeriesApi,
   type SeriesMarker,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type CSSProperties } from "react";
 
 import {
   fmtLatencyUs,
@@ -27,35 +28,138 @@ import {
 } from "../api";
 import { useTheme, type ThemeMode } from "../theme";
 
-function toUniqueSecSeries<T extends { ts_ns: number }>(
+export const MAX_DISPLAYED_TRADE_MARKERS = 250;
+
+/**
+ * Normalizes nanosecond-timestamped series into strictly ascending `UTCTimestamp` seconds.
+ * - For >= 1-second bar datasets, timestamps map cleanly to integer Unix seconds.
+ * - For sub-second HFT millisecond/microsecond datasets, fractional `UTCTimestamp` seconds
+ *   (with a 1-microsecond monotonic epsilon on exact timestamp collisions) preserve every
+ *   intra-second equity swing, drawdown peak, and microstructure plot point without overwriting.
+ */
+export function toUniqueSecSeries<T extends { ts_ns: number }>(
   points: T[]
 ): (T & { sec: UTCTimestamp })[] {
-  const map = new Map<number, T>();
-  for (const pt of points) {
-    const sec = Math.floor(pt.ts_ns / 1_000_000_000);
-    map.set(sec, pt);
-  }
-  return Array.from(map.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([sec, pt]) => ({ ...pt, sec: sec as UTCTimestamp }));
-}
+  if (points.length === 0) return [];
 
-function toTupleSecSeries(pts: [number, number][]): { time: UTCTimestamp; value: number }[] {
-  const map = new Map<number, number>();
-  for (const [ts, val] of pts) {
-    if (Number.isFinite(val)) {
-      map.set(Math.floor(ts / 1_000_000_000), val);
+  const valid = points.filter((pt) => Number.isFinite(pt.ts_ns));
+  if (valid.length === 0) return [];
+
+  const sorted = [...valid].sort((a, b) => a.ts_ns - b.ts_ns);
+
+  let hasSubSecond = false;
+  for (let i = 0; i < sorted.length; i++) {
+    const ts = sorted[i]!.ts_ns;
+    if (ts % 1_000_000_000 !== 0) {
+      hasSubSecond = true;
+      break;
+    }
+    if (
+      i > 0 &&
+      Math.floor(ts / 1_000_000_000) === Math.floor(sorted[i - 1]!.ts_ns / 1_000_000_000)
+    ) {
+      hasSubSecond = true;
+      break;
     }
   }
-  return Array.from(map.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([sec, value]) => ({ time: sec as UTCTimestamp, value }));
+
+  if (!hasSubSecond) {
+    const map = new Map<number, T>();
+    for (const pt of sorted) {
+      map.set(Math.floor(pt.ts_ns / 1_000_000_000), pt);
+    }
+    return Array.from(map.entries()).map(([sec, pt]) => ({
+      ...pt,
+      sec: sec as UTCTimestamp,
+    }));
+  }
+
+  const out: (T & { sec: UTCTimestamp })[] = [];
+  let prevSec = -Infinity;
+  for (const pt of sorted) {
+    let sec = pt.ts_ns / 1_000_000_000;
+    if (sec <= prevSec) {
+      sec = prevSec + 1e-6;
+    }
+    prevSec = sec;
+    out.push({ ...pt, sec: sec as UTCTimestamp });
+  }
+  return out;
+}
+
+export function toTupleSecSeries(
+  pts: [number, number][]
+): { time: UTCTimestamp; value: number }[] {
+  const valid = pts.filter(([ts, val]) => Number.isFinite(ts) && Number.isFinite(val));
+  if (valid.length === 0) return [];
+  const wrapped = valid.map(([ts_ns, value]) => ({ ts_ns, value }));
+  return toUniqueSecSeries(wrapped).map((p) => ({ time: p.sec, value: p.value }));
+}
+
+function hasFractionalSeconds(times: readonly UTCTimestamp[]): boolean {
+  for (let i = 0; i < times.length; i++) {
+    const t = Number(times[i]);
+    if (!Number.isInteger(t)) return true;
+    if (i > 0 && t - Number(times[i - 1]) < 1) return true;
+  }
+  return false;
+}
+
+function formatUtcSubSecondTimestamp(time: unknown): string {
+  const sec = Number(time);
+  if (!Number.isFinite(sec)) return "";
+  const ms = Math.round(sec * 1000);
+  const d = new Date(ms);
+  const iso = d.toISOString();
+  return Number.isInteger(sec)
+    ? `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`
+    : `${iso.slice(0, 10)} ${iso.slice(11, 23)} UTC`;
+}
+
+/**
+ * Returns theme-aware background and foreground colors for heatmap cells that guarantee
+ * WCAG AA (>= 4.5:1, typically >= 7:1) text contrast across all intensity buckets [0, 1].
+ */
+export function heatmapCellStyle(
+  tone: "pos" | "neg" | "accent" | "neutral",
+  intensity01: number,
+  theme: ThemeMode
+): CSSProperties {
+  if (tone === "neutral") {
+    return {
+      background: "var(--bg-subtle)",
+      color: "var(--muted)",
+    };
+  }
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
+  const isLight = theme === "light";
+  if (isLight) {
+    // Composited over #ffffff with #0f172a foreground (>= 8.5:1 contrast across 0..0.36 alpha)
+    const alpha = (0.1 + clamped * 0.26).toFixed(3);
+    const bg =
+      tone === "pos"
+        ? `rgba(16, 185, 129, ${alpha})`
+        : tone === "neg"
+          ? `rgba(244, 63, 94, ${alpha})`
+          : `rgba(14, 165, 233, ${alpha})`;
+    return { background: bg, color: "#0f172a" };
+  }
+  // Composited over #0c1220 with #f8fafc foreground (>= 7.0:1 contrast across 0..0.42 alpha)
+  const alpha = (0.12 + clamped * 0.3).toFixed(3);
+  const bg =
+    tone === "pos"
+      ? `rgba(5, 150, 105, ${alpha})`
+      : tone === "neg"
+        ? `rgba(225, 29, 72, ${alpha})`
+        : `rgba(2, 132, 199, ${alpha})`;
+  return { background: bg, color: "#f8fafc" };
 }
 
 function makeBaseChart(
   el: HTMLElement,
   height: number,
-  theme: ThemeMode = "dark"
+  theme: ThemeMode = "dark",
+  subSecond = false
 ): IChartApi {
   const isLight = theme === "light";
   return createChart(el, {
@@ -77,10 +181,15 @@ function makeBaseChart(
     rightPriceScale: {
       borderColor: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.16)",
     },
+    localization: subSecond
+      ? {
+          timeFormatter: formatUtcSubSecondTimestamp,
+        }
+      : undefined,
     timeScale: {
       borderColor: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.16)",
       timeVisible: true,
-      secondsVisible: false,
+      secondsVisible: subSecond,
     },
     crosshair: { mode: 0 },
   });
@@ -110,23 +219,24 @@ export function EquityDrawdownChart({
     const el = ref.current;
     if (!el || points.length === 0) return;
 
-    const lineCol = theme === "light" ? "#0284c7" : "#38bdf8";
-    const chart = makeBaseChart(el, height, theme);
+    const isLight = theme === "light";
+    const normalized = toUniqueSecSeries(points);
+    const subSec = hasFractionalSeconds(normalized.map((p) => p.sec));
+    const chart = makeBaseChart(el, height, theme, subSec);
     const eqSeries = chart.addSeries(AreaSeries, {
-      lineColor: lineCol,
-      topColor: theme === "light" ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.28)",
-      bottomColor: "rgba(56, 189, 248, 0.01)",
+      lineColor: isLight ? "#0284c7" : "#38bdf8",
+      topColor: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.28)",
+      bottomColor: isLight ? "rgba(2, 132, 199, 0.02)" : "rgba(56, 189, 248, 0.01)",
       lineWidth: 2,
       title: "Equity",
     });
 
-    const normalized = toUniqueSecSeries(points);
     eqSeries.setData(normalized.map((p) => ({ time: p.sec, value: p.equity })));
 
     const benchPoints = normalized.filter((p) => p.benchmark !== null);
     if (benchPoints.length > 1) {
       const bench = chart.addSeries(LineSeries, {
-        color: theme === "light" ? "#d97706" : "#f59e0b",
+        color: isLight ? "#d97706" : "#f59e0b",
         lineWidth: 1,
         lineStyle: 2,
         title: "Benchmark",
@@ -168,15 +278,17 @@ export function DrawdownChart({
   useEffect(() => {
     const el = ref.current;
     if (!el || points.length === 0) return;
-    const chart = makeBaseChart(el, height, theme);
+    const isLight = theme === "light";
+    const normalized = toUniqueSecSeries(points);
+    const subSec = hasFractionalSeconds(normalized.map((p) => p.sec));
+    const chart = makeBaseChart(el, height, theme, subSec);
     const ddSeries = chart.addSeries(AreaSeries, {
-      lineColor: theme === "light" ? "#dc2626" : "#fb7185",
-      topColor: "rgba(251, 113, 133, 0.03)",
-      bottomColor: "rgba(251, 113, 133, 0.25)",
+      lineColor: isLight ? "#dc2626" : "#fb7185",
+      topColor: isLight ? "rgba(220, 38, 38, 0.03)" : "rgba(251, 113, 133, 0.03)",
+      bottomColor: isLight ? "rgba(220, 38, 38, 0.22)" : "rgba(251, 113, 133, 0.25)",
       lineWidth: 1,
       title: "Drawdown %",
     });
-    const normalized = toUniqueSecSeries(points);
     ddSeries.setData(
       normalized.map((p) => ({ time: p.sec, value: -p.drawdown_pct }))
     );
@@ -212,13 +324,14 @@ export function RollingSharpeChart({
   useEffect(() => {
     const el = ref.current;
     if (!el || points.length === 0) return;
-    const chart = makeBaseChart(el, height, theme);
+    const norm = toUniqueSecSeries(points);
+    const subSec = hasFractionalSeconds(norm.map((p) => p.sec));
+    const chart = makeBaseChart(el, height, theme, subSec);
     const sh = chart.addSeries(LineSeries, {
       color: theme === "light" ? "#7c3aed" : "#a78bfa",
       lineWidth: 2,
       title: "Rolling Sharpe",
     });
-    const norm = toUniqueSecSeries(points);
     sh.setData(norm.map((p) => ({ time: p.sec, value: p.rolling_sharpe })));
     chart.timeScale().fitContent();
     const ro = new ResizeObserver(() => {
@@ -252,6 +365,10 @@ export function CandlestickTradesChart({
 }) {
   const { theme } = useTheme();
   const ref = useRef<HTMLDivElement | null>(null);
+  const cappedNotice =
+    fills.length > MAX_DISPLAYED_TRADE_MARKERS
+      ? `Showing latest ${MAX_DISPLAYED_TRADE_MARKERS} of ${fills.length.toLocaleString()} fill markers`
+      : null;
 
   useEffect(() => {
     const el = ref.current;
@@ -259,7 +376,9 @@ export function CandlestickTradesChart({
 
     const upCol = theme === "light" ? "#059669" : "#10b981";
     const dnCol = theme === "light" ? "#dc2626" : "#fb7185";
-    const chart = makeBaseChart(el, height, theme);
+    const normalized = toUniqueSecSeries(bars);
+    const subSec = hasFractionalSeconds(normalized.map((b) => b.sec));
+    const chart = makeBaseChart(el, height, theme, subSec);
     const candle = chart.addSeries(CandlestickSeries, {
       upColor: upCol,
       downColor: dnCol,
@@ -268,7 +387,6 @@ export function CandlestickTradesChart({
       wickDownColor: dnCol,
     });
 
-    const normalized = toUniqueSecSeries(bars);
     candle.setData(
       normalized.map((b) => ({
         time: b.sec,
@@ -304,11 +422,15 @@ export function CandlestickTradesChart({
         return best as UTCTimestamp;
       };
 
-      const markers: SeriesMarker<UTCTimestamp>[] = fills
-        .slice(0, 250)
+      const displayedFills =
+        fills.length > MAX_DISPLAYED_TRADE_MARKERS
+          ? fills.slice(-MAX_DISPLAYED_TRADE_MARKERS)
+          : fills;
+
+      const markers: SeriesMarker<UTCTimestamp>[] = displayedFills
         .map(
           (f): SeriesMarker<UTCTimestamp> => ({
-            time: nearestBarTime(Math.floor(f.ts_ns / 1_000_000_000)),
+            time: nearestBarTime(f.ts_ns / 1_000_000_000),
             position: f.side === "buy" ? "belowBar" : "aboveBar",
             color: f.side === "buy" ? upCol : dnCol,
             shape: f.side === "buy" ? "arrowUp" : "arrowDown",
@@ -332,10 +454,23 @@ export function CandlestickTradesChart({
   }, [bars, fills, overlays, height, theme]);
 
   return (
-    <div
-      ref={ref}
-      style={{ width: "100%", height, borderRadius: 8, overflow: "hidden" }}
-    />
+    <div style={{ width: "100%" }}>
+      {cappedNotice && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            marginBottom: 4,
+          }}
+        >
+          <span className="badge badge-warn">{cappedNotice}</span>
+        </div>
+      )}
+      <div
+        ref={ref}
+        style={{ width: "100%", height, borderRadius: 8, overflow: "hidden" }}
+      />
+    </div>
   );
 }
 
@@ -352,14 +487,19 @@ export function TupleLineChart({
   useEffect(() => {
     const el = ref.current;
     if (!el || seriesList.length === 0) return;
-    const chart = makeBaseChart(el, height, theme);
-    seriesList.forEach((item, idx) => {
+    const prepared = seriesList.map((item) => ({
+      label: item.label,
+      data: toTupleSecSeries(item.points),
+    }));
+    const subSec = prepared.some((s) => hasFractionalSeconds(s.data.map((d) => d.time)));
+    const chart = makeBaseChart(el, height, theme, subSec);
+    prepared.forEach((item, idx) => {
       const s = chart.addSeries(LineSeries, {
         color: SERIES_COLORS[idx % SERIES_COLORS.length],
         lineWidth: 2,
         title: item.label,
       });
-      s.setData(toTupleSecSeries(item.points));
+      s.setData(item.data);
     });
     chart.timeScale().fitContent();
     const ro = new ResizeObserver(() => {
@@ -396,7 +536,6 @@ export function CustomPlotChart({
     const el = ref.current;
     if (!el || points.length === 0) return;
 
-    const chart = makeBaseChart(el, height, theme);
     const bySeries = new Map<string, PlotPoint[]>();
     for (const pt of points) {
       const arr = bySeries.get(pt.series) ?? [];
@@ -404,14 +543,20 @@ export function CustomPlotChart({
       bySeries.set(pt.series, arr);
     }
 
+    const prepared = Array.from(bySeries.entries()).map(([seriesName, pts]) => ({
+      seriesName,
+      norm: toUniqueSecSeries(pts),
+    }));
+    const subSec = prepared.some((s) => hasFractionalSeconds(s.norm.map((p) => p.sec)));
+    const chart = makeBaseChart(el, height, theme, subSec);
+
     let colorIdx = 0;
-    for (const [seriesName, pts] of bySeries.entries()) {
+    for (const { seriesName, norm } of prepared) {
       const s = chart.addSeries(LineSeries, {
         color: SERIES_COLORS[colorIdx % SERIES_COLORS.length],
         lineWidth: 2,
         title: seriesName,
       });
-      const norm = toUniqueSecSeries(pts);
       s.setData(norm.map((p) => ({ time: p.sec, value: p.value })));
       colorIdx += 1;
     }
@@ -457,15 +602,19 @@ export function MultiEquityCompareChart({
     if (!el || seriesList.length === 0) return;
 
     if (mode === "calendar") {
-      const chart = makeBaseChart(el, height, theme);
-      seriesList.forEach((item, idx) => {
+      const prepared = seriesList.map((item) => ({
+        label: item.label,
+        norm: toUniqueSecSeries(item.points),
+      }));
+      const subSec = prepared.some((s) => hasFractionalSeconds(s.norm.map((p) => p.sec)));
+      const chart = makeBaseChart(el, height, theme, subSec);
+      prepared.forEach((item, idx) => {
         const s = chart.addSeries(LineSeries, {
           color: SERIES_COLORS[idx % SERIES_COLORS.length],
           lineWidth: 2,
           title: item.label,
         });
-        const norm = toUniqueSecSeries(item.points);
-        s.setData(norm.map((p) => ({ time: p.sec, value: p.equity })));
+        s.setData(item.norm.map((p) => ({ time: p.sec, value: p.equity })));
       });
       chart.timeScale().fitContent();
       const ro = new ResizeObserver(() => {
@@ -478,8 +627,6 @@ export function MultiEquityCompareChart({
       };
     }
 
-    // Normalized progress mode (0%..100% progress, cumulative return %):
-    // Aligns strategies tested on different datasets, years, or resolutions (Daily vs 1m vs Tick)
     const STEPS = 200;
     const BASE_SEC = 1704067200; // 2024-01-01 UTC anchor
     const chart = makeBaseChart(el, height, theme);
@@ -543,42 +690,59 @@ export function LivePaperMiniChart({
 }) {
   const { theme } = useTheme();
   const ref = useRef<HTMLDivElement | null>(null);
+  const bundleRef = useRef<{
+    chart: IChartApi;
+    pxSeries: ISeriesApi<"Line">;
+    eqSeries: ISeriesApi<"Area">;
+  } | null>(null);
+  const streamStateRef = useRef<{
+    firstTs: number;
+    lastTs: number;
+    count: number;
+    initialized: boolean;
+  }>({
+    firstTs: -Infinity,
+    lastTs: -Infinity,
+    count: 0,
+    initialized: false,
+  });
 
+  // Mount chart instance ONCE per [height, theme]; never destroy/recreate on 1 Hz history ticks.
   useEffect(() => {
     const el = ref.current;
-    if (!el || history.length < 2) return;
-    const chart = makeBaseChart(el, height, theme);
+    if (!el) return;
+    const isLight = theme === "light";
+    const chart = makeBaseChart(el, height, theme, true);
     chart.applyOptions({
       timeScale: { timeVisible: true, secondsVisible: true },
       leftPriceScale: {
         visible: true,
-        borderColor: theme === "light" ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.16)",
+        borderColor: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.16)",
       },
     });
 
     const pxSeries = chart.addSeries(LineSeries, {
-      color: theme === "light" ? "#d97706" : "#f59e0b",
+      color: isLight ? "#d97706" : "#f59e0b",
       lineWidth: 2,
       priceScaleId: "left",
       title: "Price",
     });
     const eqSeries = chart.addSeries(AreaSeries, {
-      lineColor: theme === "light" ? "#0284c7" : "#38bdf8",
-      topColor: "rgba(56, 189, 248, 0.22)",
-      bottomColor: "rgba(56, 189, 248, 0.01)",
+      lineColor: isLight ? "#0284c7" : "#38bdf8",
+      topColor: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.24)",
+      bottomColor: isLight ? "rgba(2, 132, 199, 0.02)" : "rgba(56, 189, 248, 0.01)",
       lineWidth: 2,
       priceScaleId: "right",
       title: "Equity",
     });
 
-    const dedup = new Map<number, { price: number; equity: number }>();
-    for (const h of history) {
-      dedup.set(h.ts_sec, { price: h.price, equity: h.equity });
-    }
-    const sorted = Array.from(dedup.entries()).sort((a, b) => a[0] - b[0]);
-    pxSeries.setData(sorted.map(([t, v]) => ({ time: t as UTCTimestamp, value: v.price })));
-    eqSeries.setData(sorted.map(([t, v]) => ({ time: t as UTCTimestamp, value: v.equity })));
-    chart.timeScale().fitContent();
+    bundleRef.current = { chart, pxSeries, eqSeries };
+    streamStateRef.current = {
+      firstTs: -Infinity,
+      lastTs: -Infinity,
+      count: 0,
+      initialized: false,
+    };
 
     const ro = new ResizeObserver(() => {
       if (el.clientWidth > 0) chart.applyOptions({ width: el.clientWidth });
@@ -586,32 +750,107 @@ export function LivePaperMiniChart({
     ro.observe(el);
     return () => {
       ro.disconnect();
+      bundleRef.current = null;
       chart.remove();
     };
+  }, [height, theme]);
+
+  // Incrementally push incoming ticks via series.update(...) while preserving user zoom/pan.
+  useEffect(() => {
+    const bundle = bundleRef.current;
+    if (!bundle) return;
+    const { chart, pxSeries, eqSeries } = bundle;
+
+    if (history.length < 2) {
+      if (streamStateRef.current.initialized) {
+        pxSeries.setData([]);
+        eqSeries.setData([]);
+        streamStateRef.current = {
+          firstTs: -Infinity,
+          lastTs: -Infinity,
+          count: 0,
+          initialized: false,
+        };
+      }
+      return;
+    }
+
+    const dedup = new Map<number, { price: number; equity: number }>();
+    for (const h of history) {
+      if (Number.isFinite(h.ts_sec) && Number.isFinite(h.price) && Number.isFinite(h.equity)) {
+        dedup.set(h.ts_sec, { price: h.price, equity: h.equity });
+      }
+    }
+    const sorted = Array.from(dedup.entries()).sort((a, b) => a[0] - b[0]);
+    if (sorted.length < 2) return;
+
+    const firstTs = sorted[0]![0];
+    const lastTs = sorted[sorted.length - 1]![0];
+    const st = streamStateRef.current;
+
+    const canIncrementalUpdate =
+      st.initialized &&
+      sorted.length >= st.count &&
+      firstTs >= st.firstTs &&
+      lastTs >= st.lastTs;
+
+    if (canIncrementalUpdate) {
+      for (let i = Math.max(0, st.count - 1); i < sorted.length; i++) {
+        const [t, v] = sorted[i]!;
+        if (t >= st.lastTs) {
+          pxSeries.update({ time: t as UTCTimestamp, value: v.price });
+          eqSeries.update({ time: t as UTCTimestamp, value: v.equity });
+        }
+      }
+      streamStateRef.current = {
+        firstTs,
+        lastTs,
+        count: sorted.length,
+        initialized: true,
+      };
+    } else {
+      pxSeries.setData(sorted.map(([t, v]) => ({ time: t as UTCTimestamp, value: v.price })));
+      eqSeries.setData(sorted.map(([t, v]) => ({ time: t as UTCTimestamp, value: v.equity })));
+      chart.timeScale().fitContent();
+      streamStateRef.current = {
+        firstTs,
+        lastTs,
+        count: sorted.length,
+        initialized: true,
+      };
+    }
   }, [history, height, theme]);
 
-  if (history.length < 2) {
-    return (
-      <div
-        className="muted"
-        style={{
-          height,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          fontSize: 12,
-        }}
-      >
-        Waiting for live market ticks to plot dual-axis Price &amp; Equity stream...
-      </div>
-    );
-  }
-
   return (
-    <div
-      ref={ref}
-      style={{ width: "100%", height, borderRadius: 8, overflow: "hidden" }}
-    />
+    <div style={{ position: "relative", width: "100%", height }}>
+      <div
+        ref={ref}
+        style={{
+          width: "100%",
+          height,
+          borderRadius: 8,
+          overflow: "hidden",
+          visibility: history.length < 2 ? "hidden" : "visible",
+        }}
+      />
+      {history.length < 2 && (
+        <div
+          className="muted"
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontSize: 12,
+            textAlign: "center",
+            padding: "0 12px",
+          }}
+        >
+          Waiting for live market ticks to plot dual-axis Price &amp; Equity stream...
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -742,6 +981,7 @@ export function TradePnlDistributionChart({
 }
 
 export function MonthlyReturnsHeatmap({ cells }: { cells: MonthlyReturnCell[] }) {
+  const { theme } = useTheme();
   const years = useMemo(() => {
     const map = new Map<number, (number | null)[]>();
     for (const c of cells) {
@@ -762,16 +1002,14 @@ export function MonthlyReturnsHeatmap({ cells }: { cells: MonthlyReturnCell[] })
     );
   }
 
-  const cellBg = (val: number | null) => {
-    if (val === null) return "var(--bg-subtle)";
-    const intensity = Math.min(0.48, Math.abs(val) / 14);
-    return val >= 0
-      ? `rgba(16, 185, 129, ${0.12 + intensity})`
-      : `rgba(244, 63, 94, ${0.12 + intensity})`;
+  const cellStyle = (val: number | null): CSSProperties => {
+    if (val === null) return heatmapCellStyle("neutral", 0, theme);
+    const intensity = Math.min(1, Math.abs(val) / 14);
+    return heatmapCellStyle(val >= 0 ? "pos" : "neg", intensity, theme);
   };
 
   return (
-    <div style={{ overflowX: "auto" }}>
+    <div className="table-scroll">
       <table className="heatmap-table">
         <thead>
           <tr>
@@ -800,10 +1038,7 @@ export function MonthlyReturnsHeatmap({ cells }: { cells: MonthlyReturnCell[] })
                   <td
                     key={idx}
                     className="heatmap-cell"
-                    style={{
-                      background: cellBg(v),
-                      color: v === null ? "var(--muted)" : "var(--text)",
-                    }}
+                    style={cellStyle(v)}
                   >
                     {v === null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`}
                   </td>
@@ -811,7 +1046,7 @@ export function MonthlyReturnsHeatmap({ cells }: { cells: MonthlyReturnCell[] })
                 <td
                   className="heatmap-cell"
                   style={{
-                    background: cellBg(ytdPct),
+                    ...cellStyle(ytdPct),
                     fontWeight: 800,
                   }}
                 >
@@ -925,17 +1160,14 @@ export function CorrelationMatrixGrid({
   labels: string[];
   matrix: number[][];
 }) {
+  const { theme } = useTheme();
   if (labels.length === 0) return null;
-  const bg = (c: number) => {
-    const a = Math.min(0.55, Math.abs(c) * 0.55);
-    return c >= 0
-      ? `rgba(2, 132, 199, ${a})`
-      : `rgba(244, 63, 94, ${a})`;
-  };
+  const cellStyle = (c: number) =>
+    heatmapCellStyle(c >= 0 ? "accent" : "neg", Math.min(1, Math.abs(c)), theme);
   const shortLabel = (s: string) => (s.length > 16 ? `${s.slice(0, 15)}…` : s);
 
   return (
-    <div style={{ overflowX: "auto" }}>
+    <div className="table-scroll">
       <table className="heatmap-table">
         <thead>
           <tr>
@@ -968,7 +1200,7 @@ export function CorrelationMatrixGrid({
                   <td
                     key={c}
                     className="heatmap-cell"
-                    style={{ background: bg(val) }}
+                    style={cellStyle(val)}
                   >
                     {val.toFixed(2)}
                   </td>

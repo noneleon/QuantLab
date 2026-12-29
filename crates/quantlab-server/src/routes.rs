@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Multipart, Path as AxumPath, Query, State,
+        DefaultBodyLimit, Multipart, Path as AxumPath, Query, State,
     },
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -13,7 +13,9 @@ use quantlab_core::{
     list_supported_indicators, AssetClass, Bar, BarConsolidator, DataProvenance, MarketEvent,
     Resolution, RiskConfig, StrategyLanguage,
 };
-use quantlab_data::{DataCatalog, SyntheticBarSpec, SyntheticTickSpec};
+use quantlab_data::{
+    sanitize_dataset_filename, DataCatalog, SyntheticBarSpec, SyntheticTickSpec, TempFileGuard,
+};
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars, render_backtest_html_report,
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
 use crate::db::PlatformDb;
@@ -80,6 +83,17 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
+pub const DEFAULT_MAX_UPLOAD_MB: usize = 256;
+
+pub fn max_upload_bytes() -> usize {
+    let mb = std::env::var("QUANTLAB_MAX_UPLOAD_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 2048))
+        .unwrap_or(DEFAULT_MAX_UPLOAD_MB);
+    mb * 1024 * 1024
+}
+
 pub fn build_api_router(state: Arc<AppState>) -> Router {
     Router::new()
         // System & Platform
@@ -106,7 +120,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{id}/files/rename", post(rename_project_file))
         // Datasets (CSV + Parquet + Synthetic + Public Historical Fetcher)
         .route("/api/datasets", get(list_datasets))
-        .route("/api/datasets/upload", post(upload_dataset))
+        .route(
+            "/api/datasets/upload",
+            post(upload_dataset).layer(DefaultBodyLimit::max(max_upload_bytes())),
+        )
         .route("/api/datasets/fetch", post(fetch_public_dataset))
         .route("/api/datasets/ibkr", post(fetch_ibkr_dataset))
         .route("/api/datasets/synthetic/bars", post(generate_synth_bars))
@@ -128,7 +145,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/optimizations", get(list_optimizations).post(execute_optimization))
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
-        .route("/api/paper/{id}", get(get_paper_session))
+        .route("/api/paper/{id}", get(get_paper_session).delete(delete_paper_session))
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
         .route("/api/paper/{id}/cancel/{order_id}", post(paper_cancel_one))
@@ -413,14 +430,13 @@ async fn export_dataset_csv(
     State(st): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let safe_name = sanitize_dataset_filename(&name);
     let csv = run_blocking(move || st.catalog.export_csv(&name)).await?;
+    let disposition = format!("attachment; filename=\"{safe_name}.csv\"");
     Ok((
         [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"dataset.csv\"",
-            ),
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
         ],
         csv,
     ))
@@ -941,9 +957,15 @@ async fn upload_dataset(
     let mut provenance = DataProvenance::RealHistorical;
     let mut is_tick = false;
     let mut filename = "upload.csv".to_string();
-    let mut file_bytes: Vec<u8> = Vec::new();
+    let max_bytes = max_upload_bytes();
+    let tmp_guard = TempFileGuard::new(
+        st.catalog
+            .root_dir()
+            .join(format!("upload_{}.tmp", uuid::Uuid::new_v4())),
+    );
+    let mut written_bytes: usize = 0;
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| anyhow::anyhow!("multipart error: {e}"))?
@@ -976,28 +998,51 @@ async fn upload_dataset(
                 if let Some(fname) = field.file_name() {
                     filename = fname.to_string();
                 }
-                file_bytes = field
-                    .bytes()
+                let mut out_file = tokio::fs::File::create(tmp_guard.path())
                     .await
-                    .map_err(|e| anyhow::anyhow!("read upload bytes: {e}"))?
-                    .to_vec();
+                    .map_err(|e| anyhow::anyhow!("create upload staging file: {e}"))?;
+                written_bytes = 0;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("read upload chunk: {e}"))?
+                {
+                    written_bytes = written_bytes.saturating_add(chunk.len());
+                    if written_bytes > max_bytes {
+                        return Err(anyhow::anyhow!(
+                            "Uploaded file exceeds maximum allowed size ({} MiB)",
+                            max_bytes / (1024 * 1024)
+                        )
+                        .into());
+                    }
+                    out_file
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("write upload chunk: {e}"))?;
+                }
+                out_file
+                    .flush()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("flush upload staging file: {e}"))?;
+                drop(out_file);
             }
             _ => {}
         }
     }
 
-    if file_bytes.is_empty() {
+    if written_bytes == 0 {
         return Err(anyhow::anyhow!("Uploaded file is empty").into());
     }
     if name.trim().is_empty() {
         name = filename
             .trim_end_matches(".csv")
             .trim_end_matches(".parquet")
+            .trim_end_matches(".pq")
             .to_string();
     }
 
     let (info, report) = run_blocking(move || {
-        st.catalog.import_bytes(
+        let res = st.catalog.import_file(
             &name,
             &description,
             &filename,
@@ -1006,8 +1051,10 @@ async fn upload_dataset(
             resolution,
             provenance,
             is_tick,
-            &file_bytes,
-        )
+            tmp_guard.path(),
+        );
+        drop(tmp_guard);
+        res
     })
     .await?;
     Ok(Json(json!({ "dataset": info, "validation": report })))
@@ -1086,10 +1133,13 @@ async fn delete_backtest(
 
 async fn execute_backtest(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<BacktestRequest>,
+    Json(mut req): Json<BacktestRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let rec = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st_bg.db.get_default_risk());
+        }
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
@@ -1098,7 +1148,7 @@ async fn execute_backtest(
         let tx = st_bg.stream_tx.clone();
 
         let rec = run_backtest(
-            None,
+            req.run_id.clone(),
             &project,
             &project_dir,
             &runtime_dir,
@@ -1212,10 +1262,13 @@ async fn list_optimizations(State(st): State<Arc<AppState>>) -> ApiResult<Value>
 
 async fn execute_optimization(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<OptimizationRequest>,
+    Json(mut req): Json<OptimizationRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let res = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st_bg.db.get_default_risk());
+        }
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
@@ -1248,9 +1301,12 @@ async fn execute_hft_analyze(
 
 async fn execute_hft_latency_sweep(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<HftLatencySweepRequest>,
+    Json(mut req): Json<HftLatencySweepRequest>,
 ) -> ApiResult<Value> {
     let res = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st.db.get_default_risk());
+        }
         run_hft_latency_sweep(&req, &st.projects, &st.catalog, &st.runtime_dir)
     })
     .await?;
@@ -1270,19 +1326,31 @@ async fn get_paper_session(
     Ok(Json(json!(st.paper.get(&id)?)))
 }
 
+async fn delete_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    st.paper.delete_stopped(&id)?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
 async fn deploy_paper(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<PaperDeployRequest>,
+    Json(mut req): Json<PaperDeployRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let proj_id = req.project_id.clone();
-    let (project, project_dir, store_map) = run_blocking(move || {
+    let (project, project_dir, store_map, default_risk) = run_blocking(move || {
         let project = st_bg.projects.get_project(&proj_id)?;
         let project_dir = st_bg.projects.project_dir(&proj_id)?;
         let store_map = st_bg.db.load_object_store_map()?;
-        Ok((project, project_dir, store_map))
+        let default_risk = st_bg.db.get_default_risk();
+        Ok((project, project_dir, store_map, default_risk))
     })
     .await?;
+    if req.risk.is_none() {
+        req.risk = Some(default_risk);
+    }
     let snap = st
         .paper
         .deploy(project, project_dir, st.runtime_dir.clone(), req, store_map)

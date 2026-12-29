@@ -835,3 +835,115 @@ pub enum StrategyActionKind {
 fn default_quote_tol_bps() -> f64 {
     0.25
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timestamp_ns_disambiguates_epoch_units_rfc3339_and_naive_dates() {
+        let sec = 1_700_000_000_i64;
+        let expected_ns = sec * 1_000_000_000;
+
+        assert_eq!(parse_timestamp_ns("1700000000"), Some(expected_ns));
+        assert_eq!(
+            parse_timestamp_ns("1700000000123"),
+            Some(expected_ns + 123_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_ns("1700000000123456"),
+            Some(expected_ns + 123_456_000)
+        );
+        assert_eq!(
+            parse_timestamp_ns("1700000000123456789"),
+            Some(expected_ns + 123_456_789)
+        );
+
+        assert_eq!(
+            parse_timestamp_ns("2023-11-14T22:13:20Z"),
+            Some(expected_ns)
+        );
+        assert_eq!(
+            parse_timestamp_ns("2023-11-14T17:13:20-05:00"),
+            Some(expected_ns)
+        );
+        assert_eq!(
+            parse_timestamp_ns("2023-11-14 22:13:20.250"),
+            Some(expected_ns + 250_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_ns("2024-01-01"),
+            Some(1_704_067_200_000_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_ns("2024/01/01"),
+            Some(1_704_067_200_000_000_000)
+        );
+        assert_eq!(parse_timestamp_ns("   "), None);
+        assert_eq!(parse_timestamp_ns("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn execution_config_normalized_enforces_presets_and_cash_account_invariants() {
+        let ib_margin = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::InteractiveBrokers,
+            account_type: AccountType::Margin,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert!((ib_margin.fee_bps - 1.2).abs() < 1e-9);
+        assert!((ib_margin.min_fee - 1.0).abs() < 1e-9);
+        assert!((ib_margin.max_leverage - 4.0).abs() < 1e-9);
+        assert!(ib_margin.allow_short);
+
+        let ib_cash = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::InteractiveBrokers,
+            account_type: AccountType::Cash,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert!(!ib_cash.allow_short);
+        assert!((ib_cash.max_leverage - 1.0).abs() < 1e-9);
+
+        let spot = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::BinanceSpot,
+            account_type: AccountType::Margin,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert_eq!(spot.account_type, AccountType::Cash);
+        assert!(!spot.allow_short);
+        assert!((spot.max_leverage - 1.0).abs() < 1e-9);
+
+        let fut = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::BinanceFutures,
+            account_type: AccountType::Margin,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert!(fut.allow_short);
+        assert!((fut.max_leverage - 10.0).abs() < 1e-9);
+
+        let zero = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::ZeroCommission,
+            account_type: AccountType::Cash,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert!(zero.fee_bps.abs() < 1e-9);
+        assert!(!zero.allow_short);
+        assert!((zero.max_leverage - 1.0).abs() < 1e-9);
+
+        let hft = ExecutionConfig {
+            brokerage_preset: BrokeragePreset::HftMakerRebate,
+            account_type: AccountType::Margin,
+            simulated_latency_us: 0,
+            ..ExecutionConfig::default()
+        }
+        .normalized();
+        assert_eq!(hft.maker_fee_bps, Some(-0.20));
+        assert_eq!(hft.taker_fee_bps, Some(0.30));
+        assert!(hft.queue_position_model);
+        assert_eq!(hft.simulated_latency_us, 100);
+    }
+}

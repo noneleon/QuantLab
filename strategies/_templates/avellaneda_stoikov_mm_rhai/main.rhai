@@ -10,7 +10,7 @@
 //                            whenever target price moves less than `quote_tolerance_bps`.
 
 fn initialize(ctx) {
-    let sym = ctx.param_str("symbol", "BTCUSDT");
+    let sym = ctx.param_symbol("symbol", "BTCUSDT");
     ctx.state_set("sym", sym);
     ctx.state_set("tick_n", 0);
     ctx.log("Initialized Avellaneda-Stoikov HFT Market Maker on " + sym);
@@ -31,7 +31,13 @@ fn on_tick(ctx, tick) {
     }
 
     let quote_sz = ctx.param_float("quote_size", 0.05);
+    if quote_sz <= 0.0 {
+        return;
+    }
     let max_inv = ctx.param_float("max_inventory", 0.35);
+    if max_inv < 0.000001 {
+        max_inv = 0.000001;
+    }
     let gamma = ctx.param_float("gamma_risk", 1.15);
     let base_hs_bps = ctx.param_float("base_half_spread_bps", 0.68);
     let vol_mult = ctx.param_float("vol_spread_mult", 1.55);
@@ -48,9 +54,26 @@ fn on_tick(ctx, tick) {
     let live_spread_bps = ctx.spread_bps(sym);
     let inv = ctx.position_qty(sym);
 
-    // 1. VPIN Order-Flow Toxicity Circuit Breaker: pull resting quotes during toxic cascades
+    // 1. VPIN Order-Flow Toxicity Circuit Breaker: pull vulnerable quotes and passively shed tail inventory
     if vpin >= vpin_halt {
-        ctx.quote_two_sided(sym, 0.0, 0.0, 0.0, 0.0, tol_bps);
+        let tail_thresh = max_inv * 0.50;
+        if inv > tail_thresh {
+            let exit_ask = if tick.ask > 0.0 { tick.ask } else { micro * 1.0002 };
+            let reduce_sz = inv - tail_thresh;
+            if reduce_sz > quote_sz {
+                reduce_sz = quote_sz;
+            }
+            ctx.quote_two_sided(sym, 0.0, 0.0, exit_ask, reduce_sz, tol_bps);
+        } else if inv < -tail_thresh {
+            let exit_bid = if tick.bid > 0.0 { tick.bid } else { micro * 0.9998 };
+            let reduce_sz = (-inv) - tail_thresh;
+            if reduce_sz > quote_sz {
+                reduce_sz = quote_sz;
+            }
+            ctx.quote_two_sided(sym, exit_bid, reduce_sz, 0.0, 0.0, tol_bps);
+        } else {
+            ctx.quote_two_sided(sym, 0.0, 0.0, 0.0, 0.0, tol_bps);
+        }
         return;
     }
 
@@ -71,19 +94,33 @@ fn on_tick(ctx, tick) {
         half_spread_bps = dyn_vol_hs;
     }
     if vpin > vpin_widen {
-        let tox_scale = 1.0 + 2.5 * ((vpin - vpin_widen) / (vpin_halt - vpin_widen));
+        let vpin_span = vpin_halt - vpin_widen;
+        if vpin_span < 0.05 {
+            vpin_span = 0.05;
+        }
+        let tox_scale = 1.0 + 2.5 * ((vpin - vpin_widen) / vpin_span);
         half_spread_bps = half_spread_bps * tox_scale;
     }
 
     let bid_px = reservation_px * (1.0 - half_spread_bps / 10000.0);
     let ask_px = reservation_px * (1.0 + half_spread_bps / 10000.0);
 
-    // Ensure Post-Only passive placement never crosses live top-of-book
+    // Ensure Post-Only passive placement never crosses live top-of-book or inverts bid >= ask
     if tick.ask > 0.0 && bid_px >= tick.ask {
         bid_px = tick.bid;
     }
     if tick.bid > 0.0 && ask_px <= tick.bid {
         ask_px = tick.ask;
+    }
+    if bid_px >= ask_px {
+        let mid_ref = if tick.bid > 0.0 && tick.ask > tick.bid {
+            (tick.bid + tick.ask) * 0.5
+        } else {
+            micro
+        };
+        let min_hs = mid_ref * 0.00005;
+        bid_px = mid_ref - min_hs;
+        ask_px = mid_ref + min_hs;
     }
 
     // 4. Asymmetric Adverse-Selection Shield + Hard Inventory Caps:

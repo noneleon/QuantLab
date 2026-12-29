@@ -755,6 +755,11 @@ export const DEFAULT_EXECUTION: ExecutionConfig = {
 let cachedSessionToken = "";
 let bootstrapPromise: Promise<string> | null = null;
 
+export function resetSessionTokenCache(): void {
+  cachedSessionToken = "";
+  bootstrapPromise = null;
+}
+
 function getLocalSessionToken(): string {
   if (cachedSessionToken) return cachedSessionToken;
   if (typeof document === "undefined") return "";
@@ -904,6 +909,49 @@ export const api = {
     req<DatasetSummary>(`/api/datasets/${encodeURIComponent(name)}`),
   deleteDataset: (name: string) =>
     req<{ deleted: string }>(`/api/datasets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  downloadDatasetCsv: async (name: string): Promise<string> => {
+    const headers = new Headers();
+    const token = getLocalSessionToken() || (await ensureLocalSessionToken());
+    if (token) {
+      headers.set("X-QuantLab-Token", token);
+    }
+    headers.set("X-Requested-With", "QuantLabWorkstation");
+    const res = await fetch(`/api/datasets/${encodeURIComponent(name)}/export`, {
+      method: "GET",
+      credentials: "same-origin",
+      headers,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data.error) msg = data.error;
+      } catch {
+        const txt = await res.text();
+        if (txt) msg = txt;
+      }
+      throw new Error(msg);
+    }
+    const disp = res.headers.get("Content-Disposition") ?? "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    const filename = match?.[1]?.trim() || `${name}.csv`;
+    const blob = await res.blob();
+    if (
+      typeof document !== "undefined" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    }
+    return filename;
+  },
   uploadDataset: (form: FormData) =>
     req<{ dataset: DatasetInfo; validation: unknown }>("/api/datasets/upload", {
       method: "POST",
@@ -987,10 +1035,13 @@ export const api = {
   deleteBacktest: (id: string) =>
     req<{ deleted: string }>(`/api/backtests/${encodeURIComponent(id)}`, { method: "DELETE" }),
   runBacktest: (body: {
+    run_id?: string | null;
     project_id: string;
     dataset: string;
     parameters: Record<string, unknown>;
     execution: ExecutionConfig;
+    risk?: RiskConfig | null;
+    benchmark_symbol?: string | null;
   }) =>
     req<BacktestRunRecord>("/api/backtests", {
       method: "POST",
@@ -1028,6 +1079,7 @@ export const api = {
     latencies_us?: number[];
     parameters?: Record<string, unknown>;
     execution?: ExecutionConfig;
+    risk?: RiskConfig | null;
   }) =>
     req<HftLatencySweepResult>("/api/hft/latency-sweep", {
       method: "POST",
@@ -1058,6 +1110,7 @@ export const api = {
     walk_forward_split: number | null;
     base_parameters: Record<string, unknown>;
     execution: ExecutionConfig;
+    risk?: RiskConfig | null;
   }) =>
     req<OptimizationResult>("/api/optimizations", {
       method: "POST",
@@ -1075,7 +1128,7 @@ export const api = {
     start_price: number;
     parameters: Record<string, unknown>;
     execution: ExecutionConfig;
-    risk?: RiskConfig;
+    risk?: RiskConfig | null;
     ibkr?: IbkrConfig;
   }) =>
     req<PaperSessionSnapshot>("/api/paper", {
@@ -1085,12 +1138,14 @@ export const api = {
     }),
   stopPaper: (id: string) =>
     req<{ stopped: string }>(`/api/paper/${encodeURIComponent(id)}/stop`, { method: "POST" }),
+  deletePaper: (id: string) =>
+    req<{ deleted: string }>(`/api/paper/${encodeURIComponent(id)}`, { method: "DELETE" }),
   paperManualOrder: (
     id: string,
     body: {
       symbol: string;
       side: "buy" | "sell";
-      order_type: "market" | "limit" | "stop" | "trailing_stop";
+      order_type: "market" | "limit" | "stop" | "stop_limit" | "trailing_stop";
       quantity: number;
       limit_price?: number | null;
       stop_price?: number | null;
@@ -1141,10 +1196,7 @@ export const api = {
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const token = getLocalSessionToken();
-  const sep = path.includes("?") ? "&" : "?";
-  const authedPath = token ? `${path}${sep}token=${encodeURIComponent(token)}` : path;
-  return `${proto}//${window.location.host}${authedPath}`;
+  return `${proto}//${window.location.host}${path}`;
 }
 
 export function fmtUsd(v: number): string {

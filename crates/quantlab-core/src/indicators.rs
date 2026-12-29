@@ -272,8 +272,8 @@ impl Rsi {
                 self.avg_loss = (self.avg_loss * (p - 1.0) + loss) / p;
             }
             if self.count >= self.period {
-                if self.avg_loss == 0.0 {
-                    self.value = 100.0;
+                if self.avg_loss <= 1e-12 {
+                    self.value = if self.avg_gain <= 1e-12 { 50.0 } else { 100.0 };
                 } else {
                     let rs = self.avg_gain / self.avg_loss;
                     self.value = 100.0 - (100.0 / (1.0 + rs));
@@ -1417,5 +1417,217 @@ mod tests {
         // 3rd bar drops the 100.0 bar -> window is [(200,10), (300,30)] -> (2000+9000)/40 = 275.0
         let v3 = rv.update(300.0, 30.0);
         assert!((v3.value - 275.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dema_tema_wma_roc_mom_and_macd_match_reference_values() {
+        let mut wma = Wma::new(3);
+        assert!(!wma.update(10.0).ready);
+        assert!(!wma.update(20.0).ready);
+        let w = wma.update(30.0);
+        assert!(w.ready);
+        // (10*1 + 20*2 + 30*3) / 6 = 140 / 6
+        assert!((w.value - (140.0 / 6.0)).abs() < 1e-9);
+
+        let mut ema = Ema::new(3);
+        let mut dema = Dema::new(3);
+        let mut tema = Tema::new(3);
+        for p in [10.0, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            ema.update(p);
+            dema.update(p);
+            tema.update(p);
+        }
+        assert!(ema.current().ready && dema.current().ready && tema.current().ready);
+        assert!(
+            tema.current().value > dema.current().value
+                && dema.current().value > ema.current().value,
+            "TEMA and DEMA must reduce lag relative to EMA on linear uptrend"
+        );
+
+        let mut roc = Roc::new(2);
+        let mut mom = Momentum::new(2);
+        roc.update(100.0);
+        mom.update(100.0);
+        assert!(roc.update(110.0).ready);
+        assert!(mom.update(110.0).ready);
+        let r3 = roc.update(125.0);
+        let m3 = mom.update(125.0);
+        assert!((r3.value - 25.0).abs() < 1e-9);
+        assert!((m3.value - 25.0).abs() < 1e-9);
+
+        let mut macd = Macd::new(3, 6, 2);
+        for i in 0..15 {
+            macd.update(100.0 + (i as f64) * 2.0);
+        }
+        let mv = macd.current();
+        assert!(mv.ready);
+        assert!(mv.value > 0.0);
+        assert!(
+            (mv.auxiliary["histogram"] - (mv.auxiliary["macd"] - mv.auxiliary["signal"])).abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn stoch_willr_cci_atr_keltner_adx_stddev_and_obv_match_reference_values() {
+        let mut stoch = Stochastic::new(3, 2);
+        stoch.update_bar(110.0, 90.0, 100.0);
+        stoch.update_bar(120.0, 95.0, 115.0);
+        stoch.update_bar(130.0, 100.0, 130.0);
+        let sv = stoch.update_bar(130.0, 100.0, 130.0);
+        assert!(sv.ready);
+        assert!((sv.auxiliary["k"] - 100.0).abs() < 1e-9);
+        assert!((sv.auxiliary["d"] - 100.0).abs() < 1e-9);
+
+        let mut willr = WilliamsR::new(3);
+        willr.update_bar(110.0, 90.0, 100.0);
+        willr.update_bar(120.0, 90.0, 110.0);
+        let wr_top = willr.update_bar(130.0, 90.0, 130.0);
+        assert!(wr_top.ready && wr_top.value.abs() < 1e-9);
+        let wr_bot = willr.update_bar(130.0, 90.0, 90.0);
+        assert!((wr_bot.value + 100.0).abs() < 1e-9);
+
+        // CCI(3) with typical prices [100, 110, 120] -> mean=110, MAD=20/3 -> (120-110)/(0.015 * 20/3) = 100.0
+        let mut cci = Cci::new(3);
+        cci.update_bar(100.0, 100.0, 100.0);
+        cci.update_bar(110.0, 110.0, 110.0);
+        let cv = cci.update_bar(120.0, 120.0, 120.0);
+        assert!(cv.ready);
+        assert!((cv.value - 100.0).abs() < 1e-9);
+
+        let mut atr = Atr::new(3);
+        for _ in 0..3 {
+            atr.update_bar(105.0, 95.0, 100.0);
+        }
+        assert!(atr.current().ready && (atr.current().value - 10.0).abs() < 1e-9);
+
+        let mut kc = KeltnerChannels::new(3, 1.5);
+        for _ in 0..4 {
+            kc.update_bar(102.0, 98.0, 100.0);
+        }
+        let kv = kc.current();
+        assert!(kv.ready);
+        assert!((kv.auxiliary["middle"] - 100.0).abs() < 1e-9);
+        assert!((kv.auxiliary["upper"] - 106.0).abs() < 1e-9);
+        assert!((kv.auxiliary["lower"] - 94.0).abs() < 1e-9);
+
+        let mut adx = Adx::new(3);
+        for i in 0..10 {
+            let base = 100.0 + (i as f64) * 5.0;
+            adx.update_bar(base + 2.0, base - 1.0, base + 1.0);
+        }
+        let av = adx.current();
+        assert!(av.ready);
+        assert!(av.auxiliary["plus_di"] > av.auxiliary["minus_di"]);
+        assert!(av.value > 50.0);
+
+        // StdDev(4) on [10, 20, 10, 20] -> mean=15, population std = 5.0
+        let mut sd = StdDev::new(4);
+        for p in [10.0, 20.0, 10.0, 20.0] {
+            sd.update(p);
+        }
+        assert!(sd.current().ready && (sd.current().value - 5.0).abs() < 1e-9);
+
+        let mut obv = Obv::new();
+        assert!(!obv.update(100.0, 50.0).ready);
+        assert!((obv.update(105.0, 100.0).value - 100.0).abs() < 1e-9);
+        assert!((obv.update(102.0, 40.0).value - 60.0).abs() < 1e-9);
+        assert!((obv.update(102.0, 500.0).value - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flat_price_and_zero_volume_never_produce_nan_and_all_22_registry_codes_work() {
+        let mut rsi = Rsi::new(4);
+        let mut stoch = Stochastic::new(4, 2);
+        let mut willr = WilliamsR::new(4);
+        let mut cci = Cci::new(4);
+        let mut bb = BollingerBands::new(4, 2.0);
+        let mut zs = ZScore::new(4);
+        let mut adx = Adx::new(3);
+        let mut vwap = Vwap::new();
+        let mut rvwap = RollingVwap::new(3);
+
+        for _ in 0..10 {
+            rsi.update(100.0);
+            stoch.update_bar(100.0, 100.0, 100.0);
+            willr.update_bar(100.0, 100.0, 100.0);
+            cci.update_bar(100.0, 100.0, 100.0);
+            bb.update(100.0);
+            zs.update(100.0);
+            adx.update_bar(100.0, 100.0, 100.0);
+            vwap.update(100.0, 0.0);
+            rvwap.update(100.0, 0.0);
+        }
+
+        assert!((rsi.current().value - 50.0).abs() < 1e-9);
+        assert!((stoch.current().value - 50.0).abs() < 1e-9);
+        assert!((willr.current().value + 50.0).abs() < 1e-9);
+        assert!(cci.current().value.abs() < 1e-9);
+        assert!((bb.current().auxiliary["percent_b"] - 0.5).abs() < 1e-9);
+        assert!(zs.current().value.abs() < 1e-9);
+        assert!(adx.current().value.is_finite() && adx.current().value.abs() < 1e-9);
+        assert!(!vwap.current().ready && vwap.current().value.abs() < 1e-9);
+        assert!(!rvwap.current().ready && rvwap.current().value.abs() < 1e-9);
+
+        let catalog = list_supported_indicators();
+        assert_eq!(catalog.len(), 22);
+        let bars: Vec<Bar> = (0..45)
+            .map(|i| {
+                let p = 100.0 + (i as f64) * 0.75 + ((i % 4) as f64) * 0.4;
+                Bar {
+                    symbol: "SPY".into(),
+                    ts_ns: 1_700_000_000_000_000_000 + i * 60_000_000_000,
+                    open: p - 0.3,
+                    high: p + 1.2,
+                    low: p - 1.1,
+                    close: p,
+                    volume: 1_000.0 + (i as f64) * 25.0,
+                }
+            })
+            .collect();
+
+        let mut reg = IndicatorRegistry::new();
+        let keys = vec![
+            reg.register_sma("SPY", 4),
+            reg.register_ema("SPY", 4),
+            reg.register_dema("SPY", 4),
+            reg.register_tema("SPY", 4),
+            reg.register_wma("SPY", 4),
+            reg.register_rsi("SPY", 4),
+            reg.register_stoch("SPY", 4, 2),
+            reg.register_willr("SPY", 4),
+            reg.register_cci("SPY", 4),
+            reg.register_roc("SPY", 4),
+            reg.register_mom("SPY", 4),
+            reg.register_bb("SPY", 4, 2.0),
+            reg.register_keltner("SPY", 4, 1.5),
+            reg.register_donchian("SPY", 4),
+            reg.register_macd("SPY", 12, 26, 9),
+            reg.register_atr("SPY", 4),
+            reg.register_adx("SPY", 4),
+            reg.register_stddev("SPY", 4),
+            reg.register_zscore("SPY", 4),
+            reg.register_vwap("SPY"),
+            reg.register_rolling_vwap("SPY", 4),
+            reg.register_obv("SPY"),
+        ];
+        for b in &bars {
+            reg.update_bar(b);
+        }
+        for k in &keys {
+            let v = reg.get(k).unwrap_or_else(|| panic!("Missing registered indicator {k}"));
+            assert!(v.ready, "Indicator {k} should be ready after 45 bars");
+            assert!(v.value.is_finite(), "Indicator {k} produced non-finite value");
+        }
+
+        for desc in &catalog {
+            let series = compute_indicator_series(&bars, &desc.code, 4, 2.0);
+            assert!(
+                !series.is_empty(),
+                "compute_indicator_series returned empty output for {}",
+                desc.code
+            );
+            assert!(series.iter().all(|(_, iv)| iv.value.is_finite()));
+        }
     }
 }

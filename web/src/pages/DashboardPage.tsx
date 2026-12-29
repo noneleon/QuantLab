@@ -169,31 +169,33 @@ export function DashboardPage() {
             <span>QuantConnect vs Local Rust Feature Matrix</span>
             <span className="badge badge-ok">LOCAL EDITION READY</span>
           </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Capability</th>
-                <th>QuantConnect</th>
-                <th>Local Rust Implementation</th>
-              </tr>
-            </thead>
-            <tbody>
-              {PARITY_MODULES.map((m) => (
-                <tr key={m.name}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{m.name}</div>
-                    <span className="badge badge-muted">{m.tag}</span>
-                  </td>
-                  <td className="muted" style={{ fontSize: 11.5 }}>{m.qc}</td>
-                  <td style={{ fontSize: 11.5 }}>{m.local}</td>
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th>QuantConnect</th>
+                  <th>Local Rust Implementation</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {PARITY_MODULES.map((m) => (
+                  <tr key={m.name}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{m.name}</div>
+                      <span className="badge badge-muted">{m.tag}</span>
+                    </td>
+                    <td className="muted" style={{ fontSize: 11.5 }}>{m.qc}</td>
+                    <td style={{ fontSize: 11.5 }}>{m.local}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
 
         {/* Strategy Library & Recent Backtests */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
           <div className="card">
             <div className="card-title">
               <span>Dynamic Strategy Workspace</span>
@@ -227,49 +229,51 @@ export function DashboardPage() {
               <span>Recent Backtest Runs</span>
               <Link to="/backtests" className="btn-sm">View All</Link>
             </div>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Strategy</th>
-                  <th>Return</th>
-                  <th>Sharpe</th>
-                  <th>P50 Latency</th>
-                  <th>Report</th>
-                </tr>
-              </thead>
-              <tbody>
-                {backtests.length === 0 ? (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
                   <tr>
-                    <td colSpan={5} className="muted" style={{ textAlign: "center", padding: 18 }}>
-                      No backtest runs recorded yet
-                    </td>
+                    <th>Strategy</th>
+                    <th>Return</th>
+                    <th>Sharpe</th>
+                    <th>P50 Latency</th>
+                    <th>Report</th>
                   </tr>
-                ) : (
-                  backtests.slice(0, 5).map((b) => (
-                    <tr key={b.id}>
-                      <td>
-                        <span style={{ fontWeight: 600 }}>{b.project_name}</span>
-                      </td>
-                      <td className={b.total_return_pct >= 0 ? "num-pos" : "num-neg"}>
-                        {fmtPct(b.total_return_pct)}
-                      </td>
-                      <td className="mono">{b.sharpe_ratio.toFixed(2)}</td>
-                      <td className="mono num-pos">{fmtLatencyUs(b.p50_us)}</td>
-                      <td>
-                        <a
-                          href={`/api/backtests/${encodeURIComponent(b.id)}/report.html`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn-sm"
-                        >
-                          <IconExternal size={11} /> HTML
-                        </a>
+                </thead>
+                <tbody>
+                  {backtests.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="muted" style={{ textAlign: "center", padding: 18 }}>
+                        No backtest runs recorded yet
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    backtests.slice(0, 5).map((b) => (
+                      <tr key={b.id}>
+                        <td>
+                          <span style={{ fontWeight: 600 }}>{b.project_name}</span>
+                        </td>
+                        <td className={b.total_return_pct >= 0 ? "num-pos" : "num-neg"}>
+                          {fmtPct(b.total_return_pct)}
+                        </td>
+                        <td className="mono">{b.sharpe_ratio.toFixed(2)}</td>
+                        <td className="mono num-pos">{fmtLatencyUs(b.p50_us)}</td>
+                        <td>
+                          <a
+                            href={`/api/backtests/${encodeURIComponent(b.id)}/report.html`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn-sm"
+                          >
+                            <IconExternal size={11} /> HTML
+                          </a>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>

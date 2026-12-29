@@ -560,7 +560,7 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 start_price: 225.0,
                 parameters: HashMap::new(),
                 execution: ExecutionConfig::default(),
-                risk,
+                risk: Some(risk),
                 ibkr: IbkrConfig {
                     host: "127.0.0.1".into(),
                     port,
@@ -724,7 +724,7 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
                 start_price: 220.0,
                 parameters: HashMap::new(),
                 execution: ExecutionConfig::default(),
-                risk: RiskConfig::default(),
+                risk: Some(RiskConfig::default()),
                 ibkr: IbkrConfig {
                     host: "127.0.0.1".into(),
                     port,
@@ -904,7 +904,7 @@ fn on_tick(ctx, tick) {
                 start_price: 200.0,
                 parameters: HashMap::new(),
                 execution: ExecutionConfig::default(),
-                risk: RiskConfig::default(),
+                risk: Some(RiskConfig::default()),
                 ibkr: IbkrConfig {
                     host: "127.0.0.1".into(),
                     port,
