@@ -738,16 +738,53 @@ pub fn compute_equity_attribution(
     symbol_sectors: &std::collections::HashMap<String, String>,
     symbol_returns: &std::collections::HashMap<String, f64>,
 ) -> quantlab_core::EquityAttributionReport {
+    let empty_pos = std::collections::BTreeMap::new();
+    let empty_mv = std::collections::HashMap::new();
+    compute_equity_attribution_with_open(
+        round_trips,
+        &empty_pos,
+        &empty_mv,
+        equity_curve,
+        initial_cash,
+        total_turnover,
+        avg_gross_exposure_pct,
+        avg_net_exposure_pct,
+        max_gross_exposure_pct,
+        symbol_sectors,
+        symbol_returns,
+    )
+}
+
+/// Computes institutional Long/Short leg decomposition (realized + ending unrealized PnL),
+/// time-averaged capital-weighted exposure summary, tracking error, and exact Brinson-Fachler
+/// GICS sector attribution across a completed backtest.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_equity_attribution_with_open(
+    round_trips: &[RoundTripTrade],
+    open_positions: &std::collections::BTreeMap<String, quantlab_core::Position>,
+    symbol_avg_abs_mv: &std::collections::HashMap<String, f64>,
+    equity_curve: &[EquityPoint],
+    initial_cash: f64,
+    total_turnover: f64,
+    avg_gross_exposure_pct: f64,
+    avg_net_exposure_pct: f64,
+    max_gross_exposure_pct: f64,
+    symbol_sectors: &std::collections::HashMap<String, String>,
+    symbol_returns: &std::collections::HashMap<String, f64>,
+) -> quantlab_core::EquityAttributionReport {
     let mut long_pnl = 0.0;
     let mut short_pnl = 0.0;
+    let mut long_unrealized_pnl = 0.0;
+    let mut short_unrealized_pnl = 0.0;
+    let mut open_long_positions = 0usize;
+    let mut open_short_positions = 0usize;
     let mut long_trades = 0usize;
     let mut short_trades = 0usize;
     let mut long_wins = 0usize;
     let mut short_wins = 0usize;
-    let mut sec_notional_p: std::collections::BTreeMap<String, f64> =
-        std::collections::BTreeMap::new();
     let mut sec_pnl_p: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
-    let mut total_notional_p = 0.0;
+    let mut sec_fallback_notional: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
 
     for rt in round_trips {
         let is_short = rt.direction.eq_ignore_ascii_case("short");
@@ -769,10 +806,47 @@ pub fn compute_equity_attribution(
             .cloned()
             .unwrap_or_else(|| "unknown".into());
         let notional = (rt.quantity * rt.entry_price).abs().max(1.0);
-        *sec_notional_p.entry(sec.clone()).or_insert(0.0) += notional;
+        *sec_fallback_notional.entry(sec.clone()).or_insert(0.0) += notional;
         *sec_pnl_p.entry(sec).or_insert(0.0) += rt.net_pnl;
-        total_notional_p += notional;
     }
+
+    // Include open end-of-backtest positions (mark-to-market unrealized PnL and open leg counts).
+    for (sym, pos) in open_positions {
+        if pos.quantity.abs() <= 1e-12 {
+            continue;
+        }
+        if pos.quantity > 0.0 {
+            open_long_positions += 1;
+            long_unrealized_pnl += pos.unrealized_pnl;
+        } else {
+            open_short_positions += 1;
+            short_unrealized_pnl += pos.unrealized_pnl;
+        }
+        let sec = symbol_sectors
+            .get(&sym.to_uppercase())
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let open_mv = pos.market_value.abs().max(1.0);
+        *sec_fallback_notional.entry(sec.clone()).or_insert(0.0) += open_mv;
+        *sec_pnl_p.entry(sec).or_insert(0.0) += pos.unrealized_pnl;
+    }
+
+    // Build time-averaged sector capital weights (falling back to entry/open notional if unavailable).
+    let mut sec_capital_p: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    for (sym, &avg_mv) in symbol_avg_abs_mv {
+        if avg_mv > 1e-9 {
+            let sec = symbol_sectors
+                .get(&sym.to_uppercase())
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            *sec_capital_p.entry(sec).or_insert(0.0) += avg_mv;
+        }
+    }
+    if sec_capital_p.is_empty() {
+        sec_capital_p = sec_fallback_notional;
+    }
+    let total_capital_p: f64 = sec_capital_p.values().sum();
 
     let long_win_rate_pct = if long_trades > 0 {
         (long_wins as f64 / long_trades as f64) * 100.0
@@ -818,9 +892,9 @@ pub fn compute_equity_attribution(
         None
     };
 
-    // Brinson-Fachler decomposition across sectors observed in trades or universe metadata.
+    // Brinson-Fachler decomposition across sectors observed in trades, open positions, or universe metadata.
     let mut all_sectors: std::collections::BTreeSet<String> =
-        sec_notional_p.keys().cloned().collect();
+        sec_capital_p.keys().cloned().collect();
     let mut bench_sec_rets: std::collections::BTreeMap<String, Vec<f64>> =
         std::collections::BTreeMap::new();
     for (sym, ret) in symbol_returns {
@@ -835,14 +909,14 @@ pub fn compute_equity_attribution(
     let brinson_inputs: Vec<(String, f64, f64, f64, f64)> = all_sectors
         .into_iter()
         .map(|sec| {
-            let wp = if total_notional_p > 0.0 {
-                sec_notional_p.get(&sec).copied().unwrap_or(0.0) / total_notional_p
+            let wp = if total_capital_p > 0.0 {
+                sec_capital_p.get(&sec).copied().unwrap_or(0.0) / total_capital_p
             } else {
                 0.0
             };
             let wb = 1.0 / b_count;
-            let rp = match (sec_notional_p.get(&sec), sec_pnl_p.get(&sec)) {
-                (Some(&n), Some(&p)) if n > 0.0 => p / n,
+            let rp = match (sec_capital_p.get(&sec), sec_pnl_p.get(&sec)) {
+                (Some(&cap), Some(&p)) if cap > 0.0 => p / cap,
                 _ => 0.0,
             };
             let rb = bench_sec_rets
@@ -853,7 +927,7 @@ pub fn compute_equity_attribution(
         })
         .collect();
     let (brinson_sectors, total_active_ret, active_share) =
-        if brinson_inputs.is_empty() || (total_notional_p <= 0.0 && initial_cash >= 0.0) {
+        if brinson_inputs.is_empty() || (total_capital_p <= 0.0 && initial_cash >= 0.0) {
             (Vec::new(), None, None)
         } else {
             let (rows, act, ash) = compute_brinson_fachler(&brinson_inputs);
@@ -863,6 +937,12 @@ pub fn compute_equity_attribution(
     quantlab_core::EquityAttributionReport {
         long_realized_pnl: clamp_finite(long_pnl),
         short_realized_pnl: clamp_finite(short_pnl),
+        long_unrealized_pnl: clamp_finite(long_unrealized_pnl),
+        short_unrealized_pnl: clamp_finite(short_unrealized_pnl),
+        long_total_pnl: clamp_finite(long_pnl + long_unrealized_pnl),
+        short_total_pnl: clamp_finite(short_pnl + short_unrealized_pnl),
+        open_long_positions,
+        open_short_positions,
         long_trades,
         short_trades,
         long_win_rate_pct: clamp_finite(long_win_rate_pct),

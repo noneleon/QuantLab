@@ -88,6 +88,35 @@ impl MatchingEngine {
         today <= until_dt
     }
 
+    /// Returns `true` when `ts_ns` is a daily bar, in `PostMarket`/`Closed`, or is an intraday
+    /// RTH bar whose end timestamp (`ts_ns + bar_period_secs`) reaches RTH close (`16:00 ET`, or
+    /// `13:00 ET` on early-close days).
+    pub fn is_session_close_bar(&self, ts_ns: TimestampNs) -> bool {
+        if self.active_resolution == Some(quantlab_core::Resolution::Daily) {
+            return true;
+        }
+        let kind = self.exchange_calendar.classify_session(ts_ns);
+        if matches!(
+            kind,
+            quantlab_core::TradingSessionKind::PostMarket
+                | quantlab_core::TradingSessionKind::Closed
+        ) {
+            return true;
+        }
+        kind == quantlab_core::TradingSessionKind::Regular
+            && self
+                .active_resolution
+                .and_then(|r| r.bar_period_secs())
+                .is_some_and(|secs| {
+                    let bar_end_ns = ts_ns.saturating_add(secs.saturating_mul(1_000_000_000));
+                    matches!(
+                        self.exchange_calendar.classify_session(bar_end_ns),
+                        quantlab_core::TradingSessionKind::PostMarket
+                            | quantlab_core::TradingSessionKind::Closed
+                    )
+                })
+    }
+
     fn compute_fill_fee(
         &self,
         symbol: &str,
@@ -1612,11 +1641,55 @@ impl MatchingEngine {
         };
         let is_daily = self.active_resolution == Some(quantlab_core::Resolution::Daily);
 
-        // Track prior RTH closing price and SEC Rule 201 (-10% intraday SSR circuit breaker).
+        // Track prior RTH closing price, SEC Rule 201 (-10% intraday SSR circuit breaker),
+        // and settle/expire any lingering prior-session `Cls` orders on rollover.
+        let mut rollover_executed: Vec<(Order, Fill)> = Vec::new();
         if sym_props.asset_class == quantlab_core::AssetClass::Equity {
             if let Some((prev_dt, prev_c)) = self.last_rth_close_candidate.get(&evt_sym).copied() {
                 if today > prev_dt && prev_c.is_finite() && prev_c > 0.0 {
                     self.prior_rth_close.insert(evt_sym.clone(), prev_c);
+                    if !is_daily && self.last_closing_auction_date.get(&evt_sym) != Some(&prev_dt) {
+                        self.last_closing_auction_date
+                            .insert(evt_sym.clone(), prev_dt);
+                        let mut kept = Vec::with_capacity(self.open_orders.len());
+                        let old_open = std::mem::take(&mut self.open_orders);
+                        for mut ord in old_open {
+                            let ord_dt = self.exchange_calendar.session_date(ord.created_ts_ns);
+                            if ord.symbol == evt_sym
+                                && ord.time_in_force == TimeInForce::Cls
+                                && ord_dt <= prev_dt
+                            {
+                                let rem = (ord.quantity - ord.filled_qty).max(0.0);
+                                let lim_ok = match (ord.order_type, ord.side, ord.limit_price) {
+                                    (OrderType::Limit, OrderSide::Buy, Some(lim)) => {
+                                        prev_c <= lim + 1e-12
+                                    }
+                                    (OrderType::Limit, OrderSide::Sell, Some(lim)) => {
+                                        prev_c >= lim - 1e-12
+                                    }
+                                    _ => true,
+                                };
+                                if rem > 1e-12 && lim_ok {
+                                    let fill = self.execute_fill_qty(
+                                        &mut ord, rem, prev_c, false, ts_ns, portfolio,
+                                    );
+                                    self.sync_recorded_order(&ord);
+                                    self.fills.push(fill.clone());
+                                    risk.record_fill();
+                                    rollover_executed.push((ord, fill));
+                                } else {
+                                    ord.status = OrderStatus::Expired;
+                                    ord.reject_reason =
+                                        Some("Closing auction expired at session rollover".into());
+                                    ord.updated_ts_ns = ts_ns;
+                                    self.sync_recorded_order(&ord);
+                                }
+                            } else {
+                                kept.push(ord);
+                            }
+                        }
+                        self.open_orders = kept;
+                    }
                 }
             }
             let evt_low = match event {
@@ -1655,12 +1728,26 @@ impl MatchingEngine {
             self.last_opening_auction_date
                 .insert(evt_sym.clone(), today);
         }
+        let bar_reaches_rth_close = matches!(event, MarketEvent::Bar(_))
+            && session_kind == quantlab_core::TradingSessionKind::Regular
+            && self
+                .active_resolution
+                .and_then(|r| r.bar_period_secs())
+                .is_some_and(|secs| {
+                    let bar_end_ns = ts_ns.saturating_add(secs.saturating_mul(1_000_000_000));
+                    matches!(
+                        self.exchange_calendar.classify_session(bar_end_ns),
+                        quantlab_core::TradingSessionKind::PostMarket
+                            | quantlab_core::TradingSessionKind::Closed
+                    )
+                });
         let is_closing_print = is_daily
-            || (matches!(
+            || ((matches!(
                 session_kind,
                 quantlab_core::TradingSessionKind::PostMarket
                     | quantlab_core::TradingSessionKind::Closed
-            ) && self.last_closing_auction_date.get(&evt_sym) != Some(&today));
+            ) || bar_reaches_rth_close)
+                && self.last_closing_auction_date.get(&evt_sym) != Some(&today));
         if is_closing_print && !is_daily {
             self.last_closing_auction_date
                 .insert(evt_sym.clone(), today);
@@ -1679,7 +1766,7 @@ impl MatchingEngine {
                 | MarketEvent::OptionChain(_)
                 | MarketEvent::TradingHalt { .. } => {}
             }
-            return Vec::new();
+            return rollover_executed;
         }
 
         let prev_book = if matches!(event, MarketEvent::OrderBook(_)) {
@@ -1708,7 +1795,7 @@ impl MatchingEngine {
         };
         let mut bar_volume_used = 0.0_f64;
 
-        let mut executed = Vec::new();
+        let mut executed = rollover_executed;
         let mut cancelled_oco_groups: Vec<String> = Vec::new();
         let mut bracket_spawns: Vec<(Order, f64, f64)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.open_orders.len());

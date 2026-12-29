@@ -1041,6 +1041,18 @@ pub struct BrinsonSectorAttributionRow {
 pub struct EquityAttributionReport {
     pub long_realized_pnl: f64,
     pub short_realized_pnl: f64,
+    #[serde(default)]
+    pub long_unrealized_pnl: f64,
+    #[serde(default)]
+    pub short_unrealized_pnl: f64,
+    #[serde(default)]
+    pub long_total_pnl: f64,
+    #[serde(default)]
+    pub short_total_pnl: f64,
+    #[serde(default)]
+    pub open_long_positions: usize,
+    #[serde(default)]
+    pub open_short_positions: usize,
     pub long_trades: usize,
     pub short_trades: usize,
     pub long_win_rate_pct: f64,

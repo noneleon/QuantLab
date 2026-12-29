@@ -288,6 +288,9 @@ pub fn run_backtest(
     let mut sum_gross_exp_pct = 0.0_f64;
     let mut sum_net_exp_pct = 0.0_f64;
     let mut max_gross_exp_pct = 0.0_f64;
+    let mut symbol_abs_mv_sum: HashMap<String, f64> = HashMap::new();
+    let mut prev_rth_date: Option<chrono::NaiveDate> = None;
+    let mut last_reg_t_date: Option<chrono::NaiveDate> = None;
     let mut first_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(100_000);
     tracker.reset_clock();
@@ -349,6 +352,11 @@ pub fn run_backtest(
                 CorporateActionKind::Dividend { cash_per_share }
                     if cash_per_share.is_finite() && *cash_per_share > 0.0 =>
                 {
+                    let ref_px = if sym == ca_sym && px.is_finite() && px > 0.0 {
+                        Some(px)
+                    } else {
+                        last_prices.get(&ca_sym).copied()
+                    };
                     if matches!(
                         exec_cfg.data_normalization,
                         quantlab_core::DataNormalizationMode::Adjusted
@@ -361,6 +369,18 @@ pub fn run_backtest(
                                     .shared_history
                                     .write()
                                     .apply_dividend_adjustment(&ca_sym, factor);
+                                indicators.apply_price_factor(&ca_sym, factor);
+                            }
+                        }
+                    }
+                    if exec_cfg.data_normalization
+                        == quantlab_core::DataNormalizationMode::TotalReturn
+                    {
+                        if let Some(rp) = ref_px {
+                            if let Some(msg) =
+                                portfolio.reinvest_dividend_shares(&ca_sym, *cash_per_share, rp)
+                            {
+                                push_log(&mut logs, ca.ts_ns, "INFO", msg, stream_tx, &id);
                             }
                         }
                     }
@@ -503,18 +523,31 @@ pub fn run_backtest(
         primitives.evaluate_onnx_bindings(&sym, px, &microstructure, &mut indicators);
 
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
+        let cur_session_date = active_cal.session_date(ts_ns);
+        let cur_session_kind = active_cal.classify_session(ts_ns);
+        if exec_cfg.enforce_reg_t_eod {
+            if let Some(prev_dt) = prev_rth_date {
+                if cur_session_date > prev_dt && last_reg_t_date != Some(prev_dt) {
+                    if let Some(call_msg) = portfolio.check_reg_t_eod(ts_ns) {
+                        push_log(&mut logs, ts_ns, "RISK", call_msg, stream_tx, &id);
+                    }
+                    last_reg_t_date = Some(prev_dt);
+                }
+            }
+        }
         let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
         portfolio.mark_to_market(&last_prices);
         if exec_cfg.enforce_reg_t_eod
-            && matches!(
-                active_cal.classify_session(ts_ns),
-                quantlab_core::TradingSessionKind::PostMarket
-                    | quantlab_core::TradingSessionKind::Closed
-            )
+            && matcher.is_session_close_bar(ts_ns)
+            && last_reg_t_date != Some(cur_session_date)
         {
             if let Some(call_msg) = portfolio.check_reg_t_eod(ts_ns) {
                 push_log(&mut logs, ts_ns, "RISK", call_msg, stream_tx, &id);
             }
+            last_reg_t_date = Some(cur_session_date);
+        }
+        if cur_session_kind == quantlab_core::TradingSessionKind::Regular {
+            prev_rth_date = Some(cur_session_date);
         }
 
         for (ord, fill) in resting_fills {
@@ -728,9 +761,11 @@ pub fn run_backtest(
         if end_snap.equity > 1e-6 {
             let mut gross_mv = 0.0_f64;
             let mut net_mv = 0.0_f64;
-            for p in end_snap.positions.values() {
-                gross_mv += p.market_value.abs();
+            for (sym_k, p) in &end_snap.positions {
+                let abs_mv = p.market_value.abs();
+                gross_mv += abs_mv;
                 net_mv += p.market_value;
+                *symbol_abs_mv_sum.entry(sym_k.clone()).or_insert(0.0) += abs_mv;
             }
             let g_pct = (gross_mv / end_snap.equity) * 100.0;
             let n_pct = (net_mv / end_snap.equity) * 100.0;
@@ -930,8 +965,14 @@ pub fn run_backtest(
             }
         }
     }
-    metrics.equity_attribution = Some(crate::analytics::compute_equity_attribution(
+    let symbol_avg_abs_mv: HashMap<String, f64> = symbol_abs_mv_sum
+        .into_iter()
+        .map(|(k, v)| (k, v / denom_events))
+        .collect();
+    metrics.equity_attribution = Some(crate::analytics::compute_equity_attribution_with_open(
         &round_trips,
+        &final_metrics_snap.positions,
+        &symbol_avg_abs_mv,
         &raw_equity,
         exec_cfg.initial_cash,
         metrics.turnover,

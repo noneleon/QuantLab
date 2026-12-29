@@ -21,7 +21,9 @@ pub mod research;
 pub mod risk;
 
 pub use adapters::{AdapterDescriptor, MarketFeedSource};
-pub use analytics::{compute_brinson_fachler, compute_equity_attribution};
+pub use analytics::{
+    compute_brinson_fachler, compute_equity_attribution, compute_equity_attribution_with_open,
+};
 pub use backtest::{
     run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
 };

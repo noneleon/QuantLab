@@ -2542,3 +2542,135 @@ async fn v330_fundamentals_and_equity_basket_optimizer_e2e() {
     assert!(opt["net_exposure"].as_f64().unwrap().abs() < 1e-2);
     assert!((opt["gross_exposure"].as_f64().unwrap() - 2.0).abs() < 1e-2);
 }
+
+#[tokio::test]
+async fn v330_round2_yahoo_quotesummary_fundamentals_and_fallback_warning_e2e() {
+    use axum::{
+        extract::Path as AxumPath, http::StatusCode as AxumStatus, routing::get, Json as AxumJson,
+        Router as AxumRouter,
+    };
+
+    let mock_app = AxumRouter::new()
+        .route(
+            "/v8/finance/chart/{symbol}",
+            get(|| async {
+                AxumJson(json!({
+                    "chart": {
+                        "result": [{
+                            "timestamp": [1735689600, 1735776000],
+                            "indicators": {
+                                "quote": [{
+                                    "open": [180.0, 182.0],
+                                    "high": [183.0, 184.0],
+                                    "low": [179.0, 181.0],
+                                    "close": [182.0, 183.5],
+                                    "volume": [10000.0, 11000.0]
+                                }]
+                            }
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v10/finance/quoteSummary/{symbol}",
+            get(|AxumPath(sym): AxumPath<String>| async move {
+                if sym.eq_ignore_ascii_case("FAIL") {
+                    return (
+                        AxumStatus::NOT_FOUND,
+                        AxumJson(json!({ "error": "blocked" })),
+                    );
+                }
+                (
+                    AxumStatus::OK,
+                    AxumJson(json!({
+                        "quoteSummary": {
+                            "result": [{
+                                "assetProfile": { "sector": "Technology" },
+                                "summaryDetail": {
+                                    "marketCap": { "raw": 2500000000000.0 },
+                                    "trailingPE": { "raw": 29.5 },
+                                    "dividendYield": { "raw": 0.0055 }
+                                },
+                                "defaultKeyStatistics": {
+                                    "priceToBook": { "raw": 42.0 },
+                                    "forwardEps": { "raw": 7.1 },
+                                    "sharesOutstanding": { "raw": 15000000000.0 }
+                                },
+                                "financialData": {
+                                    "returnOnEquity": { "raw": 1.4 },
+                                    "freeCashflow": { "raw": 95000000000.0 },
+                                    "revenueGrowth": { "raw": 0.06 },
+                                    "debtToEquity": { "raw": 145.0 }
+                                },
+                                "calendarEvents": {
+                                    "earnings": {
+                                        "earningsDate": [{ "raw": 1738272000 }],
+                                        "earningsAverage": { "raw": 2.35 }
+                                    }
+                                }
+                            }]
+                        }
+                    })),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+    let base = format!("http://127.0.0.1:{mock_port}");
+
+    // 1. Success path populates fundamentals + earnings_events with zero warnings
+    let (st_ok, ok_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "yahoo",
+                "symbol": "AAPL",
+                "interval": "1d",
+                "dataset_name": "yahoo-aapl-qs",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::OK, "yahoo fetch failed: {ok_info}");
+    assert_eq!(ok_info["fundamentals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ok_info["fundamentals"][0]["sector"],
+        "information_technology"
+    );
+    assert_eq!(ok_info["earnings_events"].as_array().unwrap().len(), 1);
+
+    // 2. quoteSummary failure appends a non-fatal warning while still saving OHLCV
+    let (st_warn, warn_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "yahoo",
+                "symbol": "FAIL",
+                "interval": "1d",
+                "dataset_name": "yahoo-fail-qs",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_warn,
+        StatusCode::OK,
+        "OHLCV fetch must still succeed: {warn_info}"
+    );
+    assert_eq!(warn_info["row_count"], 2);
+    assert!(warn_info["warnings"].as_array().unwrap().iter().any(|w| w
+        .as_str()
+        .unwrap_or("")
+        .contains("quoteSummary unavailable")));
+}

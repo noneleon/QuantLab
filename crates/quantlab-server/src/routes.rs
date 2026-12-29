@@ -1849,10 +1849,86 @@ async fn fetch_public_dataset(
             .await?;
             if include_actions && !extracted_actions.is_empty() {
                 let cat_ca = st.catalog.clone();
-                info = run_blocking(move || {
-                    cat_ca.merge_corporate_actions(&ds_name_for_ca, extracted_actions)
-                })
-                .await?;
+                let ds_ca = ds_name_for_ca.clone();
+                info =
+                    run_blocking(move || cat_ca.merge_corporate_actions(&ds_ca, extracted_actions))
+                        .await?;
+            }
+            if include_actions {
+                let qs_modules = "assetProfile,summaryDetail,defaultKeyStatistics,financialData,earningsHistory,calendarEvents";
+                let qs_res = if let Some(ref base) = loopback_base {
+                    let url =
+                        format!("{base}/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}");
+                    http_get_public_bytes(&url, allow_loopback).await
+                } else {
+                    let url1 = format!(
+                        "https://query1.finance.yahoo.com/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}"
+                    );
+                    match http_get_public_bytes(&url1, allow_loopback).await {
+                        Ok(b) => Ok(b),
+                        Err(_) => {
+                            let url2 = format!(
+                                "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}"
+                            );
+                            http_get_public_bytes(&url2, allow_loopback).await
+                        }
+                    }
+                };
+                match qs_res {
+                    Ok(qs_bytes) => {
+                        let filing_ts_ns = quantlab_core::now_ns();
+                        match crate::http_client::parse_yahoo_fundamentals_and_earnings(
+                            &yh_sym,
+                            filing_ts_ns,
+                            &qs_bytes,
+                        ) {
+                            Ok((funds, earnings)) => {
+                                if !funds.is_empty() || !earnings.is_empty() {
+                                    let cat_eq = st.catalog.clone();
+                                    let ds_eq = ds_name_for_ca.clone();
+                                    info = run_blocking(move || {
+                                        let cur = cat_eq.get(&ds_eq)?;
+                                        let mut merged_f = cur.fundamentals;
+                                        merged_f.extend(funds);
+                                        let mut merged_e = cur.earnings_events;
+                                        merged_e.extend(earnings);
+                                        cat_eq.update_equity_metadata(
+                                            &ds_eq,
+                                            merged_f,
+                                            merged_e,
+                                            cur.constituent_windows,
+                                        )
+                                    })
+                                    .await?;
+                                }
+                            }
+                            Err(e) => {
+                                let cat_w = st.catalog.clone();
+                                let ds_w = ds_name_for_ca.clone();
+                                let warn_msg =
+                                    format!("Yahoo quoteSummary parse skipped for {yh_sym}: {e}");
+                                if let Ok(updated) =
+                                    run_blocking(move || cat_w.append_warning(&ds_w, warn_msg))
+                                        .await
+                                {
+                                    info = updated;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let cat_w = st.catalog.clone();
+                        let ds_w = ds_name_for_ca.clone();
+                        let warn_msg = format!(
+                            "Yahoo quoteSummary unavailable for {yh_sym} (OHLCV saved): {e}"
+                        );
+                        if let Ok(updated) =
+                            run_blocking(move || cat_w.append_warning(&ds_w, warn_msg)).await
+                        {
+                            info = updated;
+                        }
+                    }
+                }
             }
             let _ = stream_tx.send(EngineStreamEvent::Completed {
                 run_id: progress_run_id,

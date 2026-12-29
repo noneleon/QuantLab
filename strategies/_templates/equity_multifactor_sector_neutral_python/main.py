@@ -55,5 +55,17 @@ class EquityMultiFactorSectorNeutralAlgo(QCAlgorithm):
                 gross_leverage=self.gross_lev,
                 max_weight=self.max_weight,
             )
-            self.rebalance_portfolio(weights, tag="mf-ls-rebalance")
+            eq = max(1.0, float(self.portfolio.equity))
+            for sym, target_w in weights.items():
+                px = float(self.last_price(sym))
+                if px <= 0.0:
+                    continue
+                cur_qty = float(self.portfolio[sym].Quantity)
+                target_qty = round((eq * float(target_w)) / px)
+                delta = target_qty - cur_qty
+                if abs(delta) >= 1.0:
+                    if target_w >= 0.0:
+                        self.market_on_open(sym, delta, tag="mf-ls-moo")
+                    else:
+                        self.market_on_close(sym, delta, tag="mf-ls-moc")
             self.last_rebal_ts = ts

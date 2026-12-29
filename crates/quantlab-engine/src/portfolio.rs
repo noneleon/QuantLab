@@ -598,6 +598,61 @@ impl PortfolioAccountant {
         self.last_marked_equity = self.cash + holdings_val;
     }
 
+    /// Reinvests cash dividend credited for `symbol` into additional shares at `ref_price`
+    /// when `DataNormalizationMode::TotalReturn` is active, preserving total portfolio equity
+    /// and realized/unrealized PnL separation while eliminating idle cash drag.
+    pub fn reinvest_dividend_shares(
+        &mut self,
+        symbol: &str,
+        cash_per_share: f64,
+        ref_price: f64,
+    ) -> Option<String> {
+        if !cash_per_share.is_finite()
+            || cash_per_share <= 0.0
+            || !ref_price.is_finite()
+            || ref_price <= 0.0
+        {
+            return None;
+        }
+        let sym = symbol.trim().to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        let quote_ccy = props.quote_currency.clone();
+        let mult = props.contract_multiplier;
+        let fx = self.fx_rate_for_ccy(&quote_ccy).max(1e-12);
+        let qty = self.positions.get(&sym)?.quantity;
+        if qty.abs() <= 1e-12 {
+            return None;
+        }
+        let div_quote = qty * cash_per_share * mult;
+        let div_base = div_quote * fx;
+        let add_shares = (div_quote / (ref_price * mult)).max(0.0);
+        if qty > 0.0 && add_shares > 1e-12 {
+            self.apply_cash_delta_in_ccy(&quote_ccy, -div_quote);
+            let new_base_cost = {
+                let entry = self.open_base_cost.entry(sym.clone()).or_insert_with(|| {
+                    self.positions
+                        .get(&sym)
+                        .map(|p| p.quantity * p.avg_cost * mult * fx)
+                        .unwrap_or(0.0)
+                });
+                *entry += div_base;
+                *entry
+            };
+            if let Some(pos) = self.positions.get_mut(&sym) {
+                let prev_cost_notional = pos.quantity * pos.avg_cost;
+                pos.quantity += add_shares;
+                pos.avg_cost = (prev_cost_notional + add_shares * ref_price) / pos.quantity;
+                pos.market_price = ref_price;
+                pos.market_value = pos.quantity * ref_price * mult * fx;
+                pos.unrealized_pnl = pos.market_value - new_base_cost;
+            }
+            return Some(format!(
+                "[TOTAL_RETURN_DRIP] Reinvested {div_quote:.2} {quote_ccy} dividend into +{add_shares:.6} {sym} @ {ref_price:.4}"
+            ));
+        }
+        None
+    }
+
     /// Applies a chronological `CorporateAction` (`Split`, `Dividend`, `FundingRate`, `FuturesRoll`)
     /// to any open position on `action.symbol` without introducing artificial equity/drawdown jumps.
     pub fn apply_corporate_action(&mut self, action: &CorporateAction) -> Option<String> {

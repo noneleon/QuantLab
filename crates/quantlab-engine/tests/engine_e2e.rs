@@ -11,7 +11,7 @@ use quantlab_engine::{
 };
 use quantlab_runtime::StrategyProjectStore;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
@@ -2277,4 +2277,711 @@ class PitAlgo(QCAlgorithm):
         // Must NOT fire at t0 (filing_ts_ns is t0 + day)
         assert!(res.fills[0].ts_ns >= t0 + day);
     }
+}
+
+#[test]
+fn v330_round2_runtime_auctions_fine_universe_and_box_optimizer() {
+    use chrono::TimeZone;
+    use quantlab_core::{
+        AssetClass, Bar, BarFillMode, DataNormalizationMode, DataProvenance, EarningsEvent,
+        EarningsSession, EquityFundamentalRecord, ExecutionConfig, GicsSector, MarketEvent,
+        Resolution, StrategyLanguage,
+    };
+
+    let utc_ns = |y: i32, m: u32, d: u32, h: u32, min: u32| -> i64 {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+    let day = 86_400_000_000_000_i64;
+    let t0 = utc_ns(2026, 7, 6, 13, 30);
+
+    // Multi-symbol daily dataset: TECH_OK passes Fine screen, FIN_EXCL fails sector, TECH_EXP fails PE,
+    // TECH_EARN fails upcoming-earnings blackout.
+    let mut events = Vec::new();
+    let syms = ["TECH_OK", "FIN_EXCL", "TECH_EXP", "TECH_EARN"];
+    for i in 0..8i64 {
+        for (j, s) in syms.iter().enumerate() {
+            let base = 100.0 + (j as f64) * 5.0 + (i as f64) * (if j == 0 { 1.5 } else { 0.4 });
+            events.push(MarketEvent::Bar(Bar {
+                symbol: (*s).into(),
+                ts_ns: t0 + i * day,
+                open: base,
+                high: base + 1.5,
+                low: base - 1.0,
+                close: base + 0.5,
+                volume: 20_000.0 + (j as f64) * 1_000.0,
+            }));
+        }
+    }
+    let funds = vec![
+        EquityFundamentalRecord {
+            symbol: "TECH_OK".into(),
+            filing_ts_ns: t0 - day,
+            sector: GicsSector::InformationTechnology,
+            market_cap: Some(50_000_000_000.0),
+            pe_ratio: Some(18.0),
+            pb_ratio: Some(4.0),
+            roe: Some(0.22),
+            fcf_yield: Some(0.05),
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "FIN_EXCL".into(),
+            filing_ts_ns: t0 - day,
+            sector: GicsSector::Financials,
+            market_cap: Some(60_000_000_000.0),
+            pe_ratio: Some(12.0),
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "TECH_EXP".into(),
+            filing_ts_ns: t0 - day,
+            sector: GicsSector::InformationTechnology,
+            market_cap: Some(40_000_000_000.0),
+            pe_ratio: Some(95.0),
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "TECH_EARN".into(),
+            filing_ts_ns: t0 - day,
+            sector: GicsSector::InformationTechnology,
+            market_cap: Some(45_000_000_000.0),
+            pe_ratio: Some(15.0),
+            ..Default::default()
+        },
+    ];
+    let earns = vec![EarningsEvent {
+        symbol: "TECH_EARN".into(),
+        announce_ts_ns: t0 + 2 * day,
+        session: EarningsSession::AfterMarketClose,
+        eps_estimate: Some(1.2),
+        eps_actual: None,
+        surprise_pct: None,
+        revenue_surprise_pct: None,
+    }];
+    let ds = quantlab_data::DatasetInfo {
+        id: "v330-r2-fine".into(),
+        name: "v330-r2-fine".into(),
+        asset_class: AssetClass::Equity,
+        resolution: Resolution::Daily,
+        provenance: DataProvenance::Synthetic,
+        symbols: syms.iter().map(|s| (*s).into()).collect(),
+        row_count: events.len(),
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 7 * day),
+        fundamentals: funds,
+        earnings_events: earns,
+        ..Default::default()
+    };
+
+    // Rhai: Fine universe + market_on_open + market_on_close + optimize_equity_basket_opts
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.set_calendar("nyse");
+    ctx.register_universe_fine(2, 4, 100000.0, 200.0, #{
+        min_market_cap: 10000000000.0,
+        sectors: ["information_technology"],
+        max_pe: 30.0,
+        exclude_upcoming_earnings_days: 5
+    });
+    ctx.state_set("step", 0);
+}
+fn on_bar(ctx, bar) {
+    if bar.symbol != "TECH_OK" { return; }
+    let step = ctx.state_get("step") + 1;
+    ctx.state_set("step", step);
+    if step == 3 {
+        let w = ctx.optimize_equity_basket(
+            #{ TECH_OK: 2.0, FIN_EXCL: -1.0, TECH_EXP: 0.5 },
+            "dollar_neutral_long_short",
+            2.0,
+            #{
+                max_weight: 0.40,
+                max_sector_net_weight: 0.35
+            }
+        );
+        if w != () {
+            for k in w.keys() {
+                if w[k].abs() > 0.400001 {
+                    ctx.log("BOX_VIOLATION:" + k);
+                }
+            }
+        }
+        ctx.market_on_open("TECH_OK", 10.0);
+        ctx.market_on_open("FIN_EXCL", 1.0); // non-universe order check
+    } else if step == 5 {
+        ctx.market_on_close("TECH_OK", -10.0);
+    }
+}
+"#;
+
+    // Python: Fine universe + market_on_open + market_on_close + strict _project_simplex_box check
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class FineAuctionAlgo(QCAlgorithm):
+    def initialize(self):
+        self.set_calendar("nyse")
+        self.add_universe(
+            lookback_bars=2,
+            top_n=4,
+            min_dollar_volume=100000.0,
+            max_volatility_pct=200.0,
+            min_market_cap=10_000_000_000.0,
+            sectors=["information_technology"],
+            max_pe=30.0,
+            exclude_upcoming_earnings_days=5,
+        )
+        self.step = 0
+
+    def on_data(self, data):
+        if "TECH_OK" not in data:
+            return
+        self.step += 1
+        if self.step == 3:
+            # Deliberately tight target (t_long=1.0 across 2 names with max_weight=0.35)
+            # Old rescale bug produced 0.50 > 0.35; new water-filling box projection MUST stay <= 0.35!
+            w = self.optimize_equity_basket(
+                {"TECH_OK": 3.0, "FIN_EXCL": 2.0, "TECH_EXP": -2.0, "TECH_EARN": -1.0},
+                mandate="dollar_neutral_long_short",
+                gross_leverage=2.0,
+                max_weight=0.35,
+                max_sector_net_weight=0.30,
+                betas={"TECH_OK": 1.2, "FIN_EXCL": 0.9, "TECH_EXP": 1.5, "TECH_EARN": 1.1},
+                max_adv_pct=0.50,
+            )
+            for sym, val in w.items():
+                if abs(val) > 0.350001:
+                    raise RuntimeError(f"box bound violated for {sym}: {val}")
+            # Verify Fine universe kept TECH_OK in active data / fundamental lookup
+            self.market_on_open("TECH_OK", 10.0)
+        elif self.step == 5:
+            self.market_on_close("TECH_OK", -10.0)
+"#;
+
+    let rt_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    for (lang, fname, code) in [
+        (StrategyLanguage::Rhai, "main.rhai", rhai_code),
+        (StrategyLanguage::Python, "main.py", py_code),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ql_v330_r2_auct_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(fname), code).unwrap();
+        let proj = quantlab_runtime::StrategyProject {
+            id: format!("r2-auct-{}", uuid::Uuid::new_v4()),
+            manifest: quantlab_runtime::ProjectManifest {
+                name: "r2-auct".into(),
+                description: String::new(),
+                language: lang,
+                entry_file: fname.into(),
+                default_dataset: "v330-r2-fine".into(),
+                resolution: Resolution::Daily,
+                parameters: BTreeMap::new(),
+                tags: Vec::new(),
+                symbol_properties: BTreeMap::new(),
+                updated_at: "2026-12-29T00:00:00Z".into(),
+            },
+            files: Vec::new(),
+            tree_hash: String::new(),
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: "v330-r2-fine".into(),
+            parameters: HashMap::new(),
+            execution: ExecutionConfig {
+                initial_cash: 100_000.0,
+                data_normalization: DataNormalizationMode::SplitAdjusted,
+                bar_fill_mode: BarFillMode::NextBarOpen,
+                fee_bps: 0.0,
+                slippage_bps: 0.0,
+                ..ExecutionConfig::default()
+            },
+            risk: None,
+            benchmark_symbol: None,
+        };
+        let res = quantlab_engine::backtest::run_backtest(
+            None,
+            &proj,
+            &dir,
+            &rt_dir,
+            &ds,
+            &events,
+            &req,
+            &mut HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !res.logs.iter().any(|l| l.message.contains("BOX_VIOLATION")),
+            "Rhai box bound violated: {:?}",
+            res.logs
+        );
+        let tech_fills: Vec<_> = res.fills.iter().filter(|f| f.symbol == "TECH_OK").collect();
+        assert_eq!(
+            tech_fills.len(),
+            2,
+            "expected MOO buy + MOC sell fills for TECH_OK under {lang:?}, got {:?}",
+            res.fills
+        );
+        assert_eq!(tech_fills[0].side, quantlab_core::OrderSide::Buy);
+        assert_eq!(tech_fills[1].side, quantlab_core::OrderSide::Sell);
+    }
+}
+
+#[test]
+fn v330_round2_rth_only_intraday_moc_loc_rollover_and_reg_t_call() {
+    use chrono::TimeZone;
+    use quantlab_core::{
+        AccountType, AssetClass, Bar, DataProvenance, ExecutionConfig, MarketEvent, OrderRequest,
+        OrderSide, OrderStatus, OrderType, Resolution, RiskConfig, StrategyLanguage, TimeInForce,
+    };
+    use quantlab_engine::matching::MatchingEngine;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::risk::RiskGate;
+
+    let utc_ns = |y: i32, m: u32, d: u32, h: u32, min: u32| -> i64 {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+
+    // 1. Standard RTH-only 1m backtest (09:30..=15:59 ET, ZERO post-market bars):
+    //    - MOC submitted at 15:40 ET fills at 15:59 ET bar close.
+    //    - Uncrossed LOC expires at 15:59 ET.
+    //    - 3x leveraged long triggers [REG_T_CALL] at 15:59 ET.
+    let mut events = Vec::new();
+    // 2026-07-06 EDT: 09:30 ET = 13:30 UTC, 15:59 ET = 19:59 UTC (390 bars)
+    for m in 0..390i64 {
+        let px = 100.0 + (m as f64) * 0.01;
+        events.push(MarketEvent::Bar(Bar {
+            symbol: "SPY".into(),
+            ts_ns: utc_ns(2026, 7, 6, 13, 30) + m * 60_000_000_000,
+            open: px,
+            high: px + 0.05,
+            low: px - 0.05,
+            close: px + (if m == 389 { 0.50 } else { 0.0 }),
+            volume: 10_000.0,
+        }));
+    }
+    let close_1559_px = 100.0 + 389.0 * 0.01 + 0.50;
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.set_calendar("nyse");
+    ctx.state_set("n", 0);
+}
+fn on_bar(ctx, bar) {
+    let n = ctx.state_get("n") + 1;
+    ctx.state_set("n", n);
+    if n == 360 {
+        // 15:29 ET: submit 3x leveraged market buy to breach 2x Reg-T overnight limit
+        ctx.market_order("SPY", 300.0);
+        // Submit MOC sell of 10 shares (fills at 15:59 ET bar close) + uncrossed LOC buy @ 99.0
+        ctx.market_on_close("SPY", -10.0);
+        ctx.limit_on_close("SPY", 5.0, 99.0);
+    }
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("ql_v330_r2_rth_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rhai"), rhai_code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: format!("r2-rth-{}", uuid::Uuid::new_v4()),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "r2-rth".into(),
+            description: String::new(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            default_dataset: "rth-1m".into(),
+            resolution: Resolution::Minute,
+            parameters: BTreeMap::new(),
+            tags: Vec::new(),
+            symbol_properties: BTreeMap::new(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+        },
+        files: Vec::new(),
+        tree_hash: String::new(),
+    };
+    let mut spy_props = quantlab_core::SymbolProperties::preset_for_with_asset_hint(
+        "SPY",
+        Some(AssetClass::Equity),
+    );
+    spy_props.initial_margin_rate = 0.25;
+    spy_props.maintenance_margin_rate = 0.25;
+    let mut ds_props = BTreeMap::new();
+    ds_props.insert("SPY".into(), spy_props);
+    let ds = quantlab_data::DatasetInfo {
+        id: "rth-1m".into(),
+        name: "rth-1m".into(),
+        asset_class: AssetClass::Equity,
+        resolution: Resolution::Minute,
+        provenance: DataProvenance::Synthetic,
+        symbols: vec!["SPY".into()],
+        row_count: events.len(),
+        start_ts_ns: Some(events[0].ts_ns()),
+        end_ts_ns: Some(events.last().unwrap().ts_ns()),
+        symbol_properties: ds_props,
+        ..Default::default()
+    };
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: "rth-1m".into(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 10_000.0,
+            account_type: AccountType::Margin,
+            max_leverage: 4.0,
+            enforce_reg_t_eod: true,
+            enforce_pdt: false,
+            fee_bps: 0.0,
+            slippage_bps: 0.0,
+            spread_bps: 0.0,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_position_weight: 5.0,
+            max_order_notional: 200_000.0,
+            ..RiskConfig::default()
+        }),
+        benchmark_symbol: None,
+    };
+    let rt_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let res = quantlab_engine::backtest::run_backtest(
+        None,
+        &proj,
+        &dir,
+        &rt_dir,
+        &ds,
+        &events,
+        &req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        res.fills.len(),
+        2,
+        "expected buy + MOC sell fills: {:?}",
+        res.fills
+    );
+    assert_eq!(res.fills[1].side, OrderSide::Sell);
+    assert_eq!(
+        res.fills[1].ts_ns,
+        events.last().unwrap().ts_ns(),
+        "MOC must fill on 15:59 ET bar"
+    );
+    assert!(
+        (res.fills[1].price - close_1559_px).abs() < 1e-6,
+        "MOC must fill at 15:59 ET bar close"
+    );
+    assert!(
+        res.orders.iter().any(|o| {
+            o.time_in_force == TimeInForce::Cls
+                && o.limit_price == Some(99.0)
+                && o.status == OrderStatus::Expired
+        }),
+        "uncrossed LOC must expire at 15:59 ET: {:?}",
+        res.orders
+    );
+    assert!(
+        res.logs.iter().any(|l| l.message.contains("[REG_T_CALL]")),
+        "expected [REG_T_CALL] on 15:59 ET close bar: {:?}",
+        res.logs
+    );
+
+    // 2. Session-rollover safeguard when final 15:59 ET bar is missing:
+    let mut matcher = MatchingEngine::new(ExecutionConfig {
+        initial_cash: 100_000.0,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+        spread_bps: 0.0,
+        ..Default::default()
+    });
+    matcher.exchange_calendar = quantlab_core::ExchangeCalendar::Nyse;
+    matcher.active_resolution = Some(Resolution::Minute);
+    let mut port =
+        PortfolioAccountant::with_config(100_000.0, AccountType::Margin, matcher.symbols.clone());
+    let risk = RiskGate::new(RiskConfig::default(), 100_000.0);
+    let day1_bar = MarketEvent::Bar(Bar {
+        symbol: "AAPL".into(),
+        ts_ns: utc_ns(2026, 7, 6, 19, 40), // 15:40 ET
+        open: 150.0,
+        high: 151.0,
+        low: 149.0,
+        close: 150.25,
+        volume: 5_000.0,
+    });
+    matcher.match_resting_orders(&day1_bar, &risk, &mut port);
+    let mut moc_roll = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 5.0);
+    moc_roll.time_in_force = TimeInForce::Cls;
+    let (acc, _) = matcher.submit_order(
+        moc_roll,
+        utc_ns(2026, 7, 6, 19, 41),
+        150.25,
+        None,
+        false,
+        &risk,
+        &mut port,
+    );
+    assert_eq!(acc.status, OrderStatus::Accepted);
+    let day2_open = MarketEvent::Bar(Bar {
+        symbol: "AAPL".into(),
+        ts_ns: utc_ns(2026, 7, 7, 13, 30), // 09:30 ET next session (15:59 missing!)
+        open: 155.0,
+        high: 156.0,
+        low: 154.0,
+        close: 155.5,
+        volume: 8_000.0,
+    });
+    let roll_fills = matcher.match_resting_orders(&day2_open, &risk, &mut port);
+    assert_eq!(roll_fills.len(), 1, "expected rollover MOC fill");
+    assert!((roll_fills[0].1.price - 150.25).abs() < 1e-6);
+}
+
+#[test]
+fn v330_round2_dividend_normalization_modes_and_open_attribution() {
+    use quantlab_core::{
+        AssetClass, Bar, CorporateAction, CorporateActionKind, DataNormalizationMode,
+        DataProvenance, EquityPoint, ExecutionConfig, IndicatorRegistry, MarketEvent, Position,
+        Resolution, RoundTripTrade, StrategyLanguage,
+    };
+
+    // 1. IndicatorRegistry::apply_price_factor scales price state without altering volume state
+    let mut reg = IndicatorRegistry::default();
+    let sma_k = reg.register_sma("DIV", 2);
+    let vwap_k = reg.register_vwap("DIV");
+    reg.update_price("DIV", 100.0, 10.0);
+    reg.update_price("DIV", 100.0, 10.0);
+    reg.apply_price_factor("DIV", 0.90);
+    assert!((reg.get(&sma_k).unwrap().value - 90.0).abs() < 1e-9);
+    assert!((reg.get(&vwap_k).unwrap().value - 90.0).abs() < 1e-9);
+    // Feeding a post-factor print of 90.0 with volume 10.0 must keep VWAP exactly 90.0 (volume unscaled)
+    reg.update_price("DIV", 90.0, 10.0);
+    assert!((reg.get(&vwap_k).unwrap().value - 90.0).abs() < 1e-9);
+
+    // 2. Compare Raw, SplitAdjusted, Adjusted, and TotalReturn across a $10 dividend ex-date
+    //    followed by a +20% rally: TotalReturn reinvests the dividend into shares and beats
+    //    uninvested cash-dividend equity!
+    let day = 86_400_000_000_000_i64;
+    let t0 = 1_735_689_600_000_000_000_i64;
+    let events = vec![
+        MarketEvent::Bar(Bar {
+            symbol: "DIV".into(),
+            ts_ns: t0,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 10_000.0,
+        }),
+        MarketEvent::Bar(Bar {
+            symbol: "DIV".into(),
+            ts_ns: t0 + day,
+            open: 90.0,
+            high: 90.0,
+            low: 90.0,
+            close: 90.0,
+            volume: 10_000.0,
+        }),
+        MarketEvent::Bar(Bar {
+            symbol: "DIV".into(),
+            ts_ns: t0 + 2 * day,
+            open: 108.0,
+            high: 108.0,
+            low: 108.0,
+            close: 108.0,
+            volume: 10_000.0,
+        }),
+    ];
+    let ds = quantlab_data::DatasetInfo {
+        id: "div-modes".into(),
+        name: "div-modes".into(),
+        asset_class: AssetClass::Equity,
+        resolution: Resolution::Daily,
+        provenance: DataProvenance::Synthetic,
+        symbols: vec!["DIV".into()],
+        row_count: events.len(),
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 2 * day),
+        corporate_actions: vec![CorporateAction {
+            symbol: "DIV".into(),
+            ts_ns: t0 + day,
+            kind: CorporateActionKind::Dividend {
+                cash_per_share: 10.0,
+            },
+        }],
+        ..Default::default()
+    };
+    let rhai_code = r#"
+fn initialize(ctx) {
+    let k = ctx.sma("DIV", 2);
+    ctx.state_set("k", k);
+}
+fn on_bar(ctx, bar) {
+    if ctx.position_qty("DIV") == 0.0 {
+        ctx.market_order("DIV", 10.0);
+    }
+    let k = ctx.state_get("k");
+    if ctx.ind_ready(k) {
+        let sv = ctx.ind_value(k);
+        ctx.log("SMA=" + sv.to_string());
+    }
+}
+"#;
+    let rt_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let run_mode = |mode: DataNormalizationMode| {
+        let dir = std::env::temp_dir().join(format!("ql_v330_r2_div_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rhai"), rhai_code).unwrap();
+        let proj = quantlab_runtime::StrategyProject {
+            id: format!("div-{}", uuid::Uuid::new_v4()),
+            manifest: quantlab_runtime::ProjectManifest {
+                name: "div-mode".into(),
+                description: String::new(),
+                language: StrategyLanguage::Rhai,
+                entry_file: "main.rhai".into(),
+                default_dataset: "div-modes".into(),
+                resolution: Resolution::Daily,
+                parameters: BTreeMap::new(),
+                tags: Vec::new(),
+                symbol_properties: BTreeMap::new(),
+                updated_at: "2026-12-29T00:00:00Z".into(),
+            },
+            files: Vec::new(),
+            tree_hash: String::new(),
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: "div-modes".into(),
+            parameters: HashMap::new(),
+            execution: ExecutionConfig {
+                initial_cash: 1_000.0,
+                data_normalization: mode,
+                bar_fill_mode: quantlab_core::BarFillMode::SameBarClose,
+                fee_bps: 0.0,
+                slippage_bps: 0.0,
+                spread_bps: 0.0,
+                ..ExecutionConfig::default()
+            },
+            risk: None,
+            benchmark_symbol: None,
+        };
+        let rec = quantlab_engine::backtest::run_backtest(
+            None,
+            &proj,
+            &dir,
+            &rt_dir,
+            &ds,
+            &events,
+            &req,
+            &mut HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        rec
+    };
+
+    let rec_raw = run_mode(DataNormalizationMode::Raw);
+    let rec_split = run_mode(DataNormalizationMode::SplitAdjusted);
+    let rec_adj = run_mode(DataNormalizationMode::Adjusted);
+    let rec_tr = run_mode(DataNormalizationMode::TotalReturn);
+
+    let first_sma = |rec: &quantlab_engine::BacktestRunRecord| -> f64 {
+        rec.logs
+            .iter()
+            .find_map(|l| l.message.strip_prefix("SMA=").and_then(|s| s.parse().ok()))
+            .expect("expected SMA log")
+    };
+    // Raw & SplitAdjusted do NOT rescale SMA on dividend -> SMA at t0+day = (100+90)/2 = 95.0
+    assert!((first_sma(&rec_raw) - 95.0).abs() < 1e-6);
+    assert!((first_sma(&rec_split) - 95.0).abs() < 1e-6);
+    // Adjusted & TotalReturn rescale SMA by 0.90 -> SMA at t0+day = (90+90)/2 = 90.0
+    assert!((first_sma(&rec_adj) - 90.0).abs() < 1e-6);
+    assert!((first_sma(&rec_tr) - 90.0).abs() < 1e-6);
+    // TotalReturn reinvests $100 dividend into 1.1111 shares at $90 -> rally to $108 adds +$20!
+    assert!((rec_adj.metrics.final_equity - 1_180.0).abs() < 1e-6);
+    assert!((rec_tr.metrics.final_equity - 1_200.0).abs() < 1e-6);
+    assert!(rec_tr
+        .logs
+        .iter()
+        .any(|l| l.message.contains("[TOTAL_RETURN_DRIP]")));
+
+    // 3. Open end-of-backtest positions & capital-weighted Brinson-Fachler summation identity
+    let rts = vec![RoundTripTrade {
+        symbol: "AAPL".into(),
+        direction: "Long".into(),
+        entry_ts_ns: t0,
+        exit_ts_ns: t0 + day,
+        duration_secs: 86_400.0,
+        quantity: 10.0,
+        entry_price: 100.0,
+        exit_price: 110.0,
+        gross_pnl: 100.0,
+        net_pnl: 100.0,
+        return_pct: 10.0,
+        fees: 0.0,
+    }];
+    let mut open_pos = BTreeMap::new();
+    open_pos.insert(
+        "JPM".into(),
+        Position {
+            symbol: "JPM".into(),
+            quantity: -5.0,
+            avg_cost: 200.0,
+            market_price: 180.0,
+            unrealized_pnl: 100.0,
+            realized_pnl: 0.0,
+            market_value: -900.0,
+        },
+    );
+    let mut avg_mv = HashMap::new();
+    avg_mv.insert("AAPL".into(), 1_000.0);
+    avg_mv.insert("JPM".into(), 1_000.0);
+    let mut sectors = HashMap::new();
+    sectors.insert("AAPL".into(), "information_technology".into());
+    sectors.insert("JPM".into(), "financials".into());
+    let mut sym_rets = HashMap::new();
+    sym_rets.insert("AAPL".into(), 0.08);
+    sym_rets.insert("JPM".into(), 0.02);
+    let eq_curve = vec![
+        EquityPoint {
+            ts_ns: t0,
+            equity: 2_000.0,
+            cash: 2_000.0,
+            drawdown_pct: 0.0,
+            benchmark: Some(2_000.0),
+        },
+        EquityPoint {
+            ts_ns: t0 + 2 * day,
+            equity: 2_200.0,
+            cash: 1_100.0,
+            drawdown_pct: 0.0,
+            benchmark: Some(2_100.0),
+        },
+    ];
+    let attr = quantlab_engine::compute_equity_attribution_with_open(
+        &rts, &open_pos, &avg_mv, &eq_curve, 2_000.0, 1.0, 100.0, 0.0, 100.0, &sectors, &sym_rets,
+    );
+    assert_eq!(attr.open_long_positions, 0);
+    assert_eq!(attr.open_short_positions, 1);
+    assert!((attr.long_realized_pnl - 100.0).abs() < 1e-6);
+    assert!((attr.short_unrealized_pnl - 100.0).abs() < 1e-6);
+    assert!((attr.long_total_pnl - 100.0).abs() < 1e-6);
+    assert!((attr.short_total_pnl - 100.0).abs() < 1e-6);
+    let sum_eff: f64 = attr
+        .brinson_sectors
+        .iter()
+        .map(|r| r.total_active_effect_pct)
+        .sum();
+    assert!((sum_eff - attr.total_active_return_pct.unwrap()).abs() < 1e-6);
 }

@@ -475,6 +475,80 @@ impl ScriptContext {
         });
     }
 
+    fn register_universe_fine(
+        &mut self,
+        lookback_bars: i64,
+        top_n: i64,
+        min_dollar_volume: f64,
+        max_volatility_pct: f64,
+        fine_opts: Map,
+    ) {
+        let get_num = |m: &Map, k: &str| -> Option<f64> {
+            m.get(k)
+                .and_then(|v| {
+                    v.as_float()
+                        .ok()
+                        .or_else(|| v.as_int().ok().map(|i| i as f64))
+                })
+                .filter(|x| x.is_finite() && *x > 0.0)
+        };
+        let min_market_cap = get_num(&fine_opts, "min_market_cap");
+        let max_pe = get_num(&fine_opts, "max_pe");
+        let exclude_upcoming_earnings_days = fine_opts
+            .get("exclude_upcoming_earnings_days")
+            .and_then(|v| {
+                v.as_int()
+                    .ok()
+                    .or_else(|| v.as_float().ok().map(|f| f as i64))
+            })
+            .filter(|&d| d > 0)
+            .map(|d| d as i32);
+        let mut sectors = Vec::new();
+        if let Some(sec_val) = fine_opts.get("sectors") {
+            if let Some(arr) = sec_val.clone().try_cast::<Array>() {
+                for item in arr {
+                    if let Ok(s) = item.into_immutable_string() {
+                        let parsed = quantlab_core::GicsSector::parse(s.as_str());
+                        if parsed != quantlab_core::GicsSector::Unknown {
+                            sectors.push(parsed.as_str().to_string());
+                        }
+                    }
+                }
+            } else if let Ok(s) = sec_val.clone().into_immutable_string() {
+                for part in s.split(',') {
+                    let parsed = quantlab_core::GicsSector::parse(part);
+                    if parsed != quantlab_core::GicsSector::Unknown {
+                        sectors.push(parsed.as_str().to_string());
+                    }
+                }
+            }
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::RegisterUniverse {
+                lookback_bars: lookback_bars.max(2) as usize,
+                top_n: if top_n > 0 {
+                    Some(top_n as usize)
+                } else {
+                    None
+                },
+                min_dollar_volume: if min_dollar_volume > 0.0 {
+                    Some(min_dollar_volume)
+                } else {
+                    None
+                },
+                max_volatility_pct: if max_volatility_pct > 0.0 {
+                    Some(max_volatility_pct)
+                } else {
+                    None
+                },
+                min_market_cap,
+                sectors,
+                max_pe,
+                exclude_upcoming_earnings_days,
+            },
+        });
+    }
+
     fn history(&mut self, symbol: ImmutableString, count: i64) -> Array {
         self.history_res(symbol, count, ImmutableString::new())
     }
@@ -755,16 +829,90 @@ impl ScriptContext {
         mode: ImmutableString,
         gross_leverage: f64,
     ) -> Map {
+        self.optimize_equity_basket_opts(alpha_map, mode, gross_leverage, Map::new())
+    }
+
+    fn optimize_equity_basket_opts(
+        &mut self,
+        alpha_map: Map,
+        mode: ImmutableString,
+        gross_leverage: f64,
+        opts: Map,
+    ) -> Map {
+        let (hist_opt, ts_ns, equity) = {
+            let g = self.inner.lock();
+            let eq = g
+                .portfolio
+                .as_ref()
+                .map(|p| p.equity)
+                .unwrap_or(100_000.0)
+                .max(1.0);
+            (g.history.clone(), g.ts_ns, eq)
+        };
+        let get_f64 = |m: &Map, k: &str| -> Option<f64> {
+            m.get(k)
+                .and_then(|v| {
+                    v.as_float()
+                        .ok()
+                        .or_else(|| v.as_int().ok().map(|i| i as f64))
+                })
+                .filter(|x| x.is_finite())
+        };
         let mut assets = Vec::new();
+        let mut known_sectors = std::collections::HashSet::new();
+        let sectors_opt = opts
+            .get("sectors")
+            .and_then(|v| v.clone().try_cast::<Map>());
+        let betas_opt = opts.get("betas").and_then(|v| v.clone().try_cast::<Map>());
+        let prev_opt = opts
+            .get("prev_weights")
+            .and_then(|v| v.clone().try_cast::<Map>());
         for (k, v) in alpha_map {
             if let Ok(a) = v.as_float().or_else(|_| v.as_int().map(|i| i as f64)) {
+                let sym = k.to_uppercase();
+                let mut sector = quantlab_core::GicsSector::Unknown;
+                if let Some(ref sm) = sectors_opt {
+                    if let Some(sv) = sm.get(sym.as_str()).or_else(|| sm.get(k.as_str())) {
+                        if let Ok(s) = sv.clone().into_immutable_string() {
+                            sector = quantlab_core::GicsSector::parse(s.as_str());
+                        }
+                    }
+                }
+                let mut adv_usd = None;
+                if let Some(ref hist_arc) = hist_opt {
+                    let h = hist_arc.read();
+                    if sector == quantlab_core::GicsSector::Unknown {
+                        if let Some(rec) = h.pit_fundamental_record(&sym, ts_ns) {
+                            sector = rec.sector;
+                        }
+                    }
+                    let bars = h.window(&sym, 20, None);
+                    if !bars.is_empty() {
+                        let sum_dv: f64 = bars.iter().map(|b| (b.close * b.volume).max(0.0)).sum();
+                        let avg_dv = sum_dv / bars.len() as f64;
+                        if avg_dv.is_finite() && avg_dv > 0.0 {
+                            adv_usd = Some(avg_dv);
+                        }
+                    }
+                }
+                if sector != quantlab_core::GicsSector::Unknown {
+                    known_sectors.insert(sector);
+                }
+                let beta = betas_opt
+                    .as_ref()
+                    .and_then(|bm| get_f64(bm, sym.as_str()).or_else(|| get_f64(bm, k.as_str())))
+                    .unwrap_or(1.0);
+                let prev_weight = prev_opt
+                    .as_ref()
+                    .and_then(|pm| get_f64(pm, sym.as_str()).or_else(|| get_f64(pm, k.as_str())))
+                    .unwrap_or(0.0);
                 assets.push(quantlab_core::EquityBasketAssetInput {
-                    symbol: k.to_uppercase(),
+                    symbol: sym,
                     alpha: a,
-                    beta: 1.0,
-                    sector: quantlab_core::GicsSector::Unknown,
-                    adv_usd: None,
-                    prev_weight: 0.0,
+                    beta,
+                    sector,
+                    adv_usd,
+                    prev_weight,
                     benchmark_weight: 0.0,
                     volatility: 0.20,
                 });
@@ -781,26 +929,40 @@ impl ScriptContext {
             _ => quantlab_core::EquityMandateMode::LongOnly,
         };
         let n = assets.len().max(1);
+        let default_sec_net = if known_sectors.len() >= 2 { 0.40 } else { 2.0 };
+        let max_weight = get_f64(&opts, "max_weight").unwrap_or(
+            if mandate == quantlab_core::EquityMandateMode::ActiveExtension13030 {
+                1.30
+            } else {
+                (2.0 / n as f64).max(0.50)
+            },
+        );
+        let min_weight = get_f64(&opts, "min_weight").unwrap_or(
+            if mandate == quantlab_core::EquityMandateMode::LongOnly {
+                0.0
+            } else {
+                -max_weight
+            },
+        );
         let req = quantlab_core::EquityBasketOptimizeRequest {
             mandate,
             assets,
+            capital_usd: equity,
             gross_leverage: if gross_leverage > 0.0 {
                 gross_leverage
             } else {
                 2.0
             },
-            min_weight: if mandate == quantlab_core::EquityMandateMode::LongOnly {
-                0.0
-            } else {
-                -1.0
-            },
-            max_weight: if mandate == quantlab_core::EquityMandateMode::ActiveExtension13030 {
-                1.30
-            } else {
-                (2.0 / n as f64).max(0.50)
-            },
-            max_sector_net_weight: 2.0,
-            max_sector_gross_weight: 4.0,
+            min_weight,
+            max_weight,
+            max_sector_net_weight: get_f64(&opts, "max_sector_net_weight")
+                .filter(|&x| x > 0.0)
+                .unwrap_or(default_sec_net),
+            max_sector_gross_weight: get_f64(&opts, "max_sector_gross_weight")
+                .filter(|&x| x > 0.0)
+                .unwrap_or(4.0),
+            turnover_penalty: get_f64(&opts, "turnover_penalty").unwrap_or(0.0).max(0.0),
+            max_adv_pct: get_f64(&opts, "max_adv_pct").filter(|&x| x > 0.0),
             ..Default::default()
         };
         let mut out = Map::new();
@@ -822,6 +984,99 @@ impl ScriptContext {
             OrderSide::Sell
         };
         let req = OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn market_on_open(&mut self, symbol: ImmutableString, qty: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        req.time_in_force = TimeInForce::Opg;
+        req.tag = "moo".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn market_on_close(&mut self, symbol: ImmutableString, qty: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        req.time_in_force = TimeInForce::Cls;
+        req.tag = "moc".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn limit_on_open(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.time_in_force = TimeInForce::Opg;
+        req.tag = "loo".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn limit_on_close(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.time_in_force = TimeInForce::Cls;
+        req.tag = "loc".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn extended_hours_limit(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.extended_hours = true;
+        req.tag = "eth-limit".into();
         self.inner.lock().pending_actions.push(StrategyAction {
             kind: StrategyActionKind::SubmitOrder { request: req },
         });
@@ -1654,6 +1909,10 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("schedule_rule", ScriptContext::schedule_rule)
         .register_fn("schedule_rule", ScriptContext::schedule_rule_cal)
         .register_fn("register_universe", ScriptContext::register_universe)
+        .register_fn(
+            "register_universe_fine",
+            ScriptContext::register_universe_fine,
+        )
         .register_fn("history", ScriptContext::history)
         .register_fn("history", ScriptContext::history_res)
         .register_fn("fundamental", ScriptContext::fundamental)
@@ -1686,7 +1945,16 @@ pub fn create_rhai_engine() -> Engine {
             "optimize_equity_basket",
             ScriptContext::optimize_equity_basket,
         )
+        .register_fn(
+            "optimize_equity_basket",
+            ScriptContext::optimize_equity_basket_opts,
+        )
         .register_fn("market_order", ScriptContext::market_order)
+        .register_fn("market_on_open", ScriptContext::market_on_open)
+        .register_fn("market_on_close", ScriptContext::market_on_close)
+        .register_fn("limit_on_open", ScriptContext::limit_on_open)
+        .register_fn("limit_on_close", ScriptContext::limit_on_close)
+        .register_fn("extended_hours_limit", ScriptContext::extended_hours_limit)
         .register_fn("limit_order", ScriptContext::limit_order)
         .register_fn("post_only_limit", ScriptContext::post_only_limit)
         .register_fn("ioc_limit", ScriptContext::ioc_limit)

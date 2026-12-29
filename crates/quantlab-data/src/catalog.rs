@@ -423,6 +423,16 @@ impl DataCatalog {
         Ok(info)
     }
 
+    /// Appends a non-fatal warning message to an existing dataset's persisted metadata.
+    pub fn append_warning(&self, id_or_name: &str, warning: String) -> Result<DatasetInfo> {
+        let mut info = self.get(id_or_name)?;
+        if !warning.trim().is_empty() && !info.warnings.contains(&warning) {
+            info.warnings.push(warning);
+            self.upsert_metadata(&info)?;
+        }
+        Ok(info)
+    }
+
     pub fn create_synthetic_bars(
         &self,
         name: &str,

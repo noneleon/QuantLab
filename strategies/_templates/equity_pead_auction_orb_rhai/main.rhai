@@ -42,9 +42,12 @@ fn on_bar(ctx, bar) {
         if alloc > tw {
             alloc = tw;
         }
-        ctx.set_holdings(sym, alloc);
-        ctx.state_set("trades", ctx.state_get("trades") + 1);
+        let target_qty = ((ctx.equity() * alloc) / bar.close).floor();
+        if target_qty >= 1.0 {
+            ctx.market_on_open(sym, target_qty);
+            ctx.state_set("trades", ctx.state_get("trades") + 1);
+        }
     } else if bar.close < sma_v && pos > 0.0 {
-        ctx.liquidate(sym);
+        ctx.market_on_close(sym, -pos);
     }
 }

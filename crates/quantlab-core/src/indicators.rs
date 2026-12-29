@@ -1612,6 +1612,139 @@ impl IndicatorRegistry {
         before.saturating_sub(self.slots.len())
     }
 
+    /// Rescales price-denominated indicator state by `factor` (e.g. dividend ex-date adjustment)
+    /// without altering volume accumulators.
+    pub fn apply_price_factor(&mut self, symbol: &str, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let sym = symbol.trim().to_uppercase();
+        let scale_dq = |dq: &mut VecDeque<f64>, f: f64| {
+            for v in dq.iter_mut() {
+                *v *= f;
+            }
+        };
+        let scale_ema = |e: &mut Ema, f: f64| {
+            e.value *= f;
+        };
+        for (slot_sym, slot) in self.slots.values_mut() {
+            if *slot_sym != sym {
+                continue;
+            }
+            match slot {
+                IndicatorSlot::Sma(s) => {
+                    scale_dq(&mut s.window, factor);
+                    s.sum *= factor;
+                }
+                IndicatorSlot::Ema(e) => scale_ema(e, factor),
+                IndicatorSlot::Dema(d) => {
+                    scale_ema(&mut d.e1, factor);
+                    scale_ema(&mut d.e2, factor);
+                    d.value *= factor;
+                }
+                IndicatorSlot::Tema(t) => {
+                    scale_ema(&mut t.e1, factor);
+                    scale_ema(&mut t.e2, factor);
+                    scale_ema(&mut t.e3, factor);
+                    t.value *= factor;
+                }
+                IndicatorSlot::Wma(w) => scale_dq(&mut w.window, factor),
+                IndicatorSlot::Rsi(r) => {
+                    if let Some(ref mut p) = r.prev {
+                        *p *= factor;
+                    }
+                    r.avg_gain *= factor;
+                    r.avg_loss *= factor;
+                }
+                IndicatorSlot::Stoch(st) => {
+                    scale_dq(&mut st.highs, factor);
+                    scale_dq(&mut st.lows, factor);
+                }
+                IndicatorSlot::WillR(wr) => {
+                    scale_dq(&mut wr.highs, factor);
+                    scale_dq(&mut wr.lows, factor);
+                }
+                IndicatorSlot::Cci(c) => scale_dq(&mut c.tp_window, factor),
+                IndicatorSlot::Roc(r) => scale_dq(&mut r.window, factor),
+                IndicatorSlot::Mom(m) => {
+                    scale_dq(&mut m.window, factor);
+                    m.value *= factor;
+                }
+                IndicatorSlot::Bb(b) => {
+                    scale_dq(&mut b.window, factor);
+                    b.sum *= factor;
+                    b.sum_sq *= factor * factor;
+                    b.last *= factor;
+                }
+                IndicatorSlot::Keltner(k) => {
+                    scale_ema(&mut k.ema, factor);
+                    if let Some(ref mut pc) = k.atr.prev_close {
+                        *pc *= factor;
+                    }
+                    k.atr.value *= factor;
+                }
+                IndicatorSlot::Donchian(dc) => {
+                    scale_dq(&mut dc.highs, factor);
+                    scale_dq(&mut dc.lows, factor);
+                }
+                IndicatorSlot::Macd(m) => {
+                    scale_ema(&mut m.fast, factor);
+                    scale_ema(&mut m.slow, factor);
+                    scale_ema(&mut m.signal, factor);
+                    m.macd_line *= factor;
+                    m.signal_line *= factor;
+                    m.histogram *= factor;
+                }
+                IndicatorSlot::Atr(a) => {
+                    if let Some(ref mut pc) = a.prev_close {
+                        *pc *= factor;
+                    }
+                    a.value *= factor;
+                }
+                IndicatorSlot::Adx(adx) => {
+                    if let Some(ref mut ph) = adx.prev_high {
+                        *ph *= factor;
+                    }
+                    if let Some(ref mut pl) = adx.prev_low {
+                        *pl *= factor;
+                    }
+                    if let Some(ref mut pc) = adx.prev_close {
+                        *pc *= factor;
+                    }
+                    adx.sm_tr *= factor;
+                    adx.sm_plus_dm *= factor;
+                    adx.sm_minus_dm *= factor;
+                }
+                IndicatorSlot::StdDev(sd) => {
+                    scale_dq(&mut sd.window, factor);
+                    sd.sum *= factor;
+                    sd.sum_sq *= factor * factor;
+                }
+                IndicatorSlot::ZScore(zs) => {
+                    scale_dq(&mut zs.window, factor);
+                    zs.sum *= factor;
+                    zs.sum_sq *= factor * factor;
+                    zs.last *= factor;
+                }
+                IndicatorSlot::Vwap(v) => {
+                    // Price scales by factor while volume stays unchanged, so PV scales by factor.
+                    v.cum_pv *= factor;
+                }
+                IndicatorSlot::RollingVwap(rv) => {
+                    for (pv, _) in rv.window.iter_mut() {
+                        *pv *= factor;
+                    }
+                    rv.sum_pv *= factor;
+                }
+                IndicatorSlot::Obv(o) => {
+                    if let Some(ref mut pc) = o.prev_close {
+                        *pc *= factor;
+                    }
+                }
+            }
+        }
+    }
+
     /// Rescales price-denominated indicator states for `symbol` across a `Split` corporate action
     /// (`ratio = 10.0` for 10-for-1 forward split; `ratio = 0.2` for 1-for-5 reverse split).
     pub fn apply_split(&mut self, symbol: &str, ratio: f64) {

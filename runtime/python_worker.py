@@ -529,9 +529,14 @@ class QCAlgorithm:
         top_n: int | None = None,
         min_dollar_volume: float | None = None,
         max_volatility_pct: float | None = None,
+        min_market_cap: float | None = None,
+        sectors: list[str] | None = None,
+        max_pe: float | None = None,
+        exclude_upcoming_earnings_days: int | None = None,
     ) -> None:
         if callable(selector_fn):
             self._universe_selector = selector_fn
+        sec_list = [str(s).strip().lower() for s in (sectors or []) if str(s).strip()]
         self._actions.append(
             {
                 "action": "register_universe",
@@ -539,8 +544,18 @@ class QCAlgorithm:
                 "top_n": int(top_n) if top_n is not None and top_n > 0 else None,
                 "min_dollar_volume": float(min_dollar_volume) if min_dollar_volume is not None else None,
                 "max_volatility_pct": float(max_volatility_pct) if max_volatility_pct is not None else None,
+                "min_market_cap": float(min_market_cap) if min_market_cap is not None and min_market_cap > 0 else None,
+                "sectors": sec_list,
+                "max_pe": float(max_pe) if max_pe is not None and max_pe > 0 else None,
+                "exclude_upcoming_earnings_days": (
+                    int(exclude_upcoming_earnings_days)
+                    if exclude_upcoming_earnings_days is not None and exclude_upcoming_earnings_days > 0
+                    else None
+                ),
             }
         )
+
+    register_universe = add_universe
 
     def onnx_bind(self, alias: str, model_path: str, features: list[str]) -> None:
         """Registers a declarative Rust-side ONNX model evaluated natively on every event."""
@@ -676,49 +691,149 @@ class QCAlgorithm:
             }
         )
 
+    @staticmethod
+    def _project_simplex_box(scores: list[float], target: float, max_w: float) -> list[float]:
+        """Exact Euclidean/proportional projection onto {0 <= w_i <= max_w, sum(w) == min(target, n*max_w)}."""
+        n = len(scores)
+        if n == 0 or target <= 0.0 or max_w <= 0.0:
+            return [0.0] * n
+        eff_target = min(float(target), n * float(max_w))
+        pos = [max(0.0, float(s)) for s in scores]
+        if sum(pos) <= 1e-12:
+            pos = [1.0] * n
+        scale = eff_target / sum(pos)
+        base = [p * scale for p in pos]
+        # Water-filling bisection for lambda such that sum(clamp(base_i - lambda, 0, max_w)) == eff_target
+        lo = min(b - max_w for b in base) - 1.0
+        hi = max(base) + 1.0
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            s = sum(min(max_w, max(0.0, b - mid)) for b in base)
+            if s > eff_target:
+                lo = mid
+            else:
+                hi = mid
+        lam = 0.5 * (lo + hi)
+        return [min(max_w, max(0.0, b - lam)) for b in base]
+
     def optimize_equity_basket(
         self,
         alphas: dict[str, float],
         mandate: str = "dollar_neutral_long_short",
         gross_leverage: float = 2.0,
         max_weight: float = 0.25,
+        sectors: dict[str, str] | None = None,
+        betas: dict[str, float] | None = None,
+        prev_weights: dict[str, float] | None = None,
+        turnover_penalty: float = 0.0,
+        max_sector_net_weight: float | None = None,
+        max_adv_pct: float | None = None,
     ) -> dict[str, float]:
-        """Converts cross-sectional alpha scores into constrained equity weights matching QuantLab mandates."""
+        """Converts cross-sectional alpha scores into box-constrained equity weights without violating max_weight."""
         if len(alphas) < 2:
             return {k.upper(): 0.0 for k in alphas}
         syms = sorted(k.upper() for k in alphas)
         raw = [float(alphas[k]) for k in syms]
         mode = str(mandate).strip().lower()
         n = len(syms)
-        if mode == "long_only":
-            pos = [max(0.0, a - min(raw) + 1e-6) for a in raw]
-            s = sum(pos) or 1.0
-            return {syms[i]: min(max_weight, pos[i] / s) for i in range(n)}
-        mean_a = sum(raw) / n
-        centered = [a - mean_a for a in raw]
-        pos_sum = sum(x for x in centered if x > 0)
-        neg_sum = sum(-x for x in centered if x < 0)
-        if mode in ("active_extension_13030", "130_30", "130/30"):
-            t_long, t_short = 1.30, 0.30
-        else:
-            t_long = 0.5 * max(0.1, float(gross_leverage))
-            t_short = 0.5 * max(0.1, float(gross_leverage))
-        out: dict[str, float] = {}
-        for i, s in enumerate(syms):
-            if centered[i] > 0 and pos_sum > 1e-12:
-                out[s] = min(max_weight, (centered[i] / pos_sum) * t_long)
-            elif centered[i] < 0 and neg_sum > 1e-12:
-                out[s] = -min(max_weight, (-centered[i] / neg_sum) * t_short)
-            else:
-                out[s] = 0.0
-        # Re-normalize positive/negative legs after clamping to keep exact mandate targets
-        ps = sum(v for v in out.values() if v > 0)
-        ns = sum(-v for v in out.values() if v < 0)
+        cap_w = max(1e-6, float(max_weight))
+
+        # Apply optional L1 turnover shrinkage toward prev_weights before projection.
+        if prev_weights and turnover_penalty > 0.0:
+            tp = max(0.0, float(turnover_penalty))
+            for i, s in enumerate(syms):
+                pw = float(prev_weights.get(s, prev_weights.get(s.lower(), 0.0)) or 0.0)
+                if abs(raw[i]) < tp and abs(pw) > 1e-6:
+                    raw[i] = 0.0
+                elif pw > 0:
+                    raw[i] += 0.5 * tp
+                elif pw < 0:
+                    raw[i] -= 0.5 * tp
+
+        # Auto-read PIT GICS sectors from self.fundamental(sym) when caller omits sectors.
+        sec_map: dict[str, str] = {}
         for s in syms:
-            if out[s] > 0 and ps > 1e-12:
-                out[s] *= t_long / ps
-            elif out[s] < 0 and ns > 1e-12:
-                out[s] *= t_short / ns
+            if sectors and (s in sectors or s.lower() in sectors):
+                sec_map[s] = str(sectors.get(s, sectors.get(s.lower(), "unknown"))).lower()
+            else:
+                fund = self.fundamental(s)
+                if isinstance(fund, dict) and fund.get("sector"):
+                    sec_map[s] = str(fund["sector"]).lower()
+                else:
+                    sec_map[s] = "unknown"
+
+        if mode == "long_only":
+            shift = min(raw)
+            pos_scores = [max(1e-6, a - shift + 1e-6) for a in raw]
+            proj = self._project_simplex_box(pos_scores, 1.0, cap_w)
+            out = {syms[i]: proj[i] for i in range(n)}
+        else:
+            mean_a = sum(raw) / n
+            centered = [a - mean_a for a in raw]
+            if mode in ("active_extension_13030", "130_30", "130/30"):
+                t_long, t_short = 1.30, 0.30
+            else:
+                t_long = 0.5 * max(0.1, float(gross_leverage))
+                t_short = 0.5 * max(0.1, float(gross_leverage))
+            pos_idx = [i for i, c in enumerate(centered) if c > 0]
+            neg_idx = [i for i, c in enumerate(centered) if c < 0]
+            if not pos_idx:
+                pos_idx = [0]
+            if not neg_idx:
+                neg_idx = [n - 1]
+            # Keep box bounds feasible: if target > leg_len * cap_w, projection caps strictly at cap_w.
+            pos_w = self._project_simplex_box([max(1e-6, centered[i]) for i in pos_idx], t_long, cap_w)
+            neg_w = self._project_simplex_box([max(1e-6, -centered[i]) for i in neg_idx], t_short, cap_w)
+            out = {s: 0.0 for s in syms}
+            for i, w in zip(pos_idx, pos_w):
+                out[syms[i]] = w
+            for i, w in zip(neg_idx, neg_w):
+                out[syms[i]] = -w
+
+        # Optional GICS sector net cap enforcement (strictly preserves |w_i| <= cap_w).
+        if max_sector_net_weight is not None and max_sector_net_weight > 0.0:
+            sec_cap = float(max_sector_net_weight)
+            by_sec: dict[str, list[str]] = {}
+            for s in syms:
+                by_sec.setdefault(sec_map[s], []).append(s)
+            for members in by_sec.values():
+                net_s = sum(out[s] for s in members)
+                if abs(net_s) > sec_cap and abs(net_s) > 1e-12:
+                    factor = sec_cap / abs(net_s)
+                    for s in members:
+                        out[s] *= factor
+
+        # Optional portfolio beta soft-scaling when betas are explicitly provided.
+        if betas:
+            p_beta = sum(out[s] * float(betas.get(s, betas.get(s.lower(), 1.0))) for s in syms)
+            if mode in ("dollar_neutral_long_short", "dollar_neutral", "long_short") and abs(p_beta) > 0.25:
+                # Dampen dominant leg proportionally without exceeding cap_w.
+                pos_b = sum(out[s] * float(betas.get(s, 1.0)) for s in syms if out[s] > 0)
+                neg_b = sum(-out[s] * float(betas.get(s, 1.0)) for s in syms if out[s] < 0)
+                if pos_b > neg_b and pos_b > 1e-12:
+                    scale = max(0.25, neg_b / pos_b)
+                    for s in syms:
+                        if out[s] > 0:
+                            out[s] *= scale
+                elif neg_b > pos_b and neg_b > 1e-12:
+                    scale = max(0.25, pos_b / neg_b)
+                    for s in syms:
+                        if out[s] < 0:
+                            out[s] *= scale
+
+        # Clamp strictly against floating-point overshoot and optional ADV participation limit.
+        eq = max(1.0, float(getattr(self.portfolio, "equity", 100000.0) or 100000.0))
+        for s in syms:
+            w = max(-cap_w, min(cap_w, out[s]))
+            if max_adv_pct is not None and max_adv_pct > 0.0:
+                bars = self._history.get(s) or []
+                if bars:
+                    tail = bars[-20:]
+                    adv_usd = sum(float(b.get("close", 0.0)) * float(b.get("volume", 0.0)) for b in tail) / len(tail)
+                    if adv_usd > 0.0:
+                        adv_cap_w = (adv_usd * float(max_adv_pct)) / eq
+                        w = max(-adv_cap_w, min(adv_cap_w, w))
+            out[s] = w
         return out
 
     def _submit(
@@ -733,6 +848,7 @@ class QCAlgorithm:
         stop_loss: float | None = None,
         time_in_force: str = "gtc",
         post_only: bool = False,
+        extended_hours: bool = False,
         tag: str = "",
     ) -> None:
         qty = float(quantity)
@@ -753,6 +869,7 @@ class QCAlgorithm:
                     "stop_loss": stop_loss,
                     "time_in_force": time_in_force,
                     "post_only": bool(post_only),
+                    "extended_hours": bool(extended_hours),
                     "tag": str(tag),
                 },
             }
@@ -761,8 +878,52 @@ class QCAlgorithm:
     def market_order(self, symbol: str, quantity: float, tag: str = "") -> None:
         self._submit(symbol, quantity, "market", tag=tag)
 
-    def limit_order(self, symbol: str, quantity: float, limit_price: float, tag: str = "") -> None:
-        self._submit(symbol, quantity, "limit", limit_price=float(limit_price), tag=tag)
+    def market_on_open(self, symbol: str, quantity: float, tag: str = "moo") -> None:
+        self._submit(symbol, quantity, "market", time_in_force="opg", tag=tag)
+
+    def market_on_close(self, symbol: str, quantity: float, tag: str = "moc") -> None:
+        self._submit(symbol, quantity, "market", time_in_force="cls", tag=tag)
+
+    def limit_on_open(
+        self, symbol: str, quantity: float, limit_price: float, tag: str = "loo"
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            time_in_force="opg",
+            tag=tag,
+        )
+
+    def limit_on_close(
+        self, symbol: str, quantity: float, limit_price: float, tag: str = "loc"
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            time_in_force="cls",
+            tag=tag,
+        )
+
+    def limit_order(
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "",
+        extended_hours: bool = False,
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            extended_hours=extended_hours,
+            tag=tag,
+        )
 
     def post_only_limit(
         self, symbol: str, quantity: float, limit_price: float, tag: str = "post-only"
