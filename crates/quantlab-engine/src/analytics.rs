@@ -451,6 +451,8 @@ pub fn compute_metrics(
         total_carry_cost: 0.0,
         total_dividend_cash: 0.0,
         total_funding_cash: 0.0,
+        base_currency: "USD".to_string(),
+        cash_balances: std::collections::BTreeMap::new(),
     }
 }
 

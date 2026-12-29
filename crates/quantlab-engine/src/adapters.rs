@@ -30,6 +30,10 @@ pub struct LiveMarketPacket {
     pub seq_id: Option<i64>,
     /// Monotonic order-book update identifier when provided by feed (e.g. `lastUpdateId` / `u`).
     pub book_update_id: Option<i64>,
+    /// Live perpetual funding rate in basis points when reported by venue ticker stream.
+    pub funding_rate_bps: Option<f64>,
+    /// Next venue-scheduled funding settlement timestamp in epoch nanoseconds.
+    pub next_funding_ts_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +271,8 @@ pub async fn stream_binance_book_ticker_url(
                                     orderbook: None,
                                     seq_id,
                                     book_update_id: update_id,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()
@@ -383,6 +389,8 @@ pub async fn stream_binance_hft_l2_url(
                                 orderbook: Some(ob),
                                 seq_id,
                                 book_update_id: update_id,
+                                funding_rate_bps: None,
+                                next_funding_ts_ns: None,
                             })
                             .await
                             .is_err()
@@ -426,6 +434,8 @@ pub async fn stream_binance_hft_l2_url(
                                 orderbook: latest_book.clone(),
                                 seq_id: agg_trade_id,
                                 book_update_id: None,
+                                funding_rate_bps: None,
+                                next_funding_ts_ns: None,
                             })
                             .await
                             .is_err()
@@ -589,6 +599,8 @@ pub async fn stream_bybit_public_ws_url(
                                 orderbook: Some(ob),
                                 seq_id,
                                 book_update_id: update_id,
+                                funding_rate_bps: None,
+                                next_funding_ts_ns: None,
                             })
                             .await
                             .is_err()
@@ -624,12 +636,31 @@ pub async fn stream_bybit_public_ws_url(
                             ask_size: best_ask_sz,
                         };
                         let seq_id = root.get("cs").and_then(|v| v.as_i64());
+                        let funding_rate_bps = data
+                            .get("fundingRate")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .or_else(|| v.as_f64())
+                            })
+                            .map(|r| r * 10_000.0);
+                        let next_funding_ts_ns = data
+                            .get("nextFundingTime")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .or_else(|| v.as_i64())
+                            })
+                            .filter(|&ms| ms > 0)
+                            .map(|ms| ms.saturating_mul(1_000_000));
                         if tx
                             .send(LiveMarketPacket {
                                 tick,
                                 orderbook: latest_book.clone(),
                                 seq_id,
                                 book_update_id: None,
+                                funding_rate_bps,
+                                next_funding_ts_ns,
                             })
                             .await
                             .is_err()
@@ -766,6 +797,8 @@ pub async fn stream_okx_public_ws_url(
                                     orderbook: Some(ob),
                                     seq_id,
                                     book_update_id: seq_id,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()
@@ -805,6 +838,8 @@ pub async fn stream_okx_public_ws_url(
                                     orderbook: latest_book.clone(),
                                     seq_id: None,
                                     book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()
@@ -919,6 +954,8 @@ pub async fn stream_alpaca_public_ws_url(
                                     orderbook: None,
                                     seq_id: None,
                                     book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()
@@ -948,6 +985,8 @@ pub async fn stream_alpaca_public_ws_url(
                                     orderbook: None,
                                     seq_id: item.get("i").and_then(|v| v.as_i64()),
                                     book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()

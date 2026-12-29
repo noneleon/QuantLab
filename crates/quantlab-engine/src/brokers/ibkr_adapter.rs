@@ -92,6 +92,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
             equity: 0.0,
             buying_power: None,
             positions: self.positions.clone(),
+            cash_balances: BTreeMap::new(),
         })
     }
 
@@ -286,14 +287,18 @@ impl BrokerAdapter for IbkrTwsAdapter {
                 make_ibkr_position(&p.symbol, p.quantity, p.avg_cost, p.avg_cost, None, 0.0),
             );
         }
+        let cash_val = status.total_cash.unwrap_or(0.0);
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert(self.cfg.currency.clone(), cash_val);
         Ok(BrokerReconciliation {
             account: BrokerAccountSnapshot {
                 account_id: status.verified_account,
                 currency: self.cfg.currency.clone(),
-                cash: status.total_cash.unwrap_or(0.0),
+                cash: cash_val,
                 equity: status.net_liquidation.unwrap_or(0.0),
                 buying_power: status.buying_power,
                 positions: self.positions.clone(),
+                cash_balances,
             },
             open_orders: self.open_orders.values().cloned().collect(),
             recent_fills: Vec::new(),

@@ -550,6 +550,8 @@ impl BybitAdapter {
                 }
             }
         }
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert("USDT".to_string(), cash);
         Ok(BrokerAccountSnapshot {
             account_id: if self.venue.is_live() {
                 "BYBIT-V5-LIVE".into()
@@ -561,6 +563,7 @@ impl BybitAdapter {
             equity,
             buying_power: Some(cash),
             positions,
+            cash_balances,
         })
     }
 }

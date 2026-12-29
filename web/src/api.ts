@@ -343,6 +343,9 @@ export interface ExecutionConfig {
   queue_position_model?: boolean;
   annual_margin_rate?: number;
   annual_short_borrow_rate?: number;
+  auto_fx_sweep?: boolean;
+  fx_spread_bps?: number;
+  fx_borrow_apr_bps?: number;
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
@@ -496,6 +499,8 @@ export interface BacktestMetrics {
   total_carry_cost?: number;
   total_dividend_cash?: number;
   total_funding_cash?: number;
+  base_currency?: string;
+  cash_balances?: Record<string, number>;
 }
 
 export interface EquityPoint {
@@ -826,6 +831,8 @@ export interface PortfolioSnapshot {
   total_carry_cost?: number;
   total_dividend_cash?: number;
   total_funding_cash?: number;
+  base_currency?: string;
+  cash_balances?: Record<string, number>;
   positions: Record<string, Position>;
 }
 
@@ -1309,7 +1316,7 @@ export const api = {
       body: form,
     }),
   fetchPublicDataset: (body: {
-    provider: "binance" | "yahoo" | "coinbase" | "stooq";
+    provider: "binance" | "binance_futures" | "bybit" | "okx" | "yahoo" | "coinbase" | "stooq";
     symbol: string;
     interval: string;
     limit: number;
@@ -1317,6 +1324,7 @@ export const api = {
     start_ts?: string;
     end_ts?: string;
     append_to_existing?: boolean;
+    include_actions?: boolean;
     run_id?: string;
     max_pages?: number;
     pacing_ms?: number;

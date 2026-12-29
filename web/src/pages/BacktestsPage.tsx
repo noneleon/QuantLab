@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
 
 import {
   api,
@@ -405,6 +406,16 @@ export function BacktestsPage() {
                       </div>
                     </div>
                   )}
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <CurrencyBreakdown
+                    baseCurrency={selected.metrics.base_currency}
+                    cashBalances={selected.metrics.cash_balances}
+                    equity={selected.metrics.final_equity}
+                    dividendCash={selected.metrics.total_dividend_cash}
+                    fundingCash={selected.metrics.total_funding_cash}
+                    carryCost={selected.metrics.total_carry_cost}
+                  />
                 </div>
               </div>
 

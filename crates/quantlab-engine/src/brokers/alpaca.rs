@@ -520,6 +520,8 @@ impl AlpacaAdapter {
                 }
             }
         }
+        let mut cash_balances = BTreeMap::new();
+        cash_balances.insert("USD".to_string(), cash);
         Ok(BrokerAccountSnapshot {
             account_id: acct_num,
             currency: "USD".into(),
@@ -527,6 +529,7 @@ impl AlpacaAdapter {
             equity,
             buying_power: bp,
             positions,
+            cash_balances,
         })
     }
 }

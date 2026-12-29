@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
 
 import {
   api,
@@ -1183,6 +1184,17 @@ export function PaperTradingPage() {
                 {live.ticks_processed.toLocaleString()} ticks
               </div>
             </div>
+          </div>
+
+          <div style={{ marginBottom: 10 }}>
+            <CurrencyBreakdown
+              baseCurrency={live.portfolio.base_currency}
+              cashBalances={live.portfolio.cash_balances}
+              equity={live.portfolio.equity}
+              dividendCash={live.portfolio.total_dividend_cash}
+              fundingCash={live.portfolio.total_funding_cash}
+              carryCost={live.portfolio.total_carry_cost}
+            />
           </div>
 
           {live.microstructure && (

@@ -1865,6 +1865,8 @@ pub async fn stream_ibkr_recorder_packets(
                                     orderbook: None,
                                     seq_id: Some(seq),
                                     book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
                                 })
                                 .await
                                 .is_err()
@@ -1923,6 +1925,8 @@ pub async fn stream_ibkr_recorder_packets(
                                 orderbook: None,
                                 seq_id: Some(seq),
                                 book_update_id: None,
+                                funding_rate_bps: None,
+                                next_funding_ts_ns: None,
                             })
                             .await
                             .is_err()

@@ -41,9 +41,17 @@ pub struct LocalPaperAdapter {
 impl LocalPaperAdapter {
     pub fn new(exec_cfg: ExecutionConfig, risk_cfg: RiskConfig) -> Self {
         let initial_cash = exec_cfg.initial_cash;
+        let symbols = quantlab_core::SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
+        let portfolio =
+            PortfolioAccountant::with_config(initial_cash, exec_cfg.account_type, symbols)
+                .with_fx_options(
+                    exec_cfg.auto_fx_sweep,
+                    exec_cfg.fx_spread_bps,
+                    exec_cfg.fx_borrow_apr_bps,
+                );
         Self {
             matching: MatchingEngine::new(exec_cfg),
-            portfolio: PortfolioAccountant::new(initial_cash),
+            portfolio,
             risk: RiskGate::new(risk_cfg, initial_cash),
             last_prices: HashMap::new(),
             connected: true,
@@ -60,6 +68,7 @@ impl LocalPaperAdapter {
             equity: ps.equity,
             buying_power: Some(ps.cash.max(0.0) * self.matching.config.max_leverage.max(1.0)),
             positions: ps.positions,
+            cash_balances: ps.cash_balances,
         }
     }
 }

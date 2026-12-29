@@ -62,6 +62,8 @@ pub struct BrokerAccountSnapshot {
     pub equity: f64,
     pub buying_power: Option<f64>,
     pub positions: BTreeMap<String, Position>,
+    #[serde(default)]
+    pub cash_balances: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

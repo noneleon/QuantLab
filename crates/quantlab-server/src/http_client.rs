@@ -4,9 +4,11 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use quantlab_core::Bar;
+use quantlab_core::{dedup_sort_corporate_actions, Bar, CorporateAction, CorporateActionKind};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use serde_json::Value;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -16,7 +18,49 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/2.5";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.0.2";
+
+/// Rejects private, link-local, multicast, unspecified, documentation, and (unless explicitly
+/// opted in for validated loopback tests) loopback IP addresses to block outbound SSRF.
+pub fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<()> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() && !allow_loopback {
+                bail!("Outbound SSRF guard blocked loopback IP {v4}");
+            }
+            if v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+            {
+                bail!("Outbound SSRF guard blocked non-public IPv4 address {v4}");
+            }
+            // CGNAT 100.64.0.0/10
+            let o = v4.octets();
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                bail!("Outbound SSRF guard blocked shared address space IPv4 {v4}");
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_outbound_ip(IpAddr::V4(mapped), allow_loopback);
+            }
+            if v6.is_loopback() && !allow_loopback {
+                bail!("Outbound SSRF guard blocked loopback IPv6 {v6}");
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                bail!("Outbound SSRF guard blocked non-public IPv6 address {v6}");
+            }
+            let seg0 = v6.segments()[0];
+            // Unique local fc00::/7 or link-local fe80::/10
+            if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+                bail!("Outbound SSRF guard blocked internal IPv6 address {v6}");
+            }
+        }
+    }
+    Ok(())
+}
 
 #[allow(deprecated)]
 fn tls_connector() -> &'static TlsConnector {
@@ -70,9 +114,13 @@ pub fn percent_encode_component(input: &str) -> String {
 }
 
 /// Native Rust async HTTP/HTTPS GET client built on `hyper` + `tokio-rustls` + `webpki-roots`.
-/// Eliminates spawning external `curl` binaries while supporting redirects, TLS verification,
-/// bounded response sizes, and strict request timeouts.
 pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+    http_get_public_bytes(url, true).await
+}
+
+/// SSRF-guarded async HTTP/HTTPS GET client resolving and verifying every target/redirect IP
+/// against `validate_outbound_ip`.
+pub async fn http_get_public_bytes(url: &str, allow_loopback: bool) -> Result<Vec<u8>> {
     let mut current_url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let uri: Uri = current_url
@@ -111,7 +159,7 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
 
         let (status, location, body_bytes) = timeout(
             Duration::from_secs(REQUEST_TIMEOUT_SECS),
-            execute_single_request(scheme, &host, port, req),
+            execute_single_request(scheme, &host, port, req, allow_loopback),
         )
         .await
         .map_err(|_| {
@@ -159,10 +207,29 @@ async fn execute_single_request(
     host: &str,
     port: u16,
     req: Request<Empty<Bytes>>,
+    allow_loopback: bool,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
-    let tcp = TcpStream::connect((host, port))
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        validate_outbound_ip(ip, allow_loopback)?;
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+            .await
+            .with_context(|| format!("DNS lookup failed for {clean_host}:{port}"))?
+            .collect();
+        if resolved.is_empty() {
+            bail!("DNS resolved zero addresses for {clean_host}:{port}");
+        }
+        for sa in &resolved {
+            validate_outbound_ip(sa.ip(), allow_loopback)?;
+        }
+        resolved
+    };
+    let target = addrs[0];
+    let tcp = TcpStream::connect(target)
         .await
-        .with_context(|| format!("TCP connect failed to {host}:{port}"))?;
+        .with_context(|| format!("TCP connect failed to {host}:{port} ({target})"))?;
 
     let mut resp = match scheme {
         "https" => {
@@ -335,6 +402,315 @@ pub fn parse_stooq_csv(display_symbol: &str, csv_bytes: &[u8]) -> Result<Vec<Bar
     Ok(bars)
 }
 
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        .filter(|x| x.is_finite())
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+/// Parses historical stock splits (`numerator / denominator`) and cash dividends (`amount`)
+/// from a Yahoo Finance v8 chart JSON payload returned with `events=div,split`.
+pub fn parse_yahoo_corporate_actions(symbol: &str, body: &[u8]) -> Result<Vec<CorporateAction>> {
+    let val: Value = serde_json::from_slice(body)
+        .context("Non-JSON response while parsing Yahoo Finance corporate actions")?;
+    let Some(events) = val.pointer("/chart/result/0/events") else {
+        return Ok(Vec::new());
+    };
+    let sym = symbol.trim().to_uppercase();
+    let mut out = Vec::new();
+
+    if let Some(splits) = events.get("splits").and_then(|v| v.as_object()) {
+        for entry in splits.values() {
+            let Some(date_sec) = entry.get("date").and_then(json_i64) else {
+                continue;
+            };
+            let num = entry.get("numerator").and_then(json_f64).unwrap_or(0.0);
+            let den = entry.get("denominator").and_then(json_f64).unwrap_or(0.0);
+            if date_sec > 0 && num > 0.0 && den > 0.0 {
+                let ratio = num / den;
+                if ratio.is_finite() && ratio > 0.0 {
+                    out.push(CorporateAction {
+                        symbol: sym.clone(),
+                        ts_ns: date_sec.saturating_mul(1_000_000_000),
+                        kind: CorporateActionKind::Split { ratio },
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(divs) = events.get("dividends").and_then(|v| v.as_object()) {
+        for entry in divs.values() {
+            let Some(date_sec) = entry.get("date").and_then(json_i64) else {
+                continue;
+            };
+            let Some(amount) = entry.get("amount").and_then(json_f64) else {
+                continue;
+            };
+            if date_sec > 0 && amount.abs() > 1e-12 {
+                out.push(CorporateAction {
+                    symbol: sym.clone(),
+                    ts_ns: date_sec.saturating_mul(1_000_000_000),
+                    kind: CorporateActionKind::Dividend {
+                        cash_per_share: amount,
+                    },
+                });
+            }
+        }
+    }
+
+    dedup_sort_corporate_actions(&mut out);
+    Ok(out)
+}
+
+/// Parses Binance USD-M Futures `GET /fapi/v1/fundingRate` JSON array into `FundingRate` actions.
+pub fn parse_binance_funding_rates(symbol: &str, body: &[u8]) -> Result<Vec<CorporateAction>> {
+    let val: Value = serde_json::from_slice(body)
+        .context("Non-JSON response from Binance USD-M fundingRate endpoint")?;
+    if let Some(msg) = val.get("msg").and_then(|v| v.as_str()) {
+        bail!("Binance fundingRate error ({symbol}): {msg}");
+    }
+    let rows = val
+        .as_array()
+        .ok_or_else(|| anyhow!("Unexpected Binance fundingRate payload (expected JSON array)"))?;
+    let fallback_sym = symbol.trim().to_uppercase();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(ts_ms) = row.get("fundingTime").and_then(json_i64) else {
+            continue;
+        };
+        let Some(rate) = row.get("fundingRate").and_then(json_f64) else {
+            continue;
+        };
+        let sym = row
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_else(|| fallback_sym.clone());
+        out.push(CorporateAction {
+            symbol: sym,
+            ts_ns: ts_ms.saturating_mul(1_000_000),
+            kind: CorporateActionKind::FundingRate {
+                rate_bps: rate * 10_000.0,
+            },
+        });
+    }
+    dedup_sort_corporate_actions(&mut out);
+    Ok(out)
+}
+
+/// Parses Bybit V5 `GET /v5/market/funding/history` JSON response into `FundingRate` actions.
+pub fn parse_bybit_funding_rates(symbol: &str, body: &[u8]) -> Result<Vec<CorporateAction>> {
+    let val: Value = serde_json::from_slice(body)
+        .context("Non-JSON response from Bybit V5 funding history endpoint")?;
+    let ret_code = val.get("retCode").and_then(json_i64).unwrap_or(0);
+    if ret_code != 0 {
+        let msg = val
+            .get("retMsg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Bybit funding history error");
+        bail!("Bybit funding history error ({symbol}, code={ret_code}): {msg}");
+    }
+    let Some(list) = val.pointer("/result/list").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let fallback_sym = symbol.trim().to_uppercase();
+    let mut out = Vec::with_capacity(list.len());
+    for row in list {
+        let Some(ts_ms) = row.get("fundingRateTimestamp").and_then(json_i64) else {
+            continue;
+        };
+        let Some(rate) = row.get("fundingRate").and_then(json_f64) else {
+            continue;
+        };
+        let sym = row
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_else(|| fallback_sym.clone());
+        out.push(CorporateAction {
+            symbol: sym,
+            ts_ns: ts_ms.saturating_mul(1_000_000),
+            kind: CorporateActionKind::FundingRate {
+                rate_bps: rate * 10_000.0,
+            },
+        });
+    }
+    dedup_sort_corporate_actions(&mut out);
+    Ok(out)
+}
+
+/// Parses OKX V5 `GET /api/v5/public/funding-rate-history` JSON response into `FundingRate` actions.
+pub fn parse_okx_funding_rates(symbol: &str, body: &[u8]) -> Result<Vec<CorporateAction>> {
+    let val: Value = serde_json::from_slice(body)
+        .context("Non-JSON response from OKX V5 funding-rate-history endpoint")?;
+    let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("0");
+    if code != "0" {
+        let msg = val
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("OKX funding history error");
+        bail!("OKX funding-rate-history error ({symbol}, code={code}): {msg}");
+    }
+    let Some(rows) = val.get("data").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let fallback_sym = symbol.trim().to_uppercase();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(ts_ms) = row.get("fundingTime").and_then(json_i64) else {
+            continue;
+        };
+        let Some(rate) = row
+            .get("realizedRate")
+            .or_else(|| row.get("fundingRate"))
+            .and_then(json_f64)
+        else {
+            continue;
+        };
+        let sym = row
+            .get("instId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_else(|| fallback_sym.clone());
+        out.push(CorporateAction {
+            symbol: sym,
+            ts_ns: ts_ms.saturating_mul(1_000_000),
+            kind: CorporateActionKind::FundingRate {
+                rate_bps: rate * 10_000.0,
+            },
+        });
+    }
+    dedup_sort_corporate_actions(&mut out);
+    Ok(out)
+}
+
+/// Fetches paginated historical 8h funding rates for perpetual futures datasets across
+/// Binance USD-M, Bybit V5, and OKX V5 while enforcing SSRF IP guards.
+pub async fn fetch_perp_funding_history(
+    provider: &str,
+    symbol: &str,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    loopback_base: Option<&str>,
+) -> Result<Vec<CorporateAction>> {
+    let allow_loopback = loopback_base.is_some();
+    let prov = provider.to_ascii_lowercase();
+    let sym_enc = percent_encode_component(symbol);
+    let mut all = Vec::new();
+
+    match prov.as_str() {
+        "binance_futures" | "binance" | "binance_vision" => {
+            let base = loopback_base.unwrap_or("https://fapi.binance.com");
+            let mut cursor = start_ms;
+            for _ in 0..10 {
+                let mut url = format!("{base}/fapi/v1/fundingRate?symbol={sym_enc}&limit=1000");
+                if let Some(s) = cursor {
+                    url.push_str(&format!("&startTime={s}"));
+                }
+                if let Some(e) = end_ms {
+                    url.push_str(&format!("&endTime={e}"));
+                }
+                let body = http_get_public_bytes(&url, allow_loopback).await?;
+                let page = parse_binance_funding_rates(symbol, &body)?;
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let last_ms = page.last().map(|a| a.ts_ns / 1_000_000).unwrap_or(0);
+                all.extend(page);
+                if page_len < 1000 || cursor.is_none() || end_ms.is_some_and(|e| last_ms >= e) {
+                    break;
+                }
+                let next_ms = last_ms.saturating_add(1);
+                if cursor.is_some_and(|c| next_ms <= c) {
+                    break;
+                }
+                cursor = Some(next_ms);
+            }
+        }
+        "bybit" | "bybit_perp" => {
+            let base = loopback_base.unwrap_or("https://api.bybit.com");
+            let mut cursor_end = end_ms;
+            for _ in 0..10 {
+                let mut url = format!(
+                    "{base}/v5/market/funding/history?category=linear&symbol={sym_enc}&limit=200"
+                );
+                if let Some(s) = start_ms {
+                    url.push_str(&format!("&startTime={s}"));
+                }
+                if let Some(e) = cursor_end {
+                    url.push_str(&format!("&endTime={e}"));
+                }
+                let body = http_get_public_bytes(&url, allow_loopback).await?;
+                let page = parse_bybit_funding_rates(symbol, &body)?;
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let first_ms = page.first().map(|a| a.ts_ns / 1_000_000).unwrap_or(0);
+                all.extend(page);
+                if page_len < 200 || start_ms.is_none_or(|s| first_ms <= s) {
+                    break;
+                }
+                let next_end = first_ms.saturating_sub(1);
+                if cursor_end.is_some_and(|c| next_end >= c) {
+                    break;
+                }
+                cursor_end = Some(next_end);
+            }
+        }
+        "okx" | "okx_perp" => {
+            let base = loopback_base.unwrap_or("https://www.okx.com");
+            let mut after_ms: Option<i64> = end_ms;
+            for _ in 0..10 {
+                let mut url =
+                    format!("{base}/api/v5/public/funding-rate-history?instId={sym_enc}&limit=100");
+                if let Some(a) = after_ms {
+                    url.push_str(&format!("&after={a}"));
+                }
+                if let Some(s) = start_ms {
+                    url.push_str(&format!("&before={}", s.saturating_sub(1)));
+                }
+                let body = http_get_public_bytes(&url, allow_loopback).await?;
+                let page = parse_okx_funding_rates(symbol, &body)?;
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let first_ms = page.first().map(|a| a.ts_ns / 1_000_000).unwrap_or(0);
+                all.extend(page);
+                if page_len < 100 || start_ms.is_none_or(|s| first_ms <= s) {
+                    break;
+                }
+                let next_after = first_ms.saturating_sub(1);
+                if after_ms.is_some_and(|a| next_after >= a) {
+                    break;
+                }
+                after_ms = Some(next_after);
+            }
+        }
+        other => bail!("Unsupported perpetual funding provider '{other}'"),
+    }
+
+    if let Some(s) = start_ms {
+        all.retain(|a| (a.ts_ns / 1_000_000) >= s);
+    }
+    if let Some(e) = end_ms {
+        all.retain(|a| (a.ts_ns / 1_000_000) <= e);
+    }
+    dedup_sort_corporate_actions(&mut all);
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +749,98 @@ mod tests {
         assert_eq!(normalize_stooq_symbol("AAPL"), "aapl.us");
         assert_eq!(normalize_stooq_symbol("AAPL.US"), "aapl.us");
         assert_eq!(normalize_stooq_symbol("^SPX"), "^spx");
+    }
+
+    #[test]
+    fn ssrf_ip_guard_blocks_internal_and_metadata_ips() {
+        assert!(validate_outbound_ip("127.0.0.1".parse().unwrap(), false).is_err());
+        assert!(validate_outbound_ip("127.0.0.1".parse().unwrap(), true).is_ok());
+        assert!(validate_outbound_ip("169.254.169.254".parse().unwrap(), true).is_err());
+        assert!(validate_outbound_ip("10.0.0.5".parse().unwrap(), true).is_err());
+        assert!(validate_outbound_ip("192.168.1.1".parse().unwrap(), true).is_err());
+        assert!(validate_outbound_ip("100.64.0.1".parse().unwrap(), true).is_err());
+        assert!(validate_outbound_ip("::1".parse().unwrap(), false).is_err());
+        assert!(validate_outbound_ip("::ffff:127.0.0.1".parse().unwrap(), false).is_err());
+        assert!(validate_outbound_ip("fe80::1".parse().unwrap(), true).is_err());
+        assert!(validate_outbound_ip("93.184.216.34".parse().unwrap(), false).is_ok());
+    }
+
+    #[test]
+    fn parses_yahoo_splits_dividends_and_perp_funding_rates_chronologically() {
+        let yahoo = br#"{
+          "chart": {
+            "result": [{
+              "events": {
+                "dividends": {
+                  "1710000000": { "amount": 0.24, "date": 1710000000 },
+                  "1700000000": { "amount": 0.24, "date": 1700000000 }
+                },
+                "splits": {
+                  "1705000000": { "date": 1705000000, "numerator": 4, "denominator": 1 }
+                }
+              }
+            }]
+          }
+        }"#;
+        let yh = parse_yahoo_corporate_actions("aapl", yahoo).unwrap();
+        assert_eq!(yh.len(), 3);
+        assert!(matches!(
+            yh[0].kind,
+            CorporateActionKind::Dividend { cash_per_share } if (cash_per_share - 0.24).abs() < 1e-9
+        ));
+        assert!(matches!(
+            yh[1].kind,
+            CorporateActionKind::Split { ratio } if (ratio - 4.0).abs() < 1e-9
+        ));
+        assert!(yh[0].ts_ns < yh[1].ts_ns && yh[1].ts_ns < yh[2].ts_ns);
+
+        let binance = br#"[
+          {"symbol":"BTCUSDT","fundingRate":"0.00015000","fundingTime":1700028800000},
+          {"symbol":"BTCUSDT","fundingRate":"0.00010000","fundingTime":1700000000000},
+          {"symbol":"BTCUSDT","fundingRate":"0.00012000","fundingTime":1700000000000}
+        ]"#;
+        let bn = parse_binance_funding_rates("BTCUSDT", binance).unwrap();
+        assert_eq!(bn.len(), 2);
+        assert!(matches!(
+            bn[0].kind,
+            CorporateActionKind::FundingRate { rate_bps } if (rate_bps - 1.2).abs() < 1e-9
+        ));
+        assert!(matches!(
+            bn[1].kind,
+            CorporateActionKind::FundingRate { rate_bps } if (rate_bps - 1.5).abs() < 1e-9
+        ));
+
+        let bybit = br#"{
+          "retCode": 0,
+          "result": {
+            "list": [
+              {"symbol":"ETHUSDT","fundingRate":"-0.00005","fundingRateTimestamp":"1700028800000"},
+              {"symbol":"ETHUSDT","fundingRate":"0.0001","fundingRateTimestamp":"1700000000000"}
+            ]
+          }
+        }"#;
+        let bb = parse_bybit_funding_rates("ETHUSDT", bybit).unwrap();
+        assert_eq!(bb.len(), 2);
+        assert!(bb[0].ts_ns < bb[1].ts_ns);
+        assert!(matches!(
+            bb[1].kind,
+            CorporateActionKind::FundingRate { rate_bps } if (rate_bps + 0.5).abs() < 1e-9
+        ));
+
+        let okx = br#"{
+          "code": "0",
+          "data": [
+            {"instId":"BTC-USDT-SWAP","fundingRate":"0.0002","realizedRate":"0.00018","fundingTime":"1700028800000"},
+            {"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700000000000"}
+          ]
+        }"#;
+        let ox = parse_okx_funding_rates("BTC-USDT-SWAP", okx).unwrap();
+        assert_eq!(ox.len(), 2);
+        assert!(ox[0].ts_ns < ox[1].ts_ns);
+        assert!(matches!(
+            ox[1].kind,
+            CorporateActionKind::FundingRate { rate_bps } if (rate_bps - 1.8).abs() < 1e-9
+        ));
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@ import { IconTrash, IconZap } from "../components/Icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
 
-type PublicProvider = "binance" | "yahoo" | "coinbase" | "ibkr";
+type PublicProvider = "binance" | "binance_futures" | "bybit" | "okx" | "yahoo" | "coinbase" | "ibkr";
 
 const PUBLIC_PRESETS: {
   label: string;
@@ -85,6 +85,7 @@ export function DataCatalogPage() {
   const [dlEndDate, setDlEndDate] = useState("");
   const [dlDatasetName, setDlDatasetName] = useState("");
   const [dlAppend, setDlAppend] = useState(false);
+  const [dlIncludeActions, setDlIncludeActions] = useState(true);
   const [ibkrDuration, setIbkrDuration] = useState("5 D");
   const [ibkrBarSize, setIbkrBarSize] = useState("1 hour");
   const [ibkrWhat, setIbkrWhat] = useState("TRADES");
@@ -314,6 +315,7 @@ export function DataCatalogPage() {
               start_ts: startTs,
               end_ts: endTs,
               append_to_existing: appendFlag,
+              include_actions: dlIncludeActions,
               run_id: runId,
             });
       notify(
@@ -677,7 +679,9 @@ export function DataCatalogPage() {
                 onChange={(e) => {
                   const p = e.target.value as PublicProvider;
                   setDlProvider(p);
-                  if (p === "binance") setDlSymbol("BTCUSDT");
+                  if (p === "binance" || p === "binance_futures" || p === "bybit")
+                    setDlSymbol("BTCUSDT");
+                  else if (p === "okx") setDlSymbol("BTC-USDT-SWAP");
                   else if (p === "coinbase") setDlSymbol("BTC-USD");
                   else if (p === "ibkr") setDlSymbol("AAPL");
                   else {
@@ -686,8 +690,11 @@ export function DataCatalogPage() {
                   }
                 }}
               >
-                <option value="binance">Binance Vision (Global Crypto)</option>
-                <option value="yahoo">Yahoo Finance (Equities / Futures)</option>
+                <option value="binance">Binance Vision (Spot Crypto)</option>
+                <option value="binance_futures">Binance USD-M Futures (Perp + Funding)</option>
+                <option value="bybit">Bybit V5 Linear Perps (Klines + Funding)</option>
+                <option value="okx">OKX V5 Swaps (Candles + Funding)</option>
+                <option value="yahoo">Yahoo Finance (Equities + Div/Split)</option>
                 <option value="coinbase">Coinbase Exchange (Spot Candles)</option>
                 <option value="ibkr">IBKR TWS / Gateway (Socket Bars)</option>
               </select>
@@ -841,17 +848,30 @@ export function DataCatalogPage() {
               marginTop: "auto",
             }}
           >
-            <label
-              style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
-              title="Deduplicate & merge newly fetched candles onto an existing dataset"
-            >
-              <input
-                type="checkbox"
-                checked={dlAppend}
-                onChange={(e) => setDlAppend(e.target.checked)}
-              />
-              Incremental Append
-            </label>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <label
+                style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
+                title="Deduplicate & merge newly fetched candles onto an existing dataset"
+              >
+                <input
+                  type="checkbox"
+                  checked={dlAppend}
+                  onChange={(e) => setDlAppend(e.target.checked)}
+                />
+                Incremental Append
+              </label>
+              <label
+                style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
+                title="Automatically parse and store Yahoo splits/dividends or 8h perpetual funding schedules"
+              >
+                <input
+                  type="checkbox"
+                  checked={dlIncludeActions}
+                  onChange={(e) => setDlIncludeActions(e.target.checked)}
+                />
+                Auto-fetch Splits / Dividends / Funding Rates
+              </label>
+            </div>
             <button
               className="btn-ok"
               disabled={dlLoading}

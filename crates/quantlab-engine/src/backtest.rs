@@ -189,6 +189,11 @@ pub fn run_backtest(
         exec_cfg.initial_cash,
         exec_cfg.account_type,
         symbol_specs.clone(),
+    )
+    .with_fx_options(
+        exec_cfg.auto_fx_sweep,
+        exec_cfg.fx_spread_bps,
+        exec_cfg.fx_borrow_apr_bps,
     );
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
@@ -675,6 +680,8 @@ pub fn run_backtest(
     metrics.total_carry_cost = portfolio.total_carry_cost;
     metrics.total_dividend_cash = portfolio.total_dividend_cash;
     metrics.total_funding_cash = portfolio.total_funding_cash;
+    metrics.base_currency = portfolio.base_currency.clone();
+    metrics.cash_balances = portfolio.cash_balances.clone();
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)

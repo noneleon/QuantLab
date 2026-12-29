@@ -308,6 +308,25 @@ impl DataCatalog {
         Ok(info)
     }
 
+    /// Merges newly fetched splits, dividends, or perpetual funding-rate events into an existing
+    /// dataset's sidecar metadata, deduplicating and sorting chronologically by `(ts_ns, symbol)`.
+    pub fn merge_corporate_actions(
+        &self,
+        id_or_name: &str,
+        incoming: Vec<CorporateAction>,
+    ) -> Result<DatasetInfo> {
+        let mut info = self.get(id_or_name)?;
+        if incoming.is_empty() {
+            return Ok(info);
+        }
+        let mut merged = std::mem::take(&mut info.corporate_actions);
+        merged.extend(incoming);
+        quantlab_core::dedup_sort_corporate_actions(&mut merged);
+        info.corporate_actions = merged;
+        self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
     pub fn create_synthetic_bars(
         &self,
         name: &str,

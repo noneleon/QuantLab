@@ -650,6 +650,7 @@ impl BinanceRestCore {
         let mut cash = 0.0;
         let mut equity = 0.0;
         let mut positions = BTreeMap::new();
+        let mut cash_balances = BTreeMap::new();
 
         if self.is_futures {
             cash = val
@@ -662,6 +663,7 @@ impl BinanceRestCore {
                 .and_then(|x| x.as_str())
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(cash);
+            cash_balances.insert("USDT".to_string(), cash);
             if let Some(arr) = val.get("positions").and_then(|x| x.as_array()) {
                 for p in arr {
                     let qty: f64 = p
@@ -718,6 +720,9 @@ impl BinanceRestCore {
                 if matches!(asset, "USDT" | "USDC" | "USD" | "FDUSD") {
                     cash += free;
                     equity += total;
+                    if free.abs() > 1e-12 {
+                        *cash_balances.entry(asset.to_string()).or_insert(0.0) += free;
+                    }
                 } else if total > 1e-12 {
                     let sym = format!("{asset}USDT");
                     positions.insert(
@@ -734,6 +739,9 @@ impl BinanceRestCore {
                     );
                 }
             }
+        }
+        if cash_balances.is_empty() && cash.abs() > 1e-12 {
+            cash_balances.insert("USDT".to_string(), cash);
         }
         let mode_tag = if self.venue.is_live() {
             "LIVE"
@@ -755,6 +763,7 @@ impl BinanceRestCore {
             equity,
             buying_power: Some(cash),
             positions,
+            cash_balances,
         })
     }
 

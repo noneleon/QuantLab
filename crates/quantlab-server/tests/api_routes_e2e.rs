@@ -2071,3 +2071,172 @@ async fn v302_recorder_loads_alpaca_credentials_from_secret_vault_e2e() {
         .json_request(Method::POST, &format!("/api/recorder/{rec_id}/stop"), None)
         .await;
 }
+
+#[tokio::test]
+async fn v310_auto_corporate_actions_yahoo_and_perp_funding_sync_e2e() {
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
+
+    let mock_app = AxumRouter::new()
+        .route(
+            "/v8/finance/chart/{symbol}",
+            get(|| async {
+                AxumJson(json!({
+                    "chart": {
+                        "result": [{
+                            "timestamp": [1735689600, 1735776000, 1735862400],
+                            "indicators": {
+                                "quote": [{
+                                    "open": [100.0, 101.0, 102.0],
+                                    "high": [102.0, 103.0, 104.0],
+                                    "low": [99.0, 100.0, 101.0],
+                                    "close": [101.0, 102.0, 103.0],
+                                    "volume": [1000.0, 1200.0, 1100.0]
+                                }]
+                            },
+                            "events": {
+                                "splits": {
+                                    "1735776000": { "date": 1735776000, "numerator": 4.0, "denominator": 1.0 }
+                                },
+                                "dividends": {
+                                    "1735862400": { "date": 1735862400, "amount": 0.25 }
+                                }
+                            }
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/fapi/v1/klines",
+            get(|| async {
+                AxumJson(json!([
+                    [1735689600000_i64, "60000", "60500", "59800", "60200", "50.0"],
+                    [1735718400000_i64, "60200", "60800", "60100", "60600", "60.0"]
+                ]))
+            }),
+        )
+        .route(
+            "/fapi/v1/fundingRate",
+            get(|| async {
+                AxumJson(json!([
+                    { "symbol": "BTCUSDT", "fundingTime": 1735689600000_i64, "fundingRate": "0.00010" },
+                    { "symbol": "BTCUSDT", "fundingTime": 1735718400000_i64, "fundingRate": "0.00025" }
+                ]))
+            }),
+        )
+        .route(
+            "/v5/market/kline",
+            get(|| async {
+                AxumJson(json!({
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            ["1735718400000", "3200", "3250", "3190", "3240", "100"],
+                            ["1735689600000", "3180", "3210", "3170", "3200", "90"]
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v5/market/funding/history",
+            get(|| async {
+                AxumJson(json!({
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            { "symbol": "ETHUSDT", "fundingRateTimestamp": "1735718400000", "fundingRate": "-0.00005" },
+                            { "symbol": "ETHUSDT", "fundingRateTimestamp": "1735689600000", "fundingRate": "0.00012" }
+                        ]
+                    }
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+    let base = format!("http://127.0.0.1:{mock_port}");
+
+    // 1. Yahoo div,split auto-sync
+    let (st_y, y_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "yahoo",
+                "symbol": "AAPL",
+                "interval": "1d",
+                "dataset_name": "yahoo-aapl-actions",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_y, StatusCode::OK, "yahoo fetch failed: {y_info}");
+    assert_eq!(y_info["row_count"], 3);
+    let y_actions = y_info["corporate_actions"]
+        .as_array()
+        .expect("yahoo actions");
+    assert_eq!(
+        y_actions.len(),
+        2,
+        "expected split + dividend: {y_actions:?}"
+    );
+    assert_eq!(y_actions[0]["action_type"], "split");
+    assert_eq!(y_actions[1]["action_type"], "dividend");
+
+    // 2. Binance USD-M klines + 8h funding-rate backfill
+    let (st_bf, bf_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "binance_futures",
+                "symbol": "BTCUSDT",
+                "interval": "8h",
+                "dataset_name": "bn-perp-btc",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_bf,
+        StatusCode::OK,
+        "binance_futures fetch failed: {bf_info}"
+    );
+    let bf_actions = bf_info["corporate_actions"].as_array().expect("bn actions");
+    assert_eq!(bf_actions.len(), 2);
+    assert_eq!(bf_actions[0]["action_type"], "funding_rate");
+    assert!((bf_actions[0]["rate_bps"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((bf_actions[1]["rate_bps"].as_f64().unwrap() - 2.5).abs() < 1e-6);
+
+    // 3. Bybit V5 klines + funding history
+    let (st_by, by_info) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "bybit",
+                "symbol": "ETHUSDT",
+                "interval": "1h",
+                "dataset_name": "bybit-perp-eth",
+                "include_actions": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_by, StatusCode::OK, "bybit fetch failed: {by_info}");
+    let by_actions = by_info["corporate_actions"]
+        .as_array()
+        .expect("bybit actions");
+    assert_eq!(by_actions.len(), 2);
+    assert_eq!(by_actions[0]["action_type"], "funding_rate");
+    assert!((by_actions[0]["rate_bps"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+    assert!((by_actions[1]["rate_bps"].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+}

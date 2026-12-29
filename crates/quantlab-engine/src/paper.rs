@@ -857,10 +857,17 @@ impl PaperEngineManager {
             exec_cfg.initial_cash,
             exec_cfg.account_type,
             symbol_specs,
+        )
+        .with_fx_options(
+            exec_cfg.auto_fx_sweep,
+            exec_cfg.fx_spread_bps,
+            exec_cfg.fx_borrow_apr_bps,
         );
         if let Some((_, ref acct)) = connected_broker {
-            if acct.cash.is_finite() {
-                portfolio.cash = acct.cash;
+            if !acct.cash_balances.is_empty() {
+                portfolio.reset_cash_balances(acct.cash_balances.clone());
+            } else if acct.cash.is_finite() {
+                portfolio.set_base_cash(acct.cash);
             }
             for (sym, pos) in &acct.positions {
                 portfolio.positions.insert(sym.clone(), pos.clone());
@@ -1274,10 +1281,17 @@ impl PaperEngineManager {
                 exec_cfg.initial_cash,
                 exec_cfg.account_type,
                 symbol_specs.clone(),
+            )
+            .with_fx_options(
+                exec_cfg.auto_fx_sweep,
+                exec_cfg.fx_spread_bps,
+                exec_cfg.fx_borrow_apr_bps,
             );
             if let Some((_, ref acct)) = connected_broker {
-                if acct.cash.is_finite() {
-                    portfolio.cash = acct.cash;
+                if !acct.cash_balances.is_empty() {
+                    portfolio.reset_cash_balances(acct.cash_balances.clone());
+                } else if acct.cash.is_finite() {
+                    portfolio.set_base_cash(acct.cash);
                 }
                 portfolio.positions = acct.positions.clone();
             }
@@ -2673,6 +2687,7 @@ async fn run_local_paper_session(
     let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg, portfolio.symbols.clone());
     let mut microstructure = MicrostructureRegistry::new();
+    let mut funding_tracker = LiveFundingTracker::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(20_000);
     let mut ticks_processed = 0u64;
@@ -2817,6 +2832,22 @@ async fn run_local_paper_session(
                     );
                 }
                 portfolio.mark_to_market(&last_prices);
+                if let Some(msg) = funding_tracker.on_market_packet(
+                    &tick.symbol,
+                    ts_ns,
+                    tick.price,
+                    pkt.funding_rate_bps,
+                    pkt.next_funding_ts_ns,
+                    ExecutionVenue::LocalPaper,
+                    &mut portfolio,
+                    true,
+                ) {
+                    logs.push(LogEntry {
+                        ts_ns,
+                        level: "INFO".into(),
+                        message: msg,
+                    });
+                }
                 let snap = portfolio.snapshot(ts_ns);
                 risk.update_equity_at(snap.equity, ts_ns);
                 if !risk.daily_loss_triggered {
@@ -3224,7 +3255,9 @@ impl IbkrAccountLedger {
     fn apply_commission(&mut self, delta_fee: f64) {
         if delta_fee.is_finite() && delta_fee != 0.0 {
             self.shadow_portfolio.total_fees += delta_fee;
-            self.shadow_portfolio.cash -= delta_fee;
+            let base_ccy = self.shadow_portfolio.base_currency.clone();
+            self.shadow_portfolio
+                .apply_cash_delta_in_ccy(&base_ccy, -delta_fee);
         }
     }
 
@@ -3239,7 +3272,7 @@ impl IbkrAccountLedger {
             && self.shadow_portfolio.total_traded_notional <= 1e-12
             && self.shadow_portfolio.positions.is_empty()
         {
-            self.shadow_portfolio.cash = cash_val;
+            self.shadow_portfolio.set_base_cash(cash_val);
             self.shadow_portfolio.initial_cash = cash_val;
             self.shadow_seeded_cash = true;
         }
@@ -3379,11 +3412,10 @@ impl IbkrAccountLedger {
             self.shadow_portfolio.account_type,
             self.shadow_portfolio.symbols.clone(),
         );
-        temp.cash = snap.cash;
         temp.positions = snap.positions;
         // Adjust temp cash so temp.snapshot(0).equity == snap.equity
         let holdings: f64 = temp.positions.values().map(|p| p.market_value).sum();
-        temp.cash = snap.equity - holdings;
+        temp.set_base_cash(snap.equity - holdings);
         MatchingEngine::build_target_weight_order(symbol, target_weight, tag, &temp, prices)
     }
 
@@ -3401,7 +3433,7 @@ impl IbkrAccountLedger {
         );
         temp.positions = snap.positions;
         let holdings: f64 = temp.positions.values().map(|p| p.market_value).sum();
-        temp.cash = snap.equity - holdings;
+        temp.set_base_cash(snap.equity - holdings);
         MatchingEngine::build_portfolio_rebalance_orders(targets, tag, &temp, prices)
     }
 }
@@ -5645,6 +5677,8 @@ pub(crate) async fn run_sim_tick_feed(
                         orderbook: None,
                         seq_id: Some(seq_counter),
                         book_update_id: None,
+                        funding_rate_bps: None,
+                        next_funding_ts_ns: None,
                     })
                     .await
                     .is_err()
@@ -5676,6 +5710,96 @@ pub(crate) fn synthesize_l2_book(tick: &Tick) -> OrderBookSnapshot {
         ts_ns: tick.ts_ns,
         bids,
         asks,
+    }
+}
+
+const EIGHT_HOURS_NS: i64 = 8 * 3_600 * 1_000_000_000;
+
+pub fn funding_bucket_8h(ts_ns: i64) -> i64 {
+    ts_ns.div_euclid(EIGHT_HOURS_NS)
+}
+
+pub fn is_perp_venue_or_symbol(venue: ExecutionVenue, symbol: &str) -> bool {
+    let su = symbol.trim().to_uppercase();
+    matches!(
+        venue,
+        ExecutionVenue::BinanceFuturesTestnet
+            | ExecutionVenue::BinanceFuturesLive
+            | ExecutionVenue::BybitTestnet
+            | ExecutionVenue::BybitLive
+            | ExecutionVenue::OkxDemo
+            | ExecutionVenue::OkxLive
+    ) || su.ends_with("-SWAP")
+        || su.ends_with("-PERP")
+        || su.ends_with("PERP")
+}
+
+#[derive(Debug, Default)]
+pub struct LiveFundingTracker {
+    latest_rates_bps: HashMap<String, f64>,
+    last_bucket: HashMap<String, i64>,
+    last_next_funding_ts: HashMap<String, i64>,
+}
+
+impl LiveFundingTracker {
+    /// Records the latest funding rate / `nextFundingTime` for `symbol` and settles funding
+    /// when crossing an 8h UTC boundary (`00:00`, `08:00`, `16:00 UTC`) or venue-scheduled
+    /// `nextFundingTime`. Returns a `[FUNDING]` log string when settled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_market_packet(
+        &mut self,
+        symbol: &str,
+        ts_ns: i64,
+        mark_price: f64,
+        funding_rate_bps: Option<f64>,
+        next_funding_ts_ns: Option<i64>,
+        venue: ExecutionVenue,
+        portfolio: &mut PortfolioAccountant,
+        apply_cash: bool,
+    ) -> Option<String> {
+        let sym = symbol.trim().to_uppercase();
+        if !is_perp_venue_or_symbol(venue, &sym)
+            && !self.latest_rates_bps.contains_key(&sym)
+            && funding_rate_bps.is_none()
+        {
+            return None;
+        }
+        if let Some(rate) = funding_rate_bps {
+            if rate.is_finite() {
+                self.latest_rates_bps.insert(sym.clone(), rate);
+            }
+        }
+        let cur_bucket = funding_bucket_8h(ts_ns);
+        let first_seen = !self.last_bucket.contains_key(&sym);
+        if first_seen {
+            self.last_bucket.insert(sym.clone(), cur_bucket);
+            if let Some(nt) = next_funding_ts_ns {
+                self.last_next_funding_ts.insert(sym, nt);
+            }
+            return None;
+        }
+
+        let prev_bucket = self.last_bucket.get(&sym).copied().unwrap_or(cur_bucket);
+        let prev_next_ts = self.last_next_funding_ts.get(&sym).copied();
+        let crossed_8h = cur_bucket > prev_bucket;
+        let crossed_venue_ts = prev_next_ts.is_some_and(|nt| ts_ns >= nt);
+
+        if crossed_8h {
+            self.last_bucket.insert(sym.clone(), cur_bucket);
+        }
+        if let Some(nt) = next_funding_ts_ns {
+            if nt > ts_ns {
+                self.last_next_funding_ts.insert(sym.clone(), nt);
+            }
+        } else if crossed_venue_ts {
+            self.last_next_funding_ts.remove(&sym);
+        }
+
+        if crossed_8h || crossed_venue_ts {
+            let rate_bps = self.latest_rates_bps.get(&sym).copied()?;
+            return portfolio.settle_live_funding(&sym, rate_bps, mark_price, apply_cash);
+        }
+        None
     }
 }
 
@@ -5712,6 +5836,7 @@ async fn run_broker_adapter_session(
     let mut risk = RiskGate::new(risk_cfg, portfolio.initial_cash);
     let mut microstructure = MicrostructureRegistry::new();
     let mut tracker = LatencyTracker::new(2048);
+    let mut funding_tracker = LiveFundingTracker::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut primary_consolidators: HashMap<String, BarConsolidator> = HashMap::new();
     let mut primary_event_count = 0usize;
@@ -5858,6 +5983,22 @@ async fn run_broker_adapter_session(
                 last_prices.insert(tick.symbol.clone(), tick.price);
                 microstructure.update_tick(&tick);
                 portfolio.mark_to_market(&last_prices);
+                if let Some(msg) = funding_tracker.on_market_packet(
+                    &tick.symbol,
+                    tick.ts_ns,
+                    tick.price,
+                    pkt.funding_rate_bps,
+                    pkt.next_funding_ts_ns,
+                    adapter.venue(),
+                    &mut portfolio,
+                    false,
+                ) {
+                    logs.push(LogEntry {
+                        ts_ns: tick.ts_ns,
+                        level: "INFO".into(),
+                        message: msg,
+                    });
+                }
                 let snap = portfolio.snapshot(tick.ts_ns);
                 risk.update_equity_at(snap.equity, tick.ts_ns);
                 if !risk.daily_loss_triggered {
@@ -6111,8 +6252,10 @@ async fn run_broker_adapter_session(
                     }
                     // Overwrite authoritative remote cash and positions first; do NOT
                     // call `portfolio.apply_fill` again on top of `rec.account`.
-                    if rec.account.cash.is_finite() {
-                        portfolio.cash = rec.account.cash;
+                    if !rec.account.cash_balances.is_empty() {
+                        portfolio.reset_cash_balances(rec.account.cash_balances.clone());
+                    } else if rec.account.cash.is_finite() {
+                        portfolio.set_base_cash(rec.account.cash);
                     }
                     portfolio.positions = rec.account.positions;
                     for o in rec.open_orders {
