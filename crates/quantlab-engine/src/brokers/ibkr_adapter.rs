@@ -579,20 +579,25 @@ impl BrokerAdapter for IbkrTwsAdapter {
             trading_class: String::new(),
         };
         let mut ib_legs = Vec::with_capacity(combo.legs.len());
-        let mut warnings = Vec::new();
+        let warnings = Vec::new();
         for (idx, leg) in combo.legs.iter().enumerate() {
             let sym = leg.symbol.trim().to_uppercase();
             let con_id = leg
                 .con_id
-                .or_else(|| self.cfg.contracts.get(&sym).and_then(|o| o.con_id))
-                .unwrap_or_else(|| {
-                    warnings.push(format!(
-                        "IBKR BAG leg {} ({sym}) missing con_id; using placeholder id {}",
-                        idx + 1,
-                        900_000 + idx as i64
-                    ));
-                    900_000 + idx as i64
-                });
+                .filter(|&id| id > 0)
+                .or_else(|| {
+                    self.cfg
+                        .contracts
+                        .get(&sym)
+                        .and_then(|o| o.con_id)
+                        .filter(|&id| id > 0)
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "IBKR BAG combo rejected: leg {} ({sym}) is missing a verified con_id (set ComboLeg.con_id or ibkr.contracts[\"{sym}\"].con_id)",
+                        idx + 1
+                    )
+                })?;
             ib_legs.push(crate::ibkr::IbkrComboLeg {
                 con_id,
                 ratio: leg.ratio.max(1) as i32,

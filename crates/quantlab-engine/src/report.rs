@@ -135,6 +135,23 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
             "<h2>Algorithmic Execution &amp; TCA</h2><div class=\"card\"><table><thead><tr><th>Parent ID</th><th>Algo</th><th>Symbol</th><th>Status</th><th>Progress</th><th>Slices</th><th>Arrival Mid</th><th>Exec VWAP</th><th>IS (bps)</th><th>VWAP Slip</th></tr></thead><tbody>{rows}</tbody></table></div>"
         )
     };
+    let greeks_section = if m.portfolio_greeks.is_some() || m.stress_margin_req > 1e-6 {
+        let g = m.portfolio_greeks.as_ref();
+        let d = g.map(|x| x.net_delta_dollars).unwrap_or(0.0);
+        let gam = g.map(|x| x.net_gamma_1pct_dollars).unwrap_or(0.0);
+        let v = g.map(|x| x.net_vega_1vol_dollars).unwrap_or(0.0);
+        let t = g.map(|x| x.net_theta_daily_dollars).unwrap_or(0.0);
+        let d_cls = if d >= 0.0 { "pos" } else { "neg" };
+        let g_cls = if gam >= 0.0 { "pos" } else { "neg" };
+        let v_cls = if v >= 0.0 { "pos" } else { "neg" };
+        let t_cls = if t >= 0.0 { "pos" } else { "neg" };
+        format!(
+            "<h2>Portfolio Greeks &amp; SPAN Stress Margin</h2><div class=\"grid\"><div class=\"kpi\"><div class=\"lbl\">Net Delta ($)</div><div class=\"val {d_cls}\">{d:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">Gamma 1% ($)</div><div class=\"val {g_cls}\">{gam:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">Vega 1v ($)</div><div class=\"val {v_cls}\">{v:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">Theta / Day ($)</div><div class=\"val {t_cls}\">{t:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">SPAN Stress Margin</div><div class=\"val\">${:.2}</div></div></div>",
+            m.stress_margin_req
+        )
+    } else {
+        String::new()
+    };
     let short_sha: String = rec.strategy_hash.chars().take(10).collect();
 
     format!(
@@ -231,10 +248,12 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
     </table>
   </div>
   {algo_section}
+  {greeks_section}
 </div>
 </body>
 </html>"#,
         algo_section = algo_section,
+        greeks_section = greeks_section,
         inline_script = REPORT_INLINE_SCRIPT,
         title = html_escape(&rec.project_name),
         id = html_escape(&rec.id),

@@ -454,6 +454,8 @@ pub fn compute_metrics(
         total_funding_cash: 0.0,
         base_currency: "USD".to_string(),
         cash_balances: std::collections::BTreeMap::new(),
+        portfolio_greeks: None,
+        stress_margin_req: 0.0,
     }
 }
 

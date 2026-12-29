@@ -14,7 +14,7 @@ use tokio_rustls::TlsConnector;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const USER_AGENT: &str = "QuantLab/3.2.0";
+const USER_AGENT: &str = "QuantLab/3.2.1";
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {

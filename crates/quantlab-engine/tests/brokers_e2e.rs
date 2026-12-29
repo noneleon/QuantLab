@@ -2036,3 +2036,165 @@ async fn v320_bybit_and_okx_option_combo_routing_e2e() {
         .iter()
         .all(|(_, b)| b.contains("\"tdMode\":\"cross\"")));
 }
+
+#[tokio::test]
+async fn v321_bybit_cancel_all_options_and_combo_rollback_errors() {
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind};
+    use quantlab_engine::brokers::{BybitAdapter, OkxAdapter};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_rollback_mock(
+        venue: &'static str,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        let leg_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_srv.clone();
+                let lc = leg_count.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    seen_c.lock().await.push((first_line.clone(), body.clone()));
+                    let resp_body = if venue == "bybit" {
+                        if first_line.contains("/v5/order/cancel-all") {
+                            r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#.to_string()
+                        } else if first_line.contains("/v5/order/cancel") {
+                            r#"{"retCode":110001,"retMsg":"cancel rejected","result":{}}"#
+                                .to_string()
+                        } else {
+                            let c = lc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if c == 2 {
+                                r#"{"retCode":110007,"retMsg":"leg2 margin error","result":{}}"#
+                                    .to_string()
+                            } else {
+                                format!(
+                                    r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"byb-leg-{c}"}}}}"#
+                                )
+                            }
+                        }
+                    } else if first_line.contains("/api/v5/trade/cancel-order") {
+                        r#"{"code":"51400","msg":"cancel failed","data":[]}"#.to_string()
+                    } else {
+                        let c = lc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if c == 1 {
+                            r#"{"code":"51008","msg":"insufficient balance","data":[]}"#.to_string()
+                        } else {
+                            format!(r#"{{"code":"0","msg":"","data":[{{"ordId":"okx-leg-{c}"}}]}}"#)
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    let (byb_url, byb_seen) = spawn_rollback_mock("bybit").await;
+    let mut byb = BybitAdapter::new(
+        ExecutionVenue::BybitTestnet,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: None,
+        },
+        byb_url,
+        false,
+    );
+    // Open an option order so cancel_all(None) must cancel both linear and option categories.
+    let opt_req = OrderRequest::simple(
+        "BTC-26DEC26-95000-C".into(),
+        OrderSide::Buy,
+        OrderType::Limit,
+        1.0,
+    );
+    byb.submit_order(&opt_req, 1000.0).await.unwrap();
+    let cancelled = byb.cancel_all(None).await.unwrap();
+    assert_eq!(cancelled, 1);
+    {
+        let reqs = byb_seen.lock().await;
+        let cancel_alls: Vec<&str> = reqs
+            .iter()
+            .filter(|(fl, _)| fl.contains("/v5/order/cancel-all"))
+            .map(|(_, b)| b.as_str())
+            .collect();
+        assert_eq!(cancel_alls.len(), 2, "expected linear + option cancel-all");
+        assert!(cancel_alls
+            .iter()
+            .any(|b| b.contains("\"category\":\"linear\"")));
+        assert!(cancel_alls
+            .iter()
+            .any(|b| b.contains("\"category\":\"option\"")));
+    }
+
+    // Leg 1 succeeds, leg 2 fails, rollback cancel fails -> error surfaces rollback failure.
+    let combo = ComboOrderRequest {
+        combo_id: Some("rb-vert".into()),
+        kind: ComboStrategyKind::Vertical,
+        underlying: "BTC".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "BTC-26DEC26-95000-C".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            ComboLeg {
+                symbol: "BTC-26DEC26-100000-C".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: None,
+        tag: "rb-test".into(),
+    };
+    let byb_err = byb
+        .submit_combo(&combo, 95_000.0)
+        .await
+        .expect_err("Bybit leg 2 failure must abort combo");
+    assert!(
+        byb_err.to_string().contains("rollback failures on 1"),
+        "expected surfaced Bybit rollback failure, got: {byb_err}"
+    );
+
+    let (okx_url, _) = spawn_rollback_mock("okx").await;
+    let mut okx = OkxAdapter::new(
+        ExecutionVenue::OkxDemo,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: Some("p".into()),
+        },
+        okx_url,
+        false,
+    )
+    .unwrap();
+    let okx_err = okx
+        .submit_combo(&combo, 95_000.0)
+        .await
+        .expect_err("OKX leg 2 failure must abort combo");
+    assert!(
+        okx_err.to_string().contains("rollback failures on 1"),
+        "expected surfaced OKX rollback failure, got: {okx_err}"
+    );
+}

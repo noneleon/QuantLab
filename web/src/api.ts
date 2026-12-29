@@ -501,6 +501,8 @@ export interface BacktestMetrics {
   total_funding_cash?: number;
   base_currency?: string;
   cash_balances?: Record<string, number>;
+  portfolio_greeks?: PortfolioGreeks | null;
+  stress_margin_req?: number;
 }
 
 export interface EquityPoint {

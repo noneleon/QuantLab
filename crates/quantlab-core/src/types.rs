@@ -867,6 +867,10 @@ pub struct BacktestMetrics {
     pub base_currency: String,
     #[serde(default)]
     pub cash_balances: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
+    #[serde(default)]
+    pub stress_margin_req: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

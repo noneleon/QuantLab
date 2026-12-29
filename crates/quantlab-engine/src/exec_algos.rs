@@ -47,7 +47,6 @@ struct ManagedAlgoState {
     seed: u64,
     rng: ChaCha8Rng,
     schedule: Vec<ScheduleBucket>,
-    duration_ns: i64,
     pending_pov_ext_vol: f64,
     next_replenish_ts_ns: TimestampNs,
     cum_exec_notional: f64,
@@ -217,8 +216,7 @@ impl ExecAlgoScheduler {
         }
 
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let (schedule, duration_ns) =
-            build_schedule(&spec.params, ts_ns, total_qty, &mut rng, &sym, history);
+        let (schedule, _) = build_schedule(&spec.params, ts_ns, total_qty, &mut rng, &sym, history);
 
         let mut initial_children = Vec::new();
         let mut warning = None;
@@ -278,7 +276,6 @@ impl ExecAlgoScheduler {
             seed,
             rng,
             schedule,
-            duration_ns,
             pending_pov_ext_vol: 0.0,
             next_replenish_ts_ns: ts_ns,
             cum_exec_notional: 0.0,
@@ -521,7 +518,6 @@ impl ManagedAlgoState {
             seed,
             rng: ChaCha8Rng::seed_from_u64(seed),
             schedule: Vec::new(),
-            duration_ns: 0,
             pending_pov_ext_vol: 0.0,
             next_replenish_ts_ns: 0,
             cum_exec_notional: 0.0,
@@ -943,8 +939,6 @@ fn maybe_emit_child(
     req.parent_algo_id = Some(parent_id.clone());
     req.tag = format_algo_tag(&parent_id, &st.order.tag, label);
     st.order.updated_ts_ns = ts_ns;
-    // Note: `duration_ns` kept for diagnostics if needed.
-    let _ = st.duration_ns;
     Some(req)
 }
 

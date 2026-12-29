@@ -1398,3 +1398,74 @@ async fn v320_ibkr_bag_combo_wire_encoding_e2e() {
     assert!(f.contains(&"BUY".to_string()));
     let _ = adapter.disconnect().await;
 }
+
+#[tokio::test]
+async fn v321_ibkr_bag_combo_rejects_missing_con_id_without_wire_frames() {
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind, OrderSide};
+    use quantlab_engine::brokers::{BrokerAdapter, IbkrTwsAdapter};
+    use quantlab_engine::ibkr::{ExecutionVenue, IbkrConfig, IbkrTradingMode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let captured_srv = captured.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU1112223", 600).await;
+        while let Some(frame) = mock_read_frame(&mut sock).await {
+            if frame.first().map(|s| s.as_str()) == Some("3") {
+                captured_srv.lock().await.push(frame);
+            }
+        }
+    });
+
+    let cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 93,
+        mode: IbkrTradingMode::Paper,
+        expected_account: "DU1112223".into(),
+        currency: "USD".into(),
+        ..Default::default()
+    };
+    let mut adapter = IbkrTwsAdapter::new(ExecutionVenue::IbkrPaper, cfg);
+    adapter.connect().await.expect("connect mock TWS");
+
+    let combo = ComboOrderRequest {
+        combo_id: Some("ic-bag-missing".into()),
+        kind: ComboStrategyKind::Vertical,
+        underlying: "SPY".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "SPY-20261218-485-P".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: Some(700101),
+            },
+            ComboLeg {
+                symbol: "SPY-20261218-480-P".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: Some(-1.25),
+        tag: "bag-missing-test".into(),
+    };
+    let err = adapter
+        .submit_combo(&combo, 500.0)
+        .await
+        .expect_err("missing con_id must reject BAG combo");
+    assert!(
+        err.to_string().contains("missing a verified con_id"),
+        "unexpected error: {err}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        captured.lock().await.is_empty(),
+        "expected zero PLACE_ORDER frames when con_id is missing"
+    );
+    let _ = adapter.disconnect().await;
+}

@@ -83,6 +83,7 @@ export const OptionsLabPage: React.FC = () => {
   const { notify } = useToast();
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [selectedDs, setSelectedDs] = useState<string>("");
+  const [snapshotIdx, setSnapshotIdx] = useState<number>(0);
   const [chain, setChain] = useState<OptionChainResponse | null>(null);
   const [selectedExpiry, setSelectedExpiry] = useState<number>(0);
   const [preset, setPreset] = useState<PayoffPreset>("iron_condor");
@@ -96,6 +97,7 @@ export const OptionsLabPage: React.FC = () => {
       setDatasets(optDs);
       if (optDs.length > 0 && !optDs.some((d) => d.name === selectedDs)) {
         setSelectedDs(optDs[0]!.name);
+        setSnapshotIdx(0);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "err");
@@ -103,15 +105,15 @@ export const OptionsLabPage: React.FC = () => {
   }, [notify, selectedDs]);
 
   const loadChain = useCallback(
-    async (dsName: string) => {
+    async (dsName: string, idx: number) => {
       if (!dsName) return;
       setLoading(true);
       try {
-        const res = await api.getDatasetOptionChain(dsName, 0);
+        const res = await api.getDatasetOptionChain(dsName, idx);
         setChain(res);
         const exps = Array.from(new Set(res.contracts.map((c) => c.expiry_ymd))).sort((a, b) => a - b);
         if (exps.length > 0) {
-          setSelectedExpiry(exps[0]!);
+          setSelectedExpiry((prev) => (exps.includes(prev) ? prev : exps[0]!));
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), "err");
@@ -128,9 +130,9 @@ export const OptionsLabPage: React.FC = () => {
 
   useEffect(() => {
     if (selectedDs) {
-      loadChain(selectedDs);
+      loadChain(selectedDs, snapshotIdx);
     }
-  }, [selectedDs, loadChain]);
+  }, [selectedDs, snapshotIdx, loadChain]);
 
   const handleGenerate = async () => {
     setGenerating(true);
@@ -151,6 +153,7 @@ export const OptionsLabPage: React.FC = () => {
       });
       notify(`Generated option chain dataset ${name}`, "ok");
       await loadDatasets();
+      setSnapshotIdx(0);
       setSelectedDs(name);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "err");
@@ -252,7 +255,10 @@ export const OptionsLabPage: React.FC = () => {
             aria-label="Option Chain Dataset"
             className="input"
             value={selectedDs}
-            onChange={(e) => setSelectedDs(e.target.value)}
+            onChange={(e) => {
+              setSelectedDs(e.target.value);
+              setSnapshotIdx(0);
+            }}
             style={{ minWidth: 200 }}
           >
             {datasets.length === 0 && <option value="">No option datasets</option>}
@@ -262,6 +268,35 @@ export const OptionsLabPage: React.FC = () => {
               </option>
             ))}
           </select>
+          {(chain?.snapshot_count ?? 0) > 1 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                aria-label="Previous Snapshot"
+                disabled={loading || snapshotIdx <= 0}
+                onClick={() => setSnapshotIdx((i) => Math.max(0, i - 1))}
+              >
+                Prev
+              </button>
+              <span className="mono muted" style={{ fontSize: 12 }}>
+                Snapshot {snapshotIdx + 1} / {chain?.snapshot_count ?? 1}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                aria-label="Next Snapshot"
+                disabled={loading || snapshotIdx + 1 >= (chain?.snapshot_count ?? 1)}
+                onClick={() =>
+                  setSnapshotIdx((i) =>
+                    Math.min(Math.max(0, (chain?.snapshot_count ?? 1) - 1), i + 1)
+                  )
+                }
+              >
+                Next
+              </button>
+            </div>
+          )}
           {expiries.length > 0 && (
             <select
               aria-label="Expiry Date"

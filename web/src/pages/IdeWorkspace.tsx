@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
 import { AlgoOrdersPanel } from "../components/AlgoOrdersPanel";
+import { GreeksStrip } from "../components/GreeksStrip";
 
 import {
   api,
@@ -1982,6 +1983,11 @@ export function IdeWorkspace() {
                   <AlgoOrdersPanel
                     algos={result.algo_orders}
                     title="Algorithmic Execution & TCA Summary"
+                  />
+
+                  <GreeksStrip
+                    greeks={result.metrics.portfolio_greeks}
+                    stressMarginReq={result.metrics.stress_margin_req}
                   />
 
                   <div className="card" style={{ padding: 10 }}>
