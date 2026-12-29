@@ -81,6 +81,8 @@ pub struct BacktestRunRecord {
     pub rolling_metrics: Vec<RollingMetricPoint>,
     pub logs: Vec<LogEntry>,
     pub plots: Vec<PlotPoint>,
+    #[serde(default)]
+    pub algo_orders: Vec<quantlab_core::ParentAlgoOrder>,
     /// Keys actually mutated via `StoreSet` during this run, so callers only UPSERT dirty keys
     /// instead of overwriting unrelated ObjectStore entries modified concurrently.
     #[serde(skip)]
@@ -208,6 +210,7 @@ pub fn run_backtest(
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
+    let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
@@ -398,7 +401,16 @@ pub fn run_backtest(
         let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
         portfolio.mark_to_market(&last_prices);
 
-        for (ord, _) in resting_fills {
+        for (ord, fill) in resting_fills {
+            algo_scheduler.on_child_fill(
+                &ord.id,
+                ord.parent_algo_id.as_deref(),
+                fill.quantity,
+                fill.price,
+                fill.fee,
+                ts_ns,
+            );
+            algo_scheduler.on_child_order_update(&ord, ts_ns);
             let snap = portfolio.snapshot(ts_ns);
             let evt_actions = {
                 let view = RuntimeContextView {
@@ -430,6 +442,7 @@ pub fn run_backtest(
                     &mut schedules,
                     &risk,
                     &mut matcher,
+                    &mut algo_scheduler,
                     &mut portfolio,
                     &last_prices,
                     object_store,
@@ -445,6 +458,60 @@ pub fn run_backtest(
 
         let snap = portfolio.snapshot(ts_ns);
         risk.update_equity(snap.equity);
+
+        // Advance parent-to-child execution algos (TWAP, VWAP, POV, Iceberg) on market events.
+        if algo_scheduler.has_active() {
+            let mkt_vol = match event {
+                MarketEvent::Bar(b) => b.volume,
+                MarketEvent::Tick(t) => t.size,
+                MarketEvent::OrderBook(_) => 0.0,
+            };
+            let (algo_children, algo_cancels) = algo_scheduler.on_market_event(
+                ts_ns,
+                &sym,
+                px,
+                bid_ask,
+                mkt_vol,
+                microstructure.get(&sym),
+                &risk,
+                &portfolio.symbols,
+            );
+            for cid in algo_cancels {
+                matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+            }
+            for (pid, child_req) in algo_children {
+                let ord_id = submit_and_notify(
+                    child_req,
+                    is_warming_up,
+                    is_bar_event,
+                    0,
+                    ts_ns,
+                    &sym,
+                    px,
+                    bid_ask,
+                    runtime.as_mut(),
+                    &indicators,
+                    &microstructure,
+                    &mut consolidators,
+                    &mut schedules,
+                    &risk,
+                    &mut matcher,
+                    &mut algo_scheduler,
+                    &mut portfolio,
+                    &last_prices,
+                    object_store,
+                    &primitives.shared_history,
+                    &mut dirty_store_keys,
+                    &mut logs,
+                    &mut plots,
+                    stream_tx,
+                    &id,
+                )?;
+                if let Some(cid) = ord_id {
+                    algo_scheduler.register_child_order(&pid, &cid);
+                }
+            }
+        }
 
         let hist_arc = primitives.shared_history.clone();
         let mut actions = Vec::new();
@@ -515,6 +582,7 @@ pub fn run_backtest(
             &mut schedules,
             &risk,
             &mut matcher,
+            &mut algo_scheduler,
             &mut portfolio,
             &last_prices,
             object_store,
@@ -622,6 +690,7 @@ pub fn run_backtest(
                         &mut schedules,
                         &risk,
                         &mut matcher,
+                        &mut algo_scheduler,
                         &mut portfolio,
                         &last_prices,
                         object_store,
@@ -728,6 +797,7 @@ pub fn run_backtest(
             logs
         },
         plots: downsample_slice(&plots, 3_000),
+        algo_orders: algo_scheduler.snapshot(),
         dirty_object_store_keys: dirty_store_keys.into_iter().collect(),
     };
 
@@ -761,6 +831,7 @@ fn process_actions(
     schedules: &mut Vec<(usize, String)>,
     risk: &RiskGate,
     matcher: &mut MatchingEngine,
+    algo_scheduler: &mut crate::exec_algos::ExecAlgoScheduler,
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
@@ -775,7 +846,7 @@ fn process_actions(
     for action in actions {
         match &action.kind {
             StrategyActionKind::SubmitOrder { request } if allow_orders => {
-                submit_and_notify(
+                let _ = submit_and_notify(
                     request.clone(),
                     is_warming_up,
                     is_bar_event,
@@ -791,6 +862,7 @@ fn process_actions(
                     schedules,
                     risk,
                     matcher,
+                    algo_scheduler,
                     portfolio,
                     last_prices,
                     object_store,
@@ -801,6 +873,84 @@ fn process_actions(
                     stream_tx,
                     run_id,
                 )?;
+            }
+            StrategyActionKind::SubmitAlgoOrder { spec } if allow_orders => {
+                let sym_u = spec.symbol.to_uppercase();
+                let rpx = last_prices.get(&sym_u).copied().unwrap_or(cur_px);
+                let ba = if spec.symbol.eq_ignore_ascii_case(cur_sym) {
+                    bid_ask
+                } else {
+                    None
+                };
+                let snap = portfolio.snapshot(ts_ns);
+                let hist_guard = shared_history.read();
+                let (parent, init_children, warn_opt) = algo_scheduler.submit(
+                    spec.clone(),
+                    ts_ns,
+                    rpx,
+                    ba,
+                    &snap,
+                    risk,
+                    &matcher.config,
+                    &portfolio.symbols,
+                    crate::ibkr::ExecutionVenue::LocalPaper,
+                    Some(&hist_guard),
+                    &matcher.open_orders,
+                );
+                drop(hist_guard);
+                if let Some(warn) = warn_opt {
+                    push_log(logs, ts_ns, "WARN", warn, stream_tx, run_id);
+                }
+                if parent.status == quantlab_core::ParentAlgoStatus::RiskHalted {
+                    push_log(
+                        logs,
+                        ts_ns,
+                        "WARN",
+                        format!(
+                            "Algo order {} rejected: {}",
+                            parent.parent_id,
+                            parent.reject_reason.as_deref().unwrap_or("unknown")
+                        ),
+                        stream_tx,
+                        run_id,
+                    );
+                }
+                for child_req in init_children {
+                    if let Some(cid) = submit_and_notify(
+                        child_req,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        microstructure,
+                        consolidators,
+                        schedules,
+                        risk,
+                        matcher,
+                        algo_scheduler,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        shared_history,
+                        dirty_store_keys,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    )? {
+                        algo_scheduler.register_child_order(&parent.parent_id, &cid);
+                    }
+                }
+            }
+            StrategyActionKind::CancelAlgoOrder { parent_id } => {
+                for cid in algo_scheduler.cancel_algo(parent_id, ts_ns) {
+                    matcher.cancel_order_tracked(&cid, ts_ns, risk);
+                }
             }
             StrategyActionKind::QuoteTwoSided {
                 symbol,
@@ -848,7 +998,7 @@ fn process_actions(
                     portfolio,
                     last_prices,
                 ) {
-                    submit_and_notify(
+                    let _ = submit_and_notify(
                         order_req,
                         is_warming_up,
                         is_bar_event,
@@ -864,6 +1014,7 @@ fn process_actions(
                         schedules,
                         risk,
                         matcher,
+                        algo_scheduler,
                         portfolio,
                         last_prices,
                         object_store,
@@ -884,7 +1035,7 @@ fn process_actions(
                     last_prices,
                 );
                 for oreq in orders {
-                    submit_and_notify(
+                    let _ = submit_and_notify(
                         oreq,
                         is_warming_up,
                         is_bar_event,
@@ -900,6 +1051,7 @@ fn process_actions(
                         schedules,
                         risk,
                         matcher,
+                        algo_scheduler,
                         portfolio,
                         last_prices,
                         object_store,
@@ -943,7 +1095,7 @@ fn process_actions(
                         qty.abs(),
                     );
                     req_ord.tag = tag.clone();
-                    submit_and_notify(
+                    let _ = submit_and_notify(
                         req_ord,
                         is_warming_up,
                         is_bar_event,
@@ -959,6 +1111,7 @@ fn process_actions(
                         schedules,
                         risk,
                         matcher,
+                        algo_scheduler,
                         portfolio,
                         last_prices,
                         object_store,
@@ -972,6 +1125,7 @@ fn process_actions(
                 }
             }
             StrategyActionKind::SubmitOrder { .. }
+            | StrategyActionKind::SubmitAlgoOrder { .. }
             | StrategyActionKind::QuoteTwoSided { .. }
             | StrategyActionKind::SetHoldings { .. }
             | StrategyActionKind::RebalancePortfolio { .. }
@@ -1001,6 +1155,11 @@ fn process_actions(
                 matcher.update_order(order_id, *quantity, *limit_price, *stop_price, ts_ns);
             }
             StrategyActionKind::CancelAll { symbol } => {
+                if symbol.is_none() {
+                    for cid in algo_scheduler.abort_all(ts_ns, "CancelAll invoked") {
+                        matcher.cancel_order_tracked(&cid, ts_ns, risk);
+                    }
+                }
                 matcher.cancel_all_tracked(symbol.as_deref(), ts_ns, risk);
             }
             StrategyActionKind::RegisterConsolidator {
@@ -1046,6 +1205,7 @@ fn submit_and_notify(
     schedules: &mut Vec<(usize, String)>,
     risk: &RiskGate,
     matcher: &mut MatchingEngine,
+    algo_scheduler: &mut crate::exec_algos::ExecAlgoScheduler,
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
@@ -1055,7 +1215,7 @@ fn submit_and_notify(
     plots: &mut Vec<PlotPoint>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let ref_px = last_prices
         .get(&order_req.symbol.to_uppercase())
         .copied()
@@ -1065,8 +1225,23 @@ fn submit_and_notify(
     } else {
         None
     };
+    let parent_hint = order_req.parent_algo_id.clone();
     let (ord, fill_opt) =
         matcher.submit_order(order_req, ts_ns, ref_px, ba, is_bar_event, risk, portfolio);
+    if let Some(pid) = parent_hint.as_deref() {
+        algo_scheduler.register_child_order(pid, &ord.id);
+    }
+    if let Some(ref fill) = fill_opt {
+        algo_scheduler.on_child_fill(
+            &ord.id,
+            parent_hint.as_deref(),
+            fill.quantity,
+            fill.price,
+            fill.fee,
+            ts_ns,
+        );
+    }
+    algo_scheduler.on_child_order_update(&ord, ts_ns);
     if let Some(reason) = &ord.reject_reason {
         push_log(
             logs,
@@ -1110,6 +1285,7 @@ fn submit_and_notify(
                 schedules,
                 risk,
                 matcher,
+                algo_scheduler,
                 portfolio,
                 last_prices,
                 object_store,
@@ -1122,7 +1298,7 @@ fn submit_and_notify(
             )?;
         }
     }
-    Ok(())
+    Ok(Some(ord.id))
 }
 
 #[allow(clippy::too_many_arguments)]

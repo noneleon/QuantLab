@@ -117,6 +117,7 @@ fn place_order_field_count_matches_ib_async_v176_wire_spec() {
         transmit: true,
         parent_id: 0,
         outside_rth: false,
+        display_size: 0,
     };
     let fields = encode_place_order_fields(176, &contract, &order);
     // Exact v176 non-BAG PLACE_ORDER field count verified against ib_async/client.py: 115 fields!

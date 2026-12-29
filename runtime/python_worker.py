@@ -707,6 +707,147 @@ class QCAlgorithm:
             }
         )
 
+    def twap_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 60,
+        slice_count: int = 6,
+        jitter_pct: float = 0.10,
+        urgency: str = "midpoint_or_touch_peg",
+        limit_price: float | None = None,
+        seed: int | None = None,
+        tag: str = "py-twap",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "seed": int(seed) if seed is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "twap",
+                        "duration_secs": max(0, int(duration_secs)),
+                        "slice_count": max(1, min(500, int(slice_count))),
+                        "jitter_pct": max(0.0, min(0.35, float(jitter_pct))),
+                        "urgency": str(urgency),
+                    },
+                },
+            }
+        )
+
+    def vwap_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 300,
+        bucket_count: int = 10,
+        profile: str = "historical_intraday_curve",
+        microstructure_tilt: bool = True,
+        max_lag_pct: float = 0.20,
+        limit_price: float | None = None,
+        seed: int | None = None,
+        tag: str = "py-vwap",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "seed": int(seed) if seed is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "vwap",
+                        "duration_secs": max(0, int(duration_secs)),
+                        "bucket_count": max(1, min(500, int(bucket_count))),
+                        "profile": str(profile),
+                        "microstructure_tilt": bool(microstructure_tilt),
+                        "max_lag_pct": max(0.0, float(max_lag_pct)),
+                    },
+                },
+            }
+        )
+
+    def pov_order(
+        self,
+        symbol: str,
+        quantity: float,
+        participation_rate: float = 0.10,
+        min_child_qty: float = 0.0,
+        max_child_qty: float = 0.0,
+        limit_price: float | None = None,
+        tag: str = "py-pov",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "pov",
+                        "participation_rate": max(0.001, min(0.50, float(participation_rate))),
+                        "min_child_qty": max(0.0, float(min_child_qty)),
+                        "max_child_qty": max(0.0, float(max_child_qty)),
+                    },
+                },
+            }
+        )
+
+    def iceberg_order(
+        self,
+        symbol: str,
+        quantity: float,
+        display_qty: float,
+        limit_price: float | None = None,
+        display_variance_pct: float = 0.10,
+        post_only: bool = True,
+        replenish_delay_ms: int = 0,
+        prefer_venue_native: bool = False,
+        tag: str = "py-iceberg",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "iceberg",
+                        "display_qty": max(0.0, float(display_qty)),
+                        "display_variance_pct": max(0.0, min(0.25, float(display_variance_pct))),
+                        "post_only": bool(post_only),
+                        "replenish_delay_ms": max(0, int(replenish_delay_ms)),
+                        "prefer_venue_native": bool(prefer_venue_native),
+                    },
+                },
+            }
+        )
+
+    def cancel_algo(self, parent_id: str) -> None:
+        self._actions.append({"action": "cancel_algo_order", "parent_id": str(parent_id)})
+
     def modify_order(
         self,
         order_id: str,

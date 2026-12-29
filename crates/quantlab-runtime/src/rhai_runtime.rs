@@ -826,6 +826,169 @@ impl ScriptContext {
         });
     }
 
+    fn twap_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        slice_count: i64,
+        jitter_pct: f64,
+        urgency: ImmutableString,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Twap {
+                        duration_secs: duration_secs.max(0) as u64,
+                        slice_count: slice_count.clamp(1, 500) as usize,
+                        jitter_pct: jitter_pct.clamp(0.0, 0.35),
+                        urgency: quantlab_core::ChildUrgency::parse(&urgency),
+                    },
+                    seed: None,
+                    tag: "rhai-twap".into(),
+                },
+            },
+        });
+    }
+
+    fn vwap_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        bucket_count: i64,
+        microstructure_tilt: bool,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Vwap {
+                        duration_secs: duration_secs.max(0) as u64,
+                        bucket_count: bucket_count.clamp(1, 500) as usize,
+                        profile: quantlab_core::VolumeProfileMode::HistoricalIntradayCurve,
+                        microstructure_tilt,
+                        max_lag_pct: 0.20,
+                    },
+                    seed: None,
+                    tag: "rhai-vwap".into(),
+                },
+            },
+        });
+    }
+
+    fn pov_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        participation_rate: f64,
+        min_child_qty: f64,
+        max_child_qty: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Pov {
+                        participation_rate: participation_rate.clamp(0.001, 0.50),
+                        min_child_qty: min_child_qty.max(0.0),
+                        max_child_qty: max_child_qty.max(0.0),
+                    },
+                    seed: None,
+                    tag: "rhai-pov".into(),
+                },
+            },
+        });
+    }
+
+    fn iceberg_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        display_qty: f64,
+        limit_price: f64,
+        post_only: bool,
+        prefer_venue_native: bool,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: if limit_price > 0.0 {
+                        Some(limit_price)
+                    } else {
+                        None
+                    },
+                    params: quantlab_core::AlgoParams::Iceberg {
+                        display_qty: display_qty.max(0.0),
+                        display_variance_pct: 0.10,
+                        post_only,
+                        replenish_delay_ms: 0,
+                        prefer_venue_native,
+                    },
+                    seed: None,
+                    tag: "rhai-iceberg".into(),
+                },
+            },
+        });
+    }
+
+    fn cancel_algo(&mut self, parent_id: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::CancelAlgoOrder {
+                parent_id: parent_id.to_string(),
+            },
+        });
+    }
+
     fn stop_order(&mut self, symbol: ImmutableString, qty: f64, stop_price: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1148,6 +1311,11 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("fok_limit", ScriptContext::fok_limit)
         .register_fn("modify_order", ScriptContext::modify_order)
         .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
+        .register_fn("twap_order", ScriptContext::twap_order)
+        .register_fn("vwap_order", ScriptContext::vwap_order)
+        .register_fn("pov_order", ScriptContext::pov_order)
+        .register_fn("iceberg_order", ScriptContext::iceberg_order)
+        .register_fn("cancel_algo", ScriptContext::cancel_algo)
         .register_fn("stop_order", ScriptContext::stop_order)
         .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
         .register_fn("trailing_stop", ScriptContext::trailing_stop)

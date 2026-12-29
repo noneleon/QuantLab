@@ -293,6 +293,10 @@ pub struct OrderRequest {
     #[serde(default)]
     pub td_mode: Option<String>,
     #[serde(default)]
+    pub display_qty: Option<f64>,
+    #[serde(default)]
+    pub parent_algo_id: Option<String>,
+    #[serde(default)]
     pub tag: String,
 }
 
@@ -314,6 +318,8 @@ impl OrderRequest {
             time_in_force: TimeInForce::Gtc,
             post_only: false,
             td_mode: None,
+            display_qty: None,
+            parent_algo_id: None,
             tag: String::new(),
         }
     }
@@ -350,6 +356,8 @@ pub struct Order {
     pub effective_ts_ns: TimestampNs,
     #[serde(default)]
     pub pending_cancel_ts_ns: Option<TimestampNs>,
+    #[serde(default)]
+    pub parent_algo_id: Option<String>,
     pub status: OrderStatus,
     pub fee: f64,
     pub slippage: f64,
@@ -892,6 +900,12 @@ pub enum StrategyActionKind {
         price_tolerance_bps: f64,
         #[serde(default)]
         tag: String,
+    },
+    SubmitAlgoOrder {
+        spec: crate::algo::AlgoOrderSpec,
+    },
+    CancelAlgoOrder {
+        parent_id: String,
     },
     RegisterConsolidator {
         symbol: String,

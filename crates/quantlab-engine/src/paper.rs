@@ -347,6 +347,8 @@ pub struct PaperSessionSnapshot {
     pub open_orders: Vec<Order>,
     pub recent_orders: Vec<Order>,
     pub recent_fills: Vec<Fill>,
+    #[serde(default)]
+    pub algo_orders: Vec<quantlab_core::ParentAlgoOrder>,
     pub logs: Vec<LogEntry>,
     pub latency: LatencyReport,
     pub ticks_processed: u64,
@@ -378,6 +380,7 @@ struct MetaChildRuntime {
 enum SessionCommand {
     ManualOrder(ManualOrderRequest),
     CancelOrder(String),
+    CancelAlgo(String),
     CancelAll,
     SetKillSwitch(bool),
     UpdateRisk(RiskConfig),
@@ -899,6 +902,7 @@ impl PaperEngineManager {
             open_orders: Vec::new(),
             recent_orders: Vec::new(),
             recent_fills: Vec::new(),
+            algo_orders: Vec::new(),
             logs: logs.clone(),
             latency: LatencyReport::default(),
             ticks_processed: 0,
@@ -1260,6 +1264,7 @@ impl PaperEngineManager {
             open_orders: Vec::new(),
             recent_orders: Vec::new(),
             recent_fills: Vec::new(),
+            algo_orders: Vec::new(),
             logs: vec![LogEntry {
                 ts_ns: now_ns(),
                 level: "INFO".into(),
@@ -1357,6 +1362,8 @@ impl PaperEngineManager {
             let mut microstructure = MicrostructureRegistry::new();
             let mut object_store = initial_object_store;
             let mut last_prices: HashMap<String, f64> = HashMap::new();
+            let bid_asks: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
             let mut tracker = LatencyTracker::new(50_000);
             let mut ticks_done = 0u64;
             let mut last_broadcast = Instant::now();
@@ -1416,6 +1423,18 @@ impl PaperEngineManager {
                                     let _ = matcher.cancel_order_tracked(&oid, ts_ns, &risk);
                                 }
                             }
+                            SessionCommand::CancelAlgo(pid) => {
+                                for cid in algo_scheduler.cancel_algo(&pid, ts_ns) {
+                                    if let Some(ref mut adapter) = broker_opt {
+                                        if adapter.cancel_order(&cid).await.is_ok() {
+                                            risk.record_cancel();
+                                            broker_open_orders.remove(&cid);
+                                        }
+                                    } else {
+                                        let _ = matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                                    }
+                                }
+                            }
                             SessionCommand::UpdateRisk(cfg) => {
                                 risk.config = cfg.clone();
                                 snap_arc.write().risk_config = cfg;
@@ -1425,6 +1444,16 @@ impl PaperEngineManager {
                                 risk.config.kill_switch_active = active;
                                 snap_arc.write().kill_switch_active = active;
                                 if active {
+                                    for cid in algo_scheduler.abort_all(ts_ns, "Kill switch activated") {
+                                        if let Some(ref mut adapter) = broker_opt {
+                                            if adapter.cancel_order(&cid).await.is_ok() {
+                                                risk.record_cancel();
+                                                broker_open_orders.remove(&cid);
+                                            }
+                                        } else {
+                                            let _ = matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                                        }
+                                    }
                                     flatten_all_meta_positions(
                                         &sid,
                                         ts_ns,
@@ -1466,6 +1495,8 @@ impl PaperEngineManager {
                                     time_in_force: TimeInForce::Gtc,
                                     post_only: false,
                                     td_mode: None,
+                                    display_qty: None,
+                                    parent_algo_id: None,
                                     tag: "meta_manual".into(),
                                 };
                                 submit_meta_order(
@@ -2030,6 +2061,8 @@ impl PaperEngineManager {
                                     &portfolio,
                                     &exec_cfg,
                                     &last_prices,
+                                    &bid_asks,
+                                    &mut algo_scheduler,
                                     &mut child.indicators,
                                     &mut child.consolidators,
                                     &mut child.primary_consolidators,
@@ -2130,6 +2163,17 @@ impl PaperEngineManager {
             .map(|e| e.value().cmd_tx.clone())
             .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::CancelOrder(order_id))
+            .await
+            .map_err(|_| anyhow!("Execution session is no longer active"))
+    }
+
+    pub async fn cancel_algo(&self, id: &str, parent_id: String) -> Result<()> {
+        let tx = self
+            .sessions
+            .get(id)
+            .map(|e| e.value().cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+        tx.send(SessionCommand::CancelAlgo(parent_id))
             .await
             .map_err(|_| anyhow!("Execution session is no longer active"))
     }
@@ -2352,6 +2396,7 @@ fn synthesize_or_update_order_from_fill(
             queue_ahead_qty: 0.0,
             effective_ts_ns: fill.ts_ns,
             pending_cancel_ts_ns: None,
+            parent_algo_id: None,
             status: OrderStatus::Filled,
             fee: fill.fee,
             slippage: fill.slippage,
@@ -2422,6 +2467,8 @@ async fn execute_broker_action_queue(
     portfolio: &PortfolioAccountant,
     exec_cfg: &ExecutionConfig,
     last_prices: &HashMap<String, f64>,
+    bid_asks: &HashMap<String, (f64, f64)>,
+    algo_scheduler: &mut crate::exec_algos::ExecAlgoScheduler,
     indicators: &mut IndicatorRegistry,
     consolidators: &mut ConsolidatorRegistry,
     primary_consolidators: &mut HashMap<String, BarConsolidator>,
@@ -2461,8 +2508,15 @@ async fn execute_broker_action_queue(
                     logs,
                     alerts,
                 ) {
+                    let parent_hint = approved.parent_algo_id.clone();
                     match adapter.submit_order(&approved, rpx).await {
-                        Ok(ord) => push_broker_order_ring(ord, open_orders, recent_orders),
+                        Ok(ord) => {
+                            if let Some(pid) = parent_hint.as_deref() {
+                                algo_scheduler.register_child_order(pid, &ord.id);
+                            }
+                            algo_scheduler.on_child_order_update(&ord, ts_ns);
+                            push_broker_order_ring(ord, open_orders, recent_orders);
+                        }
                         Err(err) => logs.push(LogEntry {
                             ts_ns,
                             level: "ERROR".into(),
@@ -2472,6 +2526,87 @@ async fn execute_broker_action_queue(
                             ),
                         }),
                     }
+                }
+            }
+            StrategyActionKind::SubmitAlgoOrder { spec } if allow_orders => {
+                let sym_u = spec.symbol.to_uppercase();
+                let rpx = last_prices
+                    .get(&sym_u)
+                    .copied()
+                    .unwrap_or(default_ref_price);
+                let ba = bid_asks.get(&sym_u).copied();
+                let open_vec: Vec<Order> = open_orders.values().cloned().collect();
+                let (parent, init_children, warn_opt) = {
+                    let hist_guard = primitives.shared_history.read();
+                    algo_scheduler.submit(
+                        spec,
+                        ts_ns,
+                        rpx,
+                        ba,
+                        &snap,
+                        risk,
+                        exec_cfg,
+                        &portfolio.symbols,
+                        adapter.venue(),
+                        Some(&hist_guard),
+                        &open_vec,
+                    )
+                };
+                if let Some(w) = warn_opt {
+                    logs.push(LogEntry {
+                        ts_ns,
+                        level: "WARN".into(),
+                        message: w,
+                    });
+                }
+                if parent.status == quantlab_core::ParentAlgoStatus::RiskHalted {
+                    logs.push(LogEntry {
+                        ts_ns,
+                        level: "WARN".into(),
+                        message: format!(
+                            "Algo order {} rejected: {}",
+                            parent.parent_id,
+                            parent.reject_reason.as_deref().unwrap_or("unknown")
+                        ),
+                    });
+                }
+                for child_req in init_children {
+                    if let Some(approved) = route_broker_order(
+                        session_id,
+                        child_req,
+                        rpx,
+                        ts_ns,
+                        risk,
+                        portfolio,
+                        open_orders,
+                        exec_cfg,
+                        logs,
+                        alerts,
+                    ) {
+                        match adapter.submit_order(&approved, rpx).await {
+                            Ok(ord) => {
+                                algo_scheduler.register_child_order(&parent.parent_id, &ord.id);
+                                algo_scheduler.on_child_order_update(&ord, ts_ns);
+                                push_broker_order_ring(ord, open_orders, recent_orders);
+                            }
+                            Err(err) => logs.push(LogEntry {
+                                ts_ns,
+                                level: "ERROR".into(),
+                                message: format!(
+                                    "Broker algo child error ({}): {err}",
+                                    adapter.venue().label()
+                                ),
+                            }),
+                        }
+                    }
+                }
+            }
+            StrategyActionKind::CancelAlgoOrder { parent_id } => {
+                for cid in algo_scheduler.cancel_algo(&parent_id, ts_ns) {
+                    if adapter.cancel_order(&cid).await.is_ok() {
+                        risk.record_cancel();
+                    }
+                    open_orders.remove(&cid);
                 }
             }
             StrategyActionKind::QuoteTwoSided {
@@ -2511,6 +2646,14 @@ async fn execute_broker_action_queue(
                 open_orders.remove(&order_id);
             }
             StrategyActionKind::CancelAll { symbol: s } => {
+                if s.is_none() {
+                    for cid in algo_scheduler.abort_all(ts_ns, "CancelAll invoked") {
+                        if adapter.cancel_order(&cid).await.is_ok() {
+                            risk.record_cancel();
+                        }
+                        open_orders.remove(&cid);
+                    }
+                }
                 if let Ok(n) = adapter.cancel_all(s.as_deref()).await {
                     for _ in 0..n {
                         risk.record_cancel();
@@ -2850,12 +2993,17 @@ async fn run_local_paper_session(
 
     let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg, portfolio.symbols.clone());
+    let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut microstructure = MicrostructureRegistry::new();
     let mut funding_tracker = LiveFundingTracker::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut bid_asks: HashMap<String, (f64, f64)> = HashMap::new();
     let mut tracker = LatencyTracker::new(20_000);
     let mut ticks_processed = 0u64;
     let mut last_broadcast = Instant::now();
+    let mut algo_timer = tokio::time::interval(Duration::from_millis(25));
+    algo_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    algo_timer.tick().await;
 
     let mut primary_consolidators: HashMap<String, BarConsolidator> = HashMap::new();
     let mut primary_event_count: usize = 0;
@@ -2872,6 +3020,8 @@ async fn run_local_paper_session(
                         risk.config.kill_switch_active = active;
                         let ts = now_ns();
                         if active {
+                            // Halt parent scheduler atomically BEFORE cancelling resting children.
+                            let _ = algo_scheduler.abort_all(ts, "Emergency kill switch activated");
                             matcher.cancel_all_tracked(None, ts, &risk);
                             let open_pos: Vec<(String, f64)> = portfolio
                                 .positions
@@ -2929,7 +3079,20 @@ async fn run_local_paper_session(
                             });
                         }
                     }
+                    SessionCommand::CancelAlgo(pid) => {
+                        let ts = now_ns();
+                        let cids = algo_scheduler.cancel_algo(&pid, ts);
+                        for cid in &cids {
+                            let _ = matcher.cancel_order_tracked(cid, ts, &risk);
+                        }
+                        logs.push(LogEntry {
+                            ts_ns: ts,
+                            level: "INFO".into(),
+                            message: format!("Cancelled algo {pid} ({} child order(s)).", cids.len()),
+                        });
+                    }
                     SessionCommand::CancelAll => {
+                        let _ = algo_scheduler.abort_all(now_ns(), "CancelAll invoked");
                         let c = matcher.cancel_all_tracked(None, now_ns(), &risk);
                         logs.push(LogEntry {
                             ts_ns: now_ns(),
@@ -2978,6 +3141,9 @@ async fn run_local_paper_session(
                 let ts_ns = tick.ts_ns;
                 push_archived_tick(&archived_ticks, &tick);
                 last_prices.insert(tick.symbol.clone(), tick.price);
+                if tick.bid > 0.0 && tick.ask > 0.0 {
+                    bid_asks.insert(tick.symbol.clone(), (tick.bid, tick.ask));
+                }
                 let ob = pkt.orderbook.unwrap_or_else(|| synthesize_l2_book(&tick));
                 microstructure.update_orderbook(&ob);
                 let cur_micro = microstructure.update_tick(&tick).clone();
@@ -2985,7 +3151,16 @@ async fn run_local_paper_session(
                 let tick_evt = MarketEvent::Tick(tick.clone());
                 primitives.push_event(&tick_evt);
                 let resting_fills = matcher.match_resting_orders(&tick_evt, &risk, &mut portfolio);
-                for (_, rfill) in &resting_fills {
+                for (rord, rfill) in &resting_fills {
+                    algo_scheduler.on_child_fill(
+                        &rord.id,
+                        rord.parent_algo_id.as_deref(),
+                        rfill.quantity,
+                        rfill.price,
+                        rfill.fee,
+                        ts_ns,
+                    );
+                    algo_scheduler.on_child_order_update(rord, ts_ns);
                     check_fill_slippage_guard(
                         &risk,
                         rfill,
@@ -2994,6 +3169,38 @@ async fn run_local_paper_session(
                         &mut logs,
                         alerts.as_ref(),
                     );
+                }
+                if algo_scheduler.has_active() {
+                    let (a_children, a_cancels) = algo_scheduler.on_market_event(
+                        ts_ns,
+                        &tick.symbol,
+                        tick.price,
+                        Some((tick.bid, tick.ask)),
+                        tick.size,
+                        Some(&cur_micro),
+                        &risk,
+                        &portfolio.symbols,
+                    );
+                    for cid in a_cancels {
+                        matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                    }
+                    for (pid, child_req) in a_children {
+                        let (ord, fill_opt) = matcher.submit_order(
+                            child_req,
+                            ts_ns,
+                            tick.price,
+                            Some((tick.bid, tick.ask)),
+                            false,
+                            &risk,
+                            &mut portfolio,
+                        );
+                        algo_scheduler.register_child_order(&pid, &ord.id);
+                        if let Some(fill) = fill_opt {
+                            algo_scheduler.on_child_fill(&ord.id, Some(&pid), fill.quantity, fill.price, fill.fee, ts_ns);
+                            check_fill_slippage_guard(&risk, &fill, tick.price, &session_id, &mut logs, alerts.as_ref());
+                        }
+                        algo_scheduler.on_child_order_update(&ord, ts_ns);
+                    }
                 }
                 portfolio.mark_to_market(&last_prices);
                 if let Some(msg) = funding_tracker.on_market_packet(
@@ -3033,6 +3240,7 @@ async fn run_local_paper_session(
                         }
                         if risk.config.auto_flatten_on_daily_loss {
                             risk.config.kill_switch_active = true;
+                            let _ = algo_scheduler.abort_all(ts_ns, "Daily loss limit breached");
                             let _ = matcher.cancel_all_tracked(None, ts_ns, &risk);
                             let targets: Vec<(String, f64)> = portfolio
                                 .positions
@@ -3142,6 +3350,51 @@ async fn run_local_paper_session(
                     }
                     let allow_orders = depth <= MAX_LIVE_EVENT_CHAIN_DEPTH;
                     match act.kind {
+                        StrategyActionKind::SubmitAlgoOrder { spec } if allow_orders => {
+                            let sym_u = spec.symbol.to_uppercase();
+                            let ref_px = last_prices.get(&sym_u).copied().unwrap_or(tick.price);
+                            let ba = bid_asks.get(&sym_u).copied().or(Some((tick.bid, tick.ask)));
+                            let snap_a = portfolio.snapshot(ts_ns);
+                            let hist_guard = primitives.shared_history.read();
+                            let (parent, init_children, warn_opt) = algo_scheduler.submit(
+                                spec,
+                                ts_ns,
+                                ref_px,
+                                ba,
+                                &snap_a,
+                                &risk,
+                                &matcher.config,
+                                &portfolio.symbols,
+                                ExecutionVenue::LocalPaper,
+                                Some(&hist_guard),
+                                &matcher.open_orders,
+                            );
+                            drop(hist_guard);
+                            if let Some(w) = warn_opt {
+                                logs.push(LogEntry { ts_ns, level: "WARN".into(), message: w });
+                            }
+                            if parent.status == quantlab_core::ParentAlgoStatus::RiskHalted {
+                                logs.push(LogEntry {
+                                    ts_ns,
+                                    level: "WARN".into(),
+                                    message: format!("Algo order {} rejected: {}", parent.parent_id, parent.reject_reason.as_deref().unwrap_or("unknown")),
+                                });
+                            }
+                            for child_req in init_children {
+                                let (ord, fill_opt) = matcher.submit_order(child_req, ts_ns, ref_px, ba, false, &risk, &mut portfolio);
+                                algo_scheduler.register_child_order(&parent.parent_id, &ord.id);
+                                if let Some(ref fill) = fill_opt {
+                                    algo_scheduler.on_child_fill(&ord.id, Some(&parent.parent_id), fill.quantity, fill.price, fill.fee, ts_ns);
+                                    check_fill_slippage_guard(&risk, fill, ref_px, &session_id, &mut logs, alerts.as_ref());
+                                }
+                                algo_scheduler.on_child_order_update(&ord, ts_ns);
+                            }
+                        }
+                        StrategyActionKind::CancelAlgoOrder { parent_id } => {
+                            for cid in algo_scheduler.cancel_algo(&parent_id, ts_ns) {
+                                matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                            }
+                        }
                         StrategyActionKind::SubmitOrder { request } if allow_orders => {
                             let ref_px = last_prices.get(&request.symbol.to_uppercase()).copied().unwrap_or(tick.price);
                             let (ord, fill_opt) = matcher.submit_order(request, ts_ns, ref_px, Some((tick.bid, tick.ask)), false, &risk, &mut portfolio);
@@ -3304,6 +3557,7 @@ async fn run_local_paper_session(
                     g.open_orders = matcher.open_orders.clone();
                     g.recent_orders = matcher.all_orders.iter().rev().take(50).cloned().collect();
                     g.recent_fills = matcher.fills.iter().rev().take(50).cloned().collect();
+                    g.algo_orders = algo_scheduler.snapshot();
                     g.logs = logs.clone();
                     g.latency = tracker.report();
                     g.ticks_processed = ticks_processed;
@@ -3313,6 +3567,35 @@ async fn run_local_paper_session(
                 if last_broadcast.elapsed() >= Duration::from_millis(100) {
                     let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: snapshot_now });
                     last_broadcast = Instant::now();
+                }
+            }
+            _ = algo_timer.tick() => {
+                if algo_scheduler.has_active() {
+                    let ts_ns = now_ns();
+                    let (a_children, a_cancels) = algo_scheduler.on_timer(
+                        ts_ns,
+                        &last_prices,
+                        &bid_asks,
+                        &risk,
+                        &portfolio.symbols,
+                    );
+                    for cid in a_cancels {
+                        matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                    }
+                    for (pid, child_req) in a_children {
+                        let ref_px = last_prices.get(&child_req.symbol.to_uppercase()).copied().unwrap_or(start_price);
+                        let ba = bid_asks.get(&child_req.symbol.to_uppercase()).copied();
+                        let (ord, fill_opt) = matcher.submit_order(child_req, ts_ns, ref_px, ba, false, &risk, &mut portfolio);
+                        algo_scheduler.register_child_order(&pid, &ord.id);
+                        if let Some(fill) = fill_opt {
+                            algo_scheduler.on_child_fill(&ord.id, Some(&pid), fill.quantity, fill.price, fill.fee, ts_ns);
+                            check_fill_slippage_guard(&risk, &fill, ref_px, &session_id, &mut logs, alerts.as_ref());
+                        }
+                        algo_scheduler.on_child_order_update(&ord, ts_ns);
+                    }
+                    let mut g = shared_snap.write();
+                    g.algo_orders = algo_scheduler.snapshot();
+                    g.open_orders = matcher.open_orders.clone();
                 }
             }
             else => break,
@@ -3699,6 +3982,7 @@ async fn route_order_via_ibkr(
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: ts_ns,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: None,
                 status: OrderStatus::RiskRejected,
                 fee: 0.0,
                 slippage: 0.0,
@@ -3785,6 +4069,7 @@ async fn route_order_via_ibkr(
                         queue_ahead_qty: 0.0,
                         effective_ts_ns: ts_ns,
                         pending_cancel_ts_ns: None,
+                        parent_algo_id: None,
                         status: OrderStatus::PendingSubmit,
                         fee: 0.0,
                         slippage: 0.0,
@@ -4142,7 +4427,9 @@ async fn dispatch_ibkr_strategy_actions(
             | StrategyActionKind::SetCalendar { .. }
             | StrategyActionKind::RegisterScheduleRule { .. }
             | StrategyActionKind::RegisterUniverse { .. }
-            | StrategyActionKind::OnnxBind { .. } => {}
+            | StrategyActionKind::OnnxBind { .. }
+            | StrategyActionKind::SubmitAlgoOrder { .. }
+            | StrategyActionKind::CancelAlgoOrder { .. } => {}
         }
     }
 }
@@ -4330,6 +4617,13 @@ async fn run_ibkr_broker_session(
                             ts_ns: now_ns(),
                             level: "INFO".into(),
                             message: "Updated live pre-trade risk limits on IBKR session.".into(),
+                        });
+                    }
+                    SessionCommand::CancelAlgo(_) => {
+                        logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: "CancelAlgo acknowledged on IBKR session.".into(),
                         });
                     }
                     SessionCommand::CancelOrder(oid) => {
@@ -5120,6 +5414,7 @@ async fn run_ibkr_broker_session(
                                     queue_ahead_qty: 0.0,
                                     effective_ts_ns: ts_ns,
                                     pending_cancel_ts_ns: None,
+            parent_algo_id: None,
                                     status: mapped_status,
                                     fee: 0.0,
                                     slippage: 0.0,
@@ -6004,6 +6299,8 @@ async fn run_broker_adapter_session(
     let mut tracker = LatencyTracker::new(2048);
     let mut funding_tracker = LiveFundingTracker::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut bid_asks: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut primary_consolidators: HashMap<String, BarConsolidator> = HashMap::new();
     let mut primary_event_count = 0usize;
     let mut ticks_processed = 0u64;
@@ -6094,7 +6391,28 @@ async fn run_broker_adapter_session(
                             }),
                         }
                     }
+                    SessionCommand::CancelAlgo(pid) => {
+                        let ts = now_ns();
+                        let cids = algo_scheduler.cancel_algo(&pid, ts);
+                        for cid in &cids {
+                            if adapter.cancel_order(cid).await.is_ok() {
+                                risk.record_cancel();
+                            }
+                            open_orders.remove(cid);
+                        }
+                        logs.push(LogEntry {
+                            ts_ns: ts,
+                            level: "INFO".into(),
+                            message: format!("Cancelled algo {pid} ({} child order(s)).", cids.len()),
+                        });
+                    }
                     SessionCommand::CancelAll => {
+                        for cid in algo_scheduler.abort_all(now_ns(), "CancelAll invoked") {
+                            if adapter.cancel_order(&cid).await.is_ok() {
+                                risk.record_cancel();
+                            }
+                            open_orders.remove(&cid);
+                        }
                         if let Ok(n) = adapter.cancel_all(None).await {
                             for _ in 0..n {
                                 risk.record_cancel();
@@ -6110,6 +6428,7 @@ async fn run_broker_adapter_session(
                     SessionCommand::SetKillSwitch(active) => {
                         risk.config.kill_switch_active = active;
                         if active {
+                            let _ = algo_scheduler.abort_all(now_ns(), "Kill switch activated");
                             logs.push(LogEntry {
                                 ts_ns: now_ns(),
                                 level: "RISK".into(),
@@ -6147,7 +6466,49 @@ async fn run_broker_adapter_session(
                 push_archived_tick(&archived_ticks, &tick);
                 primitives.push_event(&MarketEvent::Tick(tick.clone()));
                 last_prices.insert(tick.symbol.clone(), tick.price);
+                if tick.bid > 0.0 && tick.ask > 0.0 {
+                    bid_asks.insert(tick.symbol.clone(), (tick.bid, tick.ask));
+                }
                 microstructure.update_tick(&tick);
+                if algo_scheduler.has_active() {
+                    let (a_children, a_cancels) = algo_scheduler.on_market_event(
+                        tick.ts_ns,
+                        &tick.symbol,
+                        tick.price,
+                        bid_asks.get(&tick.symbol).copied(),
+                        tick.size,
+                        microstructure.get(&tick.symbol),
+                        &risk,
+                        &portfolio.symbols,
+                    );
+                    for cid in a_cancels {
+                        if adapter.cancel_order(&cid).await.is_ok() {
+                            risk.record_cancel();
+                        }
+                        open_orders.remove(&cid);
+                    }
+                    for (pid, child_req) in a_children {
+                        if let Some(approved) = route_broker_order(
+                            &session_id,
+                            child_req,
+                            tick.price,
+                            tick.ts_ns,
+                            &risk,
+                            &portfolio,
+                            &open_orders,
+                            &exec_cfg,
+                            &mut logs,
+                            alerts.as_ref(),
+                        ) {
+                            if let Ok(ord) = adapter.submit_order(&approved, tick.price).await {
+                                algo_scheduler.register_child_order(&pid, &ord.id);
+                                algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
+                                push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
+                                force_broadcast = true;
+                            }
+                        }
+                    }
+                }
                 portfolio.mark_to_market(&last_prices);
                 if let Some(msg) = funding_tracker.on_market_packet(
                     &tick.symbol,
@@ -6182,6 +6543,7 @@ async fn run_broker_adapter_session(
                         }
                         if risk.config.auto_flatten_on_daily_loss {
                             risk.config.kill_switch_active = true;
+                            let _ = algo_scheduler.abort_all(tick.ts_ns, "Daily loss limit breached");
                             let prev_open = open_orders.len();
                             if let Ok(ords) = adapter.flatten_all(None).await {
                                 for _ in 0..prev_open {
@@ -6243,6 +6605,8 @@ async fn run_broker_adapter_session(
                     &portfolio,
                     &exec_cfg,
                     &last_prices,
+                    &bid_asks,
+                    &mut algo_scheduler,
                     &mut indicators,
                     &mut consolidators,
                     &mut primary_consolidators,
@@ -6259,7 +6623,46 @@ async fn run_broker_adapter_session(
                 last_tick = Some(tick);
                 tracker.record_ns(t0.elapsed().as_nanos() as u64);
             }
-            _ = event_poll_timer.tick() => {}
+            _ = event_poll_timer.tick() => {
+                if algo_scheduler.has_active() {
+                    let ts_ns = now_ns();
+                    let (a_children, a_cancels) = algo_scheduler.on_timer(
+                        ts_ns,
+                        &last_prices,
+                        &bid_asks,
+                        &risk,
+                        &portfolio.symbols,
+                    );
+                    for cid in a_cancels {
+                        if adapter.cancel_order(&cid).await.is_ok() {
+                            risk.record_cancel();
+                        }
+                        open_orders.remove(&cid);
+                    }
+                    for (pid, child_req) in a_children {
+                        let rpx = last_prices.get(&child_req.symbol.to_uppercase()).copied().unwrap_or(start_price);
+                        if let Some(approved) = route_broker_order(
+                            &session_id,
+                            child_req,
+                            rpx,
+                            ts_ns,
+                            &risk,
+                            &portfolio,
+                            &open_orders,
+                            &exec_cfg,
+                            &mut logs,
+                            alerts.as_ref(),
+                        ) {
+                            if let Ok(ord) = adapter.submit_order(&approved, rpx).await {
+                                algo_scheduler.register_child_order(&pid, &ord.id);
+                                algo_scheduler.on_child_order_update(&ord, ts_ns);
+                                push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
+                                force_broadcast = true;
+                            }
+                        }
+                    }
+                }
+            }
             _ = reconcile_timer.tick() => {
                 do_reconcile = true;
             }
@@ -6277,6 +6680,7 @@ async fn run_broker_adapter_session(
                             .map(|o| o.status)
                     });
                     let ord_cb = ord.clone();
+                    algo_scheduler.on_child_order_update(&ord_cb, ord_cb.updated_ts_ns);
                     push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
                     force_broadcast = true;
                     (prev_status != Some(ord_cb.status)
@@ -6313,6 +6717,15 @@ async fn run_broker_adapter_session(
                             &mut open_orders,
                             &mut recent_orders,
                         );
+                        algo_scheduler.on_child_fill(
+                            &fill.order_id,
+                            ord_snap.parent_algo_id.as_deref(),
+                            fill.quantity,
+                            fill.price,
+                            fill.fee,
+                            fill.ts_ns,
+                        );
+                        algo_scheduler.on_child_order_update(&ord_snap, fill.ts_ns);
                         recent_fills.push(fill);
                         if recent_fills.len() > 200 {
                             recent_fills.remove(0);
@@ -6390,6 +6803,8 @@ async fn run_broker_adapter_session(
                     &portfolio,
                     &exec_cfg,
                     &last_prices,
+                    &bid_asks,
+                    &mut algo_scheduler,
                     &mut indicators,
                     &mut consolidators,
                     &mut primary_consolidators,
@@ -6485,6 +6900,8 @@ async fn run_broker_adapter_session(
                                 &portfolio,
                                 &exec_cfg,
                                 &last_prices,
+                                &bid_asks,
+                                &mut algo_scheduler,
                                 &mut indicators,
                                 &mut consolidators,
                                 &mut primary_consolidators,
@@ -6543,6 +6960,7 @@ async fn run_broker_adapter_session(
             w.open_orders = open_orders.values().cloned().collect();
             w.recent_orders = recent_orders.clone();
             w.recent_fills = recent_fills.clone();
+            w.algo_orders = algo_scheduler.snapshot();
             w.logs = logs.clone();
             w.risk_config = risk.config.clone();
             w.kill_switch_active = risk.config.kill_switch_active;

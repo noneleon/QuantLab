@@ -784,6 +784,7 @@ mod tests {
             queue_ahead_qty: 0.0,
             effective_ts_ns: 0,
             pending_cancel_ts_ns: None,
+            parent_algo_id: None,
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,

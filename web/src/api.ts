@@ -612,6 +612,32 @@ export interface BacktestRunRecord {
   rolling_metrics: RollingMetricPoint[];
   logs: LogEntry[];
   plots: PlotPoint[];
+  algo_orders?: ParentAlgoOrder[];
+}
+
+export interface ParentAlgoOrder {
+  parent_id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  total_quantity: number;
+  filled_qty: number;
+  remaining_qty: number;
+  status: "active" | "paused" | "completed" | "cancelled" | "risk_halted";
+  params: { algo: "twap" | "vwap" | "pov" | "iceberg"; [key: string]: unknown };
+  limit_price?: number | null;
+  native_routed?: boolean;
+  child_orders_submitted: number;
+  active_child_order_ids: string[];
+  arrival_mid_price: number;
+  exec_vwap: number;
+  market_interval_vwap: number;
+  implementation_shortfall_bps: number;
+  vwap_slippage_bps: number;
+  total_fees: number;
+  reject_reason?: string | null;
+  created_ts_ns: number;
+  updated_ts_ns: number;
+  tag: string;
 }
 
 export interface BacktestSummaryItem {
@@ -1066,6 +1092,7 @@ export interface PaperSessionSnapshot {
   open_orders: Order[];
   recent_orders: Order[];
   recent_fills: Fill[];
+  algo_orders?: ParentAlgoOrder[];
   logs: LogEntry[];
   latency: LatencyReport;
   ticks_processed: number;
@@ -1689,6 +1716,11 @@ export const api = {
   paperCancelOrder: (id: string, orderId: string) =>
     req<{ cancelled: string }>(
       `/api/paper/${encodeURIComponent(id)}/cancel/${encodeURIComponent(orderId)}`,
+      { method: "POST" }
+    ),
+  paperCancelAlgo: (id: string, parentId: string) =>
+    req<{ cancelled_algo: string }>(
+      `/api/paper/${encodeURIComponent(id)}/algos/${encodeURIComponent(parentId)}/cancel`,
       { method: "POST" }
     ),
   paperCancelAll: (id: string) =>

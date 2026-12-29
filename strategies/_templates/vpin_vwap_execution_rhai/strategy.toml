@@ -1,0 +1,15 @@
+name = "VPIN-Aware VWAP Execution (Rhai μs)"
+description = "Demonstrates institutional parent-to-child VWAP execution with microstructure VPIN/OFI tilt and TCA Implementation Shortfall tracking on L2 tick streams."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-ticks"
+resolution = "tick"
+tags = ["rhai", "execution", "vwap", "tca", "vpin", "hft"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+symbol = "BTCUSDT"
+target_qty = 1.0
+duration_secs = 120
+bucket_count = 6
+microstructure_tilt = 1

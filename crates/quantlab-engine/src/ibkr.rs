@@ -526,6 +526,8 @@ pub struct IbkrWireOrder {
     pub transmit: bool,
     pub parent_id: i64,
     pub outside_rth: bool,
+    #[serde(default)]
+    pub display_size: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1245,7 +1247,7 @@ pub fn encode_place_order_fields(
     f.push(order.parent_id.to_string());
     f.push("0".into()); // blockOrder
     f.push("0".into()); // sweepToFill
-    f.push("0".into()); // displaySize
+    f.push(order.display_size.max(0).to_string()); // displaySize
     f.push("0".into()); // triggerMethod
     f.push(bool_str(order.outside_rth));
     f.push("0".into()); // hidden
@@ -1427,6 +1429,7 @@ pub fn build_ibkr_wire_orders(
         transmit: !has_children,
         parent_id: 0,
         outside_rth,
+        display_size: 0,
     });
 
     let oca_group = if has_tp && has_sl {
@@ -1455,6 +1458,7 @@ pub fn build_ibkr_wire_orders(
             transmit: !has_sl,
             parent_id,
             outside_rth,
+            display_size: 0,
         });
     }
 
@@ -1477,6 +1481,7 @@ pub fn build_ibkr_wire_orders(
             transmit: true,
             parent_id,
             outside_rth,
+            display_size: 0,
         });
     }
 

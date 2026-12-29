@@ -162,6 +162,7 @@ fn parse_bybit_order_item(item: &Value) -> Option<Order> {
         queue_ahead_qty: 0.0,
         effective_ts_ns: ts_ns,
         pending_cancel_ts_ns: None,
+        parent_algo_id: None,
         status: map_bybit_status(
             item.get("orderStatus")
                 .and_then(|x| x.as_str())
@@ -635,6 +636,11 @@ impl BrokerAdapter for BybitAdapter {
         if let Some(sl) = req.stop_loss {
             payload["stopLoss"] = json!(sl.to_string());
         }
+        if let Some(dq) = req.display_qty {
+            if dq.is_finite() && dq > 0.0 && dq < req.quantity {
+                payload["displayQty"] = json!(dq.to_string());
+            }
+        }
         let val = self
             .signed_call("POST", "/v5/order/create", "", Some(payload))
             .await?;
@@ -664,6 +670,7 @@ impl BrokerAdapter for BybitAdapter {
             queue_ahead_qty: 0.0,
             effective_ts_ns: ts,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -780,6 +787,7 @@ impl BrokerAdapter for BybitAdapter {
                             queue_ahead_qty: 0.0,
                             effective_ts_ns: ts,
                             pending_cancel_ts_ns: None,
+                            parent_algo_id: None,
                             status: OrderStatus::Accepted,
                             fee: 0.0,
                             slippage: 0.0,

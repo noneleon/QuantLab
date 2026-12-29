@@ -3,6 +3,7 @@ pub mod alerting;
 pub mod analytics;
 pub mod backtest;
 pub mod brokers;
+pub mod exec_algos;
 pub mod hft_lab;
 pub mod http;
 pub mod ibkr;

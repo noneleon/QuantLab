@@ -99,6 +99,42 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
     } else {
         ""
     };
+
+    let algo_section = if rec.algo_orders.is_empty() {
+        String::new()
+    } else {
+        let mut rows = String::new();
+        for ao in &rec.algo_orders {
+            let is_cls = if ao.implementation_shortfall_bps <= 0.0 {
+                "pos"
+            } else {
+                "neg"
+            };
+            let vs_cls = if ao.vwap_slippage_bps <= 0.0 {
+                "pos"
+            } else {
+                "neg"
+            };
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2} / {:.2} ({:.1}%)</td><td>{}</td><td>{:.4}</td><td>{:.4}</td><td class=\"{is_cls}\">{:+.2} bps</td><td class=\"{vs_cls}\">{:+.2} bps</td></tr>",
+                html_escape(&ao.parent_id),
+                html_escape(ao.params.algo_name().to_uppercase().as_str()),
+                html_escape(&ao.symbol),
+                html_escape(&format!("{:?}", ao.status)),
+                ao.filled_qty,
+                ao.total_quantity,
+                ao.fill_ratio_pct(),
+                ao.child_orders_submitted,
+                ao.arrival_mid_price,
+                ao.exec_vwap,
+                ao.implementation_shortfall_bps,
+                ao.vwap_slippage_bps,
+            ));
+        }
+        format!(
+            "<h2>Algorithmic Execution &amp; TCA</h2><div class=\"card\"><table><thead><tr><th>Parent ID</th><th>Algo</th><th>Symbol</th><th>Status</th><th>Progress</th><th>Slices</th><th>Arrival Mid</th><th>Exec VWAP</th><th>IS (bps)</th><th>VWAP Slip</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        )
+    };
     let short_sha: String = rec.strategy_hash.chars().take(10).collect();
 
     format!(
@@ -194,9 +230,11 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
       <tbody>{trades_rows}</tbody>
     </table>
   </div>
+  {algo_section}
 </div>
 </body>
 </html>"#,
+        algo_section = algo_section,
         inline_script = REPORT_INLINE_SCRIPT,
         title = html_escape(&rec.project_name),
         id = html_escape(&rec.id),
@@ -354,6 +392,7 @@ mod tests {
             rolling_metrics: Vec::new(),
             logs: Vec::new(),
             plots: Vec::new(),
+            algo_orders: Vec::new(),
             dirty_object_store_keys: Vec::new(),
         };
 

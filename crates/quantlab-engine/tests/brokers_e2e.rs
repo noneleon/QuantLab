@@ -1847,3 +1847,80 @@ async fn v310_meta_portfolio_quiet_market_ws_and_reconcile_e2e() {
     let _ = mgr.stop(&snap.id).await;
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn v320_native_iceberg_binance_spot_and_alpaca_synthetic_fallback_e2e() {
+    use quantlab_engine::brokers::binance::build_binance_order_params;
+    use quantlab_engine::exec_algos::{supports_native_iceberg, ExecAlgoScheduler};
+
+    let mut req = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
+    req.limit_price = Some(50_000.0);
+    req.display_qty = Some(0.5);
+    let params = build_binance_order_params(&req, false, 1_700_000_000_000, "cid-ice");
+    assert!(
+        params
+            .iter()
+            .any(|(k, v)| k == "icebergQty" && (v.parse::<f64>().unwrap_or(0.0) - 0.5).abs() < 1e-6),
+        "Expected Binance Spot icebergQty=0.5 in params: {params:?}"
+    );
+    assert!(supports_native_iceberg(ExecutionVenue::BinanceSpotTestnet));
+    assert!(!supports_native_iceberg(ExecutionVenue::AlpacaPaper));
+
+    let mut sched = ExecAlgoScheduler::new();
+    let specs = quantlab_core::SymbolPropertiesRegistry::new("USD", None);
+    let pf = quantlab_core::PortfolioSnapshot {
+        cash: 100_000.0,
+        equity: 100_000.0,
+        free_margin: 100_000.0,
+        ..Default::default()
+    };
+    let mut risk = quantlab_engine::risk::RiskGate::new(RiskConfig::default(), 100_000.0);
+    let (parent, init_children, warn) = sched.submit(
+        quantlab_core::AlgoOrderSpec {
+            parent_id: Some("ice-alpaca".into()),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            total_quantity: 100.0,
+            limit_price: Some(150.0),
+            params: quantlab_core::AlgoParams::Iceberg {
+                display_qty: 20.0,
+                display_variance_pct: 0.0,
+                post_only: true,
+                replenish_delay_ms: 0,
+                prefer_venue_native: true,
+            },
+            seed: Some(7),
+            tag: "fallback".into(),
+        },
+        0,
+        150.0,
+        Some((149.95, 150.05)),
+        &pf,
+        &risk,
+        &ExecutionConfig::default(),
+        &specs,
+        ExecutionVenue::AlpacaPaper,
+        None,
+        &[],
+    );
+    assert!(!parent.native_routed);
+    assert!(warn.unwrap_or_default().contains("synthetic"));
+    assert_eq!(init_children.len(), 1);
+    assert!((init_children[0].quantity - 20.0).abs() < 1e-6);
+    sched.register_child_order("ice-alpaca", "alp-child-1");
+
+    risk.config.kill_switch_active = true;
+    let (leaked, cancelled) = sched.on_timer(
+        5_000_000_000,
+        &std::collections::HashMap::from([("AAPL".into(), 150.0)]),
+        &std::collections::HashMap::new(),
+        &risk,
+        &specs,
+    );
+    assert!(leaked.is_empty());
+    assert_eq!(cancelled, vec!["alp-child-1".to_string()]);
+    assert_eq!(
+        sched.get("ice-alpaca").unwrap().status,
+        quantlab_core::ParentAlgoStatus::RiskHalted
+    );
+}

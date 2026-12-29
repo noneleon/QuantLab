@@ -233,6 +233,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
         .route("/api/paper/{id}/cancel/{order_id}", post(paper_cancel_one))
+        .route(
+            "/api/paper/{id}/algos/{parent_id}/cancel",
+            post(paper_cancel_algo),
+        )
         .route("/api/paper/{id}/cancel-all", post(paper_cancel_all))
         .route("/api/paper/{id}/kill-switch", post(paper_kill_switch))
         .route("/api/paper/{id}/risk", put(paper_update_risk))
@@ -2803,6 +2807,14 @@ async fn paper_cancel_one(
 ) -> ApiResult<Value> {
     st.paper.cancel_order(&id, order_id.clone()).await?;
     Ok(Json(json!({ "cancelled": order_id })))
+}
+
+async fn paper_cancel_algo(
+    State(st): State<Arc<AppState>>,
+    AxumPath((id, parent_id)): AxumPath<(String, String)>,
+) -> ApiResult<Value> {
+    st.paper.cancel_algo(&id, parent_id.clone()).await?;
+    Ok(Json(json!({ "cancelled_algo": parent_id })))
 }
 
 async fn paper_cancel_all(

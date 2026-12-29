@@ -145,7 +145,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
         let parent_id = first_id;
         let order_ref = format!("ql:ba:{}", self.order_seq);
         let contract = IbkrContractSpec::from_config(&sym, &self.cfg);
-        let wire_orders = build_ibkr_wire_orders(
+        let mut wire_orders = build_ibkr_wire_orders(
             &mut first_id,
             req.side,
             req.order_type,
@@ -161,6 +161,13 @@ impl BrokerAdapter for IbkrTwsAdapter {
             &order_ref,
             self.cfg.outside_rth,
         );
+        if let Some(dq) = req.display_qty {
+            if dq.is_finite() && dq > 0.0 && dq < req.quantity {
+                if let Some(parent_wo) = wire_orders.first_mut() {
+                    parent_wo.display_size = dq.round().max(1.0) as i32;
+                }
+            }
+        }
         for wo in &wire_orders {
             sock.place_order(&contract, wo).await?;
         }
@@ -186,6 +193,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
             queue_ahead_qty: 0.0,
             effective_ts_ns: ts_ns,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status: OrderStatus::PendingSubmit,
             fee: 0.0,
             slippage: 0.0,

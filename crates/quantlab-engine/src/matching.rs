@@ -250,6 +250,7 @@ impl MatchingEngine {
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts_ns,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: req.parent_algo_id.clone(),
                 status: OrderStatus::RiskRejected,
                 fee: 0.0,
                 slippage: 0.0,
@@ -307,6 +308,7 @@ impl MatchingEngine {
             queue_ahead_qty: init_queue,
             effective_ts_ns: eff_ts_ns,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -747,6 +749,7 @@ impl MatchingEngine {
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: None,
                 status: if decision.approved {
                     OrderStatus::Accepted
                 } else {
@@ -807,6 +810,7 @@ impl MatchingEngine {
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: eff_ts,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: None,
                 status: if decision.approved {
                     OrderStatus::Accepted
                 } else {

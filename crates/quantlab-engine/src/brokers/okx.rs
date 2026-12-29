@@ -168,6 +168,7 @@ fn parse_okx_order_item(item: &Value) -> Option<Order> {
         queue_ahead_qty: 0.0,
         effective_ts_ns: ts_ns,
         pending_cancel_ts_ns: None,
+        parent_algo_id: None,
         status: map_okx_status(item.get("state").and_then(|x| x.as_str()).unwrap_or("live")),
         fee: item
             .get("fee")
@@ -651,6 +652,12 @@ impl BrokerAdapter for OkxAdapter {
                 if let Some(px) = req.limit_price {
                     p["px"] = json!(px.to_string());
                 }
+                if let Some(dq) = req.display_qty {
+                    if dq.is_finite() && dq > 0.0 && dq < req.quantity {
+                        p["ordType"] = json!("iceberg");
+                        p["szLimit"] = json!(dq.to_string());
+                    }
+                }
                 if req.take_profit.is_some() || req.stop_loss.is_some() {
                     let mut algo = json!({});
                     if let Some(tp) = req.take_profit {
@@ -663,7 +670,12 @@ impl BrokerAdapter for OkxAdapter {
                     }
                     p["attachAlgoOrds"] = json!([algo]);
                 }
-                ("/api/v5/trade/order", "okx", "/data/0/ordId", p)
+                let path = if p.get("ordType").and_then(|x| x.as_str()) == Some("iceberg") {
+                    ("/api/v5/trade/order-algo", "okx-algo", "/data/0/algoId", p)
+                } else {
+                    ("/api/v5/trade/order", "okx", "/data/0/ordId", p)
+                };
+                path
             };
 
         let val = self
@@ -695,6 +707,7 @@ impl BrokerAdapter for OkxAdapter {
             queue_ahead_qty: 0.0,
             effective_ts_ns: ts,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -811,6 +824,7 @@ impl BrokerAdapter for OkxAdapter {
                             queue_ahead_qty: 0.0,
                             effective_ts_ns: ts,
                             pending_cancel_ts_ns: None,
+                            parent_algo_id: None,
                             status: OrderStatus::Accepted,
                             fee: 0.0,
                             slippage: 0.0,
