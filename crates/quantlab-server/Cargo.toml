@@ -7,18 +7,25 @@ edition.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
+csv.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 parking_lot.workspace = true
 quantlab-core = { path = "../quantlab-core" }
 quantlab-data = { path = "../quantlab-data" }
 quantlab-engine = { path = "../quantlab-engine" }
 quantlab-runtime = { path = "../quantlab-runtime" }
 rusqlite.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true

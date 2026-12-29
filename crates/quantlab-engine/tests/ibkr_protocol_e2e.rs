@@ -753,3 +753,230 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
     );
     manager.stop(&snap.id).await.unwrap();
 }
+
+#[tokio::test]
+async fn ibkr_auto_reconnects_reconciles_missed_executions_idempotently_and_persists_object_store() {
+    use quantlab_core::Resolution;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = conn_count.clone();
+    let req_exec_count = Arc::new(AtomicUsize::new(0));
+    let req_exec_count_srv = req_exec_count.clone();
+
+    tokio::spawn(async move {
+        // --- Connection 1: stream tick, accept BUY order, send partial fill exec-900-a, then abruptly disconnect ---
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, Ordering::SeqCst);
+            mock_accept_v100_handshake(&mut sock, "DU8881111", 900).await;
+            let mut sent_tick = false;
+
+            while let Some(frame) = mock_read_frame(&mut sock).await {
+                match frame.first().map(|s| s.as_str()) {
+                    Some("1") if !sent_tick => {
+                        sent_tick = true;
+                        let req_id = frame[2].clone();
+                        mock_write_frame(&mut sock, &["1", "6", &req_id, "4", "200.00", "10", "0"])
+                            .await;
+                    }
+                    Some("7") => {
+                        req_exec_count_srv.fetch_add(1, Ordering::SeqCst);
+                        mock_write_frame(&mut sock, &["55", "1", &frame[2]]).await;
+                    }
+                    Some("3") => {
+                        // PLACE_ORDER received -> send partial fill exec-900-a (4 shares), then drop socket!
+                        let order_id = frame[1].clone();
+                        let sym = frame[3].clone();
+                        let order_ref = frame[26].clone();
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "11", "9001", &order_id, "265598", &sym, "STK", "", "0", "", "",
+                                "SMART", "USD", &sym, "NMS", "exec-900-a", "20261220 10:00:01",
+                                "DU8881111", "NASDAQ", "BOT", "4", "200.00", "5551", "22", "0",
+                                "4", "200.00", &order_ref,
+                            ],
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        break; // Simulate sudden TWS disconnect / Gateway daily restart!
+                    }
+                    _ => {}
+                }
+            }
+            drop(sock);
+        }
+
+        // --- Connection 2: auto-reconnects, re-subscribes, requests executions -> replay duplicate + missed fill ---
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, Ordering::SeqCst);
+            mock_accept_v100_handshake(&mut sock, "DU8881111", 905).await;
+
+            while let Some(frame) = mock_read_frame(&mut sock).await {
+                match frame.first().map(|s| s.as_str()) {
+                    Some("1") => {
+                        // Post-reconnect market data tick
+                        let req_id = frame[2].clone();
+                        mock_write_frame(&mut sock, &["1", "6", &req_id, "4", "205.00", "10", "0"])
+                            .await;
+                    }
+                    Some("7") => {
+                        // REQ_EXECUTIONS reconciliation: send BOTH duplicate exec-900-a AND missed exec-900-b (6 shares)
+                        req_exec_count_srv.fetch_add(1, Ordering::SeqCst);
+                        let req_id = frame[2].clone();
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "11", &req_id, "900", "265598", "AAPL", "STK", "", "0", "", "",
+                                "SMART", "USD", "AAPL", "NMS", "exec-900-a", "20261220 10:00:01",
+                                "DU8881111", "NASDAQ", "BOT", "4", "200.00", "5551", "22", "0",
+                                "4", "200.00", "ql:reconn:1",
+                            ],
+                        )
+                        .await;
+                        mock_write_frame(
+                            &mut sock,
+                            &[
+                                "11", &req_id, "900", "265598", "AAPL", "STK", "", "0", "", "",
+                                "SMART", "USD", "AAPL", "NMS", "exec-900-b", "20261220 10:00:05",
+                                "DU8881111", "NASDAQ", "BOT", "6", "201.00", "5551", "22", "0",
+                                "10", "200.60", "ql:reconn:1",
+                            ],
+                        )
+                        .await;
+                        mock_write_frame(&mut sock, &["55", "1", &req_id]).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let store = StrategyProjectStore::open(&repo_root()).unwrap();
+    let proj = store
+        .create_project(
+            &format!("ibkr_reconnect_test_{}", uuid::Uuid::new_v4().simple()),
+            "Test IBKR auto-reconnect & live ObjectStore persistence",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let script = r#"
+fn initialize(ctx) {
+    ctx.store_set("boot_flag", "1");
+}
+fn on_tick(ctx, tick) {
+    ctx.store_set("last_tick_px", "" + tick.price);
+    if ctx.store_get("ordered") != "1" {
+        ctx.store_set("ordered", "1");
+        ctx.market_order(tick.symbol, 10.0);
+    }
+}
+"#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj_reloaded = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+    let runtime_dir = repo_root().join("runtime");
+
+    let persisted_store: Arc<parking_lot::Mutex<HashMap<String, String>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let persisted_clone = persisted_store.clone();
+    let manager = PaperEngineManager::new().with_object_store_sink(Arc::new(move |k, v| {
+        persisted_clone.lock().insert(k.to_string(), v.to_string());
+    }));
+
+    let snap = manager
+        .deploy(
+            proj_reloaded,
+            proj_dir,
+            runtime_dir,
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "AAPL".into(),
+                execution_venue: ExecutionVenue::IbkrPaper,
+                feed_source: MarketFeedSource::IbkrTws,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 50,
+                start_price: 200.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: RiskConfig::default(),
+                ibkr: IbkrConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    client_id: 22,
+                    mode: IbkrTradingMode::Paper,
+                    auto_reconnect: true,
+                    reconnect_initial_backoff_ms: 40,
+                    reconnect_max_backoff_ms: 120,
+                    reconnect_max_window_secs: 10,
+                    ..IbkrConfig::default()
+                },
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut recovered = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let cur = manager.get(&snap.id).unwrap();
+        if conn_count.load(Ordering::SeqCst) >= 2
+            && cur.broker_connected
+            && cur.ticks_processed >= 2
+            && cur.recent_fills.len() == 2
+        {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "Expected IBKR session to auto-reconnect, re-subscribe ticks, and idempotently recover missed execution. state={:?}",
+        manager.get(&snap.id).unwrap().logs
+    );
+
+    let final_snap = manager.get(&snap.id).unwrap();
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+    assert!(req_exec_count.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        final_snap.recent_fills.len(),
+        2,
+        "Duplicate exec-900-a must be ignored while missed exec-900-b is applied once"
+    );
+    let aapl_qty = final_snap
+        .portfolio
+        .positions
+        .get("AAPL")
+        .map(|p| p.quantity)
+        .unwrap_or(0.0);
+    assert!(
+        (aapl_qty - 10.0).abs() < 1e-6,
+        "Expected exact reconciled AAPL position of 10.0 (4 + 6), got {aapl_qty}"
+    );
+    assert!(
+        final_snap
+            .recent_orders
+            .iter()
+            .any(|o| o.id == "ib-900" && o.status == OrderStatus::Filled && (o.filled_qty - 10.0).abs() < 1e-6),
+        "Order ib-900 must be reconciled to Filled (10/10) via recovered ExecutionData"
+    );
+
+    // Verify real-time ObjectStore persistence sink received both init and tick StoreSet keys!
+    let saved = persisted_store.lock();
+    assert_eq!(saved.get("boot_flag").map(|s| s.as_str()), Some("1"));
+    assert_eq!(saved.get("ordered").map(|s| s.as_str()), Some("1"));
+    assert!(
+        saved.contains_key("last_tick_px"),
+        "Live StoreSet mutations must be persisted via ObjectStorePersistFn sink"
+    );
+
+    manager.stop(&snap.id).await.unwrap();
+    let _ = store.delete_project(&proj.id);
+}
+

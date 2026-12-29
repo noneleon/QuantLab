@@ -33,15 +33,29 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use crate::db::PlatformDb;
+use crate::http_client::{
+    http_get_bytes, normalize_stooq_symbol, parse_stooq_csv, percent_encode_component,
+    validate_public_symbol,
+};
 
 pub struct AppState {
     pub repo_root: PathBuf,
     pub runtime_dir: PathBuf,
     pub projects: StrategyProjectStore,
     pub catalog: DataCatalog,
-    pub db: PlatformDb,
+    pub db: Arc<PlatformDb>,
     pub paper: PaperEngineManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
+}
+
+async fn run_blocking<F, T>(f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow::anyhow!("blocking worker join error: {e}"))?
 }
 
 pub struct ApiError(anyhow::Error);
@@ -131,10 +145,17 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let py = find_python_executable(Some(&st.repo_root)).map(|p| p.to_string_lossy().to_string());
-    let projects_count = st.projects.list_projects().map(|v| v.len()).unwrap_or(0);
-    let datasets_count = st.catalog.list().map(|v| v.len()).unwrap_or(0);
-    let backtests_count = st.db.list_backtests(500).map(|v| v.len()).unwrap_or(0);
+    let st_bg = st.clone();
+    let (py, projects_count, datasets_count, backtests_count) = tokio::task::spawn_blocking(move || {
+        let py = find_python_executable(Some(&st_bg.repo_root))
+            .map(|p| p.to_string_lossy().to_string());
+        let projects_count = st_bg.projects.list_projects().map(|v| v.len()).unwrap_or(0);
+        let datasets_count = st_bg.catalog.list().map(|v| v.len()).unwrap_or(0);
+        let backtests_count = st_bg.db.list_backtests(500).map(|v| v.len()).unwrap_or(0);
+        (py, projects_count, datasets_count, backtests_count)
+    })
+    .await
+    .unwrap_or((None, 0, 0, 0));
     let active_paper = st.paper.list().into_iter().filter(|s| s.running).count();
 
     Json(json!({
@@ -166,26 +187,37 @@ async fn get_indicators() -> Json<Value> {
 }
 
 async fn get_risk_defaults(State(st): State<Arc<AppState>>) -> Json<RiskConfig> {
-    Json(st.db.get_default_risk())
+    let db = st.db.clone();
+    let cfg = tokio::task::spawn_blocking(move || db.get_default_risk())
+        .await
+        .unwrap_or_default();
+    Json(cfg)
 }
 
 async fn put_risk_defaults(
     State(st): State<Arc<AppState>>,
     Json(cfg): Json<RiskConfig>,
 ) -> ApiResult<RiskConfig> {
-    st.db.set_default_risk(&cfg)?;
+    let db = st.db.clone();
+    let cfg_save = cfg.clone();
+    run_blocking(move || db.set_default_risk(&cfg_save)).await?;
     Ok(Json(cfg))
 }
 
 async fn get_ibkr_defaults(State(st): State<Arc<AppState>>) -> Json<IbkrConfig> {
-    Json(st.db.get_default_ibkr())
+    let db = st.db.clone();
+    let cfg = tokio::task::spawn_blocking(move || db.get_default_ibkr())
+        .await
+        .unwrap_or_default();
+    Json(cfg)
 }
 
 async fn put_ibkr_defaults(
     State(st): State<Arc<AppState>>,
     Json(cfg): Json<IbkrConfig>,
 ) -> ApiResult<IbkrConfig> {
-    let saved = st.db.set_default_ibkr(&cfg)?;
+    let db = st.db.clone();
+    let saved = run_blocking(move || db.set_default_ibkr(&cfg)).await?;
     Ok(Json(saved))
 }
 
@@ -193,7 +225,15 @@ async fn probe_ibkr_connection(
     State(st): State<Arc<AppState>>,
     body: Option<Json<IbkrConfig>>,
 ) -> ApiResult<IbkrConnectionStatus> {
-    let cfg = body.map(|Json(c)| c).unwrap_or_else(|| st.db.get_default_ibkr());
+    let cfg = match body {
+        Some(Json(c)) => c,
+        None => {
+            let db = st.db.clone();
+            tokio::task::spawn_blocking(move || db.get_default_ibkr())
+                .await
+                .unwrap_or_default()
+        }
+    };
     let status = check_ibkr_connection(&cfg).await?;
     Ok(Json(status))
 }
@@ -348,21 +388,24 @@ async fn rename_project_file(
 // --- Datasets ---
 
 async fn list_datasets(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!(st.catalog.list()?)))
+    let list = run_blocking(move || st.catalog.list()).await?;
+    Ok(Json(json!(list)))
 }
 
 async fn get_dataset_summary(
     State(st): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.catalog.summary(&name, 300)?)))
+    let summary = run_blocking(move || st.catalog.summary(&name, 300)).await?;
+    Ok(Json(json!(summary)))
 }
 
 async fn delete_dataset(
     State(st): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<Value> {
-    st.catalog.delete(&name)?;
+    let name_del = name.clone();
+    run_blocking(move || st.catalog.delete(&name_del)).await?;
     Ok(Json(json!({ "deleted": name })))
 }
 
@@ -370,7 +413,7 @@ async fn export_dataset_csv(
     State(st): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let csv = st.catalog.export_csv(&name)?;
+    let csv = run_blocking(move || st.catalog.export_csv(&name)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -399,71 +442,74 @@ async fn resample_dataset(
     if secs < 1 {
         return Err(anyhow::anyhow!("Resample period_secs must be >= 1").into());
     }
-    let (src_info, events) = st.catalog.load_events(&name)?;
-    if events.is_empty() {
-        return Err(anyhow::anyhow!("Source dataset is empty; cannot resample").into());
-    }
-
-    let mut consolidators: std::collections::BTreeMap<String, BarConsolidator> =
-        std::collections::BTreeMap::new();
-    let mut out_bars: Vec<Bar> = Vec::new();
-
-    for ev in &events {
-        match ev {
-            MarketEvent::Bar(b) => {
-                let sym = b.symbol.to_uppercase();
-                let c = consolidators
-                    .entry(sym.clone())
-                    .or_insert_with(|| BarConsolidator::new(&sym, secs));
-                if let Some(done) = c.update_bar(b) {
-                    out_bars.push(done);
-                }
-            }
-            MarketEvent::Tick(t) => {
-                let sym = t.symbol.to_uppercase();
-                let c = consolidators
-                    .entry(sym.clone())
-                    .or_insert_with(|| BarConsolidator::new(&sym, secs));
-                if let Some(done) = c.update_tick(t) {
-                    out_bars.push(done);
-                }
-            }
-            MarketEvent::OrderBook(_) => {}
+    let new_info = run_blocking(move || {
+        let (src_info, events) = st.catalog.load_events(&name)?;
+        if events.is_empty() {
+            anyhow::bail!("Source dataset is empty; cannot resample");
         }
-    }
-    for (_, mut c) in consolidators {
-        if let Some(tail) = c.flush() {
-            out_bars.push(tail);
+
+        let mut consolidators: std::collections::BTreeMap<String, BarConsolidator> =
+            std::collections::BTreeMap::new();
+        let mut out_bars: Vec<Bar> = Vec::new();
+
+        for ev in &events {
+            match ev {
+                MarketEvent::Bar(b) => {
+                    let sym = b.symbol.to_uppercase();
+                    let c = consolidators
+                        .entry(sym.clone())
+                        .or_insert_with(|| BarConsolidator::new(&sym, secs));
+                    if let Some(done) = c.update_bar(b) {
+                        out_bars.push(done);
+                    }
+                }
+                MarketEvent::Tick(t) => {
+                    let sym = t.symbol.to_uppercase();
+                    let c = consolidators
+                        .entry(sym.clone())
+                        .or_insert_with(|| BarConsolidator::new(&sym, secs));
+                    if let Some(done) = c.update_tick(t) {
+                        out_bars.push(done);
+                    }
+                }
+                MarketEvent::OrderBook(_) => {}
+            }
         }
-    }
-    if out_bars.is_empty() {
-        return Err(anyhow::anyhow!("No valid OHLCV bars produced after resampling").into());
-    }
+        for (_, mut c) in consolidators {
+            if let Some(tail) = c.flush() {
+                out_bars.push(tail);
+            }
+        }
+        if out_bars.is_empty() {
+            anyhow::bail!("No valid OHLCV bars produced after resampling");
+        }
 
-    let (resolution, label) = match secs {
-        s if s >= 86_400 => (Resolution::Daily, format!("{}d", s / 86_400)),
-        s if s >= 3_600 => (Resolution::Hour, format!("{}h", s / 3_600)),
-        s if s >= 60 => (Resolution::Minute, format!("{}m", s / 60)),
-        s => (Resolution::Second, format!("{s}s")),
-    };
-    let target_name = req
-        .new_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{label}", src_info.name));
-    let desc = format!(
-        "Resampled from {} into {label} OHLCV bars ({} symbols)",
-        src_info.name,
-        src_info.symbols.len()
-    );
+        let (resolution, label) = match secs {
+            s if s >= 86_400 => (Resolution::Daily, format!("{}d", s / 86_400)),
+            s if s >= 3_600 => (Resolution::Hour, format!("{}h", s / 3_600)),
+            s if s >= 60 => (Resolution::Minute, format!("{}m", s / 60)),
+            s => (Resolution::Second, format!("{s}s")),
+        };
+        let target_name = req
+            .new_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}-{label}", src_info.name));
+        let desc = format!(
+            "Resampled from {} into {label} OHLCV bars ({} symbols)",
+            src_info.name,
+            src_info.symbols.len()
+        );
 
-    let new_info = st.catalog.store_bars(
-        &target_name,
-        &desc,
-        src_info.asset_class,
-        resolution,
-        src_info.provenance,
-        out_bars,
-    )?;
+        st.catalog.store_bars(
+            &target_name,
+            &desc,
+            src_info.asset_class,
+            resolution,
+            src_info.provenance,
+            out_bars,
+        )
+    })
+    .await?;
     Ok(Json(json!(new_info)))
 }
 
@@ -486,38 +532,11 @@ fn default_limit() -> usize {
     1000
 }
 
-async fn curl_get_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
-    let out = tokio::process::Command::new("curl")
-        .args([
-            "-sS",
-            "-L",
-            "--max-time",
-            "20",
-            "-A",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/2.3",
-            url,
-        ])
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to invoke system curl for public market data: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("Network request failed: {}", stderr.trim());
-    }
-    if out.stdout.is_empty() {
-        anyhow::bail!("Remote data provider returned an empty response");
-    }
-    Ok(out.stdout)
-}
-
 async fn fetch_public_dataset(
     State(st): State<Arc<AppState>>,
     Json(req): Json<FetchPublicDatasetReq>,
 ) -> ApiResult<Value> {
-    let raw_sym = req.symbol.trim().to_uppercase();
-    if raw_sym.is_empty() {
-        return Err(anyhow::anyhow!("Symbol cannot be empty").into());
-    }
+    let raw_sym = validate_public_symbol(&req.symbol)?;
 
     match req.provider.to_ascii_lowercase().as_str() {
         "binance" | "binance_vision" => {
@@ -535,10 +554,11 @@ async fn fetch_public_dataset(
                 "1h" | "4h" => Resolution::Hour,
                 _ => Resolution::Minute,
             };
+            let sym_enc = percent_encode_component(&sym);
             let url = format!(
-                "https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}"
+                "https://data-api.binance.vision/api/v3/klines?symbol={sym_enc}&interval={interval}&limit={limit}"
             );
-            let body = curl_get_bytes(&url).await?;
+            let body = http_get_bytes(&url).await?;
             let val: Value = serde_json::from_slice(&body).map_err(|_| {
                 let preview: String = String::from_utf8_lossy(&body).chars().take(160).collect();
                 anyhow::anyhow!("Non-JSON response from Binance Vision: {preview}")
@@ -579,14 +599,18 @@ async fn fetch_public_dataset(
                 .dataset_name
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("binance-{}-{interval}", sym.to_lowercase()));
-            let info = st.catalog.store_bars(
-                &ds_name,
-                &format!("Binance Vision public historical klines ({sym} {interval})"),
-                AssetClass::Crypto,
-                resolution,
-                DataProvenance::RealHistorical,
-                bars,
-            )?;
+            let desc = format!("Binance Vision public historical klines ({sym} {interval})");
+            let info = run_blocking(move || {
+                st.catalog.store_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Crypto,
+                    resolution,
+                    DataProvenance::RealHistorical,
+                    bars,
+                )
+            })
+            .await?;
             Ok(Json(json!(info)))
         }
         "coinbase" => {
@@ -607,10 +631,11 @@ async fn fetch_public_dataset(
                 "1d" => (86400, Resolution::Daily, "1d"),
                 _ => (3600, Resolution::Hour, "1h"),
             };
+            let cb_enc = percent_encode_component(&cb_sym);
             let url = format!(
-                "https://api.exchange.coinbase.com/products/{cb_sym}/candles?granularity={gran}"
+                "https://api.exchange.coinbase.com/products/{cb_enc}/candles?granularity={gran}"
             );
-            let body = curl_get_bytes(&url).await?;
+            let body = http_get_bytes(&url).await?;
             let val: Value = serde_json::from_slice(&body).map_err(|_| {
                 let preview: String = String::from_utf8_lossy(&body).chars().take(160).collect();
                 anyhow::anyhow!("Non-JSON response from Coinbase Exchange: {preview}")
@@ -658,17 +683,55 @@ async fn fetch_public_dataset(
                 .dataset_name
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("coinbase-{}-{label}", bar_sym.to_lowercase()));
-            let info = st.catalog.store_bars(
-                &ds_name,
-                &format!("Coinbase Exchange spot candles ({cb_sym} {label})"),
-                AssetClass::Crypto,
-                resolution,
-                DataProvenance::RealHistorical,
-                bars,
-            )?;
+            let desc = format!("Coinbase Exchange spot candles ({cb_sym} {label})");
+            let info = run_blocking(move || {
+                st.catalog.store_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Crypto,
+                    resolution,
+                    DataProvenance::RealHistorical,
+                    bars,
+                )
+            })
+            .await?;
             Ok(Json(json!(info)))
         }
-        "yahoo" | "stooq" => {
+        "stooq" => {
+            let stooq_sym = normalize_stooq_symbol(&raw_sym);
+            let display_sym = raw_sym.strip_suffix(".US").unwrap_or(&raw_sym).to_string();
+            let (stooq_i, label) = match req.interval.as_str() {
+                "1w" | "w" => ("w", "1w"),
+                "1mo" | "m" => ("m", "1mo"),
+                _ => ("d", "1d"),
+            };
+            let sym_enc = percent_encode_component(&stooq_sym);
+            let url = format!("https://stooq.com/q/d/l/?s={sym_enc}&i={stooq_i}");
+            let body = http_get_bytes(&url).await?;
+            let mut bars = parse_stooq_csv(&display_sym, &body)?;
+            let limit = req.limit.clamp(50, 5000);
+            if bars.len() > limit {
+                bars = bars.split_off(bars.len() - limit);
+            }
+            let ds_name = req
+                .dataset_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("stooq-{}-{label}", display_sym.to_lowercase()));
+            let desc = format!("Stooq historical CSV OHLCV bars ({stooq_sym} {label})");
+            let info = run_blocking(move || {
+                st.catalog.store_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Equity,
+                    Resolution::Daily,
+                    DataProvenance::RealHistorical,
+                    bars,
+                )
+            })
+            .await?;
+            Ok(Json(json!(info)))
+        }
+        "yahoo" => {
             let yh_sym = raw_sym
                 .strip_suffix(".US")
                 .unwrap_or(&raw_sym)
@@ -680,16 +743,17 @@ async fn fetch_public_dataset(
                 "1h" => ("1h", "730d", Resolution::Hour),
                 _ => ("1d", "5y", Resolution::Daily),
             };
+            let yh_enc = percent_encode_component(&yh_sym);
             let url1 = format!(
-                "https://query1.finance.yahoo.com/v8/finance/chart/{yh_sym}?interval={yh_interval}&range={yh_range}"
+                "https://query1.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
             );
-            let body = match curl_get_bytes(&url1).await {
+            let body = match http_get_bytes(&url1).await {
                 Ok(b) => b,
                 Err(_) => {
                     let url2 = format!(
-                        "https://query2.finance.yahoo.com/v8/finance/chart/{yh_sym}?interval={yh_interval}&range={yh_range}"
+                        "https://query2.finance.yahoo.com/v8/finance/chart/{yh_enc}?interval={yh_interval}&range={yh_range}"
                     );
-                    curl_get_bytes(&url2).await?
+                    http_get_bytes(&url2).await?
                 }
             };
             let val: Value = serde_json::from_slice(&body).map_err(|_| {
@@ -754,14 +818,18 @@ async fn fetch_public_dataset(
                 .dataset_name
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("yahoo-{}-{yh_interval}", yh_sym.to_lowercase()));
-            let info = st.catalog.store_bars(
-                &ds_name,
-                &format!("Yahoo Finance historical OHLCV bars ({yh_sym} {yh_interval})"),
-                AssetClass::Equity,
-                resolution,
-                DataProvenance::RealHistorical,
-                bars,
-            )?;
+            let desc = format!("Yahoo Finance historical OHLCV bars ({yh_sym} {yh_interval})");
+            let info = run_blocking(move || {
+                st.catalog.store_bars(
+                    &ds_name,
+                    &desc,
+                    AssetClass::Equity,
+                    resolution,
+                    DataProvenance::RealHistorical,
+                    bars,
+                )
+            })
+            .await?;
             Ok(Json(json!(info)))
         }
         other => Err(anyhow::anyhow!("Unsupported public data provider: {other}").into()),
@@ -803,7 +871,15 @@ async fn fetch_ibkr_dataset(
     if raw_sym.is_empty() {
         return Err(anyhow::anyhow!("Symbol cannot be empty").into());
     }
-    let cfg = req.ibkr.unwrap_or_else(|| st.db.get_default_ibkr());
+    let cfg = match req.ibkr {
+        Some(c) => c,
+        None => {
+            let db = st.db.clone();
+            tokio::task::spawn_blocking(move || db.get_default_ibkr())
+                .await
+                .unwrap_or_default()
+        }
+    };
     let hist_req = IbkrHistoricalRequest {
         symbol: raw_sym.clone(),
         duration_str: req.duration_str.clone(),
@@ -834,18 +910,22 @@ async fn fetch_ibkr_dataset(
         .dataset_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ibkr-{}-{tag_bar}", raw_sym.to_lowercase().replace(['/', '_'], "-")));
+    let desc = format!(
+        "IBKR TWS/Gateway historical OHLCV bars ({} {}, duration={}, what={})",
+        raw_sym, req.bar_size, req.duration_str, req.what_to_show
+    );
 
-    let info = st.catalog.store_bars(
-        &ds_name,
-        &format!(
-            "IBKR TWS/Gateway historical OHLCV bars ({} {}, duration={}, what={})",
-            raw_sym, req.bar_size, req.duration_str, req.what_to_show
-        ),
-        asset_class,
-        resolution,
-        DataProvenance::RealHistorical,
-        bars,
-    )?;
+    let info = run_blocking(move || {
+        st.catalog.store_bars(
+            &ds_name,
+            &desc,
+            asset_class,
+            resolution,
+            DataProvenance::RealHistorical,
+            bars,
+        )
+    })
+    .await?;
     Ok(Json(json!(info)))
 }
 
@@ -916,17 +996,20 @@ async fn upload_dataset(
             .to_string();
     }
 
-    let (info, report) = st.catalog.import_bytes(
-        &name,
-        &description,
-        &filename,
-        &default_symbol,
-        asset_class,
-        resolution,
-        provenance,
-        is_tick,
-        &file_bytes,
-    )?;
+    let (info, report) = run_blocking(move || {
+        st.catalog.import_bytes(
+            &name,
+            &description,
+            &filename,
+            &default_symbol,
+            asset_class,
+            resolution,
+            provenance,
+            is_tick,
+            &file_bytes,
+        )
+    })
+    .await?;
     Ok(Json(json!({ "dataset": info, "validation": report })))
 }
 
@@ -944,12 +1027,12 @@ async fn generate_synth_bars(
     State(st): State<Arc<AppState>>,
     Json(req): Json<SynthBarsReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.catalog.create_synthetic_bars(
-        &req.name,
-        &req.description,
-        req.asset_class,
-        req.spec,
-    )?)))
+    let info = run_blocking(move || {
+        st.catalog
+            .create_synthetic_bars(&req.name, &req.description, req.asset_class, req.spec)
+    })
+    .await?;
+    Ok(Json(json!(info)))
 }
 
 #[derive(Deserialize)]
@@ -966,32 +1049,38 @@ async fn generate_synth_ticks(
     State(st): State<Arc<AppState>>,
     Json(req): Json<SynthTicksReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.catalog.create_synthetic_ticks(
-        &req.name,
-        &req.description,
-        req.asset_class,
-        req.spec,
-    )?)))
+    let info = run_blocking(move || {
+        st.catalog
+            .create_synthetic_ticks(&req.name, &req.description, req.asset_class, req.spec)
+    })
+    .await?;
+    Ok(Json(json!(info)))
 }
 
 // --- Backtests, Monte Carlo & HTML Report ---
 
 async fn list_backtests(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!(st.db.list_backtests(100)?)))
+    let db = st.db.clone();
+    let list = run_blocking(move || db.list_backtests(100)).await?;
+    Ok(Json(json!(list)))
 }
 
 async fn get_backtest(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.db.get_backtest(&id)?)))
+    let db = st.db.clone();
+    let rec = run_blocking(move || db.get_backtest(&id)).await?;
+    Ok(Json(json!(rec)))
 }
 
 async fn delete_backtest(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
-    st.db.delete_backtest(&id)?;
+    let db = st.db.clone();
+    let id_del = id.clone();
+    run_blocking(move || db.delete_backtest(&id_del)).await?;
     Ok(Json(json!({ "deleted": id })))
 }
 
@@ -999,14 +1088,15 @@ async fn execute_backtest(
     State(st): State<Arc<AppState>>,
     Json(req): Json<BacktestRequest>,
 ) -> ApiResult<Value> {
-    let project = st.projects.get_project(&req.project_id)?;
-    let project_dir = st.projects.project_dir(&req.project_id)?;
-    let runtime_dir = st.runtime_dir.clone();
-    let (dataset_info, events) = st.catalog.load_events(&req.dataset)?;
-    let mut object_store = st.db.load_object_store_map()?;
-    let tx = st.stream_tx.clone();
+    let st_bg = st.clone();
+    let rec = run_blocking(move || {
+        let project = st_bg.projects.get_project(&req.project_id)?;
+        let project_dir = st_bg.projects.project_dir(&req.project_id)?;
+        let runtime_dir = st_bg.runtime_dir.clone();
+        let (dataset_info, events) = st_bg.catalog.load_events(&req.dataset)?;
+        let mut object_store = st_bg.db.load_object_store_map()?;
+        let tx = st_bg.stream_tx.clone();
 
-    let result = tokio::task::spawn_blocking(move || {
         let rec = run_backtest(
             None,
             &project,
@@ -1018,16 +1108,21 @@ async fn execute_backtest(
             &mut object_store,
             Some(&tx),
         )?;
-        Ok::<_, anyhow::Error>((rec, object_store))
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("backtest worker join error: {e}"))??;
 
-    let (rec, updated_store) = result;
-    for (k, v) in updated_store {
-        let _ = st.db.set_object_store(&k, &v);
-    }
-    st.db.save_backtest(&rec)?;
+        // Atomically UPSERT only dirty keys mutated via StoreSet during this run,
+        // preventing Lost Updates when multiple backtests or live sessions run concurrently.
+        if !rec.dirty_object_store_keys.is_empty() {
+            let dirty_entries: Vec<(String, String)> = rec
+                .dirty_object_store_keys
+                .iter()
+                .filter_map(|k| object_store.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            let _ = st_bg.db.upsert_object_store_keys(&dirty_entries);
+        }
+        st_bg.db.save_backtest(&rec)?;
+        Ok(rec)
+    })
+    .await?;
     Ok(Json(json!(rec)))
 }
 
@@ -1050,17 +1145,17 @@ async fn execute_monte_carlo(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<MonteCarloReq>,
 ) -> ApiResult<Value> {
-    let rec = st.db.get_backtest(&id)?;
-    let mc = tokio::task::spawn_blocking(move || {
-        run_monte_carlo(
+    let db = st.db.clone();
+    let mc = run_blocking(move || {
+        let rec = db.get_backtest(&id)?;
+        Ok(run_monte_carlo(
             rec.metrics.initial_cash,
             &rec.equity_curve,
             req.iterations,
             req.seed,
-        )
+        ))
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("monte carlo task error: {e}"))?;
+    .await?;
     Ok(Json(json!(mc)))
 }
 
@@ -1068,8 +1163,13 @@ async fn export_backtest_report_html(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Html<String>, ApiError> {
-    let rec = st.db.get_backtest(&id)?;
-    Ok(Html(render_backtest_html_report(&rec)))
+    let db = st.db.clone();
+    let html = run_blocking(move || {
+        let rec = db.get_backtest(&id)?;
+        Ok(render_backtest_html_report(&rec))
+    })
+    .await?;
+    Ok(Html(html))
 }
 
 // --- QuantBook Local Rust Research & Multi-Strategy Portfolio Combiner ---
@@ -1078,12 +1178,11 @@ async fn execute_research(
     State(st): State<Arc<AppState>>,
     Json(req): Json<ResearchRequest>,
 ) -> ApiResult<Value> {
-    let (info, events) = st.catalog.load_events(&req.dataset)?;
-    let rep = tokio::task::spawn_blocking(move || {
+    let rep = run_blocking(move || {
+        let (info, events) = st.catalog.load_events(&req.dataset)?;
         run_quantbook_research(&info.name, &events, &req)
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("research task error: {e}"))??;
+    .await?;
     Ok(Json(json!(rep)))
 }
 
@@ -1091,38 +1190,49 @@ async fn execute_portfolio_combine(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PortfolioCombineRequest>,
 ) -> ApiResult<Value> {
-    let mut runs = Vec::with_capacity(req.run_ids.len());
-    for id in &req.run_ids {
-        runs.push(st.db.get_backtest(id)?);
-    }
-    let res = tokio::task::spawn_blocking(move || combine_backtest_portfolios(&runs, &req))
-        .await
-        .map_err(|e| anyhow::anyhow!("portfolio combine task error: {e}"))??;
+    let db = st.db.clone();
+    let res = run_blocking(move || {
+        let mut runs = Vec::with_capacity(req.run_ids.len());
+        for id in &req.run_ids {
+            runs.push(db.get_backtest(id)?);
+        }
+        combine_backtest_portfolios(&runs, &req)
+    })
+    .await?;
     Ok(Json(json!(res)))
 }
 
 // --- Optimization ---
 
 async fn list_optimizations(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!(st.db.list_optimizations()?)))
+    let db = st.db.clone();
+    let list = run_blocking(move || db.list_optimizations()).await?;
+    Ok(Json(json!(list)))
 }
 
 async fn execute_optimization(
     State(st): State<Arc<AppState>>,
     Json(req): Json<OptimizationRequest>,
 ) -> ApiResult<Value> {
-    let project = st.projects.get_project(&req.project_id)?;
-    let project_dir = st.projects.project_dir(&req.project_id)?;
-    let runtime_dir = st.runtime_dir.clone();
-    let (dataset_info, events) = st.catalog.load_events(&req.dataset)?;
+    let st_bg = st.clone();
+    let res = run_blocking(move || {
+        let project = st_bg.projects.get_project(&req.project_id)?;
+        let project_dir = st_bg.projects.project_dir(&req.project_id)?;
+        let runtime_dir = st_bg.runtime_dir.clone();
+        let (dataset_info, events) = st_bg.catalog.load_events(&req.dataset)?;
 
-    let res = tokio::task::spawn_blocking(move || {
-        run_optimization(&project, &project_dir, &runtime_dir, &dataset_info, &events, &req)
+        let res = run_optimization(
+            &project,
+            &project_dir,
+            &runtime_dir,
+            &dataset_info,
+            &events,
+            &req,
+        )?;
+        st_bg.db.save_optimization(&res)?;
+        Ok(res)
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("optimization worker join error: {e}"))??;
-
-    st.db.save_optimization(&res)?;
+    .await?;
     Ok(Json(json!(res)))
 }
 
@@ -1132,9 +1242,7 @@ async fn execute_hft_analyze(
     State(st): State<Arc<AppState>>,
     Json(req): Json<HftAnalyzeRequest>,
 ) -> ApiResult<Value> {
-    let rep = tokio::task::spawn_blocking(move || analyze_hft_microstructure(&req, &st.catalog))
-        .await
-        .map_err(|e| anyhow::anyhow!("hft microstructure task error: {e}"))??;
+    let rep = run_blocking(move || analyze_hft_microstructure(&req, &st.catalog)).await?;
     Ok(Json(json!(rep)))
 }
 
@@ -1142,11 +1250,10 @@ async fn execute_hft_latency_sweep(
     State(st): State<Arc<AppState>>,
     Json(req): Json<HftLatencySweepRequest>,
 ) -> ApiResult<Value> {
-    let res = tokio::task::spawn_blocking(move || {
+    let res = run_blocking(move || {
         run_hft_latency_sweep(&req, &st.projects, &st.catalog, &st.runtime_dir)
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("hft latency sweep task error: {e}"))??;
+    .await?;
     Ok(Json(json!(res)))
 }
 
@@ -1167,9 +1274,15 @@ async fn deploy_paper(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PaperDeployRequest>,
 ) -> ApiResult<Value> {
-    let project = st.projects.get_project(&req.project_id)?;
-    let project_dir = st.projects.project_dir(&req.project_id)?;
-    let store_map = st.db.load_object_store_map()?;
+    let st_bg = st.clone();
+    let proj_id = req.project_id.clone();
+    let (project, project_dir, store_map) = run_blocking(move || {
+        let project = st_bg.projects.get_project(&proj_id)?;
+        let project_dir = st_bg.projects.project_dir(&proj_id)?;
+        let store_map = st_bg.db.load_object_store_map()?;
+        Ok((project, project_dir, store_map))
+    })
+    .await?;
     let snap = st
         .paper
         .deploy(project, project_dir, st.runtime_dir.clone(), req, store_map)
@@ -1236,7 +1349,9 @@ async fn paper_update_risk(
 // --- Object Store ---
 
 async fn list_object_store(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
-    Ok(Json(json!(st.db.list_object_store()?)))
+    let db = st.db.clone();
+    let items = run_blocking(move || db.list_object_store()).await?;
+    Ok(Json(json!(items)))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1249,14 +1364,18 @@ async fn put_object_store(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PutObjectStoreReq>,
 ) -> ApiResult<Value> {
-    Ok(Json(json!(st.db.set_object_store(&req.key, &req.value)?)))
+    let db = st.db.clone();
+    let item = run_blocking(move || db.set_object_store(&req.key, &req.value)).await?;
+    Ok(Json(json!(item)))
 }
 
 async fn delete_object_store(
     State(st): State<Arc<AppState>>,
     AxumPath(key): AxumPath<String>,
 ) -> ApiResult<Value> {
-    st.db.delete_object_store(&key)?;
+    let db = st.db.clone();
+    let k_del = key.clone();
+    run_blocking(move || db.delete_object_store(&k_del)).await?;
     Ok(Json(json!({ "deleted": key })))
 }
 

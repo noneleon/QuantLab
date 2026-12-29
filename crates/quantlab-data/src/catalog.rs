@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{AssetClass, Bar, DataProvenance, MarketEvent, Resolution, Tick};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::io::{
     bars_to_csv, parse_bars_csv, parse_ticks_csv, read_bars_parquet, read_ticks_parquet,
@@ -42,9 +43,13 @@ pub struct DatasetSummary {
     pub preview_ticks: Vec<Tick>,
 }
 
+const READ_POOL_SIZE: usize = 4;
+
 pub struct DataCatalog {
     root_dir: PathBuf,
-    conn: Mutex<Connection>,
+    write_conn: Mutex<Connection>,
+    read_pool: Vec<Mutex<Connection>>,
+    read_idx: AtomicUsize,
 }
 
 impl DataCatalog {
@@ -55,6 +60,8 @@ impl DataCatalog {
             .with_context(|| format!("open catalog sqlite {}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS datasets (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE,
@@ -73,12 +80,29 @@ impl DataCatalog {
                 warnings_json TEXT NOT NULL
              );",
         )?;
+        let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("open catalog read conn {}", db_path.display()))?;
+            let _ = rconn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;");
+            read_pool.push(Mutex::new(rconn));
+        }
         let catalog = Self {
             root_dir: data_root.to_path_buf(),
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(conn),
+            read_pool,
+            read_idx: AtomicUsize::new(0),
         };
         catalog.seed_defaults()?;
         Ok(catalog)
+    }
+
+    fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+        self.read_pool[idx].lock()
     }
 
     fn seed_defaults(&self) -> Result<()> {
@@ -133,7 +157,7 @@ impl DataCatalog {
     }
 
     pub fn list(&self) -> Result<Vec<DatasetInfo>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, description, asset_class, resolution, provenance, is_tick,
                     symbols_json, row_count, start_ts_ns, end_ts_ns, content_hash,
@@ -187,7 +211,7 @@ impl DataCatalog {
         if path.exists() {
             let _ = fs::remove_file(&path);
         }
-        let conn = self.conn.lock();
+        let conn = self.write_conn.lock();
         conn.execute("DELETE FROM datasets WHERE id = ?1", params![info.id])?;
         Ok(())
     }
@@ -411,7 +435,7 @@ impl DataCatalog {
     }
 
     fn upsert_metadata(&self, info: &DatasetInfo) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write_conn.lock();
         let asset_s = serde_json::to_string(&info.asset_class)?.trim_matches('"').to_string();
         let res_s = serde_json::to_string(&info.resolution)?.trim_matches('"').to_string();
         let prov_s = serde_json::to_string(&info.provenance)?.trim_matches('"').to_string();

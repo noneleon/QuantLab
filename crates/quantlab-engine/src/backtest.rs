@@ -11,7 +11,7 @@ use quantlab_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -76,6 +76,10 @@ pub struct BacktestRunRecord {
     pub rolling_metrics: Vec<RollingMetricPoint>,
     pub logs: Vec<LogEntry>,
     pub plots: Vec<PlotPoint>,
+    /// Keys actually mutated via `StoreSet` during this run, so callers only UPSERT dirty keys
+    /// instead of overwriting unrelated ObjectStore entries modified concurrently.
+    #[serde(skip)]
+    pub dirty_object_store_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,9 +195,19 @@ pub fn run_backtest(
         };
         runtime.initialize(&mut init_ctx)?
     };
+    let mut dirty_store_keys: BTreeSet<String> = BTreeSet::new();
     let start_ts = active_events.first().map(|e| e.ts_ns()).unwrap_or(0);
     for act in init_actions {
-        handle_non_order_action(&act, start_ts, &mut logs, &mut plots, object_store, stream_tx, &id);
+        handle_non_order_action(
+            &act,
+            start_ts,
+            &mut logs,
+            &mut plots,
+            object_store,
+            &mut dirty_store_keys,
+            stream_tx,
+            &id,
+        );
     }
 
     let total_events = active_events.len();
@@ -272,6 +286,7 @@ pub fn run_backtest(
                     &mut portfolio,
                     &last_prices,
                     object_store,
+                    &mut dirty_store_keys,
                     &mut logs,
                     &mut plots,
                     stream_tx,
@@ -340,6 +355,7 @@ pub fn run_backtest(
             &mut portfolio,
             &last_prices,
             object_store,
+            &mut dirty_store_keys,
             &mut logs,
             &mut plots,
             stream_tx,
@@ -444,6 +460,7 @@ pub fn run_backtest(
                         &mut portfolio,
                         &last_prices,
                         object_store,
+                        &mut dirty_store_keys,
                         &mut logs,
                         &mut plots,
                         stream_tx,
@@ -474,6 +491,7 @@ pub fn run_backtest(
                     &mut logs,
                     &mut plots,
                     object_store,
+                    &mut dirty_store_keys,
                     stream_tx,
                     &id,
                 );
@@ -537,6 +555,7 @@ pub fn run_backtest(
             logs
         },
         plots: downsample_slice(&plots, 3_000),
+        dirty_object_store_keys: dirty_store_keys.into_iter().collect(),
     };
 
     if let Some(tx) = stream_tx {
@@ -572,6 +591,7 @@ fn process_actions(
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
@@ -600,6 +620,7 @@ fn process_actions(
                     portfolio,
                     last_prices,
                     object_store,
+                    dirty_store_keys,
                     logs,
                     plots,
                     stream_tx,
@@ -671,6 +692,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
@@ -705,6 +727,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
@@ -762,6 +785,7 @@ fn process_actions(
                         portfolio,
                         last_prices,
                         object_store,
+                        dirty_store_keys,
                         logs,
                         plots,
                         stream_tx,
@@ -811,7 +835,16 @@ fn process_actions(
                 schedules.push((*every_n_bars, name.clone()));
             }
             _ => {
-                handle_non_order_action(&action, ts_ns, logs, plots, object_store, stream_tx, run_id);
+                handle_non_order_action(
+                    &action,
+                    ts_ns,
+                    logs,
+                    plots,
+                    object_store,
+                    dirty_store_keys,
+                    stream_tx,
+                    run_id,
+                );
             }
         }
     }
@@ -838,6 +871,7 @@ fn submit_and_notify(
     portfolio: &mut PortfolioAccountant,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
@@ -906,6 +940,7 @@ fn submit_and_notify(
                 portfolio,
                 last_prices,
                 object_store,
+                dirty_store_keys,
                 logs,
                 plots,
                 stream_tx,
@@ -916,12 +951,14 @@ fn submit_and_notify(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_non_order_action(
     action: &StrategyAction,
     ts_ns: TimestampNs,
     logs: &mut Vec<LogEntry>,
     plots: &mut Vec<PlotPoint>,
     object_store: &mut HashMap<String, String>,
+    dirty_store_keys: &mut BTreeSet<String>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
     run_id: &str,
 ) {
@@ -943,6 +980,7 @@ fn handle_non_order_action(
         }
         StrategyActionKind::StoreSet { key, value } => {
             object_store.insert(key.clone(), value.clone());
+            dirty_store_keys.insert(key.clone());
         }
         _ => {}
     }

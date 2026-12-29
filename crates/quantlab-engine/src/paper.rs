@@ -146,8 +146,11 @@ struct LiveSessionHandle {
     ws_tx: broadcast::Sender<PaperWsEvent>,
 }
 
+pub type ObjectStorePersistFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct PaperEngineManager {
     sessions: DashMap<String, LiveSessionHandle>,
+    persist_store: Option<ObjectStorePersistFn>,
 }
 
 impl Default for PaperEngineManager {
@@ -160,7 +163,13 @@ impl PaperEngineManager {
     pub fn new() -> Self {
         Self {
             sessions: DashMap::new(),
+            persist_store: None,
         }
+    }
+
+    pub fn with_object_store_sink(mut self, sink: ObjectStorePersistFn) -> Self {
+        self.persist_store = Some(sink);
+        self
     }
 
     pub fn list(&self) -> Vec<PaperSessionSnapshot> {
@@ -240,7 +249,7 @@ impl PaperEngineManager {
         let mut indicators = IndicatorRegistry::new();
         let mut consolidators = ConsolidatorRegistry::new();
         let mut schedules: Vec<(usize, String)> = Vec::new();
-        let object_store = initial_object_store;
+        let mut object_store = initial_object_store;
         let init_actions = {
             let mut init_ctx = StrategyInitContext {
                 parameters: &merged_params,
@@ -273,6 +282,12 @@ impl PaperEngineManager {
                     if !schedules.iter().any(|(n, s)| *n == every_n_bars && s == &name) {
                         schedules.push((every_n_bars, name));
                     }
+                }
+                StrategyActionKind::StoreSet { key, value } => {
+                    if let Some(sink) = &self.persist_store {
+                        sink(&key, &value);
+                    }
+                    object_store.insert(key, value);
                 }
                 _ => {}
             }
@@ -411,6 +426,7 @@ impl PaperEngineManager {
             },
         );
 
+        let persist_store = self.persist_store.clone();
         if let Some(ibkr_sock) = connected_ibkr {
             tokio::spawn(run_ibkr_broker_session(
                 id,
@@ -424,6 +440,7 @@ impl PaperEngineManager {
                 indicators,
                 consolidators,
                 object_store,
+                persist_store,
                 portfolio,
                 exec_cfg,
                 req.risk,
@@ -447,6 +464,7 @@ impl PaperEngineManager {
                 indicators,
                 consolidators,
                 object_store,
+                persist_store,
                 portfolio,
                 exec_cfg,
                 req.risk,
@@ -541,6 +559,7 @@ async fn run_local_paper_session(
     mut indicators: IndicatorRegistry,
     mut consolidators: ConsolidatorRegistry,
     mut object_store: HashMap<String, String>,
+    persist_store: Option<ObjectStorePersistFn>,
     mut portfolio: PortfolioAccountant,
     exec_cfg: ExecutionConfig,
     risk_cfg: RiskConfig,
@@ -723,6 +742,7 @@ async fn run_local_paper_session(
                         &microstructure,
                         &last_prices,
                         &mut object_store,
+                        persist_store.as_ref(),
                         &mut logs,
                     );
                     for a in evt_acts {
@@ -770,6 +790,7 @@ async fn run_local_paper_session(
                                     &microstructure,
                                     &last_prices,
                                     &mut object_store,
+                                    persist_store.as_ref(),
                                     &mut logs,
                                 ) {
                                     queue.push_back((next_a, depth + 1));
@@ -808,7 +829,18 @@ async fn run_local_paper_session(
                                 let (ord, fill_opt) = matcher.submit_order(oreq, ts_ns, ref_px, Some((tick.bid, tick.ask)), false, &risk, &mut portfolio);
                                 if fill_opt.is_some() || ord.status == OrderStatus::RiskRejected {
                                     let after = portfolio.snapshot(ts_ns);
-                                    for next_a in dispatch_live_order_event(runtime.as_mut(), &ord, ts_ns, &after, &indicators, &microstructure, &last_prices, &mut object_store, &mut logs) {
+                                    for next_a in dispatch_live_order_event(
+                                        runtime.as_mut(),
+                                        &ord,
+                                        ts_ns,
+                                        &after,
+                                        &indicators,
+                                        &microstructure,
+                                        &last_prices,
+                                        &mut object_store,
+                                        persist_store.as_ref(),
+                                        &mut logs,
+                                    ) {
                                         queue.push_back((next_a, depth + 1));
                                     }
                                 }
@@ -856,6 +888,9 @@ async fn run_local_paper_session(
                             logs.push(LogEntry { ts_ns, level, message });
                         }
                         StrategyActionKind::StoreSet { key, value } => {
+                            if let Some(sink) = &persist_store {
+                                sink(&key, &value);
+                            }
                             object_store.insert(key, value);
                         }
                         _ => {}
@@ -1352,65 +1387,44 @@ struct IbkrSymbolQuote {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_ibkr_broker_session(
-    session_id: String,
-    primary_symbol: String,
-    universe_symbols: Vec<String>,
+async fn subscribe_ibkr_session_streams(
+    sock: &mut IbkrSocket,
+    ibkr_cfg: &IbkrConfig,
+    symbols_to_stream: &[String],
+    verified_account: &str,
     resolution: Resolution,
-    mut schedules: Vec<(usize, String)>,
-    ibkr_cfg: IbkrConfig,
-    mut sock: IbkrSocket,
-    mut runtime: Box<dyn StrategyRuntime>,
-    mut indicators: IndicatorRegistry,
-    mut consolidators: ConsolidatorRegistry,
-    mut object_store: HashMap<String, String>,
-    portfolio: PortfolioAccountant,
-    exec_cfg: ExecutionConfig,
-    risk_cfg: RiskConfig,
-    fallback_price: f64,
-    mut logs: Vec<LogEntry>,
-    shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
-    mut cmd_rx: mpsc::Receiver<SessionCommand>,
-    stop_tx: watch::Sender<bool>,
-    ws_tx: broadcast::Sender<PaperWsEvent>,
-) {
-    let verified_account = sock.verified_account.clone();
-    let symbols_to_stream = if universe_symbols.is_empty() {
-        vec![primary_symbol.clone()]
-    } else {
-        universe_symbols
-    };
+    need_warmup: bool,
+    warmup_spec: Option<(&str, &str)>,
+    exec_req_id: i32,
+    req_id_to_sym: &mut HashMap<i32, String>,
+    tbt_id_to_sym: &mut HashMap<i32, String>,
+    hist_id_to_sym: &mut HashMap<i32, String>,
+    quotes_by_sym: &mut HashMap<String, IbkrSymbolQuote>,
+    logs: &mut Vec<LogEntry>,
+) -> Result<()> {
+    req_id_to_sym.clear();
+    tbt_id_to_sym.clear();
+    hist_id_to_sym.clear();
 
-    let _ = sock.req_market_data_type(ibkr_cfg.market_data_type).await;
-
-    let mut req_id_to_sym: HashMap<i32, String> = HashMap::new();
-    let mut tbt_id_to_sym: HashMap<i32, String> = HashMap::new();
-    let mut hist_id_to_sym: HashMap<i32, String> = HashMap::new();
-    let mut quotes_by_sym: HashMap<String, IbkrSymbolQuote> = HashMap::new();
-    let warmup_spec = resolution.ibkr_warmup_spec();
-    let need_warmup = warmup_spec.is_some() && (!consolidators.is_empty() || !indicators.is_empty());
-
+    sock.req_market_data_type(ibkr_cfg.market_data_type).await?;
     for (idx, sym) in symbols_to_stream.iter().enumerate() {
         let req_id = 1001 + (idx as i32);
-        let contract = IbkrContractSpec::from_config(sym, &ibkr_cfg);
-        let _ = sock.req_mkt_data(req_id, &contract, false).await;
+        let contract = IbkrContractSpec::from_config(sym, ibkr_cfg);
+        sock.req_mkt_data(req_id, &contract, false).await?;
         req_id_to_sym.insert(req_id, sym.clone());
         if ibkr_cfg.tick_by_tick_hft && idx < 3 {
             let tbt_id = 3001 + (idx as i32);
-            let _ = sock.req_tick_by_tick_data(tbt_id, &contract, "BidAsk").await;
+            sock.req_tick_by_tick_data(tbt_id, &contract, "BidAsk").await?;
             tbt_id_to_sym.insert(tbt_id, sym.clone());
         }
-        quotes_by_sym.insert(
-            sym.clone(),
-            IbkrSymbolQuote {
-                bid_size: 1.0,
-                ask_size: 1.0,
-                last_size: 1.0,
-                ..IbkrSymbolQuote::default()
-            },
-        );
+        quotes_by_sym.entry(sym.clone()).or_insert_with(|| IbkrSymbolQuote {
+            bid_size: 1.0,
+            ask_size: 1.0,
+            last_size: 1.0,
+            ..IbkrSymbolQuote::default()
+        });
 
-        // Request IBKR historical warm-up matching the strategy's primary Resolution!
+        // Request IBKR historical warm-up on initial connection matching primary Resolution.
         if need_warmup {
             if let Some((duration_str, bar_size)) = warmup_spec {
                 let hist_id = 5001 + (idx as i32);
@@ -1419,16 +1433,15 @@ async fn run_ibkr_broker_session(
                 } else {
                     "TRADES"
                 };
-                let _ = sock
-                    .req_historical_data(
-                        hist_id,
-                        &contract,
-                        duration_str,
-                        bar_size,
-                        what,
-                        !ibkr_cfg.outside_rth,
-                    )
-                    .await;
+                sock.req_historical_data(
+                    hist_id,
+                    &contract,
+                    duration_str,
+                    bar_size,
+                    what,
+                    !ibkr_cfg.outside_rth,
+                )
+                .await?;
                 hist_id_to_sym.insert(hist_id, sym.clone());
             }
         }
@@ -1447,9 +1460,68 @@ async fn run_ibkr_broker_session(
         });
     }
 
-    let _ = sock.req_account_updates(true, &verified_account).await;
-    let _ = sock.req_positions().await;
-    let _ = sock.req_open_orders().await;
+    sock.req_account_updates(true, verified_account).await?;
+    sock.req_positions().await?;
+    sock.req_open_orders().await?;
+    sock.req_executions(exec_req_id, verified_account).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ibkr_broker_session(
+    session_id: String,
+    primary_symbol: String,
+    universe_symbols: Vec<String>,
+    resolution: Resolution,
+    mut schedules: Vec<(usize, String)>,
+    ibkr_cfg: IbkrConfig,
+    mut sock: IbkrSocket,
+    mut runtime: Box<dyn StrategyRuntime>,
+    mut indicators: IndicatorRegistry,
+    mut consolidators: ConsolidatorRegistry,
+    mut object_store: HashMap<String, String>,
+    persist_store: Option<ObjectStorePersistFn>,
+    portfolio: PortfolioAccountant,
+    exec_cfg: ExecutionConfig,
+    risk_cfg: RiskConfig,
+    fallback_price: f64,
+    mut logs: Vec<LogEntry>,
+    shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    stop_tx: watch::Sender<bool>,
+    ws_tx: broadcast::Sender<PaperWsEvent>,
+) {
+    let verified_account = sock.verified_account.clone();
+    let symbols_to_stream = if universe_symbols.is_empty() {
+        vec![primary_symbol.clone()]
+    } else {
+        universe_symbols
+    };
+
+    let mut req_id_to_sym: HashMap<i32, String> = HashMap::new();
+    let mut tbt_id_to_sym: HashMap<i32, String> = HashMap::new();
+    let mut hist_id_to_sym: HashMap<i32, String> = HashMap::new();
+    let mut quotes_by_sym: HashMap<String, IbkrSymbolQuote> = HashMap::new();
+    let warmup_spec = resolution.ibkr_warmup_spec();
+    let need_warmup = warmup_spec.is_some() && (!consolidators.is_empty() || !indicators.is_empty());
+    let mut reconnect_count: i32 = 0;
+
+    let _ = subscribe_ibkr_session_streams(
+        &mut sock,
+        &ibkr_cfg,
+        &symbols_to_stream,
+        &verified_account,
+        resolution,
+        need_warmup,
+        warmup_spec,
+        9001,
+        &mut req_id_to_sym,
+        &mut tbt_id_to_sym,
+        &mut hist_id_to_sym,
+        &mut quotes_by_sym,
+        &mut logs,
+    )
+    .await;
 
     let mut ledger = IbkrAccountLedger::new(portfolio);
     let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
@@ -1639,7 +1711,155 @@ async fn run_ibkr_broker_session(
                             level: "ERROR".into(),
                             message: format!("IBKR TWS/Gateway socket disconnected: {err}"),
                         });
-                        break;
+                        {
+                            let mut g = shared_snap.write();
+                            g.broker_connected = false;
+                            g.logs = logs.clone();
+                            let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: g.clone() });
+                        }
+                        if !ibkr_cfg.auto_reconnect {
+                            break;
+                        }
+
+                        // Exponential-backoff reconnect state machine with command responsiveness.
+                        let disconnect_started = Instant::now();
+                        let max_window = if ibkr_cfg.reconnect_max_window_secs > 0 {
+                            Some(Duration::from_secs(ibkr_cfg.reconnect_max_window_secs))
+                        } else {
+                            None
+                        };
+                        let mut backoff_ms = ibkr_cfg.reconnect_initial_backoff_ms.max(25);
+                        let max_backoff_ms = ibkr_cfg.reconnect_max_backoff_ms.max(backoff_ms);
+                        let mut attempt = 0u32;
+                        let mut reconnected = false;
+                        let mut stopped_during_backoff = false;
+
+                        loop {
+                            if let Some(win) = max_window {
+                                if disconnect_started.elapsed() >= win {
+                                    logs.push(LogEntry {
+                                        ts_ns: now_ns(),
+                                        level: "ERROR".into(),
+                                        message: format!(
+                                            "IBKR auto-reconnect exhausted max retry window ({}s) after {} attempt(s); stopping session.",
+                                            ibkr_cfg.reconnect_max_window_secs, attempt
+                                        ),
+                                    });
+                                    break;
+                                }
+                            }
+
+                            let wait_dur = Duration::from_millis(backoff_ms);
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait_dur) => {}
+                                Some(cmd) = cmd_rx.recv() => {
+                                    match cmd {
+                                        SessionCommand::Stop => {
+                                            let _ = stop_tx.send(true);
+                                            stopped_during_backoff = true;
+                                            break;
+                                        }
+                                        SessionCommand::UpdateRisk(new_risk) => {
+                                            risk.config = new_risk;
+                                        }
+                                        SessionCommand::SetKillSwitch(active) => {
+                                            risk.config.kill_switch_active = active;
+                                        }
+                                        _ => {
+                                            logs.push(LogEntry {
+                                                ts_ns: now_ns(),
+                                                level: "WARN".into(),
+                                                message: "Ignored broker order command while IBKR socket is reconnecting.".into(),
+                                            });
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            attempt += 1;
+                            match IbkrSocket::connect_and_handshake(&ibkr_cfg, Duration::from_secs(5)).await {
+                                Ok(mut new_sock) => {
+                                    if !new_sock.verified_account.eq_ignore_ascii_case(&verified_account) {
+                                        logs.push(LogEntry {
+                                            ts_ns: now_ns(),
+                                            level: "ERROR".into(),
+                                            message: format!(
+                                                "IBKR reconnect safety lock: account changed from '{}' to '{}'; refusing to resume.",
+                                                verified_account, new_sock.verified_account
+                                            ),
+                                        });
+                                        break;
+                                    }
+                                    if let Some(&max_seen) = oms.orders_by_ib_id.keys().max() {
+                                        if new_sock.next_valid_id <= max_seen {
+                                            new_sock.next_valid_id = max_seen + 1;
+                                        }
+                                    }
+                                    reconnect_count += 1;
+                                    match subscribe_ibkr_session_streams(
+                                        &mut new_sock,
+                                        &ibkr_cfg,
+                                        &symbols_to_stream,
+                                        &verified_account,
+                                        resolution,
+                                        false, // already warmed up; avoid duplicating historical bars
+                                        warmup_spec,
+                                        9001 + reconnect_count,
+                                        &mut req_id_to_sym,
+                                        &mut tbt_id_to_sym,
+                                        &mut hist_id_to_sym,
+                                        &mut quotes_by_sym,
+                                        &mut logs,
+                                    ).await {
+                                        Ok(()) => {
+                                            sock = new_sock;
+                                            reconnected = true;
+                                            logs.push(LogEntry {
+                                                ts_ns: now_ns(),
+                                                level: "INFO".into(),
+                                                message: format!(
+                                                    "IBKR TWS/Gateway reconnected after {} attempt(s) [nextOrderId={}]; re-subscribed market data and requested openOrders/positions/executions reconciliation.",
+                                                    attempt, sock.next_valid_id
+                                                ),
+                                            });
+                                            {
+                                                let mut g = shared_snap.write();
+                                                g.broker_connected = true;
+                                                g.logs = logs.clone();
+                                                let _ = ws_tx.send(PaperWsEvent::Snapshot { snapshot: g.clone() });
+                                            }
+                                            break;
+                                        }
+                                        Err(sub_err) => {
+                                            logs.push(LogEntry {
+                                                ts_ns: now_ns(),
+                                                level: "WARN".into(),
+                                                message: format!(
+                                                    "IBKR reconnect attempt #{attempt} re-subscription failed ({sub_err}); backing off {backoff_ms}ms."
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(re_err) => {
+                                    logs.push(LogEntry {
+                                        ts_ns: now_ns(),
+                                        level: "WARN".into(),
+                                        message: format!(
+                                            "IBKR reconnect attempt #{attempt} failed ({re_err}); next retry in {}ms.",
+                                            (backoff_ms.saturating_mul(2)).min(max_backoff_ms)
+                                        ),
+                                    });
+                                }
+                            }
+                            backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
+                        }
+
+                        if stopped_during_backoff || !reconnected {
+                            break;
+                        }
+                        continue;
                     }
                 };
 
@@ -2006,6 +2226,9 @@ async fn run_ibkr_broker_session(
                                         logs.push(LogEntry { ts_ns, level, message });
                                     }
                                     StrategyActionKind::StoreSet { key, value } => {
+                                        if let Some(sink) = &persist_store {
+                                            sink(&key, &value);
+                                        }
                                         object_store.insert(key, value);
                                     }
                                     _ => {}
@@ -2076,24 +2299,36 @@ async fn run_ibkr_broker_session(
                             &mut logs,
                         );
                         for act in all_actions {
-                            if let StrategyActionKind::SubmitOrder { request } = act.kind {
-                                let rpx = last_prices
-                                    .get(&request.symbol.to_uppercase())
-                                    .copied()
-                                    .unwrap_or(tick.price);
-                                route_order_via_ibkr(
-                                    request,
-                                    rpx,
-                                    false,
-                                    &ibkr_cfg,
-                                    &exec_cfg,
-                                    &mut sock,
-                                    &risk,
-                                    &snap,
-                                    &mut oms,
-                                    &mut logs,
-                                )
-                                .await;
+                            match act.kind {
+                                StrategyActionKind::SubmitOrder { request } => {
+                                    let rpx = last_prices
+                                        .get(&request.symbol.to_uppercase())
+                                        .copied()
+                                        .unwrap_or(tick.price);
+                                    route_order_via_ibkr(
+                                        request,
+                                        rpx,
+                                        false,
+                                        &ibkr_cfg,
+                                        &exec_cfg,
+                                        &mut sock,
+                                        &risk,
+                                        &snap,
+                                        &mut oms,
+                                        &mut logs,
+                                    )
+                                    .await;
+                                }
+                                StrategyActionKind::StoreSet { key, value } => {
+                                    if let Some(sink) = &persist_store {
+                                        sink(&key, &value);
+                                    }
+                                    object_store.insert(key, value);
+                                }
+                                StrategyActionKind::Log { level, message } => {
+                                    logs.push(LogEntry { ts_ns: tick.ts_ns, level, message });
+                                }
+                                _ => {}
                             }
                         }
                         if tick_sym == primary_symbol || latest_tick.is_none() {
@@ -2108,10 +2343,16 @@ async fn run_ibkr_broker_session(
                         if summary.order_ref.starts_with(&format!("ql:{}:", oms.session_short)) {
                             oms.own_ib_ids.insert(summary.order_id);
                         }
+                        if !summary.order_ref.is_empty() {
+                            oms.ql_id_to_ib_id
+                                .insert(summary.order_ref.clone(), summary.order_id);
+                        }
                         oms.orders_by_ib_id
                             .entry(summary.order_id)
                             .and_modify(|existing| {
-                                existing.status = mapped_status;
+                                if !matches!(existing.status, OrderStatus::Filled | OrderStatus::Cancelled) {
+                                    existing.status = mapped_status;
+                                }
                                 existing.updated_ts_ns = ts_ns;
                             })
                             .or_insert_with(|| {
@@ -2229,6 +2470,7 @@ async fn run_ibkr_broker_session(
                                     &microstructure,
                                     &last_prices,
                                     &mut object_store,
+                                    persist_store.as_ref(),
                                     &mut logs,
                                 );
                             }
@@ -2355,6 +2597,9 @@ async fn run_ibkr_broker_session(
                         side,
                         shares,
                         price,
+                        cum_qty,
+                        avg_price,
+                        order_ref,
                         ..
                     } => {
                         force_broadcast = true;
@@ -2383,6 +2628,33 @@ async fn run_ibkr_broker_session(
                             let idx = oms.fills.len();
                             oms.fills.push(fill.clone());
                             oms.exec_id_to_idx.insert(exec_id.clone(), idx);
+
+                            // Idempotently reconcile the order state on missed-fill recovery too.
+                            let resolved_id = if oms.orders_by_ib_id.contains_key(&order_id) {
+                                Some(order_id)
+                            } else if !order_ref.is_empty() {
+                                oms.ql_id_to_ib_id.get(&order_ref).copied()
+                            } else {
+                                None
+                            };
+                            if let Some(oid) = resolved_id {
+                                if let Some(ord) = oms.orders_by_ib_id.get_mut(&oid) {
+                                    let new_filled = if cum_qty > 0.0 {
+                                        cum_qty.max(ord.filled_qty)
+                                    } else {
+                                        ord.filled_qty + shares
+                                    };
+                                    ord.filled_qty = new_filled;
+                                    ord.avg_fill_price = if avg_price > 0.0 { avg_price } else { price };
+                                    if ord.filled_qty + 1e-9 >= ord.quantity {
+                                        ord.status = OrderStatus::Filled;
+                                    } else if ord.filled_qty > 0.0 && ord.status.is_open() {
+                                        ord.status = OrderStatus::PartiallyFilled;
+                                    }
+                                    ord.updated_ts_ns = ts_ns;
+                                }
+                            }
+
                             logs.push(LogEntry {
                                 ts_ns,
                                 level: "INFO".into(),
@@ -2599,6 +2871,7 @@ fn dispatch_live_order_event(
     microstructure: &MicrostructureRegistry,
     last_prices: &HashMap<String, f64>,
     object_store: &mut HashMap<String, String>,
+    persist_store: Option<&ObjectStorePersistFn>,
     logs: &mut Vec<LogEntry>,
 ) -> Vec<StrategyAction> {
     let view = RuntimeContextView {
@@ -2619,6 +2892,9 @@ fn dispatch_live_order_event(
                         logs.push(LogEntry { ts_ns, level, message });
                     }
                     StrategyActionKind::StoreSet { key, value } => {
+                        if let Some(sink) = persist_store {
+                            sink(&key, &value);
+                        }
                         object_store.insert(key, value);
                     }
                     _ => order_actions.push(a),

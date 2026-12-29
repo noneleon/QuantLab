@@ -45,6 +45,36 @@ impl Default for IbkrTradingMode {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IbkrContractOverride {
+    pub symbol: Option<String>,
+    pub sec_type: Option<String>,
+    pub exchange: Option<String>,
+    pub primary_exchange: Option<String>,
+    pub currency: Option<String>,
+    pub contract_month: Option<String>,
+    pub local_symbol: Option<String>,
+    pub trading_class: Option<String>,
+    pub multiplier: Option<String>,
+    pub con_id: Option<i64>,
+    pub strike: Option<f64>,
+    pub right: Option<String>,
+}
+
+fn default_auto_reconnect() -> bool {
+    true
+}
+fn default_reconnect_initial_ms() -> u64 {
+    1_000
+}
+fn default_reconnect_max_ms() -> u64 {
+    30_000
+}
+fn default_reconnect_window_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IbkrConfig {
@@ -76,6 +106,21 @@ pub struct IbkrConfig {
     /// Subscribe to unfiltered IBKR `reqTickByTickData("BidAsk")` HFT L1 stream (msg 97 -> 99) in addition to standard L1 ticks.
     #[serde(default)]
     pub tick_by_tick_hft: bool,
+    /// Per-symbol contract overrides (keyed by symbol or composite specifier) for cross-asset / multi-expiry sessions.
+    #[serde(default)]
+    pub contracts: HashMap<String, IbkrContractOverride>,
+    /// Enable automatic exponential-backoff reconnect & idempotent state reconciliation on socket drop.
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+    /// Initial reconnect backoff in milliseconds (doubles each attempt up to `reconnect_max_backoff_ms`).
+    #[serde(default = "default_reconnect_initial_ms")]
+    pub reconnect_initial_backoff_ms: u64,
+    /// Maximum reconnect backoff cap in milliseconds.
+    #[serde(default = "default_reconnect_max_ms")]
+    pub reconnect_max_backoff_ms: u64,
+    /// Maximum cumulative reconnect retry window in seconds before terminating the session (0 = unlimited).
+    #[serde(default = "default_reconnect_window_secs")]
+    pub reconnect_max_window_secs: u64,
 }
 
 impl Default for IbkrConfig {
@@ -96,6 +141,11 @@ impl Default for IbkrConfig {
             outside_rth: false,
             global_cancel_on_kill_switch: false,
             tick_by_tick_hft: false,
+            contracts: HashMap::new(),
+            auto_reconnect: default_auto_reconnect(),
+            reconnect_initial_backoff_ms: default_reconnect_initial_ms(),
+            reconnect_max_backoff_ms: default_reconnect_max_ms(),
+            reconnect_max_window_secs: default_reconnect_window_secs(),
         }
     }
 }
@@ -116,16 +166,113 @@ pub struct IbkrContractSpec {
     pub trading_class: String,
 }
 
+fn split_futures_local_symbol(sym: &str) -> Option<(String, String)> {
+    // Matches standard CME/GLOBEX shorthand like ESM6, NQH26, CLZ5 (1..4 alpha root + futures month code + 1..2 digits)
+    let bytes = sym.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 7 {
+        return None;
+    }
+    let digit_start = bytes.iter().position(|b| b.is_ascii_digit())?;
+    if digit_start < 2 || !bytes[digit_start..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits_len = bytes.len() - digit_start;
+    if digits_len == 0 || digits_len > 2 {
+        return None;
+    }
+    let month_code = bytes[digit_start - 1] as char;
+    let root = &sym[..digit_start - 1];
+    const MONTH_CODES: &[char] = &['F', 'G', 'H', 'J', 'K', 'M', 'N', 'Q', 'U', 'V', 'X', 'Z'];
+    if !root.is_empty()
+        && root.len() <= 4
+        && root.bytes().all(|b| b.is_ascii_alphabetic())
+        && MONTH_CODES.contains(&month_code)
+    {
+        Some((root.to_string(), sym.to_string()))
+    } else {
+        None
+    }
+}
+
 impl IbkrContractSpec {
+    /// Resolves an IBKR contract specification from:
+    /// 1. Composite specifier syntax: `SYM@EXCHANGE/SEC_TYPE[/CONTRACT_MONTH][:CURRENCY]`
+    ///    (e.g. `ESM6@CME/FUT`, `ES@CME/FUT/202606`, `EUR.USD@IDEALPRO/CASH`, `BTC@PAXOS/CRYPTO:USD`)
+    /// 2. Explicit per-symbol `cfg.contracts` override (highest priority)
+    /// 3. Global `IbkrConfig` defaults as fallback.
     pub fn from_config(raw_symbol: &str, cfg: &IbkrConfig) -> Self {
         let trimmed = raw_symbol.trim().to_uppercase();
-        let sec_type = cfg.sec_type.trim().to_uppercase();
-        let mut symbol = trimmed.clone();
-        let mut currency = cfg.currency.trim().to_uppercase();
+
+        // Parse optional composite syntax: `<sym>@<exchange>[/<sec_type>[/<month>]][:<currency>]`
+        let (parsed_sym, comp_exchange, comp_sec_type, comp_month, comp_currency) =
+            if let Some((left, right)) = trimmed.split_once('@') {
+                let (venue_part, cur_opt) = match right.split_once(':') {
+                    Some((v, c)) => (v.trim(), Some(c.trim().to_string()).filter(|s| !s.is_empty())),
+                    None => (right.trim(), None),
+                };
+                let mut parts = venue_part.split('/');
+                let exch = parts
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let st = parts
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let mo = parts
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                (left.trim().to_string(), exch, st, mo, cur_opt)
+            } else {
+                (trimmed.clone(), None, None, None, None)
+            };
+
+        // Lookup explicit per-symbol override (exact composite key first, then base symbol key)
+        let override_cfg = cfg
+            .contracts
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(&trimmed))
+            .or_else(|| {
+                cfg.contracts
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(&parsed_sym))
+            })
+            .map(|(_, v)| v);
+
+        let sec_type = override_cfg
+            .and_then(|o| o.sec_type.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .or(comp_sec_type)
+            .unwrap_or_else(|| {
+                let g = cfg.sec_type.trim().to_uppercase();
+                if g.is_empty() { "STK".into() } else { g }
+            });
+
+        let mut symbol = override_cfg
+            .and_then(|o| o.symbol.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| parsed_sym.clone());
+
+        let mut currency = override_cfg
+            .and_then(|o| o.currency.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .or(comp_currency)
+            .unwrap_or_else(|| cfg.currency.trim().to_uppercase());
         if currency.is_empty() {
             currency = "USD".into();
         }
-        let mut exchange = cfg.exchange.trim().to_uppercase();
+
+        let explicit_exchange = override_cfg
+            .and_then(|o| o.exchange.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .or(comp_exchange);
+
+        let mut exchange = explicit_exchange.unwrap_or_else(|| cfg.exchange.trim().to_uppercase());
         if exchange.is_empty() {
             exchange = match sec_type.as_str() {
                 "CASH" => "IDEALPRO".into(),
@@ -134,10 +281,22 @@ impl IbkrContractSpec {
             };
         }
 
-        // Convenient symbol normalization for Forex ("EUR/USD" or "EURUSD" when sec_type == CASH)
-        // and Crypto ("BTC-USD" / "BTCUSDT" when sec_type == CRYPTO).
+        let mut contract_month = override_cfg
+            .and_then(|o| o.contract_month.as_deref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(comp_month)
+            .unwrap_or_else(|| cfg.contract_month.trim().to_string());
+
+        let mut local_symbol = override_cfg
+            .and_then(|o| o.local_symbol.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_default();
+
+        // Convenient symbol normalization for Forex ("EUR.USD", "EUR/USD", "EURUSD" when sec_type == CASH),
+        // Crypto ("BTC-USD" / "BTCUSDT" when sec_type == CRYPTO), and Futures shorthand ("ESM6").
         if sec_type == "CASH" {
-            let clean = trimmed.replace(['/', '-', '_'], "");
+            let clean = symbol.replace(['/', '-', '_', '.'], "");
             if clean.len() == 6 {
                 symbol = clean[..3].to_string();
                 currency = clean[3..].to_string();
@@ -146,42 +305,67 @@ impl IbkrContractSpec {
                 exchange = "IDEALPRO".into();
             }
         } else if sec_type == "CRYPTO" {
-            if let Some((base, quote)) = trimmed.split_once(['-', '/', '_']) {
-                symbol = base.to_string();
+            let crypto_parts = symbol
+                .split_once(['-', '/', '_', '.'])
+                .map(|(b, q)| (b.to_string(), q.to_string()));
+            if let Some((base, quote)) = crypto_parts {
+                symbol = base;
                 if quote == "USDT" {
                     currency = "USD".into();
                 } else if !quote.is_empty() {
-                    currency = quote.to_string();
+                    currency = quote;
                 }
-            } else if trimmed.ends_with("USD") && trimmed.len() > 3 {
-                symbol = trimmed.trim_end_matches("USD").to_string();
+            } else if symbol.ends_with("USD") && symbol.len() > 3 {
+                symbol = symbol.trim_end_matches("USD").to_string();
                 currency = "USD".into();
-            } else if trimmed.ends_with("USDT") && trimmed.len() > 4 {
-                symbol = trimmed.trim_end_matches("USDT").to_string();
+            } else if symbol.ends_with("USDT") && symbol.len() > 4 {
+                symbol = symbol.trim_end_matches("USDT").to_string();
                 currency = "USD".into();
             }
             if exchange == "SMART" {
                 exchange = "PAXOS".into();
             }
+        } else if sec_type == "FUT" && local_symbol.is_empty() && contract_month.is_empty() {
+            if let Some((root, local)) = split_futures_local_symbol(&symbol) {
+                symbol = root;
+                local_symbol = local;
+            }
+        } else if sec_type == "STK" {
+            // Avoid accidentally leaking global futures contract_month onto equity legs
+            if override_cfg.and_then(|o| o.contract_month.as_ref()).is_none()
+                && !cfg.sec_type.eq_ignore_ascii_case("STK")
+            {
+                contract_month.clear();
+            }
         }
 
+        let primary_exchange = override_cfg
+            .and_then(|o| o.primary_exchange.as_deref())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_else(|| cfg.primary_exchange.trim().to_uppercase());
+
         Self {
-            con_id: 0,
+            con_id: override_cfg.and_then(|o| o.con_id).unwrap_or(0),
             symbol,
-            sec_type: if sec_type.is_empty() {
-                "STK".into()
-            } else {
-                sec_type
-            },
-            last_trade_date_or_contract_month: cfg.contract_month.trim().to_string(),
-            strike: 0.0,
-            right: String::new(),
-            multiplier: String::new(),
+            sec_type,
+            last_trade_date_or_contract_month: contract_month,
+            strike: override_cfg.and_then(|o| o.strike).unwrap_or(0.0),
+            right: override_cfg
+                .and_then(|o| o.right.as_deref())
+                .map(|s| s.trim().to_uppercase())
+                .unwrap_or_default(),
+            multiplier: override_cfg
+                .and_then(|o| o.multiplier.as_deref())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
             exchange,
-            primary_exchange: cfg.primary_exchange.trim().to_uppercase(),
+            primary_exchange,
             currency,
-            local_symbol: String::new(),
-            trading_class: String::new(),
+            local_symbol,
+            trading_class: override_cfg
+                .and_then(|o| o.trading_class.as_deref())
+                .map(|s| s.trim().to_uppercase())
+                .unwrap_or_default(),
         }
     }
 
@@ -504,6 +688,9 @@ pub enum IbkrInboundEvent {
         currency: String,
         realized_pnl: f64,
     },
+    ExecutionDataEnd {
+        req_id: i32,
+    },
     Position(IbkrPositionSummary),
     PositionEnd,
     HistoricalBars {
@@ -738,6 +925,23 @@ impl IbkrSocket {
 
     pub async fn req_all_open_orders(&mut self) -> Result<()> {
         self.send_fields(&["16".into(), "1".into()]).await
+    }
+
+    pub async fn req_executions(&mut self, req_id: i32, account: &str) -> Result<()> {
+        // REQ_EXECUTIONS (7), version 3, reqId, clientId (0=all), acctCode, time, symbol, secType, exchange, side
+        self.send_fields(&[
+            "7".into(),
+            "3".into(),
+            req_id.to_string(),
+            "0".into(),
+            account.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ])
+        .await
     }
 
     pub async fn req_positions(&mut self) -> Result<()> {
@@ -1547,6 +1751,9 @@ pub fn decode_ibkr_frame(fields: &[String], _server_version: i32) -> Option<Ibkr
         54 => IbkrInboundEvent::AccountDownloadEnd {
             account: get(2).to_string(),
         },
+        55 => IbkrInboundEvent::ExecutionDataEnd {
+            req_id: get_i32(2),
+        },
         58 => IbkrInboundEvent::MarketDataType {
             req_id: get_i32(2),
             data_type: get_i32(3),
@@ -1618,4 +1825,63 @@ fn bool_str(b: bool) -> String {
 
 pub fn now_order_ts_ns() -> i64 {
     now_ns()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_composite_and_per_symbol_override_contracts_in_one_session() {
+        let mut cfg = IbkrConfig::default();
+        cfg.contracts.insert(
+            "NQ_FRONT".into(),
+            IbkrContractOverride {
+                symbol: Some("NQ".into()),
+                sec_type: Some("FUT".into()),
+                exchange: Some("CME".into()),
+                currency: Some("USD".into()),
+                contract_month: Some("202606".into()),
+                multiplier: Some("20".into()),
+                ..Default::default()
+            },
+        );
+
+        // 1. Default global STK fallback
+        let aapl = IbkrContractSpec::from_config("AAPL", &cfg);
+        assert_eq!(aapl.symbol, "AAPL");
+        assert_eq!(aapl.sec_type, "STK");
+        assert_eq!(aapl.exchange, "SMART");
+        assert_eq!(aapl.currency, "USD");
+
+        // 2. Composite futures shorthand: ESM6@CME/FUT -> symbol=ES, local_symbol=ESM6
+        let es = IbkrContractSpec::from_config("ESM6@CME/FUT", &cfg);
+        assert_eq!(es.symbol, "ES");
+        assert_eq!(es.local_symbol, "ESM6");
+        assert_eq!(es.sec_type, "FUT");
+        assert_eq!(es.exchange, "CME");
+        assert_eq!(es.currency, "USD");
+
+        // 3. Composite futures with explicit contract month: ES@CME/FUT/202609
+        let es_sep = IbkrContractSpec::from_config("ES@CME/FUT/202609", &cfg);
+        assert_eq!(es_sep.symbol, "ES");
+        assert_eq!(es_sep.sec_type, "FUT");
+        assert_eq!(es_sep.exchange, "CME");
+        assert_eq!(es_sep.last_trade_date_or_contract_month, "202609");
+
+        // 4. Composite Forex dot notation: EUR.USD@IDEALPRO/CASH
+        let fx = IbkrContractSpec::from_config("EUR.USD@IDEALPRO/CASH", &cfg);
+        assert_eq!(fx.symbol, "EUR");
+        assert_eq!(fx.currency, "USD");
+        assert_eq!(fx.sec_type, "CASH");
+        assert_eq!(fx.exchange, "IDEALPRO");
+
+        // 5. Explicit per-symbol override map entry
+        let nq = IbkrContractSpec::from_config("nq_front", &cfg);
+        assert_eq!(nq.symbol, "NQ");
+        assert_eq!(nq.sec_type, "FUT");
+        assert_eq!(nq.exchange, "CME");
+        assert_eq!(nq.last_trade_date_or_contract_month, "202606");
+        assert_eq!(nq.multiplier, "20");
+    }
 }
