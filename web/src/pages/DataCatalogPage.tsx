@@ -230,14 +230,7 @@ export function DataCatalogPage() {
         </div>
       </div>
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))",
-          gap: 12,
-          marginBottom: 14,
-        }}
-      >
+      <div className="auto-card-grid" style={{ marginBottom: 14 }}>
         {/* 1. Local CSV / Parquet Upload */}
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div className="card-title">1. Import Local CSV / Parquet</div>
@@ -508,8 +501,8 @@ export function DataCatalogPage() {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(320px, 0.85fr) minmax(0, 1.35fr)", gap: 14 }}>
-        <div className="card" style={{ padding: 0, overflow: "auto", maxHeight: 560 }}>
+      <div className="split-workspace-balanced">
+        <div className="card table-scroll" style={{ padding: 0, overflowY: "auto", maxHeight: 560 }}>
           <table className="data-table">
             <thead>
               <tr>

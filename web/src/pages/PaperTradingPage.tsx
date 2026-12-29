@@ -1219,97 +1219,101 @@ export function PaperTradingPage() {
               </div>
 
               {live.open_orders.length > 0 && (
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Order ID</th>
+                        <th>Type</th>
+                        <th>Side</th>
+                        <th>Qty</th>
+                        <th>Limit/Stop</th>
+                        <th>Tag / OCO</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {live.open_orders.map((o) => (
+                        <tr key={o.id}>
+                          <td className="mono">{o.id}</td>
+                          <td className="mono">{o.order_type}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                o.side === "buy" ? "badge-ok" : "badge-bad"
+                              }`}
+                            >
+                              {o.side.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="mono">{o.quantity.toFixed(4)}</td>
+                          <td className="mono">
+                            {(o.limit_price ?? o.stop_price ?? 0).toFixed(2)}
+                          </td>
+                          <td className="mono muted">{o.oco_group ?? o.tag ?? "—"}</td>
+                          <td>
+                            <button
+                              className="btn-sm"
+                              onClick={() =>
+                                api
+                                  .paperCancelOrder(live.id, o.id)
+                                  .catch((e: Error) => notify(e.message, "err"))
+                              }
+                            >
+                              Cancel
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="table-scroll">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Order ID</th>
-                      <th>Type</th>
-                      <th>Side</th>
-                      <th>Qty</th>
-                      <th>Limit/Stop</th>
-                      <th>Tag / OCO</th>
+                      <th>Symbol</th>
+                      <th>Position</th>
+                      <th>Avg Cost</th>
+                      <th>Mark Price</th>
+                      <th>Unrealized PnL</th>
                       <th></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {live.open_orders.map((o) => (
-                      <tr key={o.id}>
-                        <td className="mono">{o.id}</td>
-                        <td className="mono">{o.order_type}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              o.side === "buy" ? "badge-ok" : "badge-bad"
-                            }`}
-                          >
-                            {o.side.toUpperCase()}
-                          </span>
-                        </td>
-                        <td className="mono">{o.quantity.toFixed(4)}</td>
-                        <td className="mono">
-                          {(o.limit_price ?? o.stop_price ?? 0).toFixed(2)}
-                        </td>
-                        <td className="mono muted">{o.oco_group ?? o.tag ?? "—"}</td>
-                        <td>
-                          <button
-                            className="btn-sm"
-                            onClick={() =>
-                              api
-                                .paperCancelOrder(live.id, o.id)
-                                .catch((e: Error) => notify(e.message, "err"))
-                            }
-                          >
-                            Cancel
-                          </button>
+                    {Object.values(live.portfolio.positions).length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="muted" style={{ textAlign: "center" }}>
+                          Flat — no open positions
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      Object.values(live.portfolio.positions).map((pos) => (
+                        <tr key={pos.symbol}>
+                          <td className="mono">{pos.symbol}</td>
+                          <td className="mono">{pos.quantity.toFixed(4)}</td>
+                          <td className="mono">{pos.avg_cost.toFixed(2)}</td>
+                          <td className="mono">{pos.market_price.toFixed(2)}</td>
+                          <td className={pos.unrealized_pnl >= 0 ? "num-pos" : "num-neg"}>
+                            {fmtUsd(pos.unrealized_pnl)}
+                          </td>
+                          <td>
+                            <button
+                              className="btn-sm btn-danger"
+                              onClick={() => void handleFlattenPosition(pos)}
+                              disabled={!live.running || live.kill_switch_active}
+                            >
+                              Flatten
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
-              )}
-
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th>Position</th>
-                    <th>Avg Cost</th>
-                    <th>Mark Price</th>
-                    <th>Unrealized PnL</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {Object.values(live.portfolio.positions).length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="muted" style={{ textAlign: "center" }}>
-                        Flat — no open positions
-                      </td>
-                    </tr>
-                  ) : (
-                    Object.values(live.portfolio.positions).map((pos) => (
-                      <tr key={pos.symbol}>
-                        <td className="mono">{pos.symbol}</td>
-                        <td className="mono">{pos.quantity.toFixed(4)}</td>
-                        <td className="mono">{pos.avg_cost.toFixed(2)}</td>
-                        <td className="mono">{pos.market_price.toFixed(2)}</td>
-                        <td className={pos.unrealized_pnl >= 0 ? "num-pos" : "num-neg"}>
-                          {fmtUsd(pos.unrealized_pnl)}
-                        </td>
-                        <td>
-                          <button
-                            className="btn-sm btn-danger"
-                            onClick={() => void handleFlattenPosition(pos)}
-                            disabled={!live.running || live.kill_switch_active}
-                          >
-                            Flatten
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+              </div>
 
               <div style={{ maxHeight: 190, overflow: "auto" }}>
                 <table className="data-table">

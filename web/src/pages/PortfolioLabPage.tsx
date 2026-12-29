@@ -82,7 +82,7 @@ export function PortfolioLabPage() {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(320px, 360px) minmax(0, 1fr)", gap: 14 }}>
+      <div className="split-workspace">
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="card-title">Select Component Backtests ({selectedIds.length} selected)</div>
           <div style={{ maxHeight: 340, overflowY: "auto", display: "flex", flexDirection: "column", gap: 5 }}>

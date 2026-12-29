@@ -215,8 +215,8 @@ export function BacktestsPage() {
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(320px, 0.88fr) minmax(0, 1.32fr)", gap: 14 }}>
-        <div className="card" style={{ padding: 0, maxHeight: 820, overflow: "auto" }}>
+      <div className="split-workspace-balanced">
+        <div className="card table-scroll" style={{ padding: 0, maxHeight: 820, overflowY: "auto" }}>
           <table className="data-table" style={{ tableLayout: "fixed" }}>
             <thead>
               <tr>

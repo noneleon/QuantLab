@@ -514,13 +514,7 @@ export function HftLabPage() {
               </div>
             </div>
 
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
-                gap: 12,
-              }}
-            >
+            <div className="auto-card-grid">
               <div
                 style={{
                   padding: 10,

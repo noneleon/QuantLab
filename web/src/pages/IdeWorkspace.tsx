@@ -125,6 +125,20 @@ export function IdeWorkspace() {
   );
   const [hideSidebar, setHideSidebar] = useState(false);
   const [showApiDocs, setShowApiDocs] = useState(false);
+  const [isCompactIde, setIsCompactIde] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 1100 : false
+  );
+  const [compactPane, setCompactPane] = useState<"explorer" | "editor" | "results">("editor");
+  const [draggingSide, setDraggingSide] = useState<"left" | "right" | null>(null);
+  const dragOriginRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsCompactIde(window.innerWidth <= 1100);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string>("");
@@ -193,34 +207,60 @@ export function IdeWorkspace() {
     refreshCatalog().catch((e: Error) => setErrorMsg(e.message));
   }, [refreshCatalog]);
 
-  const startDragLeft = (e: React.MouseEvent) => {
+  const handleLeftPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const startX = e.clientX;
-    const startW = sidebarWidth;
-    const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.max(195, Math.min(390, startW + (ev.clientX - startX))));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSide("left");
+    dragOriginRef.current = { startX: e.clientX, startW: sidebarWidth };
   };
 
-  const startDragRight = (e: React.MouseEvent) => {
+  const handleLeftPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== "left" || !dragOriginRef.current) return;
+    const { startX, startW } = dragOriginRef.current;
+    setSidebarWidth(Math.max(195, Math.min(390, startW + (e.clientX - startX))));
+  };
+
+  const handleRightPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const startX = e.clientX;
-    const startW = resultsWidth;
-    const onMove = (ev: MouseEvent) => {
-      setResultsWidth(Math.max(350, Math.min(860, startW - (ev.clientX - startX))));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSide("right");
+    dragOriginRef.current = { startX: e.clientX, startW: resultsWidth };
+  };
+
+  const handleRightPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== "right" || !dragOriginRef.current) return;
+    const { startX, startW } = dragOriginRef.current;
+    setResultsWidth(Math.max(340, Math.min(860, startW - (e.clientX - startX))));
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDraggingSide(null);
+    dragOriginRef.current = null;
+  };
+
+  const handleLeftKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setSidebarWidth((w) => Math.max(195, w - step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setSidebarWidth((w) => Math.min(390, w + step));
+    }
+  };
+
+  const handleRightKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setResultsWidth((w) => Math.min(860, w + step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setResultsWidth((w) => Math.max(340, w - step));
+    }
   };
 
   useEffect(() => {
@@ -698,10 +738,55 @@ export function IdeWorkspace() {
     return null;
   }, [activeTabPath, errorMsg, validation]);
 
+  const hasDirtyTabs = useMemo(
+    () => tabs.some((t) => t.content !== t.savedContent),
+    [tabs]
+  );
+
+  const showExplorerPane = isCompactIde ? compactPane === "explorer" : !hideSidebar;
+  const showEditorPane = !isCompactIde || compactPane === "editor";
+  const showResultsPane = !isCompactIde || compactPane === "results";
+
   return (
-    <div className="ide-root">
+    <div className={`ide-root ${isCompactIde ? "ide-compact" : ""}`}>
+      {isCompactIde && (
+        <div className="ide-compact-switcher" role="tablist" aria-label="Compact IDE Workspace Panes">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "explorer"}
+            className={`ide-compact-tab ${compactPane === "explorer" ? "active" : ""}`}
+            onClick={() => setCompactPane("explorer")}
+          >
+            Explorer &amp; Params
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "editor"}
+            className={`ide-compact-tab ${compactPane === "editor" ? "active" : ""}`}
+            onClick={() => setCompactPane("editor")}
+          >
+            Code Editor{hasDirtyTabs ? " •" : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compactPane === "results"}
+            className={`ide-compact-tab ${compactPane === "results" ? "active" : ""}`}
+            onClick={() => setCompactPane("results")}
+          >
+            {running
+              ? `Running${progress ? ` ${progress.pct.toFixed(0)}%` : "..."}`
+              : result
+                ? `Tearsheet (${fmtPct(result.metrics.total_return_pct)})`
+                : "Results & Tearsheet"}
+          </button>
+        </div>
+      )}
+
       {/* Left Resizable Explorer */}
-      {!hideSidebar && (
+      {showExplorerPane && (
         <>
           <aside className="ide-sidebar" style={{ width: sidebarWidth }}>
             <div
@@ -748,7 +833,12 @@ export function IdeWorkspace() {
                       Reset
                     </button>
                   )}
-                  <button className="btn-sm" onClick={handleDeleteProject} title="Delete Project">
+                  <button
+                    className="btn-sm"
+                    onClick={handleDeleteProject}
+                    title="Delete Project"
+                    aria-label="Delete Project"
+                  >
                     <IconTrash size={12} />
                   </button>
                 </div>
@@ -784,7 +874,10 @@ export function IdeWorkspace() {
                   <div
                     key={f.path}
                     className={`tree-item ${f.path === activeTabPath ? "active" : ""}`}
-                    onClick={() => openFile(activeProject.id, f.path)}
+                    onClick={() => {
+                      void openFile(activeProject.id, f.path);
+                      if (isCompactIde) setCompactPane("editor");
+                    }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                       <IconFile size={12} />
@@ -800,6 +893,7 @@ export function IdeWorkspace() {
                         <button
                           className="btn-ghost btn-sm"
                           title="Rename file"
+                          aria-label={`Rename ${f.path}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleRenameFile(f.path);
@@ -811,6 +905,7 @@ export function IdeWorkspace() {
                           <button
                             className="btn-ghost btn-sm"
                             title="Delete file"
+                            aria-label={`Delete ${f.path}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleDeleteFile(f.path);
@@ -863,6 +958,7 @@ export function IdeWorkspace() {
                     <button
                       className="btn-ghost btn-sm"
                       style={{ padding: 1 }}
+                      aria-label={`Remove parameter ${k}`}
                       onClick={() =>
                         setParams((prev) => {
                           const cp = { ...prev };
@@ -890,6 +986,7 @@ export function IdeWorkspace() {
                   />
                   <button
                     className="btn-sm"
+                    aria-label="Add parameter"
                     onClick={() => {
                       if (!newParamKey.trim()) return;
                       setParams((p) => ({ ...p, [newParamKey.trim()]: newParamVal.trim() }));
@@ -903,406 +1000,450 @@ export function IdeWorkspace() {
               </div>
             </div>
           </aside>
-          <div className="pane-resizer" onMouseDown={startDragLeft} title="Drag to resize explorer" />
+          {!isCompactIde && (
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize explorer pane"
+              aria-valuemin={195}
+              aria-valuemax={390}
+              aria-valuenow={sidebarWidth}
+              className={`pane-resizer ${draggingSide === "left" ? "dragging" : ""}`}
+              onPointerDown={handleLeftPointerDown}
+              onPointerMove={handleLeftPointerMove}
+              onPointerUp={handlePointerEnd}
+              onPointerCancel={handlePointerEnd}
+              onKeyDown={handleLeftKeyDown}
+              title="Drag or use Left/Right arrows to resize explorer"
+            />
+          )}
         </>
       )}
 
       {/* Center Code Editor */}
-      <section className="ide-editor-col">
-        <div className="ide-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button
-              className="btn-sm"
-              onClick={() => setHideSidebar((v) => !v)}
-              title="Toggle Explorer (Focus Mode)"
-            >
-              {hideSidebar ? "Explorer" : "Focus"}
-            </button>
-            <select
-              value={selectedDataset}
-              onChange={(e) => setSelectedDataset(e.target.value)}
-              style={{ maxWidth: 205 }}
-            >
-              {datasets.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name} ({d.is_tick ? "TICK" : d.resolution.toUpperCase()} · {d.row_count.toLocaleString()})
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn-sm"
-              onClick={() => setShowExecPopover((v) => !v)}
-              title="Configure brokerage preset, account type, warm-up, and date range"
-            >
-              {execCfg.brokerage_preset === "custom"
-                ? `$${Math.round(execCfg.initial_cash / 1000)}k · ${execCfg.fee_bps}bps`
-                : execCfg.brokerage_preset.toUpperCase()}
-            </button>
-            <button
-              className={`btn-sm ${showApiDocs ? "btn-accent" : ""}`}
-              onClick={() => setShowApiDocs((v) => !v)}
-            >
-              <IconBook size={12} /> API Docs
-            </button>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button className="btn-sm" onClick={saveAllDirty} title="Ctrl+S">
-              Save
-            </button>
-            <button className="btn-sm btn-accent" onClick={handleValidate}>
-              <IconCheck size={12} /> Validate
-            </button>
-            <button
-              className="btn-sm btn-primary"
-              onClick={handleRunBacktest}
-              disabled={running || !activeProject}
-              title="F5 or Ctrl+Enter"
-            >
-              <IconPlay size={12} /> {running ? "Running..." : "Backtest"}
-            </button>
-            <button className="btn-sm btn-ok" onClick={handleDeployPaper} disabled={!activeProject}>
-              <IconZap size={12} /> Paper
-            </button>
-          </div>
-        </div>
-
-        {/* QuantConnect-style Brokerage Model, Warmup & Date Range Drawer */}
-        {showExecPopover && (
-          <div
-            style={{
-              padding: "9px 12px",
-              background: "var(--panel)",
-              borderBottom: "1px solid var(--border)",
-              display: "flex",
-              gap: 10,
-              flexWrap: "wrap",
-              alignItems: "center",
-            }}
-          >
-            <label style={{ fontSize: 11 }}>
-              Brokerage
+      {showEditorPane && (
+        <section className="ide-editor-col">
+          <div className="ide-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {!isCompactIde && (
+                <button
+                  className="btn-sm"
+                  onClick={() => setHideSidebar((v) => !v)}
+                  title="Toggle Explorer (Focus Mode)"
+                >
+                  {hideSidebar ? "Explorer" : "Focus"}
+                </button>
+              )}
               <select
-                value={execCfg.brokerage_preset}
-                onChange={(e) =>
-                  setExecCfg({
-                    ...execCfg,
-                    brokerage_preset: e.target.value as BrokeragePreset,
-                  })
-                }
-                style={{ marginLeft: 5 }}
+                value={selectedDataset}
+                onChange={(e) => setSelectedDataset(e.target.value)}
+                style={{ maxWidth: 205 }}
               >
-                <option value="custom">Custom Fee Model</option>
-                <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
-                <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
-                <option value="binance_spot">Binance Spot</option>
-                <option value="binance_futures">Binance Futures</option>
-                <option value="zero_commission">Zero Commission</option>
+                {datasets.map((d) => (
+                  <option key={d.name} value={d.name}>
+                    {d.name} ({d.is_tick ? "TICK" : d.resolution.toUpperCase()} · {d.row_count.toLocaleString()})
+                  </option>
+                ))}
               </select>
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Latency(μs)
-              <input
-                type="number"
-                min={0}
-                step={25}
-                value={execCfg.simulated_latency_us ?? 0}
-                onChange={(e) =>
-                  setExecCfg({
-                    ...execCfg,
-                    simulated_latency_us: Math.max(0, Math.round(Number(e.target.value))),
-                  })
-                }
-                style={{ width: 66, marginLeft: 4 }}
-                title="Simulated gateway order-arrival latency in microseconds"
-              />
-            </label>
-            <label
-              style={{
-                fontSize: 11,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                cursor: "pointer",
-              }}
-              title="Enable FIFO top-of-book queue-ahead depletion modeling for passive limit orders"
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(execCfg.queue_position_model)}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, queue_position_model: e.target.checked })
-                }
-              />
-              FIFO Queue
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Account
-              <select
-                value={execCfg.account_type}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, account_type: e.target.value as AccountType })
-                }
-                style={{ marginLeft: 5 }}
-              >
-                <option value="margin">Margin</option>
-                <option value="cash">Cash (Long-Only)</option>
-              </select>
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Capital($)
-              <input
-                type="number"
-                value={execCfg.initial_cash}
-                onChange={(e) => setExecCfg({ ...execCfg, initial_cash: Number(e.target.value) })}
-                style={{ width: 88, marginLeft: 5 }}
-              />
-            </label>
-            {execCfg.brokerage_preset === "custom" && (
-              <>
-                <label style={{ fontSize: 11 }}>
-                  Fee(bps)
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={execCfg.fee_bps}
-                    onChange={(e) => setExecCfg({ ...execCfg, fee_bps: Number(e.target.value) })}
-                    style={{ width: 58, marginLeft: 4 }}
-                  />
-                </label>
-                <label style={{ fontSize: 11 }}>
-                  Slippage(bps)
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={execCfg.slippage_bps}
-                    onChange={(e) =>
-                      setExecCfg({ ...execCfg, slippage_bps: Number(e.target.value) })
-                    }
-                    style={{ width: 58, marginLeft: 4 }}
-                  />
-                </label>
-              </>
-            )}
-            <label style={{ fontSize: 11 }}>
-              Warmup(Bars)
-              <input
-                type="number"
-                min={0}
-                value={execCfg.warmup_bars}
-                onChange={(e) =>
-                  setExecCfg({ ...execCfg, warmup_bars: Math.max(0, Number(e.target.value)) })
-                }
-                style={{ width: 62, marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Start Date
-              <input
-                type="date"
-                value={startDateInput}
-                onChange={(e) => setStartDateInput(e.target.value)}
-                style={{ marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              End Date
-              <input
-                type="date"
-                value={endDateInput}
-                onChange={(e) => setEndDateInput(e.target.value)}
-                style={{ marginLeft: 5 }}
-              />
-            </label>
-            <label style={{ fontSize: 11 }}>
-              Max Events
-              <input
-                type="number"
-                min={0}
-                placeholder="All"
-                value={maxEventsInput}
-                onChange={(e) => setMaxEventsInput(e.target.value)}
-                style={{ width: 74, marginLeft: 5 }}
-              />
-            </label>
-            {(startDateInput || endDateInput || maxEventsInput) && (
               <button
-                className="btn-ghost btn-sm"
-                onClick={() => {
-                  setStartDateInput("");
-                  setEndDateInput("");
-                  setMaxEventsInput("");
-                }}
+                className="btn-sm"
+                onClick={() => setShowExecPopover((v) => !v)}
+                title="Configure brokerage preset, account type, warm-up, and date range"
               >
-                Clear Range
+                {execCfg.brokerage_preset === "custom"
+                  ? `$${Math.round(execCfg.initial_cash / 1000)}k · ${execCfg.fee_bps}bps`
+                  : execCfg.brokerage_preset.toUpperCase()}
               </button>
-            )}
-          </div>
-        )}
-
-        {/* Built-in API & 21 Indicators Quick-Insert Drawer */}
-        {showApiDocs && (
-          <div
-            style={{
-              maxHeight: 240,
-              overflowY: "auto",
-              background: "var(--panel)",
-              borderBottom: "1px solid var(--border-strong)",
-              padding: "10px 12px",
-            }}
-          >
-            <div className="card-title">
-              <span>
-                Advanced Orders, Consolidators &amp; 21 Native Rust Indicators ({isPython ? "Python QCAlgorithm" : "Rhai"})
-              </span>
-              <button className="btn-ghost btn-sm" onClick={() => setShowApiDocs(false)}>
-                Close
+              <button
+                className={`btn-sm ${showApiDocs ? "btn-accent" : ""}`}
+                onClick={() => setShowApiDocs((v) => !v)}
+              >
+                <IconBook size={12} /> API Docs
               </button>
             </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button className="btn-sm" onClick={saveAllDirty} title="Ctrl+S">
+                Save
+              </button>
+              <button className="btn-sm btn-accent" onClick={handleValidate}>
+                <IconCheck size={12} /> Validate
+              </button>
+              <button
+                className="btn-sm btn-primary"
+                onClick={async () => {
+                  await handleRunBacktest();
+                  if (isCompactIde) setCompactPane("results");
+                }}
+                disabled={running || !activeProject}
+                title="F5 or Ctrl+Enter"
+              >
+                <IconPlay size={12} /> {running ? "Running..." : "Backtest"}
+              </button>
+              <button className="btn-sm btn-ok" onClick={handleDeployPaper} disabled={!activeProject}>
+                <IconZap size={12} /> Paper
+              </button>
+            </div>
+          </div>
+
+          {/* QuantConnect-style Brokerage Model, Warmup & Date Range Drawer */}
+          {showExecPopover && (
             <div
               style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                gap: 8,
-                marginBottom: 10,
+                padding: "9px 12px",
+                background: "var(--panel)",
+                borderBottom: "1px solid var(--border)",
+                display: "flex",
+                gap: 10,
+                flexWrap: "wrap",
+                alignItems: "center",
               }}
             >
-              {ORDER_SNIPPETS.map((sn) => (
-                <div
-                  key={sn.title}
-                  style={{
-                    padding: 8,
-                    borderRadius: 7,
-                    border: "1px solid var(--border)",
-                    background: "var(--bg-elevated)",
+              <label style={{ fontSize: 11 }}>
+                Brokerage
+                <select
+                  value={execCfg.brokerage_preset}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      brokerage_preset: e.target.value as BrokeragePreset,
+                    })
+                  }
+                  style={{ marginLeft: 5 }}
+                >
+                  <option value="custom">Custom Fee Model</option>
+                  <option value="hft_maker_rebate">HFT Maker Rebate (-0.20 / +0.30 bps)</option>
+                  <option value="interactive_brokers">Interactive Brokers (IBKR)</option>
+                  <option value="binance_spot">Binance Spot</option>
+                  <option value="binance_futures">Binance Futures</option>
+                  <option value="zero_commission">Zero Commission</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Latency(μs)
+                <input
+                  type="number"
+                  min={0}
+                  step={25}
+                  value={execCfg.simulated_latency_us ?? 0}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      simulated_latency_us: Math.max(0, Math.round(Number(e.target.value))),
+                    })
+                  }
+                  style={{ width: 66, marginLeft: 4 }}
+                  title="Simulated gateway order-arrival latency in microseconds"
+                />
+              </label>
+              <label
+                style={{
+                  fontSize: 11,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  cursor: "pointer",
+                }}
+                title="Enable FIFO top-of-book queue-ahead depletion modeling for passive limit orders"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.queue_position_model)}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, queue_position_model: e.target.checked })
+                  }
+                />
+                FIFO Queue
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Account
+                <select
+                  value={execCfg.account_type}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, account_type: e.target.value as AccountType })
+                  }
+                  style={{ marginLeft: 5 }}
+                >
+                  <option value="margin">Margin</option>
+                  <option value="cash">Cash (Long-Only)</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Capital($)
+                <input
+                  type="number"
+                  value={execCfg.initial_cash}
+                  onChange={(e) => setExecCfg({ ...execCfg, initial_cash: Number(e.target.value) })}
+                  style={{ width: 88, marginLeft: 5 }}
+                />
+              </label>
+              {execCfg.brokerage_preset === "custom" && (
+                <>
+                  <label style={{ fontSize: 11 }}>
+                    Fee(bps)
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={execCfg.fee_bps}
+                      onChange={(e) => setExecCfg({ ...execCfg, fee_bps: Number(e.target.value) })}
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Slippage(bps)
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={execCfg.slippage_bps}
+                      onChange={(e) =>
+                        setExecCfg({ ...execCfg, slippage_bps: Number(e.target.value) })
+                      }
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                </>
+              )}
+              <label style={{ fontSize: 11 }}>
+                Warmup(Bars)
+                <input
+                  type="number"
+                  min={0}
+                  value={execCfg.warmup_bars}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, warmup_bars: Math.max(0, Number(e.target.value)) })
+                  }
+                  style={{ width: 62, marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Start Date
+                <input
+                  type="date"
+                  value={startDateInput}
+                  onChange={(e) => setStartDateInput(e.target.value)}
+                  style={{ marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                End Date
+                <input
+                  type="date"
+                  value={endDateInput}
+                  onChange={(e) => setEndDateInput(e.target.value)}
+                  style={{ marginLeft: 5 }}
+                />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Max Events
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="All"
+                  value={maxEventsInput}
+                  onChange={(e) => setMaxEventsInput(e.target.value)}
+                  style={{ width: 74, marginLeft: 5 }}
+                />
+              </label>
+              {(startDateInput || endDateInput || maxEventsInput) && (
+                <button
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    setStartDateInput("");
+                    setEndDateInput("");
+                    setMaxEventsInput("");
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                    <strong style={{ fontSize: 11.5 }}>{sn.title}</strong>
-                    <button
-                      className="btn-sm btn-accent"
-                      onClick={() => insertSnippet(isPython ? sn.py : sn.rhai)}
-                    >
-                      Insert
-                    </button>
-                  </div>
-                  <div className="muted" style={{ fontSize: 11 }}>{sn.desc}</div>
-                </div>
-              ))}
-            </div>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Indicator</th>
-                  <th>Category</th>
-                  <th>Call Syntax</th>
-                  <th>Description</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {indicatorsCatalog.map((ind) => {
-                  const call = isPython ? ind.python_call : ind.rhai_call;
-                  return (
-                    <tr key={ind.code}>
-                      <td style={{ fontWeight: 600 }}>{ind.name}</td>
-                      <td><span className="badge badge-muted">{ind.category}</span></td>
-                      <td className="mono" style={{ fontSize: 11, color: "var(--accent)" }}>{call}</td>
-                      <td className="muted" style={{ fontSize: 11 }}>{ind.description}</td>
-                      <td>
-                        <button className="btn-sm" onClick={() => insertSnippet(call)}>
-                          Insert
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        <div className="ide-tabs">
-          {tabs.map((t) => (
-            <div
-              key={t.path}
-              className={`ide-tab ${t.path === activeTabPath ? "active" : ""}`}
-              onClick={() => setActiveTabPath(t.path)}
-            >
-              <span>
-                {t.path}
-                {isDirty(t) ? " •" : ""}
-              </span>
-              {tabs.length > 1 && (
-                <span
-                  style={{ opacity: 0.6 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const rest = tabs.filter((x) => x.path !== t.path);
-                    setTabs(rest);
-                    if (activeTabPath === t.path && rest[0]) setActiveTabPath(rest[0].path);
-                  }}
-                >
-                  ×
-                </span>
+                  Clear Range
+                </button>
               )}
             </div>
-          ))}
-        </div>
+          )}
 
-        {activeTab ? (
-          <CodeEditor
-            value={activeTab.content}
-            filename={activeTab.path}
-            onChange={updateActiveContent}
-            onSave={saveAllDirty}
-            onRun={handleRunBacktest}
-            errorLine={activeErrorLine}
-            jumpToLine={jumpToLine}
-          />
-        ) : (
-          <div
-            style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}
-            className="muted"
-          >
-            Select a file from the explorer to start coding
+          {/* Built-in API & 21 Indicators Quick-Insert Drawer */}
+          {showApiDocs && (
+            <div
+              style={{
+                maxHeight: 240,
+                overflowY: "auto",
+                background: "var(--panel)",
+                borderBottom: "1px solid var(--border-strong)",
+                padding: "10px 12px",
+              }}
+            >
+              <div className="card-title">
+                <span>
+                  Advanced Orders, Consolidators &amp; Native Rust Indicators ({isPython ? "Python QCAlgorithm" : "Rhai"})
+                </span>
+                <button className="btn-ghost btn-sm" onClick={() => setShowApiDocs(false)}>
+                  Close
+                </button>
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
+                  gap: 8,
+                  marginBottom: 10,
+                }}
+              >
+                {ORDER_SNIPPETS.map((sn) => (
+                  <div
+                    key={sn.title}
+                    style={{
+                      padding: 8,
+                      borderRadius: 7,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                      <strong style={{ fontSize: 11.5 }}>{sn.title}</strong>
+                      <button
+                        className="btn-sm btn-accent"
+                        onClick={() => insertSnippet(isPython ? sn.py : sn.rhai)}
+                      >
+                        Insert
+                      </button>
+                    </div>
+                    <div className="muted" style={{ fontSize: 11 }}>{sn.desc}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Indicator</th>
+                      <th>Category</th>
+                      <th>Call Syntax</th>
+                      <th>Description</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {indicatorsCatalog.map((ind) => {
+                      const call = isPython ? ind.python_call : ind.rhai_call;
+                      return (
+                        <tr key={ind.code}>
+                          <td style={{ fontWeight: 600 }}>{ind.name}</td>
+                          <td><span className="badge badge-muted">{ind.category}</span></td>
+                          <td className="mono" style={{ fontSize: 11, color: "var(--accent)" }}>{call}</td>
+                          <td className="muted" style={{ fontSize: 11 }}>{ind.description}</td>
+                          <td>
+                            <button className="btn-sm" onClick={() => insertSnippet(call)}>
+                              Insert
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="ide-tabs">
+            {tabs.map((t) => (
+              <div
+                key={t.path}
+                className={`ide-tab ${t.path === activeTabPath ? "active" : ""}`}
+                onClick={() => setActiveTabPath(t.path)}
+              >
+                <span>
+                  {t.path}
+                  {isDirty(t) ? " •" : ""}
+                </span>
+                {tabs.length > 1 && (
+                  <span
+                    style={{ opacity: 0.6 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rest = tabs.filter((x) => x.path !== t.path);
+                      setTabs(rest);
+                      if (activeTabPath === t.path && rest[0]) setActiveTabPath(rest[0].path);
+                    }}
+                  >
+                    ×
+                  </span>
+                )}
+              </div>
+            ))}
           </div>
-        )}
 
-        <div className="ide-diag-bar">
-          <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-            {errorMsg ? (
-              <span
-                style={{ color: "var(--bad)", cursor: activeErrorLine ? "pointer" : "default" }}
-                onClick={() =>
-                  activeErrorLine && setJumpToLine({ line: activeErrorLine, seq: Date.now() })
-                }
-                title={activeErrorLine ? `Click to jump to line ${activeErrorLine}` : errorMsg}
-              >
-                ✖ {errorMsg}
-              </span>
-            ) : validation && !validation.ok ? (
-              <span
-                style={{ color: "var(--bad)", cursor: "pointer" }}
-                onClick={() => void focusDiagnostic(validation)}
-                title="Click to jump to diagnostic line"
-              >
-                ✖ {validation.diagnostics[0]?.file}: {validation.diagnostics[0]?.message}
-              </span>
-            ) : statusMsg ? (
-              <span style={{ color: "var(--ok)" }}>● {statusMsg}</span>
-            ) : (
-              <span className="muted">Ctrl+S Save · F5 Backtest · Ctrl+K Command Palette</span>
+          {activeTab ? (
+            <CodeEditor
+              value={activeTab.content}
+              filename={activeTab.path}
+              onChange={updateActiveContent}
+              onSave={saveAllDirty}
+              onRun={handleRunBacktest}
+              errorLine={activeErrorLine}
+              jumpToLine={jumpToLine}
+            />
+          ) : (
+            <div
+              style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}
+              className="muted"
+            >
+              Select a file from the explorer to start coding
+            </div>
+          )}
+
+          <div className="ide-diag-bar">
+            <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+              {errorMsg ? (
+                <span
+                  style={{ color: "var(--bad)", cursor: activeErrorLine ? "pointer" : "default" }}
+                  onClick={() =>
+                    activeErrorLine && setJumpToLine({ line: activeErrorLine, seq: Date.now() })
+                  }
+                  title={activeErrorLine ? `Click to jump to line ${activeErrorLine}` : errorMsg}
+                >
+                  ✖ {errorMsg}
+                </span>
+              ) : validation && !validation.ok ? (
+                <span
+                  style={{ color: "var(--bad)", cursor: "pointer" }}
+                  onClick={() => void focusDiagnostic(validation)}
+                  title="Click to jump to diagnostic line"
+                >
+                  ✖ {validation.diagnostics[0]?.file}: {validation.diagnostics[0]?.message}
+                </span>
+              ) : statusMsg ? (
+                <span style={{ color: "var(--ok)" }}>● {statusMsg}</span>
+              ) : (
+                <span className="muted">Ctrl+S Save · F5 Backtest · Ctrl+K Command Palette</span>
+              )}
+            </div>
+            {activeProject && (
+              <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
             )}
           </div>
-          {activeProject && (
-            <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
-          )}
-        </div>
-      </section>
+        </section>
+      )}
 
-      <div className="pane-resizer" onMouseDown={startDragRight} title="Drag to resize results dock" />
+      {!isCompactIde && (
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize results dock"
+          aria-valuemin={340}
+          aria-valuemax={860}
+          aria-valuenow={resultsWidth}
+          className={`pane-resizer ${draggingSide === "right" ? "dragging" : ""}`}
+          onPointerDown={handleRightPointerDown}
+          onPointerMove={handleRightPointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onKeyDown={handleRightKeyDown}
+          title="Drag or use Left/Right arrows to resize results dock"
+        />
+      )}
 
       {/* Right Institutional Results Dock */}
+      {showResultsPane && (
       <section className="ide-results-col" style={{ width: resultsWidth }}>
         {progress && (
           <div
@@ -1654,6 +1795,7 @@ export function IdeWorkspace() {
           )}
         </div>
       </section>
+      )}
 
       {/* New Dynamic Strategy Project Modal */}
       {showNewModal && (
