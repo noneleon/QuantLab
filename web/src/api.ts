@@ -155,7 +155,7 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
   auto_reconnect: true,
 };
 
-export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2";
+export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2" | "option_chain";
 export type MarketFeedSource =
   | "simulated_tick"
   | "binance_ws"
@@ -953,6 +953,22 @@ export interface Position {
   market_value: number;
 }
 
+export interface UnderlyingGreeks {
+  underlying: string;
+  net_delta_dollars: number;
+  net_gamma_1pct_dollars: number;
+  net_vega_1vol_dollars: number;
+  net_theta_daily_dollars: number;
+}
+
+export interface PortfolioGreeks {
+  net_delta_dollars: number;
+  net_gamma_1pct_dollars: number;
+  net_vega_1vol_dollars: number;
+  net_theta_daily_dollars: number;
+  by_underlying: Record<string, UnderlyingGreeks>;
+}
+
 export interface PortfolioSnapshot {
   ts_ns: number;
   cash: number;
@@ -970,6 +986,8 @@ export interface PortfolioSnapshot {
   total_funding_cash?: number;
   base_currency?: string;
   cash_balances?: Record<string, number>;
+  portfolio_greeks?: PortfolioGreeks;
+  stress_margin_req?: number;
   positions: Record<string, Position>;
 }
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
 import { AlgoOrdersPanel } from "../components/AlgoOrdersPanel";
+import { GreeksStrip } from "../components/GreeksStrip";
 
 import {
   api,
@@ -1715,6 +1716,11 @@ export function PaperTradingPage() {
                 </table>
               </div>
             </div>
+
+            <GreeksStrip
+              greeks={live.portfolio.portfolio_greeks}
+              stressMarginReq={live.portfolio.stress_margin_req}
+            />
 
             <AlgoOrdersPanel
               algos={live.algo_orders}

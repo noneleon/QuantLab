@@ -1924,3 +1924,115 @@ async fn v320_native_iceberg_binance_spot_and_alpaca_synthetic_fallback_e2e() {
         quantlab_core::ParentAlgoStatus::RiskHalted
     );
 }
+
+#[tokio::test]
+async fn v320_bybit_and_okx_option_combo_routing_e2e() {
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind};
+    use quantlab_engine::brokers::{BybitAdapter, OkxAdapter};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_option_mock(
+        venue: &'static str,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    seen_c.lock().await.push((first_line.clone(), body));
+                    let resp_body = if venue == "bybit" {
+                        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"byb-opt-1"}}"#
+                            .to_string()
+                    } else {
+                        r#"{"code":"0","msg":"","data":[{"ordId":"okx-opt-1"}]}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    let (byb_url, byb_seen) = spawn_option_mock("bybit").await;
+    let mut byb = BybitAdapter::new(
+        ExecutionVenue::BybitTestnet,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: None,
+        },
+        byb_url,
+        false,
+    );
+    let combo = ComboOrderRequest {
+        combo_id: Some("btc-opt-vert".into()),
+        kind: ComboStrategyKind::Vertical,
+        underlying: "BTC".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "BTC-26DEC26-95000-C".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            ComboLeg {
+                symbol: "BTC-26DEC26-100000-C".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: None,
+        tag: "opt-test".into(),
+    };
+    let (byb_ords, byb_warns) = byb.submit_combo(&combo, 95_000.0).await.unwrap();
+    assert_eq!(byb_ords.len(), 2);
+    assert!(byb_warns.iter().any(|w| w.contains("Legged execution")));
+    let b_reqs = byb_seen.lock().await;
+    assert_eq!(b_reqs.len(), 2);
+    assert!(b_reqs
+        .iter()
+        .all(|(_, b)| b.contains("\"category\":\"option\"")));
+
+    let (okx_url, okx_seen) = spawn_option_mock("okx").await;
+    let mut okx = OkxAdapter::new(
+        ExecutionVenue::OkxDemo,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: Some("p".into()),
+        },
+        okx_url,
+        false,
+    )
+    .unwrap();
+    let (okx_ords, okx_warns) = okx.submit_combo(&combo, 95_000.0).await.unwrap();
+    assert_eq!(okx_ords.len(), 2);
+    assert!(okx_warns.iter().any(|w| w.contains("Legged execution")));
+    let o_reqs = okx_seen.lock().await;
+    assert_eq!(o_reqs.len(), 2);
+    assert!(o_reqs
+        .iter()
+        .all(|(_, b)| b.contains("\"tdMode\":\"cross\"")));
+}

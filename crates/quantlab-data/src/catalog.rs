@@ -191,6 +191,23 @@ impl DataCatalog {
                 seed: 202603,
             },
         )?;
+
+        self.generate_synthetic_options_dataset(
+            "synth-spy-options",
+            &crate::synthetic::SyntheticOptionChainSpec {
+                underlying: "SPY".into(),
+                snapshots: 24,
+                start_spot: 500.0,
+                atm_iv: 0.22,
+                skew_slope: -0.25,
+                smile_curvature: 0.45,
+                dtes: vec![14, 30, 60],
+                strikes_each_side: 5,
+                risk_free_rate: 0.045,
+                dividend_yield: 0.013,
+                seed: 202604,
+            },
+        )?;
         Ok(())
     }
 

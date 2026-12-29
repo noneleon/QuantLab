@@ -1321,3 +1321,80 @@ async fn v310_ibkr_multi_sleeve_meta_portfolio_e2e() {
     let _ = mgr.stop(&snap.id).await;
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn v320_ibkr_bag_combo_wire_encoding_e2e() {
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind, OrderSide};
+    use quantlab_engine::brokers::{BrokerAdapter, IbkrTwsAdapter};
+    use quantlab_engine::ibkr::{ExecutionVenue, IbkrConfig, IbkrTradingMode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let captured_srv = captured.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        mock_accept_v100_handshake(&mut sock, "DU1112223", 500).await;
+        while let Some(frame) = mock_read_frame(&mut sock).await {
+            if frame.first().map(|s| s.as_str()) == Some("3") {
+                captured_srv.lock().await.push(frame);
+                break;
+            }
+        }
+    });
+
+    let cfg = IbkrConfig {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 92,
+        mode: IbkrTradingMode::Paper,
+        expected_account: "DU1112223".into(),
+        currency: "USD".into(),
+        ..Default::default()
+    };
+    let mut adapter = IbkrTwsAdapter::new(ExecutionVenue::IbkrPaper, cfg);
+    adapter.connect().await.expect("connect mock TWS");
+
+    let combo = ComboOrderRequest {
+        combo_id: Some("ic-bag-1".into()),
+        kind: ComboStrategyKind::Vertical,
+        underlying: "SPY".into(),
+        quantity: 2.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "SPY-20261218-485-P".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: Some(700101),
+            },
+            ComboLeg {
+                symbol: "SPY-20261218-480-P".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: Some(700102),
+            },
+        ],
+        net_limit_price: Some(-1.25),
+        tag: "bag-test".into(),
+    };
+    let (orders, warnings) = adapter.submit_combo(&combo, 500.0).await.unwrap();
+    assert_eq!(orders.len(), 1);
+    assert!(orders[0].id.starts_with("ib-bag-"));
+    assert!(warnings.is_empty(), "Unexpected BAG warnings: {warnings:?}");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frames = captured.lock().await;
+    assert_eq!(frames.len(), 1);
+    let f = &frames[0];
+    assert_eq!(f[0], "3"); // PLACE_ORDER
+    assert_eq!(f[3], "SPY");
+    assert_eq!(f[4], "BAG");
+    // Verify comboLegsCount = "2" and both conIds/actions are encoded in wire frame
+    assert!(f.contains(&"700101".to_string()));
+    assert!(f.contains(&"700102".to_string()));
+    assert!(f.contains(&"-1.25".to_string()));
+    assert!(f.contains(&"SELL".to_string()));
+    assert!(f.contains(&"BUY".to_string()));
+    let _ = adapter.disconnect().await;
+}

@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.1.0 headless quantitative trading CLI"
+    about = "QuantLab v3.2.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.

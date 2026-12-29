@@ -197,6 +197,19 @@ pub trait BrokerAdapter: Send + Sync {
     async fn flatten_all(&mut self, symbol: Option<&str>) -> Result<Vec<Order>>;
     async fn reconcile(&mut self) -> Result<BrokerReconciliation>;
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>>;
+    /// Submits a multi-leg option / stock+option combo order.
+    /// Native venues (e.g., IBKR `BAG`) execute atomically; crypto option venues execute as
+    /// best-effort legged orders returning explicit warnings in the second tuple element.
+    async fn submit_combo(
+        &mut self,
+        _combo: &quantlab_core::ComboOrderRequest,
+        _ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        bail!(
+            "Multi-leg combo routing is not supported on venue {}",
+            self.venue().label()
+        )
+    }
 }
 
 /// Returns capability descriptors for every registered execution venue (for `/api/brokers/venues`).

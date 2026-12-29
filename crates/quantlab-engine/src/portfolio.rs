@@ -32,6 +32,12 @@ pub struct PortfolioAccountant {
     /// Signed base-currency cost basis (`quantity * avg_cost * entry_unit_scale`) so equity,
     /// unrealized PnL, and realized PnL remain exact across contract multipliers and FX moves.
     open_base_cost: HashMap<String, f64>,
+    /// Latest implied volatility per option contract symbol (fallback 0.30 if unavailable).
+    pub option_vols: HashMap<String, f64>,
+    /// Latest underlying spot price per symbol for option Greeks and SPAN stress revaluation.
+    pub spot_prices: HashMap<String, f64>,
+    /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
+    pub risk_free_rate: f64,
 }
 
 impl PortfolioAccountant {
@@ -75,6 +81,9 @@ impl PortfolioAccountant {
             total_traded_notional: 0.0,
             open_fee_cost: HashMap::new(),
             open_base_cost: HashMap::new(),
+            option_vols: HashMap::new(),
+            spot_prices: HashMap::new(),
+            risk_free_rate: 0.045,
         }
     }
 
@@ -587,23 +596,148 @@ impl PortfolioAccountant {
         total_cost_base
     }
 
+    /// Caches underlying spot price and per-contract implied volatilities from an incoming OptionChain snapshot.
+    pub fn update_option_chain(&mut self, chain: &quantlab_core::OptionChainSnapshot) {
+        if chain.underlying_price.is_finite() && chain.underlying_price > 0.0 {
+            self.spot_prices
+                .insert(chain.underlying.to_uppercase(), chain.underlying_price);
+        }
+        if chain.risk_free_rate.is_finite() {
+            self.risk_free_rate = chain.risk_free_rate;
+        }
+        for c in &chain.contracts {
+            if c.mark_iv.is_finite() && c.mark_iv > 1e-4 {
+                self.option_vols.insert(c.symbol.to_uppercase(), c.mark_iv);
+                if let Some(spec) = quantlab_core::parse_option_symbol(&c.symbol) {
+                    self.option_vols.insert(spec.format_occ_symbol(), c.mark_iv);
+                    self.option_vols
+                        .insert(spec.format_compact_symbol(), c.mark_iv);
+                }
+            }
+        }
+    }
+
+    pub fn set_option_iv(&mut self, symbol: &str, iv: f64) {
+        if iv.is_finite() && iv > 1e-4 {
+            let sym = symbol.trim().to_uppercase();
+            self.option_vols.insert(sym.clone(), iv);
+            if let Some(spec) = quantlab_core::parse_option_symbol(&sym) {
+                self.option_vols.insert(spec.format_occ_symbol(), iv);
+                self.option_vols.insert(spec.format_compact_symbol(), iv);
+            }
+        }
+    }
+
+    pub fn set_spot_price(&mut self, symbol: &str, spot: f64) {
+        if spot.is_finite() && spot > 0.0 {
+            self.spot_prices.insert(symbol.trim().to_uppercase(), spot);
+        }
+    }
+
     pub fn snapshot(&self, ts_ns: TimestampNs) -> PortfolioSnapshot {
         let mut holdings_value = 0.0;
         let mut unrealized_pnl = 0.0;
         let mut initial_margin_req = 0.0;
         let mut maintenance_margin_req = 0.0;
 
+        let mut option_underlyings = std::collections::HashSet::new();
+        let mut parsed_specs: HashMap<String, quantlab_core::OptionSpec> = HashMap::new();
+        for (sym, pos) in &self.positions {
+            if pos.quantity.abs() <= 1e-12 {
+                continue;
+            }
+            if let Some(spec) = quantlab_core::parse_option_symbol(sym) {
+                option_underlyings.insert(spec.underlying.clone());
+                parsed_specs.insert(sym.clone(), spec);
+            }
+        }
+
+        let mut legs = Vec::with_capacity(self.positions.len());
         for (sym, pos) in &self.positions {
             holdings_value += pos.market_value;
             unrealized_pnl += pos.unrealized_pnl;
-            let abs_notional = pos.market_value.abs();
+            let props = self.symbols.resolve(sym);
+            let spec_opt = parsed_specs.get(sym).cloned();
+            let in_option_cluster =
+                spec_opt.is_some() || option_underlyings.contains(&sym.to_uppercase());
+            if !in_option_cluster {
+                let abs_notional = pos.market_value.abs();
+                if self.account_type == AccountType::Cash {
+                    initial_margin_req += abs_notional;
+                    maintenance_margin_req += abs_notional;
+                } else {
+                    initial_margin_req += abs_notional * props.initial_margin_rate;
+                    maintenance_margin_req += abs_notional * props.maintenance_margin_rate;
+                }
+            }
+            let und_key = spec_opt
+                .as_ref()
+                .map(|s| s.underlying.as_str())
+                .unwrap_or(sym.as_str());
+            let spot_price = self
+                .spot_prices
+                .get(&und_key.to_uppercase())
+                .copied()
+                .or_else(|| {
+                    self.positions
+                        .get(&und_key.to_uppercase())
+                        .map(|p| p.market_price)
+                })
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(pos.market_price.max(1e-6));
+            let iv = self
+                .option_vols
+                .get(&sym.to_uppercase())
+                .copied()
+                .or_else(|| {
+                    spec_opt.as_ref().and_then(|s| {
+                        self.option_vols
+                            .get(&s.format_compact_symbol())
+                            .or_else(|| self.option_vols.get(&s.format_occ_symbol()))
+                            .copied()
+                    })
+                })
+                .unwrap_or(0.30);
+            legs.push(quantlab_core::ClusterLegInput {
+                symbol: sym.clone(),
+                quantity: pos.quantity,
+                mark_price: pos.market_price,
+                spot_price,
+                implied_vol: iv,
+                contract_multiplier: spec_opt
+                    .as_ref()
+                    .map(|s| s.multiplier)
+                    .unwrap_or(props.contract_multiplier),
+                fx_rate_to_base: self.fx_rate_for_ccy(&props.quote_currency),
+                option_spec: spec_opt,
+            });
+        }
+
+        let (portfolio_greeks, stress_margin_req) = if legs.is_empty() {
+            (quantlab_core::PortfolioGreeks::default(), 0.0)
+        } else {
+            quantlab_core::compute_portfolio_greeks_and_stress_margin(
+                &legs,
+                ts_ns,
+                self.risk_free_rate,
+                0.0,
+            )
+        };
+
+        if !option_underlyings.is_empty() {
             if self.account_type == AccountType::Cash {
-                initial_margin_req += abs_notional;
-                maintenance_margin_req += abs_notional;
+                for (sym, pos) in &self.positions {
+                    if parsed_specs.contains_key(sym)
+                        || option_underlyings.contains(&sym.to_uppercase())
+                    {
+                        let abs_notional = pos.market_value.abs();
+                        initial_margin_req += abs_notional;
+                        maintenance_margin_req += abs_notional;
+                    }
+                }
             } else {
-                let props = self.symbols.resolve(sym);
-                initial_margin_req += abs_notional * props.initial_margin_rate;
-                maintenance_margin_req += abs_notional * props.maintenance_margin_rate;
+                initial_margin_req += stress_margin_req;
+                maintenance_margin_req += stress_margin_req;
             }
         }
 
@@ -632,6 +766,8 @@ impl PortfolioAccountant {
             total_funding_cash: self.total_funding_cash,
             base_currency: self.base_currency.clone(),
             cash_balances: self.cash_balances.clone(),
+            portfolio_greeks,
+            stress_margin_req,
         }
     }
 

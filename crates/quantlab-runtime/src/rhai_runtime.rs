@@ -1022,6 +1022,229 @@ impl ScriptContext {
         });
     }
 
+    fn portfolio_delta(&mut self, underlying: ImmutableString) -> f64 {
+        let up = underlying.trim().to_uppercase();
+        let st = self.inner.lock();
+        let Some(p) = st.portfolio.as_ref() else {
+            return 0.0;
+        };
+        if up.is_empty() {
+            p.portfolio_greeks.net_delta_dollars
+        } else {
+            p.portfolio_greeks
+                .by_underlying
+                .get(&up)
+                .map(|g| g.net_delta_dollars)
+                .unwrap_or(0.0)
+        }
+    }
+
+    fn portfolio_gamma(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_gamma_1pct_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_vega(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_vega_1vol_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_theta(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_theta_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn submit_combo(
+        &mut self,
+        underlying: ImmutableString,
+        kind: ImmutableString,
+        legs: rhai::Array,
+        qty: f64,
+        net_limit_price: f64,
+        tag: ImmutableString,
+    ) {
+        let parsed_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "vertical" => quantlab_core::ComboStrategyKind::Vertical,
+            "straddle" => quantlab_core::ComboStrategyKind::Straddle,
+            "strangle" => quantlab_core::ComboStrategyKind::Strangle,
+            "iron_condor" => quantlab_core::ComboStrategyKind::IronCondor,
+            "calendar" => quantlab_core::ComboStrategyKind::Calendar,
+            "covered_call" => quantlab_core::ComboStrategyKind::CoveredCall,
+            _ => quantlab_core::ComboStrategyKind::Custom,
+        };
+        let mut parsed_legs = Vec::with_capacity(legs.len());
+        for item in legs {
+            if let Some(m) = item.try_cast::<rhai::Map>() {
+                let sym = m
+                    .get("symbol")
+                    .and_then(|v| v.clone().try_cast::<ImmutableString>())
+                    .map(|s| s.to_uppercase())
+                    .unwrap_or_default();
+                if sym.is_empty() {
+                    continue;
+                }
+                let side_str = m
+                    .get("side")
+                    .and_then(|v| v.clone().try_cast::<ImmutableString>())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "buy".to_string());
+                let side = if side_str == "sell" || side_str == "short" {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                };
+                let ratio = m
+                    .get("ratio")
+                    .and_then(|v| v.clone().try_cast::<i64>())
+                    .unwrap_or(1)
+                    .max(1) as u32;
+                let con_id = m
+                    .get("con_id")
+                    .and_then(|v| v.clone().try_cast::<i64>())
+                    .filter(|&id| id > 0);
+                parsed_legs.push(quantlab_core::ComboLeg {
+                    symbol: sym,
+                    side,
+                    ratio,
+                    con_id,
+                });
+            }
+        }
+        if parsed_legs.len() < 2 {
+            return;
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: parsed_kind,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs: parsed_legs,
+                    net_limit_price: if net_limit_price.is_finite() && net_limit_price.abs() > 1e-12
+                    {
+                        Some(net_limit_price)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn iron_condor(
+        &mut self,
+        underlying: ImmutableString,
+        long_put_sym: ImmutableString,
+        short_put_sym: ImmutableString,
+        short_call_sym: ImmutableString,
+        long_call_sym: ImmutableString,
+        qty: f64,
+        min_credit: f64,
+        tag: ImmutableString,
+    ) {
+        let legs = vec![
+            quantlab_core::ComboLeg {
+                symbol: long_put_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: short_put_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: short_call_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: long_call_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+        ];
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: quantlab_core::ComboStrategyKind::IronCondor,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs,
+                    net_limit_price: if min_credit.is_finite() && min_credit > 0.0 {
+                        Some(-min_credit)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
+    fn vertical_spread(
+        &mut self,
+        underlying: ImmutableString,
+        buy_sym: ImmutableString,
+        sell_sym: ImmutableString,
+        qty: f64,
+        net_limit_price: f64,
+        tag: ImmutableString,
+    ) {
+        let legs = vec![
+            quantlab_core::ComboLeg {
+                symbol: buy_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: sell_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ];
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: quantlab_core::ComboStrategyKind::Vertical,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs,
+                    net_limit_price: if net_limit_price.is_finite() && net_limit_price.abs() > 1e-12
+                    {
+                        Some(net_limit_price)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
     fn stop_order(&mut self, symbol: ImmutableString, qty: f64, stop_price: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1350,6 +1573,13 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("iceberg_order", ScriptContext::iceberg_order)
         .register_fn("cancel_algo", ScriptContext::cancel_algo)
         .register_fn("set_option_filter", ScriptContext::set_option_filter)
+        .register_fn("portfolio_delta", ScriptContext::portfolio_delta)
+        .register_fn("portfolio_gamma", ScriptContext::portfolio_gamma)
+        .register_fn("portfolio_vega", ScriptContext::portfolio_vega)
+        .register_fn("portfolio_theta", ScriptContext::portfolio_theta)
+        .register_fn("submit_combo", ScriptContext::submit_combo)
+        .register_fn("iron_condor", ScriptContext::iron_condor)
+        .register_fn("vertical_spread", ScriptContext::vertical_spread)
         .register_fn("stop_order", ScriptContext::stop_order)
         .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
         .register_fn("trailing_stop", ScriptContext::trailing_stop)

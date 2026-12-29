@@ -66,13 +66,18 @@ pub fn build_okx_ws_login_frame(
     })
 }
 
-/// Infers OKX V5 `tdMode`: `"cross"` for `-SWAP`/`-FUTURES`, `"cash"` for Spot (respecting override).
+/// Infers OKX V5 `tdMode`: `"cross"` for `-SWAP`/`-FUTURES`/Options, `"cash"` for Spot (respecting override).
 pub fn infer_okx_td_mode(inst_id: &str, explicit_override: Option<&str>) -> String {
     if let Some(m) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
         return m.to_ascii_lowercase();
     }
     let up = inst_id.to_uppercase();
-    if up.contains("-SWAP") || up.contains("-FUTURES") || up.ends_with("-PERP") {
+    if up.contains("-SWAP")
+        || up.contains("-FUTURES")
+        || up.ends_with("-PERP")
+        || quantlab_core::parse_option_symbol(&up).is_some()
+        || ((up.ends_with("-C") || up.ends_with("-P")) && up.matches('-').count() >= 3)
+    {
         "cross".to_string()
     } else {
         "cash".to_string()
@@ -981,5 +986,56 @@ impl BrokerAdapter for OkxAdapter {
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
         Ok(crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await)
+    }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &quantlab_core::ComboOrderRequest,
+        ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        if combo.legs.len() < 2 || combo.legs.len() > 4 {
+            bail!(
+                "OKX V5 combo requires 2 to 4 legs (got {})",
+                combo.legs.len()
+            );
+        }
+        let mut warnings = vec![
+            "Legged execution warning: OKX V5 submits multi-leg option combos sequentially with best-effort rollback on leg failure".to_string(),
+        ];
+        let mut submitted = Vec::with_capacity(combo.legs.len());
+        for (idx, leg) in combo.legs.iter().enumerate() {
+            let mut req = OrderRequest::simple(
+                leg.symbol.to_uppercase(),
+                leg.side,
+                OrderType::Market,
+                combo.quantity * (leg.ratio.max(1) as f64),
+            );
+            req.td_mode = Some("cross".to_string());
+            req.tag = if combo.tag.is_empty() {
+                format!("combo-okx-leg{}", idx + 1)
+            } else {
+                combo.tag.clone()
+            };
+            match self.submit_order(&req, ref_price).await {
+                Ok(ord) => submitted.push(ord),
+                Err(err) => {
+                    for prev in &submitted {
+                        if let Err(ce) = self.cancel_order(&prev.id).await {
+                            warnings.push(format!(
+                                "Rollback cancel failed for leg {} ({}): {ce}",
+                                prev.symbol, prev.id
+                            ));
+                        }
+                    }
+                    bail!(
+                        "OKX combo aborted on leg {} ({}): {err} (attempted rollback on {} prior legs)",
+                        idx + 1,
+                        leg.symbol,
+                        submitted.len()
+                    );
+                }
+            }
+        }
+        Ok((submitted, warnings))
     }
 }

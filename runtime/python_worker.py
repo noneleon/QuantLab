@@ -149,9 +149,18 @@ class PortfolioView:
         self.unrealized_pnl: float = float(d.get("unrealized_pnl", 0.0))
         self.realized_pnl: float = float(d.get("realized_pnl", 0.0))
         self.total_fees: float = float(d.get("total_fees", 0.0))
+        self.greeks: dict[str, Any] = dict(d.get("portfolio_greeks") or {})
+        self.stress_margin_req: float = float(d.get("stress_margin_req", 0.0))
         self._positions: dict[str, PositionView] = {
             k.upper(): PositionView(v) for k, v in (d.get("positions") or {}).items()
         }
+
+    def delta(self, underlying: str = "") -> float:
+        u = str(underlying).strip().upper()
+        if not u:
+            return float(self.greeks.get("net_delta_dollars", 0.0))
+        by_u = self.greeks.get("by_underlying") or {}
+        return float((by_u.get(u) or {}).get("net_delta_dollars", 0.0))
 
     @property
     def invested(self) -> bool:
@@ -870,6 +879,88 @@ class QCAlgorithm:
                     "rights": list(rights) if rights is not None else None,
                 },
             }
+        )
+
+    def submit_combo(
+        self,
+        underlying: str,
+        legs: list[dict[str, Any]],
+        quantity: float = 1.0,
+        kind: str = "custom",
+        net_limit_price: float | None = None,
+        tag: str = "",
+        combo_id: str | None = None,
+    ) -> None:
+        norm_legs = []
+        for leg in legs:
+            norm_legs.append(
+                {
+                    "symbol": str(leg["symbol"]).upper(),
+                    "side": str(leg.get("side", "buy")).lower(),
+                    "ratio": max(1, int(leg.get("ratio", 1))),
+                    "con_id": int(leg["con_id"]) if leg.get("con_id") else None,
+                }
+            )
+        self._actions.append(
+            {
+                "action": "submit_combo",
+                "combo": {
+                    "combo_id": combo_id,
+                    "kind": str(kind).lower(),
+                    "underlying": str(underlying).upper(),
+                    "quantity": abs(float(quantity)),
+                    "legs": norm_legs,
+                    "net_limit_price": float(net_limit_price) if net_limit_price is not None else None,
+                    "tag": str(tag),
+                },
+            }
+        )
+
+    def iron_condor(
+        self,
+        underlying: str,
+        long_put: str,
+        short_put: str,
+        short_call: str,
+        long_call: str,
+        quantity: float = 1.0,
+        min_credit: float | None = None,
+        tag: str = "",
+    ) -> None:
+        net_lim = -abs(float(min_credit)) if (min_credit is not None and float(min_credit) > 0.0) else None
+        self.submit_combo(
+            underlying=underlying,
+            kind="iron_condor",
+            quantity=quantity,
+            net_limit_price=net_lim,
+            tag=tag,
+            legs=[
+                {"symbol": long_put, "side": "buy", "ratio": 1},
+                {"symbol": short_put, "side": "sell", "ratio": 1},
+                {"symbol": short_call, "side": "sell", "ratio": 1},
+                {"symbol": long_call, "side": "buy", "ratio": 1},
+            ],
+        )
+
+    def vertical_spread(
+        self,
+        underlying: str,
+        buy_symbol: str,
+        sell_symbol: str,
+        quantity: float = 1.0,
+        net_limit_price: float | None = None,
+        tag: str = "",
+    ) -> None:
+        self.submit_combo(
+            underlying=underlying,
+            kind="vertical",
+            quantity=quantity,
+            net_limit_price=net_limit_price,
+            tag=tag,
+            legs=[
+                {"symbol": buy_symbol, "side": "buy", "ratio": 1},
+                {"symbol": sell_symbol, "side": "sell", "ratio": 1},
+            ],
         )
 
     def modify_order(

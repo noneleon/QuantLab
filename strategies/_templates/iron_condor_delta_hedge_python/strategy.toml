@@ -1,0 +1,16 @@
+name = "30-DTE Iron Condor & Delta Hedge (Python)"
+description = "Sells a 30-DTE ~20-Delta Iron Condor atomically using self.iron_condor() and dynamically Delta-hedges underlying exposure via self.portfolio.delta()."
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-spy-options"
+resolution = "daily"
+tags = ["python", "options", "iron-condor", "delta-hedge", "theta", "combo"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+target_dte = 30
+short_delta = 0.20
+wing_strikes = 1
+contracts = 1
+delta_hedge_threshold_dollars = 2500.0

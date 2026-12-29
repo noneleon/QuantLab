@@ -278,7 +278,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.1.0 (Multi-Currency FX Ledger + Auto Actions/Funding + Factor Tearsheet + Async Optimizer + IBKR Meta-Portfolio)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.2.0 (ExecAlgos TWAP/VWAP/POV/Iceberg + OptionChain/BSM/BAW/SVI + Atomic Multi-Leg Combos + SPAN Stress Margin)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },

@@ -704,6 +704,77 @@ impl RiskGate {
             }
         }
 
+        // Portfolio Greeks pre-trade caps (always exempt risk-reducing hedges/closes).
+        if !is_flatten_tag
+            && (self.config.max_abs_delta_dollars > 0.0
+                || self.config.max_abs_gamma_dollars > 0.0
+                || self.config.max_abs_vega_dollars > 0.0)
+        {
+            let ts_eval = rate_ts_ns.unwrap_or(portfolio.ts_ns);
+            let cur_g = &portfolio.portfolio_greeks;
+            let opt_spec = quantlab_core::parse_option_symbol(&sym);
+            let signed_q = match req.side {
+                OrderSide::Buy => req.quantity,
+                OrderSide::Sell => -req.quantity,
+            };
+            let und_spot = opt_spec
+                .as_ref()
+                .and_then(|s| {
+                    portfolio
+                        .positions
+                        .get(&s.underlying)
+                        .map(|p| p.market_price)
+                })
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(ref_price.max(price));
+            let leg_in = quantlab_core::ClusterLegInput {
+                symbol: sym.clone(),
+                quantity: signed_q,
+                mark_price: price,
+                spot_price: und_spot,
+                implied_vol: 0.30,
+                contract_multiplier: opt_spec
+                    .as_ref()
+                    .map(|s| s.multiplier)
+                    .unwrap_or(props.contract_multiplier),
+                fx_rate_to_base: props.fx_rate_to_base,
+                option_spec: opt_spec,
+            };
+            let (d_delta, d_gamma, d_vega, _) =
+                quantlab_core::compute_leg_dollar_greeks(&leg_in, ts_eval, 0.045, 0.0);
+
+            let proj_d = cur_g.net_delta_dollars + d_delta;
+            if self.config.max_abs_delta_dollars > 0.0
+                && proj_d.abs() > self.config.max_abs_delta_dollars + 1e-6
+                && proj_d.abs() > cur_g.net_delta_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Portfolio Delta cap breached: projected |${proj_d:.2}| > max_abs_delta_dollars ${:.2}",
+                    self.config.max_abs_delta_dollars
+                ));
+            }
+            let proj_g = cur_g.net_gamma_1pct_dollars + d_gamma;
+            if self.config.max_abs_gamma_dollars > 0.0
+                && proj_g.abs() > self.config.max_abs_gamma_dollars + 1e-6
+                && proj_g.abs() > cur_g.net_gamma_1pct_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Portfolio Gamma cap breached: projected |${proj_g:.2}| > max_abs_gamma_dollars ${:.2}",
+                    self.config.max_abs_gamma_dollars
+                ));
+            }
+            let proj_v = cur_g.net_vega_1vol_dollars + d_vega;
+            if self.config.max_abs_vega_dollars > 0.0
+                && proj_v.abs() > self.config.max_abs_vega_dollars + 1e-6
+                && proj_v.abs() > cur_g.net_vega_1vol_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Portfolio Vega cap breached: projected |${proj_v:.2}| > max_abs_vega_dollars ${:.2}",
+                    self.config.max_abs_vega_dollars
+                ));
+            }
+        }
+
         if let Some(ts_ns) = rate_ts_ns {
             if !is_reducing && !is_flatten_tag {
                 let rate_dec = self.check_and_record_order_rate(ts_ns);
@@ -713,6 +784,77 @@ impl RiskGate {
             }
         }
 
+        RiskDecision::allow()
+    }
+
+    /// Atomic pre-trade risk check for a multi-leg option / stock+option combo order.
+    pub fn check_combo_order(
+        &self,
+        leg_inputs: &[quantlab_core::ClusterLegInput],
+        portfolio: &PortfolioSnapshot,
+        tag: &str,
+        ts_ns: i64,
+    ) -> RiskDecision {
+        let is_flatten_tag = is_flatten_order_tag(tag);
+        if self.config.kill_switch_active && !is_flatten_tag {
+            return RiskDecision::reject("KILL SWITCH ACTIVE — all new combo orders blocked");
+        }
+        if !is_flatten_tag && self.daily_loss_triggered {
+            return RiskDecision::reject(
+                "Daily loss limit circuit breaker active — new combo orders blocked",
+            );
+        }
+        if !is_flatten_tag
+            && (self.config.max_abs_delta_dollars > 0.0
+                || self.config.max_abs_gamma_dollars > 0.0
+                || self.config.max_abs_vega_dollars > 0.0)
+        {
+            let cur_g = &portfolio.portfolio_greeks;
+            let (mut d_delta, mut d_gamma, mut d_vega) = (0.0, 0.0, 0.0);
+            for leg in leg_inputs {
+                let (dd, dg, dv, _) =
+                    quantlab_core::compute_leg_dollar_greeks(leg, ts_ns, 0.045, 0.0);
+                d_delta += dd;
+                d_gamma += dg;
+                d_vega += dv;
+            }
+            let proj_d = cur_g.net_delta_dollars + d_delta;
+            if self.config.max_abs_delta_dollars > 0.0
+                && proj_d.abs() > self.config.max_abs_delta_dollars + 1e-6
+                && proj_d.abs() > cur_g.net_delta_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Combo Delta cap breached: projected |${proj_d:.2}| > max_abs_delta_dollars ${:.2}",
+                    self.config.max_abs_delta_dollars
+                ));
+            }
+            let proj_g = cur_g.net_gamma_1pct_dollars + d_gamma;
+            if self.config.max_abs_gamma_dollars > 0.0
+                && proj_g.abs() > self.config.max_abs_gamma_dollars + 1e-6
+                && proj_g.abs() > cur_g.net_gamma_1pct_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Combo Gamma cap breached: projected |${proj_g:.2}| > max_abs_gamma_dollars ${:.2}",
+                    self.config.max_abs_gamma_dollars
+                ));
+            }
+            let proj_v = cur_g.net_vega_1vol_dollars + d_vega;
+            if self.config.max_abs_vega_dollars > 0.0
+                && proj_v.abs() > self.config.max_abs_vega_dollars + 1e-6
+                && proj_v.abs() > cur_g.net_vega_1vol_dollars.abs() + 1e-6
+            {
+                return RiskDecision::reject(format!(
+                    "Combo Vega cap breached: projected |${proj_v:.2}| > max_abs_vega_dollars ${:.2}",
+                    self.config.max_abs_vega_dollars
+                ));
+            }
+        }
+        if !is_flatten_tag {
+            let rate_dec = self.check_and_record_order_rate(ts_ns);
+            if !rate_dec.approved {
+                return rate_dec;
+            }
+        }
         RiskDecision::allow()
     }
 }
@@ -1045,5 +1187,95 @@ mod tests {
             ..bad_fill
         };
         assert!(gate.record_arrival_slippage(&good_fill, 100.0).is_none());
+    }
+
+    #[test]
+    fn span_stress_margin_bounded_for_iron_condor_vs_naked_short_and_greeks_caps_exempt_hedges() {
+        use quantlab_core::{
+            compute_portfolio_greeks_and_stress_margin, parse_option_symbol, ymd_to_expiry_ts_ns,
+            ClusterLegInput,
+        };
+
+        let ts_ns = ymd_to_expiry_ts_ns(20261118, 21, 0).expect("valid date"); // ~30 days before 2026-12-18
+        let spot = 500.0;
+        let mk_leg = |sym: &str, qty: f64| ClusterLegInput {
+            symbol: sym.to_string(),
+            quantity: qty,
+            mark_price: 2.0,
+            spot_price: spot,
+            implied_vol: 0.25,
+            contract_multiplier: 100.0,
+            fx_rate_to_base: 1.0,
+            option_spec: parse_option_symbol(sym),
+        };
+
+        // 1. Defined-risk $5-wide Iron Condor (480/485 P, 515/520 C)
+        let ic_legs = vec![
+            mk_leg("SPY-20261218-480-P", 1.0),
+            mk_leg("SPY-20261218-485-P", -1.0),
+            mk_leg("SPY-20261218-515-C", -1.0),
+            mk_leg("SPY-20261218-520-C", 1.0),
+        ];
+        let (ic_greeks, ic_margin) =
+            compute_portfolio_greeks_and_stress_margin(&ic_legs, ts_ns, 0.045, 0.0);
+        assert!(
+            ic_margin > 0.0 && ic_margin <= 500.0 + 1e-3,
+            "Defined-risk $5-wide Iron Condor stress margin must be bounded <= $500, got {ic_margin}"
+        );
+
+        // 2. Unhedged naked short 485 Put triggers full -15% / +25% IV stress margin (> 10x IC margin!)
+        let naked_legs = vec![mk_leg("SPY-20261218-485-P", -1.0)];
+        let (naked_greeks, naked_margin) =
+            compute_portfolio_greeks_and_stress_margin(&naked_legs, ts_ns, 0.045, 0.0);
+        assert!(
+            naked_margin > 4_000.0 && naked_margin > ic_margin * 8.0,
+            "Naked short put stress margin ({naked_margin}) must dominate Iron Condor margin ({ic_margin})"
+        );
+        assert!(
+            naked_greeks.net_vega_1vol_dollars < ic_greeks.net_vega_1vol_dollars,
+            "Naked short put carries much larger negative Vega exposure"
+        );
+
+        // 3. Greeks-aware RiskGate enforces max_abs_delta_dollars, max_abs_gamma_dollars, max_abs_vega_dollars
+        //    while exempting risk-reducing Delta hedge orders.
+        let mut rcfg = RiskConfig::default();
+        rcfg.max_abs_delta_dollars = 5_000.0;
+        rcfg.max_abs_gamma_dollars = 100.0;
+        rcfg.max_abs_vega_dollars = 20.0;
+        let gate = RiskGate::new(rcfg, 100_000.0);
+        let mut snap = snap_with(100_000.0, vec![("SPY", 40.0, 500.0)]);
+        snap.ts_ns = ts_ns;
+        snap.portfolio_greeks.net_delta_dollars = 20_000.0; // already above $5k cap!
+
+        // Adding MORE positive Delta must be rejected
+        let add_long = OrderRequest::simple("SPY".into(), OrderSide::Buy, OrderType::Market, 10.0);
+        let dec_bad = gate.check_order(&add_long, 500.0, &snap, &ExecutionConfig::default(), &[]);
+        assert!(
+            !dec_bad.approved && dec_bad.reason.unwrap_or_default().contains("Delta cap"),
+            "Increasing Delta above cap must reject"
+        );
+
+        // Selling SPY to hedge Delta back toward zero MUST be approved!
+        let hedge_sell =
+            OrderRequest::simple("SPY".into(), OrderSide::Sell, OrderType::Market, 20.0);
+        let dec_ok = gate.check_order(&hedge_sell, 500.0, &snap, &ExecutionConfig::default(), &[]);
+        assert!(
+            dec_ok.approved,
+            "Risk-reducing Delta hedge must be exempt from Delta cap: {:?}",
+            dec_ok.reason
+        );
+
+        // Selling a naked short option exceeding Vega/Gamma caps must be rejected
+        let short_opt = OrderRequest::simple(
+            "SPY-20261218-500-C".into(),
+            OrderSide::Sell,
+            OrderType::Market,
+            5.0,
+        );
+        let dec_vega = gate.check_order(&short_opt, 10.0, &snap, &ExecutionConfig::default(), &[]);
+        assert!(
+            !dec_vega.approved,
+            "Opening short option breaching Vega/Gamma cap must reject"
+        );
     }
 }

@@ -399,6 +399,7 @@ pub fn run_backtest(
                 Some((bid, ask))
             }
             MarketEvent::OptionChain(ch) => {
+                portfolio.update_option_chain(ch);
                 for c in &ch.contracts {
                     let mid = c.mid();
                     if mid > 0.0 {
@@ -969,6 +970,68 @@ fn process_actions(
             StrategyActionKind::CancelAlgoOrder { parent_id } => {
                 for cid in algo_scheduler.cancel_algo(parent_id, ts_ns) {
                     matcher.cancel_order_tracked(&cid, ts_ns, risk);
+                }
+            }
+            StrategyActionKind::SubmitCombo { combo } if allow_orders => {
+                let (orders, _fills, warn_opt) =
+                    matcher.submit_combo(combo, ts_ns, last_prices, risk, portfolio);
+                if let Some(msg) = warn_opt {
+                    push_log(logs, ts_ns, "WARN", msg, stream_tx, run_id);
+                }
+                if !orders.is_empty() && depth < MAX_EVENT_CHAIN_DEPTH {
+                    portfolio.mark_to_market(last_prices);
+                    let after_snap = portfolio.snapshot(ts_ns);
+                    let mut follow_all = Vec::new();
+                    {
+                        let view = RuntimeContextView {
+                            ts_ns,
+                            is_warming_up,
+                            portfolio: &after_snap,
+                            indicators,
+                            microstructure,
+                            last_prices,
+                            object_store,
+                            history: Some(shared_history),
+                        };
+                        for ord in &orders {
+                            if ord.status == quantlab_core::OrderStatus::Filled
+                                || ord.status == quantlab_core::OrderStatus::RiskRejected
+                            {
+                                if let Ok(follow) = runtime.on_order_event(ord, &view) {
+                                    follow_all.extend(follow);
+                                }
+                            }
+                        }
+                    }
+                    if !follow_all.is_empty() {
+                        process_actions(
+                            follow_all,
+                            is_warming_up,
+                            is_bar_event,
+                            depth + 1,
+                            ts_ns,
+                            cur_sym,
+                            cur_px,
+                            bid_ask,
+                            runtime,
+                            indicators,
+                            microstructure,
+                            consolidators,
+                            schedules,
+                            risk,
+                            matcher,
+                            algo_scheduler,
+                            portfolio,
+                            last_prices,
+                            object_store,
+                            shared_history,
+                            dirty_store_keys,
+                            logs,
+                            plots,
+                            stream_tx,
+                            run_id,
+                        )?;
+                    }
                 }
             }
             StrategyActionKind::QuoteTwoSided {

@@ -513,6 +513,23 @@ impl SymbolPropertiesRegistry {
             p.fx_rate_to_base = self.fx_rate_for(&p);
             return p;
         }
+        if let Some(spec) = crate::options::parse_option_symbol(&key) {
+            let mut opt_props = SymbolProperties {
+                symbol: key,
+                asset_class: AssetClass::OptionContract,
+                quote_currency: "USD".to_string(),
+                fx_rate_to_base: 1.0,
+                contract_multiplier: spec.multiplier,
+                tick_size: 0.01,
+                lot_size: 1.0,
+                min_order_qty: 1.0,
+                min_notional: 0.0,
+                initial_margin_rate: 1.0,
+                maintenance_margin_rate: 1.0,
+            };
+            opt_props.fx_rate_to_base = self.fx_rate_for(&opt_props);
+            return opt_props;
+        }
         let mut preset =
             SymbolProperties::preset_for_with_asset_hint(&key, self.default_asset_class);
         preset.fx_rate_to_base = self.fx_rate_for(&preset);

@@ -530,6 +530,15 @@ pub struct IbkrWireOrder {
     pub display_size: i32,
 }
 
+/// Single constituent leg for an IBKR native `BAG` combo contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IbkrComboLeg {
+    pub con_id: i64,
+    pub ratio: i32,
+    pub action: String, // "BUY" | "SELL"
+    pub exchange: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IbkrOpenOrderSummary {
     pub order_id: i64,
@@ -1159,6 +1168,18 @@ impl IbkrSocket {
         self.send_fields(&fields).await
     }
 
+    /// Places a native multi-leg IBKR `BAG` combo order with encoded `ComboLeg` descriptors.
+    pub async fn place_combo_order(
+        &mut self,
+        bag_contract: &IbkrContractSpec,
+        combo_legs: &[IbkrComboLeg],
+        order: &IbkrWireOrder,
+    ) -> Result<()> {
+        let fields =
+            encode_bag_place_order_fields(self.server_version, bag_contract, combo_legs, order);
+        self.send_fields(&fields).await
+    }
+
     pub async fn cancel_order(&mut self, order_id: i64) -> Result<()> {
         let mut f = vec!["4".to_string(), "1".to_string(), order_id.to_string()];
         if self.server_version >= 169 {
@@ -1347,6 +1368,164 @@ pub fn encode_place_order_fields(
     }
     if server_version >= 169 {
         f.push(String::new()); // manualOrderTime
+    }
+    f
+}
+
+/// Encodes `PLACE_ORDER` (msg_id = 3) for an IBKR native `BAG` multi-leg combo contract,
+/// matching TWS API v157..176 positional layout with `comboLegs`, `orderComboLegs`, and
+/// `smartComboRoutingParams` blocks.
+pub fn encode_bag_place_order_fields(
+    server_version: i32,
+    bag_contract: &IbkrContractSpec,
+    combo_legs: &[IbkrComboLeg],
+    order: &IbkrWireOrder,
+) -> Vec<String> {
+    let mut bag = bag_contract.clone();
+    bag.sec_type = "BAG".to_string();
+    if bag.exchange.is_empty() {
+        bag.exchange = "SMART".to_string();
+    }
+    let mut f = Vec::with_capacity(140 + combo_legs.len() * 8);
+    f.push("3".into()); // PLACE_ORDER
+    f.push(order.order_id.to_string());
+    bag.push_wire_fields(&mut f);
+    f.push(String::new()); // secIdType
+    f.push(String::new()); // secId
+    f.push(order.action.clone());
+    f.push(format_ib_float(order.total_quantity));
+    f.push(order.order_type.clone());
+    f.push(order.lmt_price.map(format_ib_float).unwrap_or_default());
+    f.push(order.aux_price.map(format_ib_float).unwrap_or_default());
+    f.push(order.tif.clone());
+    f.push(order.oca_group.clone());
+    f.push(order.account.clone());
+    f.push("O".into()); // openClose
+    f.push("0".into()); // origin = Customer
+    f.push(order.order_ref.clone());
+    f.push(bool_str(order.transmit));
+    f.push(order.parent_id.to_string());
+    f.push("0".into()); // blockOrder
+    f.push("0".into()); // sweepToFill
+    f.push(order.display_size.max(0).to_string()); // displaySize
+    f.push("0".into()); // triggerMethod
+    f.push(bool_str(order.outside_rth));
+    f.push("0".into()); // hidden
+                        // BAG-specific comboLegs block per TWS API v100+ EClient::placeOrder
+    f.push(String::new()); // comboLegsDescrip
+    f.push(combo_legs.len().to_string());
+    for leg in combo_legs {
+        f.push(leg.con_id.to_string());
+        f.push(leg.ratio.max(1).to_string());
+        f.push(leg.action.clone());
+        f.push(if leg.exchange.is_empty() {
+            bag.exchange.clone()
+        } else {
+            leg.exchange.clone()
+        });
+        f.push("0".into()); // openClose = SAME
+        f.push("0".into()); // shortSaleSlot
+        f.push(String::new()); // designatedLocation
+        f.push("-1".into()); // exemptCode
+    }
+    f.push("0".into()); // orderComboLegsCount
+    f.push("0".into()); // smartComboRoutingParamsCount
+    f.push(String::new()); // deprecated sharesAllocation
+    f.push("0".into()); // discretionaryAmt
+    f.push(String::new()); // goodAfterTime
+    f.push(String::new()); // goodTillDate
+    f.push(String::new()); // faGroup
+    f.push(String::new()); // faMethod
+    f.push(String::new()); // faPercentage
+    if server_version < 177 {
+        f.push(String::new()); // faProfile
+    }
+    f.push(String::new()); // modelCode
+    f.push("0".into()); // shortSaleSlot
+    f.push(String::new()); // designatedLocation
+    f.push("-1".into()); // exemptCode
+    f.push(order.oca_type.to_string());
+    f.push(String::new()); // rule80A
+    f.push(String::new()); // settlingFirm
+    f.push("0".into()); // allOrNone
+    f.push(String::new()); // minQty
+    f.push(String::new()); // percentOffset
+    f.push("0".into()); // eTradeOnly
+    f.push("0".into()); // firmQuoteOnly
+    f.push(String::new()); // nbboPriceCap
+    f.push("0".into()); // auctionStrategy
+    f.push(String::new()); // startingPrice
+    f.push(String::new()); // stockRefPrice
+    f.push(String::new()); // delta
+    f.push(String::new()); // stockRangeLower
+    f.push(String::new()); // stockRangeUpper
+    f.push("0".into()); // overridePercentageConstraints
+    f.push(String::new()); // volatility
+    f.push(String::new()); // volatilityType
+    f.push(String::new()); // deltaNeutralOrderType
+    f.push(String::new()); // deltaNeutralAuxPrice
+    f.push("0".into()); // continuousUpdate
+    f.push(String::new()); // referencePriceType
+    f.push(String::new()); // trailStopPrice
+    f.push(
+        order
+            .trailing_percent
+            .map(format_ib_float)
+            .unwrap_or_default(),
+    );
+    f.push(String::new()); // scaleInitLevelSize
+    f.push(String::new()); // scaleSubsLevelSize
+    f.push(String::new()); // scalePriceIncrement
+    f.push(String::new()); // scaleTable
+    f.push(String::new()); // activeStartTime
+    f.push(String::new()); // activeStopTime
+    f.push(String::new()); // hedgeType
+    f.push("0".into()); // optOutSmartRouting
+    f.push(String::new()); // clearingAccount
+    f.push(String::new()); // clearingIntent
+    f.push("0".into()); // notHeld
+    f.push("0".into()); // deltaNeutralContract
+    f.push(String::new()); // algoStrategy
+    f.push(String::new()); // algoId
+    f.push("0".into()); // whatIf
+    f.push(String::new()); // orderMiscOptions
+    f.push("0".into()); // solicited
+    f.push("0".into()); // randomizeSize
+    f.push("0".into()); // randomizePrice
+    f.push("0".into()); // conditions length
+    f.push(String::new()); // adjustedOrderType
+    f.push(String::new()); // triggerPrice
+    f.push(String::new()); // lmtPriceOffset
+    f.push(String::new()); // adjustedStopPrice
+    f.push(String::new()); // adjustedStopLimitPrice
+    f.push(String::new()); // adjustedTrailingAmount
+    f.push("0".into()); // adjustableTrailingUnit
+    f.push(String::new()); // extOperator
+    f.push(String::new()); // softDollarTier.name
+    f.push(String::new()); // softDollarTier.val
+    f.push(String::new()); // cashQty
+    f.push(String::new()); // mifid2DecisionMaker
+    f.push(String::new()); // mifid2DecisionAlgo
+    f.push(String::new()); // mifid2ExecutionTrader
+    f.push(String::new()); // mifid2ExecutionAlgo
+    f.push("0".into()); // dontUseAutoPriceForHedge
+    f.push("0".into()); // isOmsContainer
+    f.push("0".into()); // discretionaryUpToLimitPrice
+    f.push("0".into()); // usePriceMgmtAlgo
+    if server_version >= 158 {
+        f.push(String::new());
+    }
+    if server_version >= 160 {
+        f.push(String::new());
+    }
+    if server_version >= 162 {
+        f.push("0".into());
+    }
+    if server_version >= 166 {
+        f.push(String::new());
+    }
+    if server_version >= 169 {
+        f.push(String::new());
     }
     f
 }

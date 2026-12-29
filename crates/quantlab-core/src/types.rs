@@ -428,6 +428,10 @@ pub struct PortfolioSnapshot {
     pub base_currency: String,
     #[serde(default)]
     pub cash_balances: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub portfolio_greeks: crate::options::PortfolioGreeks,
+    #[serde(default)]
+    pub stress_margin_req: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -670,6 +674,12 @@ pub struct RiskConfig {
     pub cancel_ratio_min_orders: u32,
     /// Adverse arrival slippage threshold in bps triggering warning/anomaly guard (0 = disabled).
     pub max_realized_slippage_bps: f64,
+    /// Maximum absolute portfolio net dollar Delta exposure (0 = disabled).
+    pub max_abs_delta_dollars: f64,
+    /// Maximum absolute portfolio 1% Gamma dollar exposure (0 = disabled).
+    pub max_abs_gamma_dollars: f64,
+    /// Maximum absolute portfolio 1-vol-point Vega dollar exposure (0 = disabled).
+    pub max_abs_vega_dollars: f64,
 }
 
 fn default_max_order_qty() -> f64 {
@@ -705,6 +715,9 @@ impl Default for RiskConfig {
             max_cancel_to_fill_ratio: 0.0,
             cancel_ratio_min_orders: 20,
             max_realized_slippage_bps: 0.0,
+            max_abs_delta_dollars: 0.0,
+            max_abs_gamma_dollars: 0.0,
+            max_abs_vega_dollars: 0.0,
         }
     }
 }
@@ -947,6 +960,9 @@ pub enum StrategyActionKind {
     },
     SetOptionFilter {
         filter: crate::options::OptionChainFilter,
+    },
+    SubmitCombo {
+        combo: crate::options::ComboOrderRequest,
     },
     Log {
         level: String,

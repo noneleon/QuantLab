@@ -1,0 +1,15 @@
+name = "SVI Vol-Surface Market Maker (Rhai μs)"
+description = "Sub-millisecond option market maker quoting two-sided near-ATM contracts with Vanna/Gamma-weighted inventory skew against real-time portfolio Delta."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-spy-options"
+resolution = "daily"
+tags = ["rhai", "options", "market-making", "svi", "vanna", "gamma", "hft"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+quote_qty = 1.0
+edge_bps = 150.0
+skew_per_10k_delta_bps = 40.0
+max_abs_contracts = 4.0

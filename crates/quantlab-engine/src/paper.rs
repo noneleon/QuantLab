@@ -2609,6 +2609,36 @@ async fn execute_broker_action_queue(
                     open_orders.remove(&cid);
                 }
             }
+            StrategyActionKind::SubmitCombo { combo } if allow_orders => {
+                let ref_px = last_prices
+                    .get(&combo.underlying.to_uppercase())
+                    .copied()
+                    .unwrap_or(default_ref_price);
+                match adapter.submit_combo(&combo, ref_px).await {
+                    Ok((placed, warns)) => {
+                        for w in warns {
+                            logs.push(LogEntry {
+                                ts_ns,
+                                level: "WARN".into(),
+                                message: w,
+                            });
+                        }
+                        for o in placed {
+                            push_broker_order_ring(o, open_orders, recent_orders);
+                        }
+                    }
+                    Err(err) => {
+                        logs.push(LogEntry {
+                            ts_ns,
+                            level: "WARN".into(),
+                            message: format!(
+                                "Broker combo error ({}): {err}",
+                                adapter.venue().label()
+                            ),
+                        });
+                    }
+                }
+            }
             StrategyActionKind::QuoteTwoSided {
                 symbol: qsym,
                 bid_price,
@@ -3399,6 +3429,35 @@ async fn run_local_paper_session(
                         StrategyActionKind::CancelAlgoOrder { parent_id } => {
                             for cid in algo_scheduler.cancel_algo(&parent_id, ts_ns) {
                                 matcher.cancel_order_tracked(&cid, ts_ns, &risk);
+                            }
+                        }
+                        StrategyActionKind::SubmitCombo { combo } if allow_orders => {
+                            let (orders, _fills, warn_opt) = matcher.submit_combo(&combo, ts_ns, &last_prices, &risk, &mut portfolio);
+                            if let Some(msg) = warn_opt {
+                                logs.push(LogEntry { ts_ns, level: "WARN".into(), message: msg });
+                            }
+                            if !orders.is_empty() {
+                                portfolio.mark_to_market(&last_prices);
+                                let after = portfolio.snapshot(ts_ns);
+                                for ord in &orders {
+                                    if ord.status == OrderStatus::Filled || ord.status == OrderStatus::RiskRejected {
+                                        for next_a in dispatch_live_order_event(
+                                            runtime.as_mut(),
+                                            ord,
+                                            ts_ns,
+                                            &after,
+                                            &indicators,
+                                            &microstructure,
+                                            &last_prices,
+                                            &mut object_store,
+                                            persist_store.as_ref(),
+                                            &primitives.shared_history,
+                                            &mut logs,
+                                        ) {
+                                            queue.push_back((next_a, depth + 1));
+                                        }
+                                    }
+                                }
                             }
                         }
                         StrategyActionKind::SubmitOrder { request } if allow_orders => {
@@ -4426,6 +4485,81 @@ async fn dispatch_ibkr_strategy_actions(
                             risk, snap, oms, logs, alerts,
                         )
                         .await;
+                    }
+                }
+            }
+            StrategyActionKind::SubmitCombo { combo } => {
+                if combo.legs.len() >= 2 && combo.legs.len() <= 4 && !risk.config.kill_switch_active
+                {
+                    let bag_id = sock.allocate_order_id();
+                    let underlying = combo.underlying.trim().to_uppercase();
+                    let bag_contract = crate::ibkr::IbkrContractSpec {
+                        con_id: 0,
+                        symbol: underlying.clone(),
+                        sec_type: "BAG".into(),
+                        last_trade_date_or_contract_month: String::new(),
+                        strike: 0.0,
+                        right: String::new(),
+                        multiplier: String::new(),
+                        exchange: "SMART".into(),
+                        primary_exchange: String::new(),
+                        currency: ibkr_cfg.currency.clone(),
+                        local_symbol: String::new(),
+                        trading_class: String::new(),
+                    };
+                    let ib_legs: Vec<crate::ibkr::IbkrComboLeg> = combo
+                        .legs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| crate::ibkr::IbkrComboLeg {
+                            con_id: l.con_id.unwrap_or(900_000 + i as i64),
+                            ratio: l.ratio.max(1) as i32,
+                            action: match l.side {
+                                OrderSide::Buy => "BUY".into(),
+                                OrderSide::Sell => "SELL".into(),
+                            },
+                            exchange: "SMART".into(),
+                        })
+                        .collect();
+                    let wire_ord = crate::ibkr::IbkrWireOrder {
+                        order_id: bag_id,
+                        action: "BUY".into(),
+                        total_quantity: combo.quantity,
+                        order_type: if combo.net_limit_price.is_some() {
+                            "LMT".into()
+                        } else {
+                            "MKT".into()
+                        },
+                        lmt_price: combo.net_limit_price,
+                        aux_price: None,
+                        trailing_percent: None,
+                        tif: "DAY".into(),
+                        oca_group: String::new(),
+                        oca_type: 0,
+                        account: sock.verified_account.clone(),
+                        order_ref: format!("ql:bag:{bag_id}"),
+                        transmit: true,
+                        parent_id: 0,
+                        outside_rth: ibkr_cfg.outside_rth,
+                        display_size: 0,
+                    };
+                    match sock
+                        .place_combo_order(&bag_contract, &ib_legs, &wire_ord)
+                        .await
+                    {
+                        Ok(()) => logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "INFO".into(),
+                            message: format!(
+                                "Submitted IBKR BAG combo #{bag_id} for {underlying} ({} legs)",
+                                ib_legs.len()
+                            ),
+                        }),
+                        Err(err) => logs.push(LogEntry {
+                            ts_ns: now_ns(),
+                            level: "WARN".into(),
+                            message: format!("IBKR BAG combo submit failed: {err}"),
+                        }),
                     }
                 }
             }

@@ -539,4 +539,135 @@ impl BrokerAdapter for IbkrTwsAdapter {
             Ok(Err(e)) => Ok(Some(BrokerEvent::Disconnected(e.to_string()))),
         }
     }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &quantlab_core::ComboOrderRequest,
+        _ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        let sock = self
+            .socket
+            .as_mut()
+            .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
+        if combo.legs.len() < 2 || combo.legs.len() > 4 {
+            anyhow::bail!(
+                "IBKR BAG combo requires 2 to 4 legs (got {})",
+                combo.legs.len()
+            );
+        }
+        let ts_ns = now_ns();
+        self.order_seq += 1;
+        let bag_id = sock.allocate_order_id();
+        let order_ref = format!("ql:bag:{}", self.order_seq);
+        let underlying = combo.underlying.trim().to_uppercase();
+        let bag_contract = crate::ibkr::IbkrContractSpec {
+            con_id: 0,
+            symbol: underlying.clone(),
+            sec_type: "BAG".to_string(),
+            last_trade_date_or_contract_month: String::new(),
+            strike: 0.0,
+            right: String::new(),
+            multiplier: String::new(),
+            exchange: "SMART".to_string(),
+            primary_exchange: String::new(),
+            currency: if self.cfg.currency.trim().is_empty() {
+                "USD".to_string()
+            } else {
+                self.cfg.currency.trim().to_uppercase()
+            },
+            local_symbol: String::new(),
+            trading_class: String::new(),
+        };
+        let mut ib_legs = Vec::with_capacity(combo.legs.len());
+        let mut warnings = Vec::new();
+        for (idx, leg) in combo.legs.iter().enumerate() {
+            let sym = leg.symbol.trim().to_uppercase();
+            let con_id = leg
+                .con_id
+                .or_else(|| self.cfg.contracts.get(&sym).and_then(|o| o.con_id))
+                .unwrap_or_else(|| {
+                    warnings.push(format!(
+                        "IBKR BAG leg {} ({sym}) missing con_id; using placeholder id {}",
+                        idx + 1,
+                        900_000 + idx as i64
+                    ));
+                    900_000 + idx as i64
+                });
+            ib_legs.push(crate::ibkr::IbkrComboLeg {
+                con_id,
+                ratio: leg.ratio.max(1) as i32,
+                action: match leg.side {
+                    OrderSide::Buy => "BUY".to_string(),
+                    OrderSide::Sell => "SELL".to_string(),
+                },
+                exchange: "SMART".to_string(),
+            });
+        }
+        let wire_order = crate::ibkr::IbkrWireOrder {
+            order_id: bag_id,
+            action: "BUY".to_string(),
+            total_quantity: combo.quantity,
+            order_type: if combo.net_limit_price.is_some() {
+                "LMT".to_string()
+            } else {
+                "MKT".to_string()
+            },
+            lmt_price: combo.net_limit_price,
+            aux_price: None,
+            trailing_percent: None,
+            tif: "DAY".to_string(),
+            oca_group: String::new(),
+            oca_type: 0,
+            account: sock.verified_account.clone(),
+            order_ref: order_ref.clone(),
+            transmit: true,
+            parent_id: 0,
+            outside_rth: self.cfg.outside_rth,
+            display_size: 0,
+        };
+        sock.place_combo_order(&bag_contract, &ib_legs, &wire_order)
+            .await?;
+        let ql_id = format!("ib-bag-{bag_id}");
+        let ord = Order {
+            id: ql_id.clone(),
+            client_order_id: order_ref,
+            symbol: underlying,
+            side: OrderSide::Buy,
+            order_type: if combo.net_limit_price.is_some() {
+                OrderType::Limit
+            } else {
+                OrderType::Market
+            },
+            quantity: combo.quantity,
+            filled_qty: 0.0,
+            avg_fill_price: 0.0,
+            limit_price: combo.net_limit_price,
+            stop_price: None,
+            trailing_amount: None,
+            trailing_pct: None,
+            take_profit: None,
+            stop_loss: None,
+            oco_group: combo.combo_id.clone(),
+            time_in_force: quantlab_core::TimeInForce::Day,
+            post_only: false,
+            queue_ahead_qty: 0.0,
+            effective_ts_ns: ts_ns,
+            pending_cancel_ts_ns: None,
+            parent_algo_id: None,
+            status: OrderStatus::PendingSubmit,
+            fee: 0.0,
+            slippage: 0.0,
+            created_ts_ns: ts_ns,
+            updated_ts_ns: ts_ns,
+            reject_reason: None,
+            tag: if combo.tag.is_empty() {
+                format!("bag:{bag_id}")
+            } else {
+                combo.tag.clone()
+            },
+        };
+        self.ql_to_ib.insert(ql_id, bag_id);
+        self.open_orders.insert(bag_id, ord.clone());
+        Ok((vec![ord], warnings))
+    }
 }

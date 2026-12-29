@@ -1285,6 +1285,309 @@ pub fn select_option_by_delta(
         })
 }
 
+/// Canonical multi-leg option / equity+option combo structure identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComboStrategyKind {
+    Vertical,
+    Straddle,
+    Strangle,
+    IronCondor,
+    Calendar,
+    CoveredCall,
+    #[default]
+    Custom,
+}
+
+/// Single leg inside a multi-leg atomic `ComboOrderRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComboLeg {
+    pub symbol: String,
+    pub side: crate::types::OrderSide,
+    #[serde(default = "default_ratio")]
+    pub ratio: u32,
+    /// Optional IBKR contract ID (`conId`) for native `BAG` combo routing.
+    #[serde(default)]
+    pub con_id: Option<i64>,
+}
+
+fn default_ratio() -> u32 {
+    1
+}
+
+/// Multi-leg atomic combo order specification (2 to 4 legs).
+/// `net_limit_price` is signed per 1x spread unit: positive = max net debit paid,
+/// negative = min net credit received (e.g., `-1.50` requires receiving >= $1.50 credit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComboOrderRequest {
+    #[serde(default)]
+    pub combo_id: Option<String>,
+    #[serde(default)]
+    pub kind: ComboStrategyKind,
+    pub underlying: String,
+    pub quantity: f64,
+    pub legs: Vec<ComboLeg>,
+    #[serde(default)]
+    pub net_limit_price: Option<f64>,
+    #[serde(default)]
+    pub tag: String,
+}
+
+/// Aggregated dollar-normalized Greeks for a single underlying cluster.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnderlyingGreeks {
+    pub underlying: String,
+    pub net_delta_dollars: f64,
+    pub net_gamma_1pct_dollars: f64,
+    pub net_vega_1vol_dollars: f64,
+    pub net_theta_daily_dollars: f64,
+}
+
+/// Portfolio-wide dollar-normalized Greeks converted into account `base_currency`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortfolioGreeks {
+    pub net_delta_dollars: f64,
+    pub net_gamma_1pct_dollars: f64,
+    pub net_vega_1vol_dollars: f64,
+    pub net_theta_daily_dollars: f64,
+    pub by_underlying: std::collections::BTreeMap<String, UnderlyingGreeks>,
+}
+
+/// Standard 7-point spot shock grid (-15% to +15%) for SPAN-inspired stress margining.
+pub const OPTION_STRESS_SPOT_SHOCKS: [f64; 7] = [-0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15];
+/// Standard 3-point multiplicative IV shock grid (-25%, 0%, +25%) for SPAN-inspired stress margining.
+pub const OPTION_STRESS_IV_SHOCKS: [f64; 3] = [-0.25, 0.0, 0.25];
+
+/// Single option or underlying leg input for Greeks aggregation and SPAN stress revaluation.
+#[derive(Debug, Clone)]
+pub struct ClusterLegInput {
+    pub symbol: String,
+    pub quantity: f64,
+    pub mark_price: f64,
+    pub spot_price: f64,
+    pub implied_vol: f64,
+    pub contract_multiplier: f64,
+    pub fx_rate_to_base: f64,
+    pub option_spec: Option<OptionSpec>,
+}
+
+/// Computes `(delta_dollars, gamma_1pct_dollars, vega_1vol_dollars, theta_daily_dollars)` for one position leg.
+pub fn compute_leg_dollar_greeks(
+    leg: &ClusterLegInput,
+    ts_ns: TimestampNs,
+    risk_free_rate: f64,
+    dividend_yield: f64,
+) -> (f64, f64, f64, f64) {
+    let fx = leg.fx_rate_to_base.max(1e-12);
+    if let Some(spec) = &leg.option_spec {
+        let spot = leg.spot_price.max(1e-8);
+        let t = ((spec.expiry_ts_ns - ts_ns) as f64 / (NS_PER_DAY * DAYS_PER_YEAR)).max(1e-6);
+        let sigma = if leg.implied_vol.is_finite() && leg.implied_vol > 1e-4 {
+            leg.implied_vol
+        } else {
+            0.30
+        };
+        let g = bsm_greeks(
+            spot,
+            spec.strike,
+            t,
+            risk_free_rate,
+            dividend_yield,
+            sigma,
+            spec.right,
+        );
+        let scale = leg.quantity * spec.multiplier * fx;
+        let delta_d = scale * g.delta * spot;
+        // Dealer convention: 1% dollar Gamma = Gamma * S * (0.01 * S) * scale
+        // (represents delta-dollar change per 1% underlying move).
+        let gamma_1pct_d = scale * g.gamma * spot * spot * 0.01;
+        let vega_1vol_d = scale * g.vega_per_vol_pt;
+        let theta_day_d = scale * g.theta_per_day;
+        (delta_d, gamma_1pct_d, vega_1vol_d, theta_day_d)
+    } else {
+        let mult = leg.contract_multiplier.max(1e-12);
+        let spot = if leg.spot_price.is_finite() && leg.spot_price > 0.0 {
+            leg.spot_price
+        } else {
+            leg.mark_price
+        };
+        let delta_d = leg.quantity * mult * spot * fx;
+        (delta_d, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Computes `(PortfolioGreeks, total_span_stress_margin_base)` across a slice of positions.
+/// Option clusters are evaluated across the 21-point Spot (`-15%..+15%`) x IV (`-25%, 0%, +25%`)
+/// scenario stress grid plus a 5% short-OTM minimum floor applied strictly to unhedged net short
+/// call/put exposure so defined-risk spreads and Iron Condors receive bounded offset margin.
+pub fn compute_portfolio_greeks_and_stress_margin(
+    legs: &[ClusterLegInput],
+    ts_ns: TimestampNs,
+    risk_free_rate: f64,
+    dividend_yield: f64,
+) -> (PortfolioGreeks, f64) {
+    let ns_per_year = NS_PER_DAY * DAYS_PER_YEAR;
+    let mut greeks = PortfolioGreeks::default();
+    let mut clusters: std::collections::BTreeMap<String, Vec<&ClusterLegInput>> =
+        std::collections::BTreeMap::new();
+    let mut option_underlyings: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    for leg in legs {
+        if leg.quantity.abs() <= 1e-12 {
+            continue;
+        }
+        let und = if let Some(spec) = &leg.option_spec {
+            option_underlyings.insert(spec.underlying.clone());
+            spec.underlying.clone()
+        } else {
+            leg.symbol.to_uppercase()
+        };
+        let (dd, gd, vd, td) =
+            compute_leg_dollar_greeks(leg, ts_ns, risk_free_rate, dividend_yield);
+        greeks.net_delta_dollars += dd;
+        greeks.net_gamma_1pct_dollars += gd;
+        greeks.net_vega_1vol_dollars += vd;
+        greeks.net_theta_daily_dollars += td;
+        let entry = greeks
+            .by_underlying
+            .entry(und.clone())
+            .or_insert_with(|| UnderlyingGreeks {
+                underlying: und.clone(),
+                ..Default::default()
+            });
+        entry.net_delta_dollars += dd;
+        entry.net_gamma_1pct_dollars += gd;
+        entry.net_vega_1vol_dollars += vd;
+        entry.net_theta_daily_dollars += td;
+        clusters.entry(und).or_default().push(leg);
+    }
+
+    let mut total_stress_margin = 0.0;
+    for und in option_underlyings {
+        let Some(cluster) = clusters.get(&und) else {
+            continue;
+        };
+        // Baseline mark-to-market value of the option cluster (and any paired underlying hedge).
+        let mut base_spot = 0.0_f64;
+        let mut base_value = 0.0_f64;
+        let mut net_call_contracts = 0.0_f64;
+        let mut net_put_contracts = 0.0_f64;
+        let mut call_mult_fx = 0.0_f64;
+        let mut put_mult_fx = 0.0_f64;
+        let mut has_equity_hedge = false;
+
+        for leg in cluster {
+            let fx = leg.fx_rate_to_base.max(1e-12);
+            if let Some(spec) = &leg.option_spec {
+                let spot = leg.spot_price.max(1e-8);
+                if base_spot <= 0.0 {
+                    base_spot = spot;
+                }
+                let t = ((spec.expiry_ts_ns - ts_ns) as f64 / ns_per_year).max(1e-6);
+                let sigma = if leg.implied_vol.is_finite() && leg.implied_vol > 1e-4 {
+                    leg.implied_vol
+                } else {
+                    0.30
+                };
+                let theo = option_price(
+                    spot,
+                    spec.strike,
+                    t,
+                    risk_free_rate,
+                    dividend_yield,
+                    sigma,
+                    spec.right,
+                    spec.exercise_style,
+                );
+                base_value += leg.quantity * spec.multiplier * fx * theo;
+                match spec.right {
+                    OptionRight::Call => {
+                        net_call_contracts += leg.quantity;
+                        call_mult_fx = spec.multiplier * fx;
+                    }
+                    OptionRight::Put => {
+                        net_put_contracts += leg.quantity;
+                        put_mult_fx = spec.multiplier * fx;
+                    }
+                }
+            } else {
+                has_equity_hedge = true;
+                let spot = if leg.spot_price.is_finite() && leg.spot_price > 0.0 {
+                    leg.spot_price
+                } else {
+                    leg.mark_price
+                };
+                if base_spot <= 0.0 {
+                    base_spot = spot;
+                }
+                base_value += leg.quantity * leg.contract_multiplier.max(1e-12) * fx * spot;
+            }
+        }
+
+        let mut worst_loss = 0.0_f64;
+        for &ds in &OPTION_STRESS_SPOT_SHOCKS {
+            for &dv in &OPTION_STRESS_IV_SHOCKS {
+                let mut shocked_value = 0.0_f64;
+                for leg in cluster {
+                    let fx = leg.fx_rate_to_base.max(1e-12);
+                    if let Some(spec) = &leg.option_spec {
+                        let s_shock = (leg.spot_price.max(1e-8) * (1.0 + ds)).max(1e-6);
+                        let t = ((spec.expiry_ts_ns - ts_ns) as f64 / ns_per_year).max(1e-6);
+                        let base_sig = if leg.implied_vol.is_finite() && leg.implied_vol > 1e-4 {
+                            leg.implied_vol
+                        } else {
+                            0.30
+                        };
+                        let v_shock = (base_sig * (1.0 + dv)).clamp(0.01, 5.0);
+                        let theo_shock = option_price(
+                            s_shock,
+                            spec.strike,
+                            t,
+                            risk_free_rate,
+                            dividend_yield,
+                            v_shock,
+                            spec.right,
+                            spec.exercise_style,
+                        );
+                        shocked_value += leg.quantity * spec.multiplier * fx * theo_shock;
+                    } else {
+                        let spot = if leg.spot_price.is_finite() && leg.spot_price > 0.0 {
+                            leg.spot_price
+                        } else {
+                            leg.mark_price
+                        };
+                        let s_shock = (spot * (1.0 + ds)).max(1e-6);
+                        shocked_value +=
+                            leg.quantity * leg.contract_multiplier.max(1e-12) * fx * s_shock;
+                    }
+                }
+                let scenario_loss = base_value - shocked_value;
+                if scenario_loss > worst_loss {
+                    worst_loss = scenario_loss;
+                }
+            }
+        }
+
+        // Minimum short-OTM floor applies only to net unhedged short contracts in the cluster
+        // (defined-risk spreads/Iron Condors have net_call_contracts >= 0 && net_put_contracts >= 0).
+        let unhedged_short_calls = if has_equity_hedge {
+            0.0
+        } else {
+            (-net_call_contracts).max(0.0)
+        };
+        let unhedged_short_puts = (-net_put_contracts).max(0.0);
+        let short_otm_floor = unhedged_short_calls * 0.05 * base_spot * call_mult_fx
+            + unhedged_short_puts * 0.05 * base_spot * put_mult_fx;
+
+        total_stress_margin += worst_loss.max(short_otm_floor);
+    }
+
+    (greeks, total_stress_margin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

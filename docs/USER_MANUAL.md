@@ -1,6 +1,6 @@
-# QuantLab v3.1.0 User Manual & Developer Guide
+# QuantLab v3.2.0 User Manual & Developer Guide
 
-**QuantLab v3.1.0** is a 100% self-hosted, local-first quantitative research, backtesting, cross-sectional factor analytics, async parameter optimization, multi-strategy portfolio construction, multi-currency FX accounting, and live multi-broker execution workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust sub-millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
+**QuantLab v3.2.0** is a 100% self-hosted, local-first quantitative research, algorithmic execution, options/derivatives pricing & volatility surface analytics, cross-sectional factor research, async parameter optimization, multi-strategy portfolio construction, multi-currency FX accounting, and live multi-broker execution workstation. It delivers QuantConnect-inspired workflows powered by a **native Rust sub-millisecond engine** (`quantlab-server`) and a full **Light & Dark Mode Web Workstation**.
 
 ---
 
@@ -344,3 +344,24 @@ Use `/object-store` (or `ctx.store_get(key)` / `ctx.store_set(key, val)` in Rhai
 5. **Meta-Portfolio Quiet-Market Reconcile & IBKR Multi-Sleeve Routing (`/portfolio`)**:
    - `deploy_meta_portfolio` polls private WS/TWS events every `25 ms` and runs authoritative REST `reconcile()` every `15 s` even when zero market ticks arrive, enforcing all `v3.0.2` deduplication, pre-session filtering, and non-double-application invariants.
    - `IbkrPaper` and explicitly armed `IbkrLive` are enabled for multi-sleeve Meta-Portfolios via `IbkrTwsAdapter` with multi-symbol `req_mkt_data` subscriptions, safety locks (`validate_pre_connect_safety`), and weight-scaled order routing.
+
+---
+
+## 17. What's New in QuantLab v3.2.0
+
+1. **Parent-to-Child Algorithmic Execution Layer (`TWAP`, `VWAP`, `POV`, `Iceberg`) & TCA**:
+   - Shared `ExecAlgoScheduler` wired across both backtesting and live/paper engines (`LocalPaper`, `IbkrTws`, `BrokerAdapter`, and `Meta-Portfolio`).
+   - Supports deterministic jittered `TWAP`, U-curve / `HistoryBuffer`-learned `VWAP` with `VPIN`/`OFI` microstructure tilt, self-volume-excluded `POV`, and hybrid native/synthetic `Iceberg` (`icebergQty`, `displaySize`, OKX/Bybit iceberg, synthetic Alpaca fallback).
+   - Enforces two-tier `RiskGate` (full-parent notional/margin on admission, quantized child checks, atomic `abort_all()` before emergency flatten) and computes `arrival_mid_price`, `exec_vwap`, `market_interval_vwap`, `implementation_shortfall_bps`, and `vwap_slippage_bps`.
+   - New starter template: `vpin_vwap_execution_rhai`.
+2. **Option Chain Parquet Schema, Pure-Rust Pricing, Halley-Brent IV, SVI Smiles & Expiry Engine**:
+   - Full US OCC / compact / crypto option symbol parsing (`OptionSpec`), `DatasetSchemaKind::OptionChain` Snappy Parquet catalog, synthetic smile/term-structure generator (`synth-spy-options` seeded out of the box), and CLI `quantlab data generate-options`.
+   - Sub-microsecond generalized BSM, Black-76, Barone-Adesi-Whaley (1987) American quadratic approximation, 64-step CRR Binomial tree, zero-`NaN` hybrid Halley + Brent IV solver (`[1e-4, 12.0]`), 1st/2nd-order Greeks (`vanna`, `volga`), and 5-parameter SVI volatility smile fitting.
+   - Rust-side `OptionChainFilter` enrichment & pruning before Python NDJSON IPC serialization, plus `OptionExpiryEngine` (cash settlement into `cash_balances`, physical ITM auto-exercise/assignment, and `BeforeMarketClose(15m)` Cash-account buying-power guard).
+3. **Atomic Multi-Leg Combo OMS, IBKR `BAG` / Crypto Options Routing & SPAN Stress Margin**:
+   - 2-to-4-leg `ComboOrderRequest` helpers (`submit_combo`, `iron_condor`, `vertical_spread`) in both Rhai and Python `QCAlgorithm`.
+   - Atomic net-debit/credit matching in `MatchingEngine` (zero single-leg orphan fills when uncrossed), native IBKR `BAG` (`ComboLeg`) wire encoding, and Bybit V5 (`category=option`) / OKX V5 (`tdMode=cross`) sequential option routing with rollback warnings.
+   - Real-time `PortfolioGreeks` (`net_delta_dollars`, `net_gamma_1pct_dollars`, `net_vega_1vol_dollars`, `net_theta_daily_dollars`), Delta/Gamma/Vega `RiskGate` caps (exempting risk-reducing hedges/closes), and a **21-point Spot (`-15%..+15%`) × IV (`-25%, 0%, +25%`) SPAN Stress Margin Grid**.
+4. **Options Lab & Volatility Surface Web UI (`/options`) & Starter Templates**:
+   - New dedicated **Options Lab** page featuring an Option Chain ladder, interactive SVG multi-leg expiration payoff diagram, SVI volatility smile curve, and ATM term structure, plus live `GreeksStrip` telemetry in Live & Paper Trading.
+   - Two new contract-tested options starter templates: `iron_condor_delta_hedge_python` and `vol_surface_mm_rhai`.
