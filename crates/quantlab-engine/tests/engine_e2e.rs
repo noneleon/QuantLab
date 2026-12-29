@@ -670,6 +670,7 @@ fn on_bar(ctx, bar) {
             max_drawdown_pct: 50.0,
             fat_finger_bps: 500.0,
             kill_switch_active: false,
+            ..RiskConfig::default()
         }),
         benchmark_symbol: Some("ES".into()),
     };
@@ -840,6 +841,7 @@ fn on_bar(ctx, bar) {
             max_drawdown_pct: 50.0,
             fat_finger_bps: 5_000.0,
             kill_switch_active: false,
+            ..RiskConfig::default()
         }),
         benchmark_symbol: Some("NVDA".into()),
     };

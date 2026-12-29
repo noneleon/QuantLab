@@ -55,6 +55,8 @@ pub struct AppState {
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
     pub allow_loopback_test_overrides: bool,
     pub vault: Arc<dyn quantlab_engine::brokers::SecretVault>,
+    pub alerts: quantlab_engine::alerting::AlertDispatcher,
+    pub data_root: PathBuf,
 }
 
 async fn run_blocking<F, T>(f: F) -> anyhow::Result<T>
@@ -122,6 +124,13 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             get(list_credential_profiles).post(upsert_credential_profile),
         )
         .route("/api/credentials/{id}", delete(delete_credential_profile))
+        .route(
+            "/api/settings/alerts",
+            get(get_alert_settings).put(put_alert_settings),
+        )
+        .route("/api/alerts/test", post(send_test_alert))
+        .route("/api/paper/archives", get(list_paper_archives))
+        .route("/api/paper/{id}/reconcile", post(reconcile_paper_session))
         // Strategy Projects (Dynamic, Zero Hardcoding)
         .route("/api/templates", get(list_templates))
         .route("/api/projects", get(list_projects).post(create_project))
@@ -274,6 +283,10 @@ struct UpsertCredentialProfileReq {
     pub api_secret: String,
     #[serde(default)]
     pub passphrase: Option<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub bot_token: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -310,9 +323,29 @@ async fn upsert_credential_profile(
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty()),
     };
-    let has_api_key = !creds.api_key.is_empty() || st.vault.get_secret(&id, "api_key")?.is_some();
-    let has_api_secret =
-        !creds.api_secret.is_empty() || st.vault.get_secret(&id, "api_secret")?.is_some();
+    if let Some(wh) = req
+        .webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        st.vault.set_secret(&id, "webhook_url", wh)?;
+    }
+    if let Some(bt) = req
+        .bot_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        st.vault.set_secret(&id, "bot_token", bt)?;
+    }
+
+    let has_api_key = !creds.api_key.is_empty()
+        || st.vault.get_secret(&id, "api_key")?.is_some()
+        || st.vault.get_secret(&id, "webhook_url")?.is_some();
+    let has_api_secret = !creds.api_secret.is_empty()
+        || st.vault.get_secret(&id, "api_secret")?.is_some()
+        || st.vault.get_secret(&id, "bot_token")?.is_some();
     let has_passphrase =
         creds.passphrase.is_some() || st.vault.get_secret(&id, "passphrase")?.is_some();
 
@@ -343,6 +376,92 @@ async fn delete_credential_profile(
     let id_db = clean_id.clone();
     run_blocking(move || st.db.delete_credential_profile(&id_db)).await?;
     Ok(Json(json!({ "deleted": clean_id })))
+}
+
+async fn get_alert_settings(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(st.alerts.get_config()))
+}
+
+async fn put_alert_settings(
+    State(st): State<Arc<AppState>>,
+    Json(cfg): Json<quantlab_engine::alerting::AlertConfig>,
+) -> ApiResult<Value> {
+    let save_cfg = cfg.clone();
+    let st_bg = st.clone();
+    run_blocking(move || st_bg.db.set_alert_config(&save_cfg)).await?;
+    st.alerts.update_config(cfg.clone());
+    Ok(Json(json!(cfg)))
+}
+
+async fn send_test_alert(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let ev = quantlab_engine::alerting::AlertEvent::new(
+        format!("test:{}", uuid::Uuid::new_v4()),
+        "test",
+        quantlab_engine::alerting::AlertSeverity::Info,
+        "QuantLab Test Alert",
+        "Multi-channel ops alerting connectivity verified.",
+        None,
+    );
+    let results = st.alerts.send_now(&ev).await;
+    Json(json!({ "results": results }))
+}
+
+async fn list_paper_archives(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    let root = st.data_root.clone();
+    let archives =
+        run_blocking(move || quantlab_engine::reconcile::list_session_archives(&root)).await?;
+    let summaries: Vec<Value> = archives
+        .into_iter()
+        .map(|a| {
+            json!({
+                "session_id": a.session_id,
+                "project_id": a.project_id,
+                "project_name": a.project_name,
+                "symbol": a.symbol,
+                "venue": a.venue,
+                "ticks": a.ticks.len(),
+                "orders": a.orders.len(),
+                "fills": a.fills.len(),
+                "live_pnl": a.live_pnl,
+                "created_at": a.created_at
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "archives": summaries })))
+}
+
+async fn reconcile_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let archive = match st.paper.build_session_archive(&id) {
+        Ok(arch) => arch,
+        Err(_) => {
+            let root = st.data_root.clone();
+            let sid = id.clone();
+            run_blocking(move || quantlab_engine::reconcile::load_session_archive(&root, &sid))
+                .await?
+        }
+    };
+    let st_bg = st.clone();
+    let pid = archive.project_id.clone();
+    let (project, project_dir) = run_blocking(move || {
+        let project = st_bg.projects.get_project(&pid)?;
+        let project_dir = st_bg.projects.project_dir(&pid)?;
+        Ok((project, project_dir))
+    })
+    .await?;
+    let rt_dir = st.runtime_dir.clone();
+    let report = run_blocking(move || {
+        quantlab_engine::reconcile::reconcile_live_session_against_backtest(
+            &archive,
+            &project,
+            &project_dir,
+            &rt_dir,
+        )
+    })
+    .await?;
+    Ok(Json(json!(report)))
 }
 
 async fn get_indicators() -> Json<Value> {

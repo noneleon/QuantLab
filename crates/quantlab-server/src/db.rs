@@ -456,6 +456,28 @@ impl PlatformDb {
         conn.execute("DELETE FROM credential_profiles WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn get_alert_config(&self) -> quantlab_engine::alerting::AlertConfig {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = 'alert_config'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+    }
+
+    pub fn set_alert_config(&self, cfg: &quantlab_engine::alerting::AlertConfig) -> Result<()> {
+        let json = serde_json::to_string(cfg)?;
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('alert_config', ?1)",
+            params![json],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

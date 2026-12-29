@@ -89,9 +89,16 @@ async fn main() -> Result<()> {
     });
     let vault: Arc<dyn quantlab_engine::brokers::SecretVault> =
         Arc::new(quantlab_engine::brokers::OsKeyringVault::new());
+    let alerts = quantlab_engine::alerting::AlertDispatcher::new(
+        db.get_alert_config(),
+        vault.clone(),
+        allow_loopback_test_overrides,
+    );
     let paper = PaperEngineManager::new()
         .with_object_store_sink(store_sink)
         .with_secret_vault(vault.clone())
+        .with_alert_dispatcher(alerts.clone())
+        .with_archive_data_root(data_root.clone())
         .with_loopback_overrides(allow_loopback_test_overrides);
     let recorder =
         LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
@@ -108,7 +115,40 @@ async fn main() -> Result<()> {
         stream_tx,
         allow_loopback_test_overrides,
         vault,
+        alerts,
+        data_root,
     });
+
+    // Lightweight periodic EOD PnL summary alert scheduler (checked every 5 minutes).
+    {
+        let weak_st = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            let mut last_sent_day: Option<chrono::NaiveDate> = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                let Some(st) = weak_st.upgrade() else { break };
+                let today = chrono::Utc::now().date_naive();
+                if st.alerts.is_eod_due(last_sent_day == Some(today)) {
+                    let active = st.paper.list();
+                    if !active.is_empty() {
+                        let total_eq: f64 = active.iter().map(|s| s.portfolio.equity).sum();
+                        st.alerts.emit(quantlab_engine::alerting::AlertEvent::new(
+                            format!("eod:{today}"),
+                            "eod_summary",
+                            quantlab_engine::alerting::AlertSeverity::Info,
+                            "End-of-Day PnL Summary",
+                            format!(
+                                "{} active/recent session(s), aggregate equity ${total_eq:.2}",
+                                active.len()
+                            ),
+                            None,
+                        ));
+                        last_sent_day = Some(today);
+                    }
+                }
+            }
+        });
+    }
 
     let cors = build_loopback_cors_layer(port);
 

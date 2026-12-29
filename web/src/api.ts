@@ -350,6 +350,76 @@ export interface RiskConfig {
   max_drawdown_pct: number;
   fat_finger_bps: number;
   kill_switch_active: boolean;
+  max_daily_loss_usd?: number;
+  max_daily_loss_pct?: number;
+  auto_flatten_on_daily_loss?: boolean;
+  max_orders_per_sec?: number;
+  max_orders_per_min?: number;
+  max_cancel_to_fill_ratio?: number;
+  cancel_ratio_min_orders?: number;
+  max_realized_slippage_bps?: number;
+}
+
+export type AlertChannelKind = "webhook" | "telegram" | "discord" | "slack";
+
+export interface AlertChannelConfig {
+  id: string;
+  kind: AlertChannelKind;
+  label: string;
+  enabled: boolean;
+  secret_profile_id: string;
+  telegram_chat_id: string;
+}
+
+export interface AlertConfig {
+  enabled: boolean;
+  dedup_window_secs: number;
+  eod_summary_hour_utc: number;
+  channels: AlertChannelConfig[];
+}
+
+export interface AlertDeliveryResult {
+  channel_id: string;
+  kind: AlertChannelKind;
+  ok: boolean;
+  detail: string;
+}
+
+export interface MatchedTradeComparison {
+  live_ts_ns: number;
+  backtest_ts_ns: number;
+  symbol: string;
+  side: string;
+  quantity: number;
+  live_price: number;
+  backtest_price: number;
+  shortfall_bps: number;
+  fee_diff: number;
+}
+
+export interface ReconciliationReport {
+  session_id: string;
+  project_id: string;
+  symbol: string;
+  ticks_replayed: number;
+  live_order_count: number;
+  backtest_order_count: number;
+  live_fill_count: number;
+  backtest_fill_count: number;
+  matched_fill_count: number;
+  signal_match_rate_pct: number;
+  avg_implementation_shortfall_bps: number;
+  fee_variance_usd: number;
+  live_pnl: number;
+  backtest_pnl: number;
+  pnl_drift_usd: number;
+  live_p50_us: number;
+  backtest_p50_us: number;
+  latency_delta_p50_us: number;
+  live_p99_us: number;
+  backtest_p99_us: number;
+  matched_trades: MatchedTradeComparison[];
+  generated_at: string;
 }
 
 export interface LatencyBucket {
@@ -1047,6 +1117,8 @@ export const api = {
     api_key?: string;
     api_secret?: string;
     passphrase?: string;
+    webhook_url?: string;
+    bot_token?: string;
   }) =>
     req<CredentialProfileMeta>("/api/credentials", {
       method: "POST",
@@ -1056,6 +1128,21 @@ export const api = {
   deleteCredential: (id: string) =>
     req<{ deleted: string }>(`/api/credentials/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  getAlertSettings: () => req<AlertConfig>("/api/settings/alerts"),
+  putAlertSettings: (cfg: AlertConfig) =>
+    req<AlertConfig>("/api/settings/alerts", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    }),
+  sendTestAlert: () =>
+    req<{ results: AlertDeliveryResult[] }>("/api/alerts/test", {
+      method: "POST",
+    }),
+  reconcilePaperSession: (id: string) =>
+    req<ReconciliationReport>(`/api/paper/${encodeURIComponent(id)}/reconcile`, {
+      method: "POST",
     }),
 
   listTemplates: () => req<StrategyProject[]>("/api/templates"),

@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod alerting;
 pub mod analytics;
 pub mod backtest;
 pub mod brokers;
@@ -11,6 +12,7 @@ pub mod optimizer;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;
+pub mod reconcile;
 pub mod recorder;
 pub mod report;
 pub mod research;

@@ -627,6 +627,22 @@ pub struct RiskConfig {
     pub max_drawdown_pct: f64,
     pub fat_finger_bps: f64,
     pub kill_switch_active: bool,
+    /// Intraday UTC-day loss cap in account base currency (0 = disabled).
+    pub max_daily_loss_usd: f64,
+    /// Intraday UTC-day loss cap as a percentage of day-start equity (0 = disabled).
+    pub max_daily_loss_pct: f64,
+    /// Automatically flatten open positions when a daily loss limit is breached.
+    pub auto_flatten_on_daily_loss: bool,
+    /// Sliding 1-second token-bucket order submission cap (0 = disabled).
+    pub max_orders_per_sec: u32,
+    /// Sliding 60-second order submission cap (0 = disabled).
+    pub max_orders_per_min: u32,
+    /// Maximum allowed cancel-to-fill ratio after warmup (0 = disabled).
+    pub max_cancel_to_fill_ratio: f64,
+    /// Minimum total submitted orders before `max_cancel_to_fill_ratio` engages.
+    pub cancel_ratio_min_orders: u32,
+    /// Adverse arrival slippage threshold in bps triggering warning/anomaly guard (0 = disabled).
+    pub max_realized_slippage_bps: f64,
 }
 
 fn default_max_order_qty() -> f64 {
@@ -654,6 +670,14 @@ impl Default for RiskConfig {
             max_drawdown_pct: default_max_drawdown_pct(),
             fat_finger_bps: default_fat_finger_bps(),
             kill_switch_active: false,
+            max_daily_loss_usd: 0.0,
+            max_daily_loss_pct: 0.0,
+            auto_flatten_on_daily_loss: false,
+            max_orders_per_sec: 0,
+            max_orders_per_min: 0,
+            max_cancel_to_fill_ratio: 0.0,
+            cancel_ratio_min_orders: 20,
+            max_realized_slippage_bps: 0.0,
         }
     }
 }

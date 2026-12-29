@@ -16,6 +16,7 @@ import {
   type IbkrConnectionStatus,
   type PaperSessionSnapshot,
   type Position,
+  type ReconciliationReport,
   type RiskConfig,
   type StrategyProject,
 } from "../api";
@@ -36,6 +37,22 @@ export function PaperTradingPage() {
     { ts_sec: number; price: number; equity: number }[]
   >([]);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [reconcileReport, setReconcileReport] = useState<ReconciliationReport | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+
+  const handleReconcile = async () => {
+    if (!activeId) return;
+    setReconciling(true);
+    try {
+      const rep = await api.reconcilePaperSession(activeId);
+      setReconcileReport(rep);
+      notify(`Reconciled ${rep.ticks_replayed} live ticks (${rep.signal_match_rate_pct.toFixed(1)}% match).`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   const [projectId, setProjectId] = useState("");
   const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
@@ -469,6 +486,16 @@ export function PaperTradingPage() {
             </button>
           )}
           {live?.running && <button onClick={() => void handleStop()}>Stop Session</button>}
+          {live && (
+            <button
+              type="button"
+              onClick={() => void handleReconcile()}
+              disabled={reconciling}
+              aria-label="Reconcile Against Backtest"
+            >
+              {reconciling ? "Reconciling..." : "Reconcile Against Backtest"}
+            </button>
+          )}
           {live && !live.running && (
             <button
               className="btn-danger"
@@ -480,6 +507,86 @@ export function PaperTradingPage() {
           )}
         </div>
       </div>
+
+      {reconcileReport && (
+        <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="card-title">
+            <span>Live-vs-Backtest Reconciliation &amp; Implementation Shortfall</span>
+            <button
+              type="button"
+              className="btn-sm btn-ghost"
+              onClick={() => setReconcileReport(null)}
+            >
+              Close
+            </button>
+          </div>
+          <div className="kpi-grid">
+            <div className="kpi-box">
+              <div className="kpi-label">Ticks Replayed</div>
+              <div className="kpi-val">{reconcileReport.ticks_replayed}</div>
+              <div className="kpi-sub">
+                Live {reconcileReport.live_fill_count} fills vs BT {reconcileReport.backtest_fill_count}
+              </div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Signal Match Rate</div>
+              <div className="kpi-val">{reconcileReport.signal_match_rate_pct.toFixed(1)}%</div>
+              <div className="kpi-sub">{reconcileReport.matched_fill_count} paired fills</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Avg Implementation Shortfall</div>
+              <div className={`kpi-val ${reconcileReport.avg_implementation_shortfall_bps <= 1 ? "num-pos" : "num-neg"}`}>
+                {reconcileReport.avg_implementation_shortfall_bps.toFixed(2)} bps
+              </div>
+              <div className="kpi-sub">Fee Δ {fmtUsd(reconcileReport.fee_variance_usd)}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">PnL Drift (Live - BT)</div>
+              <div className={`kpi-val ${reconcileReport.pnl_drift_usd >= 0 ? "num-pos" : "num-neg"}`}>
+                {fmtUsd(reconcileReport.pnl_drift_usd)}
+              </div>
+              <div className="kpi-sub">
+                Live {fmtUsd(reconcileReport.live_pnl)} · BT {fmtUsd(reconcileReport.backtest_pnl)}
+              </div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Latency Delta P50</div>
+              <div className="kpi-val">{fmtLatencyUs(Math.abs(reconcileReport.latency_delta_p50_us))}</div>
+              <div className="kpi-sub">
+                Live {fmtLatencyUs(reconcileReport.live_p50_us)} vs BT {fmtLatencyUs(reconcileReport.backtest_p50_us)}
+              </div>
+            </div>
+          </div>
+          {reconcileReport.matched_trades.length > 0 && (
+            <table className="table" style={{ fontSize: 11 }}>
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th>Qty</th>
+                  <th>Live Fill</th>
+                  <th>BT Fill</th>
+                  <th>Shortfall (bps)</th>
+                  <th>Fee Diff</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reconcileReport.matched_trades.slice(0, 12).map((t, idx) => (
+                  <tr key={idx}>
+                    <td className="mono">{t.symbol}</td>
+                    <td className="mono">{t.side.toUpperCase()}</td>
+                    <td className="mono">{t.quantity.toFixed(4)}</td>
+                    <td className="mono">{t.live_price.toFixed(4)}</td>
+                    <td className="mono">{t.backtest_price.toFixed(4)}</td>
+                    <td className="mono">{t.shortfall_bps.toFixed(2)}</td>
+                    <td className="mono">{fmtUsd(t.fee_diff)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
 
       {live?.kill_switch_active && (
         <div className="kill-banner" style={{ marginBottom: 12 }}>

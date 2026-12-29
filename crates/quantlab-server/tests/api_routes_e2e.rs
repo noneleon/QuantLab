@@ -70,8 +70,15 @@ impl TestServer {
         let db = Arc::new(PlatformDb::open(&data_root).unwrap());
         let vault: Arc<dyn quantlab_engine::brokers::SecretVault> =
             Arc::new(quantlab_engine::brokers::InMemoryVault::new());
+        let alerts = quantlab_engine::alerting::AlertDispatcher::new(
+            db.get_alert_config(),
+            vault.clone(),
+            allow_loopback_test_overrides,
+        );
         let paper = PaperEngineManager::new()
             .with_secret_vault(vault.clone())
+            .with_alert_dispatcher(alerts.clone())
+            .with_archive_data_root(data_root.clone())
             .with_loopback_overrides(allow_loopback_test_overrides);
         let recorder =
             LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
@@ -88,6 +95,8 @@ impl TestServer {
             stream_tx,
             allow_loopback_test_overrides,
             vault,
+            alerts,
+            data_root,
         });
 
         let sec_for_spa = sec_cfg.clone();
@@ -1589,4 +1598,141 @@ async fn issue_16_broker_venues_keyring_redaction_and_live_arming_e2e() {
         .json_request(Method::GET, "/api/credentials", None)
         .await;
     assert!(after_del["profiles"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn issue_17_intraday_risk_alerts_and_live_reconciliation_e2e() {
+    let srv = TestServer::spawn_with_options(true).await;
+
+    // 1. Intraday RiskConfig fields persist cleanly via /api/settings/risk
+    let (st_r, saved_r) = srv
+        .json_request(
+            Method::PUT,
+            "/api/settings/risk",
+            Some(json!({
+                "max_order_qty": 1000,
+                "max_order_notional": 100000,
+                "max_position_weight": 1.5,
+                "max_drawdown_pct": 15.0,
+                "fat_finger_bps": 250.0,
+                "kill_switch_active": false,
+                "max_daily_loss_usd": 2500.0,
+                "max_daily_loss_pct": 3.5,
+                "auto_flatten_on_daily_loss": true,
+                "max_orders_per_sec": 10,
+                "max_orders_per_min": 120,
+                "max_cancel_to_fill_ratio": 8.0,
+                "cancel_ratio_min_orders": 20,
+                "max_realized_slippage_bps": 15.0
+            })),
+        )
+        .await;
+    assert_eq!(st_r, StatusCode::OK);
+    assert_eq!(saved_r["max_daily_loss_usd"], 2500.0);
+    assert_eq!(saved_r["max_orders_per_sec"], 10);
+
+    // 2. Configure alerting webhook channel pointing to local mock receiver & fire /api/alerts/test
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_port = hook_listener.local_addr().unwrap().port();
+    let hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_bg = hook_hits.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = hook_listener.accept().await {
+            let hb = hits_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                hb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (st_ac, _) = srv
+        .json_request(
+            Method::PUT,
+            "/api/settings/alerts",
+            Some(json!({
+                "enabled": true,
+                "dedup_window_secs": 30,
+                "eod_summary_hour_utc": 21,
+                "channels": [{
+                    "id": "ops-hook",
+                    "kind": "webhook",
+                    "label": "Mock Ops Webhook",
+                    "enabled": true,
+                    "secret_profile_id": "wh-prof",
+                    "loopback_override_url": format!("http://127.0.0.1:{hook_port}")
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st_ac, StatusCode::OK);
+
+    let (st_test, test_res) = srv
+        .json_request(Method::POST, "/api/alerts/test", None)
+        .await;
+    assert_eq!(st_test, StatusCode::OK);
+    assert_eq!(test_res["results"][0]["ok"], true);
+    assert!(hook_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    // 3. Deploy a Local Paper Rhai session, accumulate ticks, stop (persists archive), and reconcile!
+    let (_, projs) = srv.json_request(Method::GET, "/api/projects", None).await;
+    let rhai_proj = projs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["manifest"]["language"] == "rhai")
+        .expect("rhai template")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_dep, dep) = srv
+        .json_request(
+            Method::POST,
+            "/api/paper",
+            Some(json!({
+                "project_id": rhai_proj,
+                "symbol": "BTCUSDT",
+                "execution_venue": "local_paper",
+                "feed_source": "simulated_tick",
+                "tick_interval_ms": 20,
+                "start_price": 68000.0
+            })),
+        )
+        .await;
+    assert_eq!(st_dep, StatusCode::OK);
+    let sid = dep["id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let (st_stop, _) = srv
+        .json_request(Method::POST, &format!("/api/paper/{sid}/stop"), None)
+        .await;
+    assert_eq!(st_stop, StatusCode::OK);
+
+    let (st_arch, arch_list) = srv
+        .json_request(Method::GET, "/api/paper/archives", None)
+        .await;
+    assert_eq!(st_arch, StatusCode::OK);
+    assert!(arch_list["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["session_id"] == sid));
+
+    let (st_rec, report) = srv
+        .json_request(Method::POST, &format!("/api/paper/{sid}/reconcile"), None)
+        .await;
+    assert_eq!(st_rec, StatusCode::OK, "reconcile failed: {report}");
+    assert!(report["ticks_replayed"].as_u64().unwrap_or(0) >= 1);
+    assert!(report["signal_match_rate_pct"].as_f64().is_some());
+    assert!(report["avg_implementation_shortfall_bps"]
+        .as_f64()
+        .is_some());
 }

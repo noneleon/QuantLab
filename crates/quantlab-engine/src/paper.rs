@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::adapters::{
     stream_binance_book_ticker, stream_binance_hft_l2, LiveMarketPacket, MarketFeedSource,
 };
+use crate::alerting::{AlertDispatcher, AlertEvent, AlertSeverity};
 use crate::brokers::{build_api_broker_adapter, BrokerAdapter, OsKeyringVault, SecretVault};
 use crate::ibkr::{
     build_ibkr_wire_orders, is_informational_ibkr_code, make_ibkr_position,
@@ -35,6 +36,7 @@ use crate::ibkr::{
 };
 use crate::matching::MatchingEngine;
 use crate::portfolio::PortfolioAccountant;
+use crate::reconcile::{save_session_archive, LiveSessionArchive, MAX_ARCHIVED_TICKS};
 use crate::risk::RiskGate;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +154,9 @@ enum SessionCommand {
 
 struct LiveSessionHandle {
     snapshot: Arc<RwLock<PaperSessionSnapshot>>,
+    archived_ticks: Arc<RwLock<Vec<Tick>>>,
+    deploy_exec: ExecutionConfig,
+    deploy_params: HashMap<String, Value>,
     cmd_tx: mpsc::Sender<SessionCommand>,
     stop_tx: watch::Sender<bool>,
     ws_tx: broadcast::Sender<PaperWsEvent>,
@@ -166,6 +171,8 @@ pub struct PaperEngineManager {
     sessions: DashMap<String, LiveSessionHandle>,
     persist_store: Option<ObjectStorePersistFn>,
     vault: Arc<dyn SecretVault>,
+    alert_dispatcher: Option<AlertDispatcher>,
+    archive_data_root: Option<PathBuf>,
     allow_loopback_overrides: bool,
     max_active_sessions: usize,
     max_retained_stopped: usize,
@@ -188,6 +195,8 @@ impl PaperEngineManager {
             sessions: DashMap::new(),
             persist_store: None,
             vault: Arc::new(OsKeyringVault::new()),
+            alert_dispatcher: None,
+            archive_data_root: None,
             allow_loopback_overrides: false,
             max_active_sessions: max_active,
             max_retained_stopped: DEFAULT_MAX_RETAINED_STOPPED_SESSIONS,
@@ -204,6 +213,16 @@ impl PaperEngineManager {
         self
     }
 
+    pub fn with_alert_dispatcher(mut self, dispatcher: AlertDispatcher) -> Self {
+        self.alert_dispatcher = Some(dispatcher);
+        self
+    }
+
+    pub fn with_archive_data_root(mut self, data_root: PathBuf) -> Self {
+        self.archive_data_root = Some(data_root);
+        self
+    }
+
     pub fn with_loopback_overrides(mut self, allowed: bool) -> Self {
         self.allow_loopback_overrides = allowed;
         self
@@ -212,6 +231,36 @@ impl PaperEngineManager {
     pub fn with_max_active_sessions(mut self, max_active: usize) -> Self {
         self.max_active_sessions = max_active.max(1);
         self
+    }
+
+    /// Builds a `LiveSessionArchive` for an active or in-memory stopped session so operators
+    /// can run 1-click "Reconcile Against Backtest".
+    pub fn build_session_archive(&self, id: &str) -> Result<LiveSessionArchive> {
+        let handle = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+        let snap = handle.snapshot.read().clone();
+        let ticks = handle.archived_ticks.read().clone();
+        let live_pnl = snap.portfolio.equity - handle.deploy_exec.initial_cash;
+        Ok(LiveSessionArchive {
+            session_id: snap.id,
+            project_id: snap.project_id,
+            project_name: snap.project_name,
+            symbol: snap.symbol,
+            venue: snap.execution_venue.label().to_string(),
+            resolution: snap.resolution,
+            parameters: handle.deploy_params.clone(),
+            execution: handle.deploy_exec.clone(),
+            risk: snap.risk_config,
+            ticks,
+            orders: snap.recent_orders,
+            fills: snap.recent_fills,
+            live_pnl,
+            live_fees: snap.portfolio.total_fees,
+            live_latency: snap.latency,
+            created_at: snap.created_at,
+        })
     }
 
     fn prune_stopped_history(&self) {
@@ -585,6 +634,7 @@ impl PaperEngineManager {
         };
 
         let shared_snap = Arc::new(RwLock::new(init_snap.clone()));
+        let archived_ticks = Arc::new(RwLock::new(Vec::<Tick>::new()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (ws_tx, _) = broadcast::channel::<PaperWsEvent>(128);
@@ -593,6 +643,9 @@ impl PaperEngineManager {
             id.clone(),
             LiveSessionHandle {
                 snapshot: shared_snap.clone(),
+                archived_ticks: archived_ticks.clone(),
+                deploy_exec: exec_cfg.clone(),
+                deploy_params: merged_params.clone(),
                 cmd_tx,
                 stop_tx: stop_tx.clone(),
                 ws_tx: ws_tx.clone(),
@@ -600,6 +653,7 @@ impl PaperEngineManager {
         );
 
         let persist_store = self.persist_store.clone();
+        let alerts = self.alert_dispatcher.clone();
         if let Some(ibkr_sock) = connected_ibkr {
             tokio::spawn(run_ibkr_broker_session(
                 id,
@@ -620,6 +674,8 @@ impl PaperEngineManager {
                 req.start_price.max(0.01),
                 logs,
                 shared_snap,
+                archived_ticks,
+                alerts,
                 cmd_rx,
                 stop_tx,
                 ws_tx,
@@ -644,6 +700,8 @@ impl PaperEngineManager {
                 risk_cfg,
                 logs,
                 shared_snap,
+                archived_ticks,
+                alerts,
                 cmd_rx,
                 stop_tx,
                 stop_rx,
@@ -668,6 +726,8 @@ impl PaperEngineManager {
                 risk_cfg,
                 logs,
                 shared_snap,
+                archived_ticks,
+                alerts,
                 cmd_rx,
                 stop_tx,
                 stop_rx,
@@ -701,14 +761,32 @@ impl PaperEngineManager {
     }
 
     pub async fn set_kill_switch(&self, id: &str, active: bool) -> Result<()> {
-        let tx = self
+        let (tx, sym) = self
             .sessions
             .get(id)
-            .map(|e| e.value().cmd_tx.clone())
+            .map(|e| {
+                (
+                    e.value().cmd_tx.clone(),
+                    e.value().snapshot.read().symbol.clone(),
+                )
+            })
             .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
         tx.send(SessionCommand::SetKillSwitch(active))
             .await
-            .map_err(|_| anyhow!("Execution session is no longer active"))
+            .map_err(|_| anyhow!("Execution session is no longer active"))?;
+        if active {
+            if let Some(disp) = &self.alert_dispatcher {
+                disp.emit(AlertEvent::new(
+                    format!("kill:{id}"),
+                    "kill_switch",
+                    AlertSeverity::Critical,
+                    "Kill Switch Activated",
+                    format!("Kill switch engaged on session {id} ({sym}); cancelling orders and flattening positions."),
+                    Some(id.to_string()),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn update_risk(&self, id: &str, cfg: RiskConfig) -> Result<()> {
@@ -753,6 +831,11 @@ impl PaperEngineManager {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if let Some(root) = &self.archive_data_root {
+            if let Ok(arch) = self.build_session_archive(id) {
+                let _ = save_session_archive(root, &arch);
+            }
+        }
         Ok(())
     }
 
@@ -771,6 +854,15 @@ impl PaperEngineManager {
         self.sessions.remove(id);
         Ok(())
     }
+}
+
+fn push_archived_tick(archived_ticks: &Arc<RwLock<Vec<Tick>>>, tick: &Tick) {
+    let mut buf = archived_ticks.write();
+    if buf.len() >= MAX_ARCHIVED_TICKS {
+        let drain_n = buf.len() - MAX_ARCHIVED_TICKS + 1;
+        buf.drain(0..drain_n);
+    }
+    buf.push(tick.clone());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +884,8 @@ async fn run_local_paper_session(
     risk_cfg: RiskConfig,
     mut logs: Vec<LogEntry>,
     shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    archived_ticks: Arc<RwLock<Vec<Tick>>>,
+    alerts: Option<AlertDispatcher>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
@@ -948,6 +1042,7 @@ async fn run_local_paper_session(
                 let t0 = Instant::now();
                 ticks_processed += 1;
                 let ts_ns = tick.ts_ns;
+                push_archived_tick(&archived_ticks, &tick);
                 last_prices.insert(tick.symbol.clone(), tick.price);
                 let ob = pkt.orderbook.unwrap_or_else(|| synthesize_l2_book(&tick));
                 microstructure.update_orderbook(&ob);
@@ -957,7 +1052,46 @@ async fn run_local_paper_session(
                 let resting_fills = matcher.match_resting_orders(&tick_evt, &risk, &mut portfolio);
                 portfolio.mark_to_market(&last_prices);
                 let snap = portfolio.snapshot(ts_ns);
-                risk.update_equity(snap.equity);
+                risk.update_equity_at(snap.equity, ts_ns);
+                if !risk.daily_loss_triggered {
+                    if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                        logs.push(LogEntry {
+                            ts_ns,
+                            level: "RISK".into(),
+                            message: reason.clone(),
+                        });
+                        if let Some(disp) = &alerts {
+                            disp.emit(AlertEvent::new(
+                                format!("daily_loss:{session_id}"),
+                                "daily_loss_limit",
+                                AlertSeverity::Critical,
+                                "Daily Loss Limit Breached",
+                                reason,
+                                Some(session_id.clone()),
+                            ));
+                        }
+                        if risk.config.auto_flatten_on_daily_loss {
+                            risk.config.kill_switch_active = true;
+                            let _ = matcher.cancel_all(None, ts_ns);
+                            let targets: Vec<(String, f64)> = portfolio
+                                .positions
+                                .iter()
+                                .filter(|(_, p)| p.quantity.abs() > 1e-12)
+                                .map(|(s, p)| (s.clone(), p.quantity))
+                                .collect();
+                            for (fsym, fqty) in targets {
+                                let rpx = last_prices.get(&fsym).copied().unwrap_or(tick.price);
+                                let req = OrderRequest::simple(
+                                    fsym,
+                                    if fqty > 0.0 { OrderSide::Sell } else { OrderSide::Buy },
+                                    OrderType::Market,
+                                    fqty.abs(),
+                                );
+                                let _ = matcher.submit_order(req, ts_ns, rpx, None, false, &risk, &mut portfolio);
+                            }
+                        }
+                    }
+                }
 
                 let mut queued_actions: Vec<(StrategyAction, usize)> = Vec::new();
                 for (filled_ord, _) in resting_fills {
@@ -2062,6 +2196,8 @@ async fn run_ibkr_broker_session(
     fallback_price: f64,
     mut logs: Vec<LogEntry>,
     shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    archived_ticks: Arc<RwLock<Vec<Tick>>>,
+    alerts: Option<AlertDispatcher>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     stop_tx: watch::Sender<bool>,
     ws_tx: broadcast::Sender<PaperWsEvent>,
@@ -2534,10 +2670,26 @@ async fn run_ibkr_broker_session(
                             };
                             let ts_ns = tick.ts_ns;
                             last_prices.insert(tick_sym.clone(), tick.price);
+                            push_archived_tick(&archived_ticks, &tick);
                             microstructure.update_tick(&tick);
                             ledger.mark_to_market(&last_prices);
                             let snap = ledger.snapshot(ts_ns);
-                            risk.update_equity(ledger.authoritative_equity(ts_ns));
+                            risk.update_equity_at(ledger.authoritative_equity(ts_ns), ts_ns);
+                            if !risk.daily_loss_triggered {
+                                if let Some(reason) = risk.check_daily_loss_breach(ledger.authoritative_equity(ts_ns)) {
+                                    logs.push(LogEntry { ts_ns, level: "RISK".into(), message: reason.clone() });
+                                    if let Some(disp) = &alerts {
+                                        disp.emit(AlertEvent::new(
+                                            format!("daily_loss:{session_id}"),
+                                            "daily_loss_limit",
+                                            AlertSeverity::Critical,
+                                            "Daily Loss Limit Breached",
+                                            reason,
+                                            Some(session_id.clone()),
+                                        ));
+                                    }
+                                }
+                            }
 
                             let all_actions = evaluate_strategy_on_tick(
                                 runtime.as_mut(),
@@ -2619,10 +2771,11 @@ async fn run_ibkr_broker_session(
                             ask_size: q.ask_size.max(1.0),
                         };
                         last_prices.insert(tick_sym.clone(), tick.price);
+                        push_archived_tick(&archived_ticks, &tick);
                         microstructure.update_tick(&tick);
                         ledger.mark_to_market(&last_prices);
                         let snap = ledger.snapshot(tick.ts_ns);
-                        risk.update_equity(ledger.authoritative_equity(tick.ts_ns));
+                        risk.update_equity_at(ledger.authoritative_equity(tick.ts_ns), tick.ts_ns);
                         let all_actions = evaluate_strategy_on_tick(
                             runtime.as_mut(),
                             resolution,
@@ -3446,6 +3599,8 @@ async fn run_broker_adapter_session(
     risk_cfg: RiskConfig,
     mut logs: Vec<LogEntry>,
     shared_snap: Arc<RwLock<PaperSessionSnapshot>>,
+    archived_ticks: Arc<RwLock<Vec<Tick>>>,
+    alerts: Option<AlertDispatcher>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
@@ -3627,11 +3782,36 @@ async fn run_broker_adapter_session(
                     last_book = Some(book);
                 }
                 ticks_processed += 1;
+                push_archived_tick(&archived_ticks, &tick);
                 last_prices.insert(tick.symbol.clone(), tick.price);
                 microstructure.update_tick(&tick);
                 portfolio.mark_to_market(&last_prices);
                 let snap = portfolio.snapshot(tick.ts_ns);
-                risk.update_equity(snap.equity);
+                risk.update_equity_at(snap.equity, tick.ts_ns);
+                if !risk.daily_loss_triggered {
+                    if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                        logs.push(LogEntry { ts_ns: tick.ts_ns, level: "RISK".into(), message: reason.clone() });
+                        if let Some(disp) = &alerts {
+                            disp.emit(AlertEvent::new(
+                                format!("daily_loss:{session_id}"),
+                                "daily_loss_limit",
+                                AlertSeverity::Critical,
+                                "Daily Loss Limit Breached",
+                                reason,
+                                Some(session_id.clone()),
+                            ));
+                        }
+                        if risk.config.auto_flatten_on_daily_loss {
+                            risk.config.kill_switch_active = true;
+                            if let Ok(ords) = adapter.flatten_all(None).await {
+                                open_orders.clear();
+                                for o in ords {
+                                    push_order(o, &mut open_orders, &mut recent_orders);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let actions = evaluate_strategy_on_tick(
                     runtime.as_mut(),
@@ -3735,6 +3915,25 @@ async fn run_broker_adapter_session(
                     force_broadcast = true;
                 }
                 crate::brokers::BrokerEvent::Fill(mut fill) => {
+                    let arrival_px = last_prices.get(&fill.symbol).copied().unwrap_or(fill.price);
+                    risk.record_fill();
+                    if let Some(msg) = risk.record_arrival_slippage(&fill, arrival_px) {
+                        logs.push(LogEntry {
+                            ts_ns: fill.ts_ns,
+                            level: "RISK".into(),
+                            message: msg.clone(),
+                        });
+                        if let Some(disp) = &alerts {
+                            disp.emit(AlertEvent::new(
+                                format!("slippage:{session_id}:{}", fill.symbol),
+                                "slippage_anomaly",
+                                AlertSeverity::Warn,
+                                "Arrival Slippage Anomaly",
+                                msg,
+                                Some(session_id.clone()),
+                            ));
+                        }
+                    }
                     portfolio.apply_fill(&mut fill);
                     recent_fills.push(fill);
                     if recent_fills.len() > 200 {
@@ -3750,11 +3949,22 @@ async fn run_broker_adapter_session(
                     });
                 }
                 crate::brokers::BrokerEvent::Disconnected(msg) => {
+                    let full_msg = format!("{} disconnected: {msg}", adapter.venue().label());
                     logs.push(LogEntry {
                         ts_ns: now_ns(),
                         level: "ERROR".into(),
-                        message: format!("{} disconnected: {msg}", adapter.venue().label()),
+                        message: full_msg.clone(),
                     });
+                    if let Some(disp) = &alerts {
+                        disp.emit(AlertEvent::new(
+                            format!("disconnect:{session_id}"),
+                            "broker_disconnect",
+                            AlertSeverity::Critical,
+                            "Broker Disconnected",
+                            full_msg,
+                            Some(session_id.clone()),
+                        ));
+                    }
                     force_broadcast = true;
                 }
                 _ => {}

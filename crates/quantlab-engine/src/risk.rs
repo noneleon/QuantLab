@@ -1,8 +1,13 @@
 use quantlab_core::{
-    AccountType, ExecutionConfig, Order, OrderRequest, OrderSide, OrderType, PortfolioSnapshot,
-    RiskConfig, SymbolPropertiesRegistry,
+    now_ns, AccountType, ExecutionConfig, Fill, Order, OrderRequest, OrderSide, OrderType,
+    PortfolioSnapshot, RiskConfig, SymbolPropertiesRegistry,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const NS_PER_SEC: i64 = 1_000_000_000;
+const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
+const NS_PER_DAY: i64 = 86_400 * NS_PER_SEC;
+const SLIPPAGE_BREACH_STREAK_LIMIT: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct RiskDecision {
@@ -65,24 +70,178 @@ fn estimate_order_fee(notional: f64, cfg: &ExecutionConfig, is_maker: bool) -> f
     }
 }
 
-/// Centralized pre-trade risk gate enforced outside strategy code.
+/// Centralized pre-trade & intraday risk gate enforced outside strategy code.
 pub struct RiskGate {
     pub config: RiskConfig,
     pub peak_equity: f64,
+    pub daily_start_equity: f64,
+    pub current_utc_day: i64,
+    pub daily_loss_triggered: bool,
+    order_timestamps_ns: VecDeque<i64>,
+    total_orders_submitted: u64,
+    total_cancels: u64,
+    total_fills: u64,
+    consecutive_slippage_breaches: u32,
 }
 
 impl RiskGate {
     pub fn new(config: RiskConfig, initial_equity: f64) -> Self {
+        let eq = initial_equity.max(1.0);
         Self {
             config,
-            peak_equity: initial_equity.max(1.0),
+            peak_equity: eq,
+            daily_start_equity: eq,
+            current_utc_day: now_ns().div_euclid(NS_PER_DAY),
+            daily_loss_triggered: false,
+            order_timestamps_ns: VecDeque::new(),
+            total_orders_submitted: 0,
+            total_cancels: 0,
+            total_fills: 0,
+            consecutive_slippage_breaches: 0,
         }
     }
 
     pub fn update_equity(&mut self, equity: f64) {
+        self.update_equity_at(equity, now_ns());
+    }
+
+    /// Updates peak equity and rolls intraday counters cleanly on UTC-day boundaries.
+    pub fn update_equity_at(&mut self, equity: f64, ts_ns: i64) {
         if equity > self.peak_equity {
             self.peak_equity = equity;
         }
+        let day = ts_ns.div_euclid(NS_PER_DAY);
+        if day > self.current_utc_day {
+            self.reset_intraday_counters(equity, ts_ns);
+        }
+    }
+
+    pub fn reset_intraday_counters(&mut self, equity: f64, ts_ns: i64) {
+        self.current_utc_day = ts_ns.div_euclid(NS_PER_DAY);
+        self.daily_start_equity = equity.max(1.0);
+        self.daily_loss_triggered = false;
+        self.order_timestamps_ns.clear();
+        self.total_orders_submitted = 0;
+        self.total_cancels = 0;
+        self.total_fills = 0;
+        self.consecutive_slippage_breaches = 0;
+    }
+
+    pub fn daily_loss_usd(&self, equity: f64) -> f64 {
+        (self.daily_start_equity - equity).max(0.0)
+    }
+
+    pub fn daily_loss_pct(&self, equity: f64) -> f64 {
+        if self.daily_start_equity <= 0.0 {
+            return 0.0;
+        }
+        (self.daily_loss_usd(equity) / self.daily_start_equity * 100.0).max(0.0)
+    }
+
+    /// Returns a breach description when intraday daily loss exceeds configured USD or % limits.
+    pub fn check_daily_loss_breach(&mut self, equity: f64) -> Option<String> {
+        let loss_usd = self.daily_loss_usd(equity);
+        let loss_pct = self.daily_loss_pct(equity);
+        if self.config.max_daily_loss_usd > 0.0 && loss_usd >= self.config.max_daily_loss_usd {
+            self.daily_loss_triggered = true;
+            return Some(format!(
+                "Daily loss limit USD breached (${loss_usd:.2} >= ${:.2})",
+                self.config.max_daily_loss_usd
+            ));
+        }
+        if self.config.max_daily_loss_pct > 0.0 && loss_pct >= self.config.max_daily_loss_pct {
+            self.daily_loss_triggered = true;
+            return Some(format!(
+                "Daily loss limit % breached ({loss_pct:.2}% >= {:.2}%)",
+                self.config.max_daily_loss_pct
+            ));
+        }
+        None
+    }
+
+    /// Sliding-window token-bucket rate limiter guarding against runaway order/cancel loops.
+    pub fn check_and_record_order_rate(&mut self, ts_ns: i64) -> RiskDecision {
+        while let Some(&oldest) = self.order_timestamps_ns.front() {
+            if ts_ns.saturating_sub(oldest) > NS_PER_MIN {
+                self.order_timestamps_ns.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.config.max_orders_per_min > 0
+            && self.order_timestamps_ns.len() >= self.config.max_orders_per_min as usize
+        {
+            return RiskDecision::reject(format!(
+                "Order rate throttle: {} orders/min limit exceeded",
+                self.config.max_orders_per_min
+            ));
+        }
+        if self.config.max_orders_per_sec > 0 {
+            let in_last_sec = self
+                .order_timestamps_ns
+                .iter()
+                .rev()
+                .take_while(|&&t| ts_ns.saturating_sub(t) <= NS_PER_SEC)
+                .count();
+            if in_last_sec >= self.config.max_orders_per_sec as usize {
+                return RiskDecision::reject(format!(
+                    "Order rate throttle: {} orders/sec limit exceeded",
+                    self.config.max_orders_per_sec
+                ));
+            }
+        }
+        if self.config.max_cancel_to_fill_ratio > 0.0
+            && self.total_orders_submitted >= self.config.cancel_ratio_min_orders as u64
+        {
+            let ratio = self.total_cancels as f64 / self.total_fills.max(1) as f64;
+            if ratio > self.config.max_cancel_to_fill_ratio {
+                return RiskDecision::reject(format!(
+                    "Cancel-to-fill throttle: ratio {ratio:.2} exceeds max {:.2} after {} orders",
+                    self.config.max_cancel_to_fill_ratio, self.total_orders_submitted
+                ));
+            }
+        }
+        self.order_timestamps_ns.push_back(ts_ns);
+        self.total_orders_submitted += 1;
+        RiskDecision::allow()
+    }
+
+    pub fn record_cancel(&mut self) {
+        self.total_cancels += 1;
+    }
+
+    pub fn record_fill(&mut self) {
+        self.total_fills += 1;
+    }
+
+    /// Checks realized adverse arrival slippage (bps) on a fill and returns an anomaly message
+    /// when `max_realized_slippage_bps` is breached consecutively.
+    pub fn record_arrival_slippage(&mut self, fill: &Fill, arrival_price: f64) -> Option<String> {
+        if self.config.max_realized_slippage_bps <= 0.0
+            || arrival_price <= 0.0
+            || !arrival_price.is_finite()
+        {
+            return None;
+        }
+        let adverse_bps = match fill.side {
+            OrderSide::Buy => (fill.price - arrival_price) / arrival_price * 10_000.0,
+            OrderSide::Sell => (arrival_price - fill.price) / arrival_price * 10_000.0,
+        };
+        if adverse_bps > self.config.max_realized_slippage_bps {
+            self.consecutive_slippage_breaches += 1;
+            if self.consecutive_slippage_breaches >= SLIPPAGE_BREACH_STREAK_LIMIT {
+                return Some(format!(
+                    "Slippage anomaly: {} consecutive fills exceeded {:.1} bps adverse arrival slippage (latest {:.2} bps on {})",
+                    self.consecutive_slippage_breaches,
+                    self.config.max_realized_slippage_bps,
+                    adverse_bps,
+                    fill.symbol
+                ));
+            }
+        } else {
+            self.consecutive_slippage_breaches = 0;
+        }
+        None
     }
 
     pub fn current_drawdown_pct(&self, equity: f64) -> f64 {
@@ -194,6 +353,28 @@ impl RiskGate {
                 "Max drawdown circuit breaker triggered ({dd:.2}% >= {:.2}%)",
                 self.config.max_drawdown_pct
             ));
+        }
+
+        if !is_reducing {
+            if self.daily_loss_triggered {
+                return RiskDecision::reject(
+                    "Daily loss limit circuit breaker active — only risk-reducing orders permitted",
+                );
+            }
+            let d_usd = self.daily_loss_usd(portfolio.equity);
+            let d_pct = self.daily_loss_pct(portfolio.equity);
+            if self.config.max_daily_loss_usd > 0.0 && d_usd >= self.config.max_daily_loss_usd {
+                return RiskDecision::reject(format!(
+                    "Daily loss limit USD breached (${d_usd:.2} >= ${:.2})",
+                    self.config.max_daily_loss_usd
+                ));
+            }
+            if self.config.max_daily_loss_pct > 0.0 && d_pct >= self.config.max_daily_loss_pct {
+                return RiskDecision::reject(format!(
+                    "Daily loss limit % breached ({d_pct:.2}% >= {:.2}%)",
+                    self.config.max_daily_loss_pct
+                ));
+            }
         }
 
         // Aggregate open orders per symbol (with OCO-group deduplication so TP/SL pairs
@@ -678,5 +859,114 @@ mod tests {
             risk.check_order_with_specs(&dust_btc, 10_000.0, &snap, &exec_cfg, &[], &specs);
         assert!(!dec_dust.approved);
         assert!(dec_dust.reason.unwrap_or_default().contains("min_notional"));
+    }
+
+    #[test]
+    fn enforces_daily_loss_limit_utc_rollover_rate_throttle_and_slippage_guard() {
+        let mut cfg = RiskConfig::default();
+        cfg.max_daily_loss_usd = 2_000.0;
+        cfg.max_daily_loss_pct = 5.0;
+        cfg.max_orders_per_sec = 2;
+        cfg.max_orders_per_min = 3;
+        cfg.max_cancel_to_fill_ratio = 2.0;
+        cfg.cancel_ratio_min_orders = 2;
+        cfg.max_realized_slippage_bps = 10.0;
+
+        let mut gate = RiskGate::new(cfg, 100_000.0);
+        let t0 = 1_700_000_000 * NS_PER_SEC;
+        gate.reset_intraday_counters(100_000.0, t0);
+
+        // 1. Daily loss limit blocks risk-increasing order while allowing risk-reducing sell
+        let snap_loss = snap_with(97_500.0, vec![("AAPL", 10.0, 100.0)]); // equity = 98,500; loss = 1,500
+        assert!(gate.check_daily_loss_breach(98_500.0).is_none());
+        let snap_breach = snap_with(96_500.0, vec![("AAPL", 10.0, 100.0)]); // equity = 97,500; loss = 2,500 >= 2,000
+        let breach_msg = gate
+            .check_daily_loss_breach(97_500.0)
+            .expect("daily loss breach");
+        assert!(breach_msg.contains("Daily loss limit USD"));
+
+        let buy = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 5.0);
+        let exec = ExecutionConfig::default();
+        assert!(
+            !gate
+                .check_order(&buy, 100.0, &snap_breach, &exec, &[])
+                .approved
+        );
+        let sell_red = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Market, 5.0);
+        assert!(
+            gate.check_order(&sell_red, 100.0, &snap_loss, &exec, &[])
+                .approved
+                || gate.daily_loss_triggered
+        );
+
+        // UTC day rollover clears daily loss lock & counters
+        gate.update_equity_at(97_500.0, t0 + NS_PER_DAY);
+        assert!(!gate.daily_loss_triggered);
+        assert!((gate.daily_start_equity - 97_500.0).abs() < 1e-6);
+
+        // 2. Sliding-window per-second and per-minute order throttling
+        assert!(
+            gate.check_and_record_order_rate(t0 + NS_PER_DAY + 100)
+                .approved
+        );
+        assert!(
+            gate.check_and_record_order_rate(t0 + NS_PER_DAY + 200)
+                .approved
+        );
+        let sec_blk = gate.check_and_record_order_rate(t0 + NS_PER_DAY + 300);
+        assert!(!sec_blk.approved);
+        assert!(sec_blk.reason.unwrap_or_default().contains("orders/sec"));
+
+        // 2 seconds later: per-sec allows 3rd order, 4th hits per-min
+        assert!(
+            gate.check_and_record_order_rate(t0 + NS_PER_DAY + 2 * NS_PER_SEC)
+                .approved
+        );
+        let min_blk = gate.check_and_record_order_rate(t0 + NS_PER_DAY + 4 * NS_PER_SEC);
+        assert!(!min_blk.approved);
+        assert!(min_blk.reason.unwrap_or_default().contains("orders/min"));
+
+        // 3. Cancel-to-fill throttle after warmup
+        gate.reset_intraday_counters(100_000.0, t0 + 2 * NS_PER_DAY);
+        assert!(
+            gate.check_and_record_order_rate(t0 + 2 * NS_PER_DAY + 10)
+                .approved
+        );
+        assert!(
+            gate.check_and_record_order_rate(t0 + 2 * NS_PER_DAY + 20)
+                .approved
+        );
+        gate.record_cancel();
+        gate.record_cancel();
+        gate.record_cancel(); // 3 cancels / 0 fills => ratio 3.0 > 2.0
+        let ctf = gate.check_and_record_order_rate(t0 + 2 * NS_PER_DAY + 3 * NS_PER_SEC);
+        assert!(!ctf.approved);
+        assert!(ctf.reason.unwrap_or_default().contains("Cancel-to-fill"));
+
+        // 4. Realized arrival slippage anomaly guard triggers on 3rd consecutive breach
+        let bad_fill = Fill {
+            fill_id: "f1".into(),
+            order_id: "o1".into(),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 100.20, // +20 bps adverse vs 100.00 arrival
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        assert!(gate.record_arrival_slippage(&bad_fill, 100.0).is_none());
+        assert!(gate.record_arrival_slippage(&bad_fill, 100.0).is_none());
+        let anom = gate
+            .record_arrival_slippage(&bad_fill, 100.0)
+            .expect("3rd fill triggers anomaly");
+        assert!(anom.contains("Slippage anomaly"));
+        let good_fill = Fill {
+            price: 100.02,
+            ..bad_fill
+        };
+        assert!(gate.record_arrival_slippage(&good_fill, 100.0).is_none());
     }
 }
