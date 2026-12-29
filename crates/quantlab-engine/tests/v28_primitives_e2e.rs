@@ -75,6 +75,9 @@ fn make_dataset(symbols: Vec<&str>) -> DatasetInfo {
         warnings: Vec::new(),
         symbol_properties: BTreeMap::new(),
         corporate_actions: Vec::new(),
+        fundamentals: Vec::new(),
+        earnings_events: Vec::new(),
+        constituent_windows: BTreeMap::new(),
     }
 }
 

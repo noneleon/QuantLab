@@ -175,6 +175,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             get(get_dataset_option_chain),
         )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
+        .route(
+            "/api/datasets/{name}/fundamentals",
+            get(get_dataset_fundamentals).post(post_dataset_fundamentals),
+        )
         .route("/api/datasets/{name}/export", get(export_dataset_csv))
         .route(
             "/api/datasets/{name}/export.jsonl",
@@ -789,6 +793,46 @@ async fn put_dataset_metadata(
     let info = run_blocking(move || {
         st.catalog
             .update_contract_metadata(&name, req.symbol_properties, req.corporate_actions)
+    })
+    .await?;
+    Ok(Json(json!(info)))
+}
+
+#[derive(Deserialize)]
+struct PostDatasetFundamentalsReq {
+    #[serde(default)]
+    pub fundamentals: Vec<quantlab_core::EquityFundamentalRecord>,
+    #[serde(default)]
+    pub earnings_events: Vec<quantlab_core::EarningsEvent>,
+    #[serde(default)]
+    pub constituent_windows: BTreeMap<String, quantlab_core::ConstituentWindow>,
+}
+
+async fn get_dataset_fundamentals(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> ApiResult<Value> {
+    let info = run_blocking(move || st.catalog.get(&name)).await?;
+    Ok(Json(json!({
+        "dataset": info.name,
+        "fundamentals": info.fundamentals,
+        "earnings_events": info.earnings_events,
+        "constituent_windows": info.constituent_windows,
+    })))
+}
+
+async fn post_dataset_fundamentals(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<PostDatasetFundamentalsReq>,
+) -> ApiResult<Value> {
+    let info = run_blocking(move || {
+        st.catalog.update_equity_metadata(
+            &name,
+            req.fundamentals,
+            req.earnings_events,
+            req.constituent_windows,
+        )
     })
     .await?;
     Ok(Json(json!(info)))

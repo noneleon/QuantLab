@@ -500,6 +500,42 @@ pub enum BarFillMode {
     SameBarClose,
 }
 
+/// Historical price & lookback adjustment mode across corporate actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DataNormalizationMode {
+    #[default]
+    Raw,
+    SplitAdjusted,
+    Adjusted,
+    TotalReturn,
+}
+
+/// Order execution market-impact / slippage model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SlippageModel {
+    #[default]
+    FixedBps,
+    /// Almgren-Chriss inspired temporary market impact: `eta * sigma_bar * sqrt(Q / ADV)`,
+    /// with optional per-bar volume participation cap for partial fills.
+    SquareRootAdv {
+        #[serde(default = "default_impact_coeff")]
+        impact_coeff: f64,
+        #[serde(default = "default_adv_lookback")]
+        adv_lookback_bars: usize,
+        #[serde(default)]
+        max_bar_participation_pct: Option<f64>,
+    },
+}
+
+fn default_impact_coeff() -> f64 {
+    0.5
+}
+fn default_adv_lookback() -> usize {
+    20
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionConfig {
@@ -517,6 +553,10 @@ pub struct ExecutionConfig {
     pub brokerage_preset: BrokeragePreset,
     pub account_type: AccountType,
     pub bar_fill_mode: BarFillMode,
+    #[serde(default)]
+    pub data_normalization: DataNormalizationMode,
+    #[serde(default)]
+    pub slippage_model: SlippageModel,
     pub warmup_bars: usize,
     /// Simulated gateway/exchange round-trip order-entry & cancel latency in microseconds.
     pub simulated_latency_us: u64,
@@ -639,6 +679,8 @@ impl Default for ExecutionConfig {
             brokerage_preset: BrokeragePreset::Custom,
             account_type: AccountType::Margin,
             bar_fill_mode: BarFillMode::NextBarOpen,
+            data_normalization: DataNormalizationMode::Raw,
+            slippage_model: SlippageModel::FixedBps,
             warmup_bars: 0,
             simulated_latency_us: 0,
             queue_position_model: false,
@@ -1058,6 +1100,14 @@ pub enum StrategyActionKind {
         min_dollar_volume: Option<f64>,
         #[serde(default)]
         max_volatility_pct: Option<f64>,
+        #[serde(default)]
+        min_market_cap: Option<f64>,
+        #[serde(default)]
+        sectors: Vec<String>,
+        #[serde(default)]
+        max_pe: Option<f64>,
+        #[serde(default)]
+        exclude_upcoming_earnings_days: Option<i32>,
     },
     OnnxBind {
         alias: String,

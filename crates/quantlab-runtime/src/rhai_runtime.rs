@@ -467,6 +467,10 @@ impl ScriptContext {
                 } else {
                     None
                 },
+                min_market_cap: None,
+                sectors: Vec::new(),
+                max_pe: None,
+                exclude_upcoming_earnings_days: None,
             },
         });
     }
@@ -494,6 +498,59 @@ impl ScriptContext {
             .read()
             .window(symbol.as_str(), count.max(0) as usize, res);
         bars.iter().map(|b| Dynamic::from(bar_to_map(b))).collect()
+    }
+
+    fn fundamental(&mut self, symbol: ImmutableString, field: ImmutableString) -> Dynamic {
+        let (hist_opt, ts_ns) = {
+            let g = self.inner.lock();
+            (g.history.clone(), g.ts_ns)
+        };
+        let Some(hist) = hist_opt else {
+            return Dynamic::UNIT;
+        };
+        let guard = hist.read();
+        let Some(rec) = guard.pit_fundamental_record(symbol.as_str(), ts_ns) else {
+            return Dynamic::UNIT;
+        };
+        let key = field.trim().to_lowercase();
+        let opt_num = match key.as_str() {
+            "market_cap" => rec.market_cap,
+            "shares_outstanding" => rec.shares_outstanding,
+            "pe_ratio" | "pe" => rec.pe_ratio,
+            "pb_ratio" | "pb" => rec.pb_ratio,
+            "ps_ratio" | "ps" => rec.ps_ratio,
+            "ev_ebitda" => rec.ev_ebitda,
+            "roe" => rec.roe,
+            "roa" => rec.roa,
+            "gross_margin" => rec.gross_margin,
+            "operating_margin" => rec.operating_margin,
+            "debt_to_equity" => rec.debt_to_equity,
+            "fcf_yield" => rec.fcf_yield,
+            "revenue_growth_yoy" => rec.revenue_growth_yoy,
+            "eps_growth_yoy" => rec.eps_growth_yoy,
+            "dividend_yield" => rec.dividend_yield,
+            "sector" => return Dynamic::from(rec.sector.as_str().to_string()),
+            "industry" => return Dynamic::from(rec.industry.clone()),
+            "report_period" => return Dynamic::from(rec.report_period.clone()),
+            _ => None,
+        };
+        opt_num.map(Dynamic::from).unwrap_or(Dynamic::UNIT)
+    }
+
+    fn days_to_earnings(&mut self, symbol: ImmutableString) -> i64 {
+        let (hist_opt, ts_ns) = {
+            let g = self.inner.lock();
+            (g.history.clone(), g.ts_ns)
+        };
+        let Some(hist) = hist_opt else {
+            return -1;
+        };
+        let res = hist
+            .read()
+            .pit_days_to_earnings(symbol.as_str(), ts_ns)
+            .map(|d| d as i64)
+            .unwrap_or(-1);
+        res
     }
 
     // --- Portfolio Inspection ---
@@ -1536,6 +1593,8 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("register_universe", ScriptContext::register_universe)
         .register_fn("history", ScriptContext::history)
         .register_fn("history", ScriptContext::history_res)
+        .register_fn("fundamental", ScriptContext::fundamental)
+        .register_fn("days_to_earnings", ScriptContext::days_to_earnings)
         // Portfolio
         .register_fn("cash", ScriptContext::cash)
         .register_fn("equity", ScriptContext::equity)

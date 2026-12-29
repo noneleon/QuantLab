@@ -314,6 +314,8 @@ class QCAlgorithm:
         self._object_store: dict[str, str] = {}
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._history_cap: int = 2048
+        self._pit_fundamentals: list[dict[str, Any]] = []
+        self._pit_earnings: list[dict[str, Any]] = []
         self._schedule_callbacks: dict[str, Any] = {}
         self._universe_selector: Any = None
         self.date_rules = _DateRules()
@@ -427,6 +429,58 @@ class QCAlgorithm:
         if isinstance(symbols, str):
             return _fetch_one(symbols)
         return {str(s).upper(): _fetch_one(s) for s in symbols}
+
+    def fundamental(self, symbol: str) -> dict[str, Any] | None:
+        """Returns the latest point-in-time fundamental record with filing_ts_ns <= self.ts_ns."""
+        sym = str(symbol).strip().upper()
+        best: dict[str, Any] | None = None
+        best_ts = -1
+        for rec in self._pit_fundamentals:
+            if str(rec.get("symbol", "")).strip().upper() != sym:
+                continue
+            fts = int(rec.get("filing_ts_ns", 0))
+            if fts <= self.ts_ns and fts >= best_ts:
+                best = rec
+                best_ts = fts
+        return dict(best) if best is not None else None
+
+    def earnings(self, symbol: str) -> dict[str, Any]:
+        """Returns point-in-time upcoming/latest earnings info for symbol at self.ts_ns."""
+        sym = str(symbol).strip().upper()
+        next_ev: dict[str, Any] | None = None
+        next_ts: int | None = None
+        last_ev: dict[str, Any] | None = None
+        last_ts: int = -1
+        for ev in self._pit_earnings:
+            if str(ev.get("symbol", "")).strip().upper() != sym:
+                continue
+            ats = int(ev.get("announce_ts_ns", 0))
+            if ats >= self.ts_ns:
+                if next_ts is None or ats < next_ts:
+                    next_ts = ats
+                    next_ev = ev
+            elif ats >= last_ts:
+                last_ts = ats
+                last_ev = ev
+        days_to_next: int | None = None
+        if next_ts is not None:
+            import math
+            days_to_next = int(math.ceil((next_ts - self.ts_ns) / 86_400_000_000_000.0))
+        last_surprise = None
+        if last_ev is not None:
+            sp = last_ev.get("surprise_pct")
+            if sp is not None:
+                last_surprise = float(sp)
+            elif last_ev.get("eps_actual") is not None and last_ev.get("eps_estimate") is not None:
+                est = float(last_ev["eps_estimate"])
+                if abs(est) > 1e-9:
+                    last_surprise = ((float(last_ev["eps_actual"]) - est) / abs(est)) * 100.0
+        return {
+            "next_event": dict(next_ev) if next_ev is not None else None,
+            "days_to_next": days_to_next,
+            "last_event": dict(last_ev) if last_ev is not None else None,
+            "last_surprise_pct": last_surprise,
+        }
 
     # --- Consolidators, Calendars, Schedules & Dynamic Universe ---
     def consolidate(self, symbol: str, period_secs: int) -> None:
@@ -1167,7 +1221,9 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
             for k in msg["object_store_removed"]:
                 algo._object_store.pop(k, None)
 
-    # Incremental bar history ring-buffer sync
+    # Incremental bar history ring-buffer sync (with full reset on split/dividend/rename epoch change)
+    if msg.get("history_reset"):
+        algo._history.clear()
     if "history_delta" in msg and msg["history_delta"]:
         for bar in msg["history_delta"]:
             sym = str(bar["symbol"]).upper()
@@ -1178,6 +1234,10 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
                 buf.append(bar)
                 if len(buf) > algo._history_cap:
                     del buf[: len(buf) - algo._history_cap]
+    if "pit_fundamentals" in msg and msg["pit_fundamentals"] is not None:
+        algo._pit_fundamentals = list(msg["pit_fundamentals"])
+    if "pit_earnings" in msg and msg["pit_earnings"] is not None:
+        algo._pit_earnings = list(msg["pit_earnings"])
 
 
 def main() -> None:

@@ -195,6 +195,11 @@ pub fn run_backtest(
     let mut schedules: Vec<(usize, String)> = Vec::new();
     let active_cal = ExchangeCalendar::default_for_asset_class(dataset_info.asset_class);
     let mut primitives = SessionPrimitives::new(Some(project_dir.to_path_buf()), active_cal);
+    primitives.attach_pit_metadata(
+        dataset_info.fundamentals.clone(),
+        dataset_info.earnings_events.clone(),
+        dataset_info.constituent_windows.clone(),
+    );
     let mut portfolio = PortfolioAccountant::with_config(
         exec_cfg.initial_cash,
         exec_cfg.account_type,
@@ -324,6 +329,37 @@ pub fn run_backtest(
                             *b0 /= *ratio;
                         }
                     }
+                    if matches!(
+                        exec_cfg.data_normalization,
+                        quantlab_core::DataNormalizationMode::SplitAdjusted
+                            | quantlab_core::DataNormalizationMode::Adjusted
+                            | quantlab_core::DataNormalizationMode::TotalReturn
+                    ) {
+                        primitives
+                            .shared_history
+                            .write()
+                            .apply_split(&ca_sym, *ratio);
+                        indicators.apply_split(&ca_sym, *ratio);
+                    }
+                }
+                CorporateActionKind::Dividend { cash_per_share }
+                    if cash_per_share.is_finite() && *cash_per_share > 0.0 =>
+                {
+                    if matches!(
+                        exec_cfg.data_normalization,
+                        quantlab_core::DataNormalizationMode::Adjusted
+                            | quantlab_core::DataNormalizationMode::TotalReturn
+                    ) {
+                        if let Some(&lp) = last_prices.get(&ca_sym) {
+                            if lp > *cash_per_share {
+                                let factor = ((lp - *cash_per_share) / lp).clamp(0.01, 1.0);
+                                primitives
+                                    .shared_history
+                                    .write()
+                                    .apply_dividend_adjustment(&ca_sym, factor);
+                            }
+                        }
+                    }
                 }
                 CorporateActionKind::FuturesRoll { price_offset, .. }
                     if price_offset.is_finite() =>
@@ -334,6 +370,28 @@ pub fn run_backtest(
                     if ca_sym == primary_symbol {
                         if let Some(ref mut b0) = benchmark_initial_price {
                             *b0 += *price_offset;
+                        }
+                    }
+                }
+                CorporateActionKind::Delisting { .. } => {
+                    indicators.remove_symbol(&ca_sym);
+                    primitives.active_universe.remove(&ca_sym);
+                    primitives.shared_history.write().remove_symbol(&ca_sym);
+                    last_prices.remove(&ca_sym);
+                }
+                CorporateActionKind::SymbolRename { new_symbol } => {
+                    let target = new_symbol.trim().to_uppercase();
+                    if !target.is_empty() && target != ca_sym {
+                        indicators.rename_symbol(&ca_sym, &target);
+                        primitives
+                            .shared_history
+                            .write()
+                            .rename_symbol(&ca_sym, &target);
+                        if let Some(lp) = last_prices.remove(&ca_sym) {
+                            last_prices.insert(target.clone(), lp);
+                        }
+                        if primitives.active_universe.remove(&ca_sym) {
+                            primitives.active_universe.insert(target);
                         }
                     }
                 }

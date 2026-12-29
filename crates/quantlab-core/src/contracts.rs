@@ -641,6 +641,15 @@ pub enum CorporateActionKind {
         #[serde(default)]
         next_contract: String,
     },
+    /// Delisting liquidation: cancels open orders, settles open long/short positions into cash, and blocks zombie trading.
+    Delisting {
+        #[serde(default)]
+        settlement_price: Option<f64>,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Atomic ticker rename (`FB -> META`) migrating positions, cost basis, orders, history, and indicators.
+    SymbolRename { new_symbol: String },
 }
 
 /// Canonical deduplication key matching `(ts_ns, symbol, action_type)`.
@@ -650,8 +659,209 @@ pub fn corporate_action_dedup_key(ca: &CorporateAction) -> (i64, String, &'stati
         CorporateActionKind::Dividend { .. } => "dividend",
         CorporateActionKind::FundingRate { .. } => "funding_rate",
         CorporateActionKind::FuturesRoll { .. } => "futures_roll",
+        CorporateActionKind::Delisting { .. } => "delisting",
+        CorporateActionKind::SymbolRename { .. } => "symbol_rename",
     };
     (ca.ts_ns, ca.symbol.trim().to_uppercase(), kind_tag)
+}
+
+/// Standard 11 GICS equity sectors plus `Unknown`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GicsSector {
+    CommunicationServices,
+    ConsumerDiscretionary,
+    ConsumerStaples,
+    Energy,
+    Financials,
+    HealthCare,
+    Industrials,
+    InformationTechnology,
+    Materials,
+    RealEstate,
+    Utilities,
+    #[default]
+    Unknown,
+}
+
+impl GicsSector {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CommunicationServices => "communication_services",
+            Self::ConsumerDiscretionary => "consumer_discretionary",
+            Self::ConsumerStaples => "consumer_staples",
+            Self::Energy => "energy",
+            Self::Financials => "financials",
+            Self::HealthCare => "health_care",
+            Self::Industrials => "industrials",
+            Self::InformationTechnology => "information_technology",
+            Self::Materials => "materials",
+            Self::RealEstate => "real_estate",
+            Self::Utilities => "utilities",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let s = raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' ', '/'], "_");
+        match s.as_str() {
+            "communication_services" | "communications" | "telecom" => Self::CommunicationServices,
+            "consumer_discretionary" | "consumer_cyclical" => Self::ConsumerDiscretionary,
+            "consumer_staples" | "consumer_defensive" => Self::ConsumerStaples,
+            "energy" => Self::Energy,
+            "financials" | "financial_services" | "financial" => Self::Financials,
+            "health_care" | "healthcare" => Self::HealthCare,
+            "industrials" | "industrial" => Self::Industrials,
+            "information_technology" | "technology" | "tech" | "it" => Self::InformationTechnology,
+            "materials" | "basic_materials" => Self::Materials,
+            "real_estate" | "reits" => Self::RealEstate,
+            "utilities" | "utility" => Self::Utilities,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Point-in-time (PIT) corporate fundamental snapshot. Strictly invisible until `current_ts_ns >= filing_ts_ns`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EquityFundamentalRecord {
+    pub symbol: String,
+    pub report_period: String,
+    /// Filing/publication UTC timestamp enforcing strict point-in-time visibility.
+    pub filing_ts_ns: TimestampNs,
+    pub market_cap: Option<f64>,
+    pub shares_outstanding: Option<f64>,
+    pub sector: GicsSector,
+    pub industry: String,
+    pub pe_ratio: Option<f64>,
+    pub pb_ratio: Option<f64>,
+    pub ps_ratio: Option<f64>,
+    pub ev_ebitda: Option<f64>,
+    pub roe: Option<f64>,
+    pub roa: Option<f64>,
+    pub gross_margin: Option<f64>,
+    pub operating_margin: Option<f64>,
+    pub debt_to_equity: Option<f64>,
+    pub fcf_yield: Option<f64>,
+    pub revenue_growth_yoy: Option<f64>,
+    pub eps_growth_yoy: Option<f64>,
+    pub dividend_yield: Option<f64>,
+}
+
+/// Lightweight PIT fundamental + earnings summary attached to `UniverseCandidate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EquityFundamentalSummary {
+    pub report_period: String,
+    pub filing_ts_ns: TimestampNs,
+    pub market_cap: Option<f64>,
+    pub sector: GicsSector,
+    pub pe_ratio: Option<f64>,
+    pub pb_ratio: Option<f64>,
+    pub roe: Option<f64>,
+    pub fcf_yield: Option<f64>,
+    pub dividend_yield: Option<f64>,
+    pub days_to_next_earnings: Option<i32>,
+    pub last_earnings_surprise_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EarningsSession {
+    BeforeMarketOpen,
+    #[default]
+    AfterMarketClose,
+    Intraday,
+}
+
+/// Scheduled or reported corporate earnings release event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EarningsEvent {
+    pub symbol: String,
+    pub announce_ts_ns: TimestampNs,
+    pub session: EarningsSession,
+    pub eps_estimate: Option<f64>,
+    pub eps_actual: Option<f64>,
+    pub surprise_pct: Option<f64>,
+    pub revenue_surprise_pct: Option<f64>,
+}
+
+/// Historical index constituent membership window preventing survivorship bias in universe panels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConstituentWindow {
+    pub start_ts_ns: TimestampNs,
+    pub end_ts_ns: Option<TimestampNs>,
+}
+
+impl ConstituentWindow {
+    pub fn is_active_at(&self, ts_ns: TimestampNs) -> bool {
+        ts_ns >= self.start_ts_ns && self.end_ts_ns.map(|e| ts_ns <= e).unwrap_or(true)
+    }
+}
+
+/// Returns the latest point-in-time `EquityFundamentalRecord` for `symbol` with `filing_ts_ns <= ts_ns`.
+pub fn latest_pit_fundamental<'a>(
+    records: &'a [EquityFundamentalRecord],
+    symbol: &str,
+    ts_ns: TimestampNs,
+) -> Option<&'a EquityFundamentalRecord> {
+    let sym = symbol.trim().to_uppercase();
+    records
+        .iter()
+        .filter(|r| r.filing_ts_ns <= ts_ns && r.symbol.trim().eq_ignore_ascii_case(&sym))
+        .max_by_key(|r| r.filing_ts_ns)
+}
+
+/// Summarizes PIT fundamental + earnings proximity/surprise for a symbol at `ts_ns`.
+pub fn build_pit_fundamental_summary(
+    fundamentals: &[EquityFundamentalRecord],
+    earnings: &[EarningsEvent],
+    symbol: &str,
+    ts_ns: TimestampNs,
+) -> Option<EquityFundamentalSummary> {
+    let sym = symbol.trim().to_uppercase();
+    let rec = latest_pit_fundamental(fundamentals, &sym, ts_ns);
+    let next_earn_days = earnings
+        .iter()
+        .filter(|e| e.announce_ts_ns >= ts_ns && e.symbol.trim().eq_ignore_ascii_case(&sym))
+        .map(|e| ((e.announce_ts_ns - ts_ns) as f64 / 86_400_000_000_000.0).ceil() as i32)
+        .min();
+    let last_surprise = earnings
+        .iter()
+        .filter(|e| e.announce_ts_ns <= ts_ns && e.symbol.trim().eq_ignore_ascii_case(&sym))
+        .max_by_key(|e| e.announce_ts_ns)
+        .and_then(|e| {
+            e.surprise_pct
+                .or_else(|| match (e.eps_actual, e.eps_estimate) {
+                    (Some(act), Some(est)) if est.abs() > 1e-9 => {
+                        Some(((act - est) / est.abs()) * 100.0)
+                    }
+                    _ => None,
+                })
+        });
+    if rec.is_none() && next_earn_days.is_none() && last_surprise.is_none() {
+        return None;
+    }
+    Some(EquityFundamentalSummary {
+        report_period: rec.map(|r| r.report_period.clone()).unwrap_or_default(),
+        filing_ts_ns: rec.map(|r| r.filing_ts_ns).unwrap_or(0),
+        market_cap: rec.and_then(|r| r.market_cap),
+        sector: rec.map(|r| r.sector).unwrap_or(GicsSector::Unknown),
+        pe_ratio: rec.and_then(|r| r.pe_ratio),
+        pb_ratio: rec.and_then(|r| r.pb_ratio),
+        roe: rec.and_then(|r| r.roe),
+        fcf_yield: rec.and_then(|r| r.fcf_yield),
+        dividend_yield: rec.and_then(|r| r.dividend_yield),
+        days_to_next_earnings: next_earn_days,
+        last_earnings_surprise_pct: last_surprise,
+    })
 }
 
 /// Normalizes symbols to uppercase, sorts chronologically by `(ts_ns, symbol)`, and deduplicates

@@ -697,6 +697,57 @@ impl PortfolioAccountant {
                     price_offset
                 ))
             }
+            CorporateActionKind::Delisting {
+                settlement_price,
+                reason,
+            } => {
+                let settle_px = settlement_price
+                    .filter(|p| p.is_finite() && *p >= 0.0)
+                    .unwrap_or(mkt_px);
+                let _ = self.positions.remove(&sym)?;
+                let prev_base_cost = self
+                    .open_base_cost
+                    .remove(&sym)
+                    .unwrap_or(qty * avg_cost * unit_scale);
+                let prev_open_fee = self.open_fee_cost.remove(&sym).unwrap_or(0.0);
+                let proceeds_quote = qty * settle_px * mult;
+                let proceeds_base = proceeds_quote * fx;
+                self.apply_cash_delta_in_ccy(&quote_ccy, proceeds_quote);
+                let trade_realized = (proceeds_base - prev_base_cost) - prev_open_fee;
+                self.realized_pnl += trade_realized;
+                Some(format!(
+                    "[DELISTING] {sym} settled qty={qty:+.4} @ {settle_px:.4} realized={trade_realized:+.2} {} ({})",
+                    self.base_currency,
+                    if reason.is_empty() { "delisted" } else { reason }
+                ))
+            }
+            CorporateActionKind::SymbolRename { new_symbol } => {
+                let new_sym = new_symbol.trim().to_uppercase();
+                if new_sym.is_empty() || new_sym == sym {
+                    return None;
+                }
+                if let Some(mut pos) = self.positions.remove(&sym) {
+                    pos.symbol = new_sym.clone();
+                    if let Some(existing) = self.positions.get_mut(&new_sym) {
+                        let total_qty = existing.quantity + pos.quantity;
+                        existing.quantity = total_qty;
+                        existing.market_value += pos.market_value;
+                        existing.realized_pnl += pos.realized_pnl;
+                        existing.unrealized_pnl += pos.unrealized_pnl;
+                    } else {
+                        self.positions.insert(new_sym.clone(), pos);
+                    }
+                }
+                if let Some(bc) = self.open_base_cost.remove(&sym) {
+                    *self.open_base_cost.entry(new_sym.clone()).or_insert(0.0) += bc;
+                }
+                if let Some(fc) = self.open_fee_cost.remove(&sym) {
+                    *self.open_fee_cost.entry(new_sym.clone()).or_insert(0.0) += fc;
+                }
+                Some(format!(
+                    "[SYMBOL_RENAME] Migrated position and cost basis from {sym} -> {new_sym}"
+                ))
+            }
         }
     }
 

@@ -1,13 +1,14 @@
 use anyhow::Result;
 use quantlab_core::{
-    ConsolidatorRegistry, DateRule, ExchangeCalendar, HistoryBuffer, IndicatorRegistry, LogEntry,
-    MarketEvent, MicrostructureRegistry, PortfolioSnapshot, ScheduledRule, StrategyAction,
-    StrategyActionKind, TimeRule, TimestampNs, UniverseCandidate,
+    ConsolidatorRegistry, ConstituentWindow, DateRule, EarningsEvent, EquityFundamentalRecord,
+    ExchangeCalendar, HistoryBuffer, IndicatorRegistry, LogEntry, MarketEvent,
+    MicrostructureRegistry, PortfolioSnapshot, ScheduledRule, StrategyAction, StrategyActionKind,
+    TimeRule, TimestampNs, UniverseCandidate,
 };
 use quantlab_runtime::{
     OnnxFeatureBinding, OnnxModelRegistry, RuntimeContextView, SharedHistory, StrategyRuntime,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,14 +18,19 @@ pub struct UniverseRuleConfig {
     pub top_n: Option<usize>,
     pub min_dollar_volume: Option<f64>,
     pub max_volatility_pct: Option<f64>,
+    pub min_market_cap: Option<f64>,
+    pub sectors: Vec<String>,
+    pub max_pe: Option<f64>,
+    pub exclude_upcoming_earnings_days: Option<i32>,
 }
 
-/// Shared v2.8 / v3.0 strategy-primitive controller used identically by both
+/// Shared v2.8 / v3.0 / v3.3 strategy-primitive controller used identically by both
 /// `backtest::run_backtest` and every live/paper execution runner in `paper.rs`:
 /// - `SharedHistory` rolling OHLCV / tick window (`ctx.history()` / `self.history()`)
 /// - Timezone-aware `ExchangeCalendar` alignment for `BarConsolidator` & `Vwap`
 /// - `ScheduledRule` (`DateRule` × `TimeRule`) dispatch -> `on_schedule`
 /// - Dynamic `Coarse` / `Fine` daily universe selection -> `on_universe_selection` / `on_securities_changed`
+/// - Point-in-time `EquityFundamentalRecord`, `EarningsEvent`, and index `ConstituentWindow` gating
 /// - In-process Rust `OnnxModelRegistry` + `OnnxFeatureBinding` scoring (`onnx:<alias>`)
 pub struct SessionPrimitives {
     pub shared_history: SharedHistory,
@@ -33,6 +39,9 @@ pub struct SessionPrimitives {
     pub universe_cfg: Option<UniverseRuleConfig>,
     pub active_universe: HashSet<String>,
     pub last_universe_day: Option<i64>,
+    pub fundamentals: Vec<EquityFundamentalRecord>,
+    pub earnings_events: Vec<EarningsEvent>,
+    pub constituent_windows: BTreeMap<String, ConstituentWindow>,
     pub onnx_registry: OnnxModelRegistry,
     pub onnx_bindings: Vec<OnnxFeatureBinding>,
     onnx_feat_scratch: Vec<f64>,
@@ -47,10 +56,27 @@ impl SessionPrimitives {
             universe_cfg: None,
             active_universe: HashSet::new(),
             last_universe_day: None,
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
             onnx_registry: OnnxModelRegistry::new(project_dir),
             onnx_bindings: Vec::new(),
             onnx_feat_scratch: Vec::with_capacity(16),
         }
+    }
+
+    pub fn attach_pit_metadata(
+        &mut self,
+        fundamentals: Vec<EquityFundamentalRecord>,
+        earnings_events: Vec<EarningsEvent>,
+        constituent_windows: BTreeMap<String, ConstituentWindow>,
+    ) {
+        self.shared_history
+            .write()
+            .set_pit_metadata(fundamentals.clone(), earnings_events.clone());
+        self.fundamentals = fundamentals;
+        self.earnings_events = earnings_events;
+        self.constituent_windows = constituent_windows;
     }
 
     pub fn push_event(&self, event: &MarketEvent) {
@@ -96,12 +122,20 @@ impl SessionPrimitives {
                 top_n,
                 min_dollar_volume,
                 max_volatility_pct,
+                min_market_cap,
+                sectors,
+                max_pe,
+                exclude_upcoming_earnings_days,
             } => {
                 self.universe_cfg = Some(UniverseRuleConfig {
                     lookback_bars: (*lookback_bars).max(2),
                     top_n: *top_n,
                     min_dollar_volume: *min_dollar_volume,
                     max_volatility_pct: *max_volatility_pct,
+                    min_market_cap: *min_market_cap,
+                    sectors: sectors.clone(),
+                    max_pe: *max_pe,
+                    exclude_upcoming_earnings_days: *exclude_upcoming_earnings_days,
                 });
                 true
             }
@@ -211,7 +245,17 @@ impl SessionPrimitives {
         let candidates = self
             .shared_history
             .read()
-            .build_universe_candidates(ts_ns, ucfg.lookback_bars);
+            .build_universe_candidates_with_pit(
+                ts_ns,
+                ucfg.lookback_bars,
+                &self.fundamentals,
+                &self.earnings_events,
+                if self.constituent_windows.is_empty() {
+                    None
+                } else {
+                    Some(&self.constituent_windows)
+                },
+            );
         let has_min_bars = candidates
             .iter()
             .any(|c| c.bar_count >= ucfg.lookback_bars.min(2));
@@ -250,13 +294,64 @@ impl SessionPrimitives {
             let mut filtered: Vec<&UniverseCandidate> = candidates
                 .iter()
                 .filter(|c| {
-                    ucfg.min_dollar_volume
+                    let coarse_ok = ucfg
+                        .min_dollar_volume
                         .map(|m| c.avg_dollar_volume >= m)
                         .unwrap_or(true)
                         && ucfg
                             .max_volatility_pct
                             .map(|mv| c.volatility_pct <= mv)
+                            .unwrap_or(true);
+                    if !coarse_ok {
+                        return false;
+                    }
+                    if let Some(mc) = ucfg.min_market_cap {
+                        if c.fundamentals
+                            .as_ref()
+                            .and_then(|f| f.market_cap)
+                            .map(|v| v < mc)
                             .unwrap_or(true)
+                        {
+                            return false;
+                        }
+                    }
+                    if !ucfg.sectors.is_empty() {
+                        let sec_ok = c
+                            .fundamentals
+                            .as_ref()
+                            .map(|f| {
+                                let label = f.sector.as_str();
+                                ucfg.sectors
+                                    .iter()
+                                    .any(|s| s.trim().eq_ignore_ascii_case(label))
+                            })
+                            .unwrap_or(false);
+                        if !sec_ok {
+                            return false;
+                        }
+                    }
+                    if let Some(max_pe) = ucfg.max_pe {
+                        if c.fundamentals
+                            .as_ref()
+                            .and_then(|f| f.pe_ratio)
+                            .map(|v| v <= 0.0 || v > max_pe)
+                            .unwrap_or(true)
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(excl_days) = ucfg.exclude_upcoming_earnings_days {
+                        if let Some(d) = c
+                            .fundamentals
+                            .as_ref()
+                            .and_then(|f| f.days_to_next_earnings)
+                        {
+                            if d >= 0 && d <= excl_days {
+                                return false;
+                            }
+                        }
+                    }
+                    true
                 })
                 .collect();
             if let Some(n) = ucfg.top_n {

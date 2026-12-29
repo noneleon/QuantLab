@@ -1288,6 +1288,9 @@ fn v320_exec_algo_vwap_risk_gate_and_tca_e2e() {
         created_at: "2026-12-29T00:00:00Z".into(),
         symbol_properties: std::collections::BTreeMap::new(),
         corporate_actions: Vec::new(),
+        fundamentals: Vec::new(),
+        earnings_events: Vec::new(),
+        constituent_windows: std::collections::BTreeMap::new(),
     };
     let mut params = std::collections::HashMap::new();
     params.insert("symbol".into(), serde_json::json!("BTCUSDT"));
@@ -1441,6 +1444,9 @@ fn on_option_chain(ctx, chain) {
         created_at: "2026-12-29T00:00:00Z".into(),
         symbol_properties: std::collections::BTreeMap::new(),
         corporate_actions: Vec::new(),
+        fundamentals: Vec::new(),
+        earnings_events: Vec::new(),
+        constituent_windows: std::collections::BTreeMap::new(),
     };
     let req = BacktestRequest {
         run_id: Some("bt-v321-greeks".into()),
@@ -1838,4 +1844,437 @@ fn v330_us_equity_auctions_eth_t1_gfv_pdt_ssr_halts_and_reg_fees() {
         false,
     );
     assert_eq!(loc_wire[0].order_type, "LOC");
+}
+
+#[test]
+fn v330_normalization_pit_fundamentals_delisting_rename_and_sqrt_adv_slippage() {
+    use quantlab_core::{
+        AssetClass, Bar, BarFillMode, BrokeragePreset, ConstituentWindow, CorporateAction,
+        CorporateActionKind, DataNormalizationMode, DataProvenance, EarningsEvent, EarningsSession,
+        EquityFundamentalRecord, ExecutionConfig, GicsSector, HistoryBuffer, IndicatorRegistry,
+        MarketEvent, OrderRequest, OrderSide, OrderStatus, OrderType, Resolution, RiskConfig,
+        SlippageModel, StrategyLanguage,
+    };
+    use quantlab_engine::risk::RiskGate;
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. Forward 10-for-1 and reverse 1-for-5 split continuity in HistoryBuffer & IndicatorRegistry
+    let t0 = 1_760_000_000_000_000_000i64;
+    let day = 86_400_000_000_000i64;
+    let mut hist = HistoryBuffer::new(200);
+    let mut inds = IndicatorRegistry::new();
+    let k_sma = inds.register_sma("NVDA", 3);
+    let k_ema = inds.register_ema("NVDA", 3);
+    let k_rsi = inds.register_rsi("NVDA", 3);
+    let k_atr = inds.register_atr("NVDA", 3);
+    let _k_bb = inds.register_bb("NVDA", 3, 2.0);
+    for i in 0..5i64 {
+        let px = 1_000.0 + i as f64 * 10.0;
+        let b = Bar {
+            symbol: "NVDA".into(),
+            ts_ns: t0 + i * day,
+            open: px,
+            high: px + 20.0,
+            low: px - 20.0,
+            close: px,
+            volume: 100.0,
+        };
+        hist.push_bar(b.clone());
+        inds.update_bar(&b);
+    }
+    let pre_sma = inds.get(&k_sma).unwrap().value;
+    let pre_ema = inds.get(&k_ema).unwrap().value;
+    let pre_rsi = inds.get(&k_rsi).unwrap().value;
+    let pre_atr = inds.get(&k_atr).unwrap().value;
+    hist.apply_split("NVDA", 10.0);
+    inds.apply_split("NVDA", 10.0);
+    assert!((hist.latest_bar("NVDA").unwrap().close - 104.0).abs() < 1e-9);
+    assert!((hist.latest_bar("NVDA").unwrap().volume - 1_000.0).abs() < 1e-9);
+    assert!((inds.get(&k_sma).unwrap().value - pre_sma / 10.0).abs() < 1e-6);
+    assert!((inds.get(&k_ema).unwrap().value - pre_ema / 10.0).abs() < 1e-6);
+    assert!((inds.get(&k_rsi).unwrap().value - pre_rsi).abs() < 1e-6);
+    assert!((inds.get(&k_atr).unwrap().value - pre_atr / 10.0).abs() < 1e-6);
+    // Reverse 1-for-5 split (ratio = 0.2)
+    hist.apply_split("NVDA", 0.2);
+    inds.apply_split("NVDA", 0.2);
+    assert!((hist.latest_bar("NVDA").unwrap().close - 520.0).abs() < 1e-9);
+    assert!((inds.get(&k_sma).unwrap().value - pre_sma / 2.0).abs() < 1e-6);
+
+    // 2. Dividend adjustment on HistoryBuffer
+    hist.apply_dividend_adjustment("NVDA", 0.99);
+    assert!((hist.latest_bar("NVDA").unwrap().close - 520.0 * 0.99).abs() < 1e-6);
+
+    // 3. PIT Fundamentals strict look-ahead gate, EarningsEvent & ConstituentWindow filtering
+    let mut pit_hist = HistoryBuffer::new(100);
+    for i in 0..5i64 {
+        for sym in ["AAPL", "OLDCO"] {
+            pit_hist.push_bar(Bar {
+                symbol: sym.into(),
+                ts_ns: t0 + i * day,
+                open: 100.0,
+                high: 102.0,
+                low: 98.0,
+                close: 100.0 + i as f64,
+                volume: 10_000.0,
+            });
+        }
+    }
+    let funds = vec![
+        EquityFundamentalRecord {
+            symbol: "AAPL".into(),
+            report_period: "2026Q2".into(),
+            filing_ts_ns: t0 + day,
+            market_cap: Some(3_000_000_000_000.0),
+            sector: GicsSector::InformationTechnology,
+            pe_ratio: Some(28.0),
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "AAPL".into(),
+            report_period: "2026Q3".into(),
+            filing_ts_ns: t0 + 10 * day, // Future filing: MUST stay invisible before t0 + 10d
+            market_cap: Some(3_500_000_000_000.0),
+            sector: GicsSector::InformationTechnology,
+            pe_ratio: Some(18.0),
+            ..Default::default()
+        },
+    ];
+    let earns = vec![
+        EarningsEvent {
+            symbol: "AAPL".into(),
+            announce_ts_ns: t0 + 2 * day,
+            session: EarningsSession::AfterMarketClose,
+            eps_estimate: Some(1.50),
+            eps_actual: Some(1.65),
+            surprise_pct: Some(10.0),
+            revenue_surprise_pct: None,
+        },
+        EarningsEvent {
+            symbol: "AAPL".into(),
+            announce_ts_ns: t0 + 7 * day,
+            session: EarningsSession::BeforeMarketOpen,
+            eps_estimate: Some(1.70),
+            eps_actual: None,
+            surprise_pct: None,
+            revenue_surprise_pct: None,
+        },
+    ];
+    let mut windows = BTreeMap::new();
+    windows.insert(
+        "AAPL".into(),
+        ConstituentWindow {
+            start_ts_ns: t0,
+            end_ts_ns: None,
+        },
+    );
+    windows.insert(
+        "OLDCO".into(),
+        ConstituentWindow {
+            start_ts_ns: t0,
+            end_ts_ns: Some(t0 + 2 * day),
+        },
+    );
+    let cands_t3 = pit_hist.build_universe_candidates_with_pit(
+        t0 + 3 * day,
+        4,
+        &funds,
+        &earns,
+        Some(&windows),
+    );
+    // OLDCO expired at t0 + 2d so it MUST be excluded at t0 + 3d
+    assert_eq!(cands_t3.len(), 1);
+    assert_eq!(cands_t3[0].symbol, "AAPL");
+    let fsum = cands_t3[0].fundamentals.as_ref().unwrap();
+    assert_eq!(fsum.report_period, "2026Q2");
+    assert!((fsum.pe_ratio.unwrap() - 28.0).abs() < 1e-9);
+    assert_eq!(fsum.days_to_next_earnings, Some(4));
+    assert!((fsum.last_earnings_surprise_pct.unwrap() - 10.0).abs() < 1e-9);
+
+    // 4. Delisting liquidation + DELISTED_GUARD & SymbolRename migration
+    let mut port = quantlab_engine::portfolio::PortfolioAccountant::new(100_000.0);
+    let mut matcher = quantlab_engine::matching::MatchingEngine::new(ExecutionConfig {
+        brokerage_preset: BrokeragePreset::Custom,
+        fee_bps: 0.0,
+        min_fee: 0.0,
+        slippage_bps: 0.0,
+        spread_bps: 0.0,
+        bar_fill_mode: BarFillMode::SameBarClose,
+        ..ExecutionConfig::default()
+    });
+    let risk = RiskGate::new(RiskConfig::default(), 100_000.0);
+    let (_, f_buy) = matcher.submit_order(
+        OrderRequest::simple("DEAD".into(), OrderSide::Buy, OrderType::Market, 100.0),
+        t0,
+        50.0,
+        None,
+        false,
+        &risk,
+        &mut port,
+    );
+    assert!(f_buy.is_some());
+    // Resting limit order on DEAD must be cancelled on delisting
+    let mut lim_req = OrderRequest::simple("DEAD".into(), OrderSide::Buy, OrderType::Limit, 10.0);
+    lim_req.limit_price = Some(40.0);
+    matcher.submit_order(lim_req, t0 + 1_000, 50.0, None, false, &risk, &mut port);
+    let delist_ca = CorporateAction {
+        symbol: "DEAD".into(),
+        ts_ns: t0 + day,
+        kind: CorporateActionKind::Delisting {
+            settlement_price: Some(12.0),
+            reason: "bankruptcy".into(),
+        },
+    };
+    matcher.apply_corporate_action(&delist_ca);
+    let msg = port.apply_corporate_action(&delist_ca).unwrap();
+    assert!(msg.contains("DELISTING"));
+    assert!(port.positions.get("DEAD").is_none());
+    assert!(matcher.open_orders.is_empty());
+    // Bought 100 @ 50 (-5000), settled 100 @ 12 (+1200) => cash 96,200, realized -3,800
+    assert!((port.cash - 96_200.0).abs() < 1e-6);
+    assert!((port.realized_pnl + 3_800.0).abs() < 1e-6);
+    let (zombie_ord, _) = matcher.submit_order(
+        OrderRequest::simple("DEAD".into(), OrderSide::Buy, OrderType::Market, 1.0),
+        t0 + 2 * day,
+        12.0,
+        None,
+        false,
+        &risk,
+        &mut port,
+    );
+    assert_eq!(zombie_ord.status, OrderStatus::RiskRejected);
+    assert!(zombie_ord
+        .reject_reason
+        .unwrap_or_default()
+        .contains("DELISTED_GUARD"));
+
+    // SymbolRename: FB -> META migrates position, cost basis, and open order atomically
+    let (_, fb_fill) = matcher.submit_order(
+        OrderRequest::simple("FB".into(), OrderSide::Buy, OrderType::Market, 10.0),
+        t0,
+        200.0,
+        None,
+        false,
+        &risk,
+        &mut port,
+    );
+    assert!(fb_fill.is_some());
+    let pre_realized = port.realized_pnl;
+    let rename_ca = CorporateAction {
+        symbol: "FB".into(),
+        ts_ns: t0 + day,
+        kind: CorporateActionKind::SymbolRename {
+            new_symbol: "META".into(),
+        },
+    };
+    matcher.apply_corporate_action(&rename_ca);
+    let _ = port.apply_corporate_action(&rename_ca);
+    assert!(port.positions.get("FB").is_none());
+    let meta_pos = port.positions.get("META").unwrap();
+    assert!((meta_pos.quantity - 10.0).abs() < 1e-9);
+    assert!((port.realized_pnl - pre_realized).abs() < 1e-9);
+
+    // 5. SlippageModel::SquareRootAdv monotonic scaling & max_bar_participation_pct partial fill
+    let adv_cfg = ExecutionConfig {
+        brokerage_preset: BrokeragePreset::Custom,
+        fee_bps: 0.0,
+        min_fee: 0.0,
+        slippage_bps: 0.0,
+        spread_bps: 0.0,
+        bar_fill_mode: BarFillMode::NextBarOpen,
+        slippage_model: SlippageModel::SquareRootAdv {
+            impact_coeff: 1.0,
+            adv_lookback_bars: 5,
+            max_bar_participation_pct: Some(0.10),
+        },
+        ..ExecutionConfig::default()
+    };
+    let mut adv_port = quantlab_engine::portfolio::PortfolioAccountant::new(1_000_000.0);
+    let mut adv_matcher = quantlab_engine::matching::MatchingEngine::new(adv_cfg.clone());
+    let adv_risk = RiskGate::new(RiskConfig::default(), 1_000_000.0);
+    for i in 0..6i64 {
+        let b = Bar {
+            symbol: "LIQ".into(),
+            ts_ns: t0 + i * day,
+            open: 100.0 + (i % 2) as f64 * 2.0,
+            high: 103.0,
+            low: 99.0,
+            close: 100.0 + (i % 2) as f64 * 2.0,
+            volume: 1_000.0,
+        };
+        adv_matcher.match_resting_orders(&MarketEvent::Bar(b), &adv_risk, &mut adv_port);
+    }
+    // Small vs large buy slippage rate comparison
+    let mut m_small = quantlab_engine::matching::MatchingEngine::new(adv_cfg.clone());
+    let mut p_small = quantlab_engine::portfolio::PortfolioAccountant::new(1_000_000.0);
+    let mut m_big = quantlab_engine::matching::MatchingEngine::new(adv_cfg);
+    let mut p_big = quantlab_engine::portfolio::PortfolioAccountant::new(1_000_000.0);
+    for i in 0..6i64 {
+        let b = Bar {
+            symbol: "LIQ".into(),
+            ts_ns: t0 + i * day,
+            open: 100.0 + (i % 2) as f64 * 2.0,
+            high: 103.0,
+            low: 99.0,
+            close: 100.0 + (i % 2) as f64 * 2.0,
+            volume: 1_000.0,
+        };
+        m_small.match_resting_orders(&MarketEvent::Bar(b.clone()), &adv_risk, &mut p_small);
+        m_big.match_resting_orders(&MarketEvent::Bar(b), &adv_risk, &mut p_big);
+    }
+    m_small.submit_order(
+        OrderRequest::simple("LIQ".into(), OrderSide::Buy, OrderType::Market, 10.0),
+        t0 + 6 * day,
+        100.0,
+        None,
+        true,
+        &adv_risk,
+        &mut p_small,
+    );
+    m_big.submit_order(
+        OrderRequest::simple("LIQ".into(), OrderSide::Buy, OrderType::Market, 250.0),
+        t0 + 6 * day,
+        100.0,
+        None,
+        true,
+        &adv_risk,
+        &mut p_big,
+    );
+    let next_bar = MarketEvent::Bar(Bar {
+        symbol: "LIQ".into(),
+        ts_ns: t0 + 7 * day,
+        open: 100.0,
+        high: 101.0,
+        low: 99.0,
+        close: 100.0,
+        volume: 1_000.0,
+    });
+    let r_small = m_small.match_resting_orders(&next_bar, &adv_risk, &mut p_small);
+    let r_big = m_big.match_resting_orders(&next_bar, &adv_risk, &mut p_big);
+    assert_eq!(r_small.len(), 1);
+    assert_eq!(r_big.len(), 1);
+    // Participation cap = 10% of 1,000 = 100 shares max on that bar -> 150 remains resting
+    assert!((r_big[0].1.quantity - 100.0).abs() < 1e-9);
+    assert_eq!(r_big[0].0.status, OrderStatus::PartiallyFilled);
+    assert_eq!(m_big.open_orders.len(), 1);
+    // Larger fill must incur strictly greater per-share slippage than small fill
+    assert!(r_big[0].1.price > r_small[0].1.price);
+
+    // 6. End-to-end Rhai & Python backtest reading PIT fundamentals & earnings
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.set_calendar("nyse");
+    ctx.state_set("seen_pe", 0.0);
+}
+fn on_bar(ctx, bar) {
+    let pe = ctx.fundamental("AAPL", "pe_ratio");
+    if pe != () {
+        ctx.state_set("seen_pe", pe);
+        let d = ctx.days_to_earnings("AAPL");
+        if d > 0 && ctx.position_qty("AAPL") == 0.0 {
+            ctx.market_order("AAPL", 1.0);
+        }
+    }
+}
+"#;
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class PitAlgo(QCAlgorithm):
+    def initialize(self):
+        self.set_calendar("nyse")
+        self.bought = False
+
+    def on_data(self, data):
+        f = self.fundamental("AAPL")
+        e = self.earnings("AAPL")
+        if f is not None and e.get("days_to_next") is not None and not self.bought:
+            if abs(f["pe_ratio"] - 28.0) < 1e-6:
+                self.market_order("AAPL", 1.0, tag="py-pit-ok")
+                self.bought = True
+"#;
+    let aapl_events: Vec<MarketEvent> = (0..5i64)
+        .map(|i| {
+            MarketEvent::Bar(Bar {
+                symbol: "AAPL".into(),
+                ts_ns: t0 + i * day,
+                open: 150.0,
+                high: 152.0,
+                low: 149.0,
+                close: 151.0,
+                volume: 50_000.0,
+            })
+        })
+        .collect();
+    let ds = quantlab_data::DatasetInfo {
+        id: "pit-ds".into(),
+        name: "pit-ds".into(),
+        asset_class: AssetClass::Equity,
+        resolution: Resolution::Daily,
+        provenance: DataProvenance::RealHistorical,
+        symbols: vec!["AAPL".into()],
+        row_count: aapl_events.len(),
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 4 * day),
+        fundamentals: funds,
+        earnings_events: earns,
+        constituent_windows: windows,
+        ..Default::default()
+    };
+
+    for (lang, fname, code) in [
+        (StrategyLanguage::Rhai, "main.rhai", rhai_code),
+        (StrategyLanguage::Python, "main.py", py_code),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ql_v330_pit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(fname), code).unwrap();
+        let proj = quantlab_runtime::StrategyProject {
+            id: format!("pit-{}", uuid::Uuid::new_v4()),
+            manifest: quantlab_runtime::ProjectManifest {
+                name: "pit-test".into(),
+                description: String::new(),
+                language: lang,
+                entry_file: fname.into(),
+                default_dataset: "pit-ds".into(),
+                resolution: Resolution::Daily,
+                parameters: BTreeMap::new(),
+                tags: Vec::new(),
+                symbol_properties: BTreeMap::new(),
+                updated_at: "2026-12-29T00:00:00Z".into(),
+            },
+            files: Vec::new(),
+            tree_hash: String::new(),
+        };
+        let rt_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+        let exec = ExecutionConfig {
+            data_normalization: DataNormalizationMode::SplitAdjusted,
+            bar_fill_mode: BarFillMode::SameBarClose,
+            ..ExecutionConfig::default()
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: "pit-ds".into(),
+            parameters: HashMap::new(),
+            execution: exec,
+            risk: None,
+            benchmark_symbol: None,
+        };
+        let res = quantlab_engine::backtest::run_backtest(
+            None,
+            &proj,
+            &dir,
+            &rt_dir,
+            &ds,
+            &aapl_events,
+            &req,
+            &mut HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res.fills.len(), 1, "expected 1 PIT-gated fill for {lang:?}");
+        // Must NOT fire at t0 (filing_ts_ns is t0 + day)
+        assert!(res.fills[0].ts_ns >= t0 + day);
+    }
 }

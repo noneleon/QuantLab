@@ -40,6 +40,9 @@ pub struct MatchingEngine {
     last_rth_close_candidate: HashMap<String, (chrono::NaiveDate, f64)>,
     last_opening_auction_date: HashMap<String, chrono::NaiveDate>,
     last_closing_auction_date: HashMap<String, chrono::NaiveDate>,
+    pub delisted_symbols: std::collections::HashSet<String>,
+    /// Trailing `(close, volume)` history per symbol for `SlippageModel::SquareRootAdv`.
+    bar_stats: HashMap<String, std::collections::VecDeque<(f64, f64)>>,
 }
 
 impl MatchingEngine {
@@ -71,6 +74,8 @@ impl MatchingEngine {
             last_rth_close_candidate: HashMap::new(),
             last_opening_auction_date: HashMap::new(),
             last_closing_auction_date: HashMap::new(),
+            delisted_symbols: std::collections::HashSet::new(),
+            bar_stats: HashMap::new(),
         }
     }
 
@@ -255,6 +260,49 @@ impl MatchingEngine {
                     synced.push(ord.clone());
                 }
             }
+            CorporateActionKind::Delisting { .. } => {
+                self.delisted_symbols.insert(sym.clone());
+                self.open_orders.retain_mut(|ord| {
+                    if ord.symbol != sym {
+                        return true;
+                    }
+                    ord.status = OrderStatus::Cancelled;
+                    ord.reject_reason = Some(format!("[DELISTED_GUARD] {} delisted", sym));
+                    ord.updated_ts_ns = action.ts_ns;
+                    synced.push(ord.clone());
+                    false
+                });
+            }
+            CorporateActionKind::SymbolRename { new_symbol } => {
+                let target = new_symbol.trim().to_uppercase();
+                if !target.is_empty() && target != sym {
+                    for ord in &mut self.open_orders {
+                        if ord.symbol == sym {
+                            ord.symbol = target.clone();
+                            ord.updated_ts_ns = action.ts_ns;
+                            synced.push(ord.clone());
+                        }
+                    }
+                    if let Some(book) = self.last_books.remove(&sym) {
+                        self.last_books.insert(target.clone(), book);
+                    }
+                    if let Some(px) = self.prior_rth_close.remove(&sym) {
+                        self.prior_rth_close.insert(target.clone(), px);
+                    }
+                    if let Some(dt) = self.ssr_active_until_date.remove(&sym) {
+                        self.ssr_active_until_date.insert(target.clone(), dt);
+                    }
+                    if let Some(cand) = self.last_rth_close_candidate.remove(&sym) {
+                        self.last_rth_close_candidate.insert(target.clone(), cand);
+                    }
+                    if let Some(stats) = self.bar_stats.remove(&sym) {
+                        self.bar_stats.insert(target.clone(), stats);
+                    }
+                    if let Some(reason) = self.halted_symbols.remove(&sym) {
+                        self.halted_symbols.insert(target, reason);
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -299,6 +347,11 @@ impl MatchingEngine {
                 raw_qty,
                 symbol,
                 props.effective_lot_size()
+            ))
+        } else if self.delisted_symbols.contains(&symbol) {
+            crate::risk::RiskDecision::reject(format!(
+                "[DELISTED_GUARD] {} has been delisted and cannot accept new orders",
+                symbol
             ))
         } else if let Some(reason) = self.halted_symbols.get(&symbol) {
             crate::risk::RiskDecision::reject(format!(
@@ -1618,8 +1671,9 @@ impl MatchingEngine {
                 MarketEvent::OrderBook(ob) => {
                     self.last_books.insert(evt_sym, ob.clone());
                 }
-                MarketEvent::Bar(_) => {
+                MarketEvent::Bar(bar) => {
                     self.last_books.remove(&evt_sym);
+                    self.record_bar_stat(&evt_sym, bar.close, bar.volume);
                 }
                 MarketEvent::Tick(_)
                 | MarketEvent::OptionChain(_)
@@ -1638,6 +1692,21 @@ impl MatchingEngine {
             MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => None,
             _ => None,
         };
+
+        let bar_participation_budget = match (event, &self.config.slippage_model) {
+            (
+                MarketEvent::Bar(bar),
+                quantlab_core::SlippageModel::SquareRootAdv {
+                    max_bar_participation_pct: Some(pct),
+                    ..
+                },
+            ) if bar.volume.is_finite() && bar.volume > 0.0 && pct.is_finite() && *pct > 0.0 => {
+                let raw_cap = bar.volume * pct.clamp(0.001, 1.0);
+                Some(raw_cap)
+            }
+            _ => None,
+        };
+        let mut bar_volume_used = 0.0_f64;
 
         let mut executed = Vec::new();
         let mut cancelled_oco_groups: Vec<String> = Vec::new();
@@ -1779,9 +1848,27 @@ impl MatchingEngine {
                     is_maker,
                     l2_impact_per_unit,
                 } => {
+                    let eff_qty = if let Some(budget) = bar_participation_budget {
+                        let avail = (budget - bar_volume_used).max(0.0);
+                        let capped = sym_props.quantize_qty_toward_zero(qty.min(avail));
+                        if capped <= 1e-12 {
+                            if matches!(ord.time_in_force, TimeInForce::Ioc | TimeInForce::Fok) {
+                                ord.status = OrderStatus::Expired;
+                                ord.updated_ts_ns = ts_ns;
+                                self.sync_recorded_order(&ord);
+                            } else {
+                                remaining.push(ord);
+                            }
+                            continue;
+                        }
+                        bar_volume_used += capped;
+                        capped
+                    } else {
+                        qty
+                    };
                     let fill = self.execute_fill_qty_with_impact(
                         &mut ord,
-                        qty,
+                        eff_qty,
                         price,
                         is_maker,
                         l2_impact_per_unit,
@@ -1832,8 +1919,9 @@ impl MatchingEngine {
 
         if let Some(wb) = working_book {
             self.last_books.insert(evt_sym, wb);
-        } else if matches!(event, MarketEvent::Bar(_)) {
+        } else if let MarketEvent::Bar(bar) = event {
             self.last_books.remove(&evt_sym);
+            self.record_bar_stat(&evt_sym, bar.close, bar.volume);
         }
 
         if !cancelled_oco_groups.is_empty() {
@@ -1862,6 +1950,76 @@ impl MatchingEngine {
         }
 
         executed
+    }
+
+    fn record_bar_stat(&mut self, sym: &str, close: f64, volume: f64) {
+        if !close.is_finite() || close <= 0.0 || !volume.is_finite() || volume < 0.0 {
+            return;
+        }
+        let dq = self
+            .bar_stats
+            .entry(sym.to_uppercase())
+            .or_insert_with(|| std::collections::VecDeque::with_capacity(64));
+        dq.push_back((close, volume));
+        while dq.len() > 256 {
+            dq.pop_front();
+        }
+    }
+
+    /// Computes temporary slippage rate (fractional price impact) under the active `SlippageModel`.
+    fn compute_slippage_rate(
+        &self,
+        symbol: &str,
+        fill_qty: f64,
+        is_maker: bool,
+        order_type: OrderType,
+    ) -> f64 {
+        if is_maker || order_type == OrderType::Limit {
+            return 0.0;
+        }
+        match self.config.slippage_model {
+            quantlab_core::SlippageModel::FixedBps => self.config.slippage_bps / 10_000.0,
+            quantlab_core::SlippageModel::SquareRootAdv {
+                impact_coeff,
+                adv_lookback_bars,
+                ..
+            } => {
+                let sym = symbol.trim().to_uppercase();
+                let lookback = adv_lookback_bars.clamp(2, 256);
+                let Some(dq) = self.bar_stats.get(&sym) else {
+                    return self.config.slippage_bps / 10_000.0;
+                };
+                if dq.is_empty() {
+                    return self.config.slippage_bps / 10_000.0;
+                }
+                let start = dq.len().saturating_sub(lookback);
+                let mut vol_sum = 0.0;
+                let mut n = 0usize;
+                let mut rets = Vec::with_capacity(lookback);
+                let mut prev_close: Option<f64> = None;
+                for &(c, v) in dq.iter().skip(start) {
+                    vol_sum += v.max(0.0);
+                    n += 1;
+                    if let Some(pc) = prev_close {
+                        if pc > 0.0 && c > 0.0 {
+                            rets.push((c / pc) - 1.0);
+                        }
+                    }
+                    prev_close = Some(c);
+                }
+                let adv = (vol_sum / n.max(1) as f64).max(1.0);
+                let sigma = if rets.len() >= 2 {
+                    let mean = rets.iter().sum::<f64>() / rets.len() as f64;
+                    let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>()
+                        / (rets.len() - 1) as f64;
+                    var.sqrt().clamp(0.001, 0.20)
+                } else {
+                    0.01
+                };
+                let ratio = (fill_qty.max(0.0) / adv).sqrt();
+                (impact_coeff.max(0.0) * sigma * ratio).clamp(0.0, 0.10)
+            }
+        }
     }
 
     fn execute_fill_qty(
@@ -1894,11 +2052,8 @@ impl MatchingEngine {
             // Multi-level L2 book sweep: `base_price` is already the exact swept VWAP!
             (base_price, impact_unit.abs() * fill_qty * unit_scale)
         } else {
-            let slip_rate = if is_maker || order.order_type == OrderType::Limit {
-                0.0
-            } else {
-                self.config.slippage_bps / 10_000.0
-            };
+            let slip_rate =
+                self.compute_slippage_rate(&order.symbol, fill_qty, is_maker, order.order_type);
             let fp = match order.side {
                 OrderSide::Buy => base_price * (1.0 + slip_rate),
                 OrderSide::Sell => (base_price * (1.0 - slip_rate)).max(1e-8),
