@@ -3,6 +3,7 @@ description = "Sub-millisecond inventory-skewed market maker anchored on Stoikov
 language = "rhai"
 entry_file = "main.rhai"
 default_dataset = "synth-btcusdt-25ms"
+resolution = "tick"
 tags = ["hft", "market-making", "avellaneda-stoikov", "vpin", "rhai"]
 
 [parameters]

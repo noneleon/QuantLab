@@ -3,6 +3,7 @@ description = "Cont-Kukanov-Stoikov OFI + Multi-Level OBI + Stoikov Microprice H
 language = "python"
 entry_file = "main.py"
 default_dataset = "synth-btcusdt-25ms"
+resolution = "tick"
 tags = ["hft", "ofi", "microprice", "maker-rebate", "python"]
 
 [parameters]

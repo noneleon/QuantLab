@@ -78,6 +78,30 @@ impl Default for Resolution {
     }
 }
 
+impl Resolution {
+    /// Bar consolidation period in seconds for bar-driven resolutions, or `None` for `Tick`.
+    pub fn bar_period_secs(self) -> Option<i64> {
+        match self {
+            Resolution::Tick => None,
+            Resolution::Second => Some(1),
+            Resolution::Minute => Some(60),
+            Resolution::Hour => Some(3_600),
+            Resolution::Daily => Some(86_400),
+        }
+    }
+
+    /// Matching IBKR `(duration_str, bar_size)` for live indicator warm-up at this resolution.
+    pub fn ibkr_warmup_spec(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Resolution::Tick => None,
+            Resolution::Second => Some(("1800 S", "1 secs")),
+            Resolution::Minute => Some(("2 D", "1 min")),
+            Resolution::Hour => Some(("1 M", "1 hour")),
+            Resolution::Daily => Some(("1 Y", "1 day")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetClass {

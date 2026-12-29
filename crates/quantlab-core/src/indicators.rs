@@ -1087,6 +1087,10 @@ impl IndicatorRegistry {
         Self::default()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     fn insert_slot(&mut self, key: String, symbol: &str, slot: IndicatorSlot) -> String {
         self.slots
             .entry(key.clone())

@@ -3,6 +3,7 @@ description = "Bollinger Bands + RSI momentum breakout strategy in Python (Quant
 language = "python"
 entry_file = "main.py"
 default_dataset = "synth-us-daily"
+resolution = "daily"
 tags = ["python", "bollinger", "breakout"]
 updated_at = "2026-12-20T00:00:00Z"
 

@@ -3,6 +3,7 @@ description = "Mean reversion using Wilder RSI and ATR volatility filtering in R
 language = "rhai"
 entry_file = "main.rhai"
 default_dataset = "synth-us-daily"
+resolution = "daily"
 tags = ["mean-reversion", "rsi", "rhai"]
 updated_at = "2026-12-20T00:00:00Z"
 
