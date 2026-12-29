@@ -55,7 +55,7 @@ pub struct PaperDeployRequest {
     #[serde(default)]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: Option<RiskConfig>,
     #[serde(default)]
     pub ibkr: IbkrConfig,
 }
@@ -451,6 +451,7 @@ impl PaperEngineManager {
             StrategyLanguage::Rhai => 1,
         };
         let effective_tick_ms = req.tick_interval_ms.clamp(min_tick_ms, 5_000);
+        let risk_cfg = req.risk.unwrap_or_default();
         let exec_cfg = req.execution.normalized();
         let portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
         let init_snap = PaperSessionSnapshot {
@@ -464,12 +465,12 @@ impl PaperEngineManager {
             resolution,
             tick_interval_ms: effective_tick_ms,
             running: true,
-            kill_switch_active: req.risk.kill_switch_active,
+            kill_switch_active: risk_cfg.kill_switch_active,
             broker_connected,
             broker_account,
             broker_endpoint,
             broker_server_version,
-            risk_config: req.risk.clone(),
+            risk_config: risk_cfg.clone(),
             portfolio: portfolio.snapshot(now_ns()),
             last_tick: None,
             orderbook: None,
@@ -515,7 +516,7 @@ impl PaperEngineManager {
                 persist_store,
                 portfolio,
                 exec_cfg,
-                req.risk,
+                risk_cfg,
                 req.start_price.max(0.01),
                 logs,
                 shared_snap,
@@ -539,7 +540,7 @@ impl PaperEngineManager {
                 persist_store,
                 portfolio,
                 exec_cfg,
-                req.risk,
+                risk_cfg,
                 logs,
                 shared_snap,
                 cmd_rx,
@@ -3509,7 +3510,7 @@ mod tests {
             start_price: 480.0,
             parameters: HashMap::new(),
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
             ibkr: IbkrConfig::default(),
         };
 

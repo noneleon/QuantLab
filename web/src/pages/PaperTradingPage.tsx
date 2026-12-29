@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import {
@@ -9,7 +9,6 @@ import {
   fmtLatencyUs,
   fmtTimeShort,
   fmtUsd,
-  wsUrl,
   type ExecutionVenue,
   type BrokeragePreset,
   type IbkrConfig,
@@ -20,8 +19,10 @@ import {
   type StrategyProject,
 } from "../api";
 import { LivePaperMiniChart } from "../components/Charts";
-import { IconCheck, IconPlay, IconShield, IconZap } from "../components/Icons";
+import { IconCheck, IconPlay, IconShield, IconTrash, IconZap } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
+import { useReconnectingWebSocket } from "../hooks/useReconnectingWebSocket";
 
 export function PaperTradingPage() {
   const [searchParams] = useSearchParams();
@@ -33,6 +34,7 @@ export function PaperTradingPage() {
   const [liveHistory, setLiveHistory] = useState<
     { ts_sec: number; price: number; equity: number }[]
   >([]);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const [projectId, setProjectId] = useState("");
   const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
@@ -50,12 +52,14 @@ export function PaperTradingPage() {
   const [ibkrProbeErr, setIbkrProbeErr] = useState<string>("");
   const [probing, setProbing] = useState(false);
 
+  const [ordSymbol, setOrdSymbol] = useState("");
   const [ordSide, setOrdSide] = useState<"buy" | "sell">("buy");
   const [ordType, setOrdType] = useState<
-    "market" | "limit" | "stop" | "trailing_stop"
+    "market" | "limit" | "stop" | "stop_limit" | "trailing_stop"
   >("market");
   const [ordQty, setOrdQty] = useState(1);
   const [ordPrice, setOrdPrice] = useState("");
+  const [ordStopPrice, setOrdStopPrice] = useState("");
   const [trailPct, setTrailPct] = useState("0.5");
   const [bracketTp, setBracketTp] = useState("");
   const [bracketSl, setBracketSl] = useState("");
@@ -94,46 +98,54 @@ export function PaperTradingPage() {
   }, []);
 
   useEffect(() => {
-    if (!activeId) return;
     setLiveHistory([]);
-    let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl(`/ws/paper/${encodeURIComponent(activeId)}`));
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data as string) as {
-            type: "snapshot";
-            snapshot: PaperSessionSnapshot;
-          };
-          if (msg.type === "snapshot") {
-            const snap = msg.snapshot;
-            setLive(snap);
-            setRiskDraft((prev) => prev ?? snap.risk_config);
-            if (snap.last_tick && snap.last_tick.price > 0) {
-              const sec = Math.floor(snap.last_tick.ts_ns / 1_000_000_000);
-              setLiveHistory((prev) => {
-                const last = prev[prev.length - 1];
-                const ts_sec = last && sec <= last.ts_sec ? last.ts_sec + 1 : sec;
-                return [
-                  ...prev.slice(-179),
-                  {
-                    ts_sec,
-                    price: snap.last_tick!.price,
-                    equity: snap.portfolio.equity,
-                  },
-                ];
-              });
-            }
-          }
-        } catch {
-          // ignore
-        }
-      };
-    } catch {
-      // ignore
-    }
-    return () => ws?.close();
   }, [activeId]);
+
+  useEffect(() => {
+    if (!live) return;
+    const primarySym =
+      live.symbol
+        .split(",")
+        .map((s) => s.trim())
+        .find(Boolean) ?? live.symbol;
+    setOrdSymbol((prev) => (prev ? prev : primarySym));
+  }, [live?.id, live?.symbol]);
+
+  const handlePaperWsMessage = useCallback((rawData: string) => {
+    try {
+      const msg = JSON.parse(rawData) as {
+        type: "snapshot";
+        snapshot: PaperSessionSnapshot;
+      };
+      if (msg.type === "snapshot") {
+        const snap = msg.snapshot;
+        setLive(snap);
+        setRiskDraft((prev) => prev ?? snap.risk_config);
+        if (snap.last_tick && snap.last_tick.price > 0) {
+          const sec = Math.floor(snap.last_tick.ts_ns / 1_000_000_000);
+          setLiveHistory((prev) => {
+            const last = prev[prev.length - 1];
+            const ts_sec = last && sec <= last.ts_sec ? last.ts_sec + 1 : sec;
+            return [
+              ...prev.slice(-179),
+              {
+                ts_sec,
+                price: snap.last_tick!.price,
+                equity: snap.portfolio.equity,
+              },
+            ];
+          });
+        }
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  }, []);
+
+  const { status: wsStatus } = useReconnectingWebSocket(
+    activeId ? `/ws/paper/${encodeURIComponent(activeId)}` : null,
+    handlePaperWsMessage
+  );
 
   const handleVenueChange = (nextVenue: ExecutionVenue) => {
     setVenue(nextVenue);
@@ -248,8 +260,29 @@ export function PaperTradingPage() {
     if (!activeId) return;
     try {
       await api.stopPaper(activeId);
-      await refreshSessions();
+      const list = await api.listPaperSessions();
+      setSessions(list);
+      const updated = list.find((s) => s.id === activeId);
+      if (updated) setLive(updated);
       notify("Execution session stopped", "info");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const handleDeleteSession = async () => {
+    if (!activeId) return;
+    setConfirmDeleteOpen(false);
+    try {
+      await api.deletePaper(activeId);
+      const list = await api.listPaperSessions();
+      setSessions(list);
+      const next = list[0] ?? null;
+      setActiveId(next?.id ?? "");
+      setLive(next);
+      setRiskDraft(next?.risk_config ?? null);
+      setOrdSymbol("");
+      notify("Stopped session deleted", "info");
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -270,24 +303,48 @@ export function PaperTradingPage() {
     }
   };
 
+  const sessionSymbols = useMemo(() => {
+    if (!live) return [];
+    const set = new Set<string>();
+    for (const part of live.symbol.split(",")) {
+      const s = part.trim().toUpperCase();
+      if (s) set.add(s);
+    }
+    for (const sym of Object.keys(live.portfolio.positions)) {
+      if (sym.trim()) set.add(sym.trim().toUpperCase());
+    }
+    for (const ord of live.open_orders) {
+      if (ord.symbol.trim()) set.add(ord.symbol.trim().toUpperCase());
+    }
+    return Array.from(set);
+  }, [live]);
+
   const handleManualOrder = async () => {
     if (!activeId || !live) return;
     try {
-      const px = ordPrice.trim() ? Number(ordPrice) : null;
+      const targetSymbol = (ordSymbol.trim() || live.symbol.split(",")[0] || live.symbol)
+        .trim()
+        .toUpperCase();
+      const limitPx = ordPrice.trim() ? Number(ordPrice) : null;
+      const stopPx = ordStopPrice.trim()
+        ? Number(ordStopPrice)
+        : ordPrice.trim()
+          ? Number(ordPrice)
+          : null;
       const tp = bracketTp.trim() ? Number(bracketTp) : null;
       const sl = bracketSl.trim() ? Number(bracketSl) : null;
       await api.paperManualOrder(activeId, {
-        symbol: live.symbol,
+        symbol: targetSymbol,
         side: ordSide,
         order_type: ordType,
         quantity: ordQty,
-        limit_price: ordType === "limit" ? px : null,
-        stop_price: ordType === "stop" ? px : null,
+        limit_price: ordType === "limit" || ordType === "stop_limit" ? limitPx : null,
+        stop_price: ordType === "stop" || ordType === "stop_limit" ? stopPx : null,
         trailing_pct: ordType === "trailing_stop" ? Number(trailPct) : null,
         take_profit: tp,
         stop_loss: sl,
       });
-      notify("Order routed through Pre-Trade Risk Gate to active OMS", "ok");
+      notify(`Order (${targetSymbol}) routed through Pre-Trade Risk Gate to active OMS`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     }
@@ -342,7 +399,27 @@ export function PaperTradingPage() {
             Execute dynamic Rhai or Python QCAlgorithm strategies on the local Rust Paper Matcher, Interactive Brokers TWS/Gateway Paper (7497/4002), or Armed IBKR Live (7496/4001) behind a hardware-grade Pre-Trade Risk Gate &amp; Kill Switch
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          {activeId && (
+            <span
+              className={`badge ${
+                wsStatus === "connected"
+                  ? "badge-ok"
+                  : wsStatus === "reconnecting"
+                    ? "badge-warn"
+                    : "badge-muted"
+              }`}
+              title="Live Paper WebSocket stream status"
+            >
+              {wsStatus === "connected"
+                ? "WS LIVE"
+                : wsStatus === "reconnecting"
+                  ? "WS RECONNECTING..."
+                  : wsStatus === "connecting"
+                    ? "WS CONNECTING..."
+                    : "WS IDLE"}
+            </span>
+          )}
           {live?.running && (
             <button
               className={live.kill_switch_active ? "btn-ok" : "btn-danger"}
@@ -355,6 +432,15 @@ export function PaperTradingPage() {
             </button>
           )}
           {live?.running && <button onClick={() => void handleStop()}>Stop Session</button>}
+          {live && !live.running && (
+            <button
+              className="btn-danger"
+              onClick={() => setConfirmDeleteOpen(true)}
+              aria-label={`Delete stopped session ${live.project_name}`}
+            >
+              <IconTrash size={13} /> Delete Session
+            </button>
+          )}
         </div>
       </div>
 
@@ -1019,7 +1105,7 @@ export function PaperTradingPage() {
 
             {/* Order Ticket */}
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-              <div className="card-title">Manual Order Ticket (Market / Limit / Trailing / Bracket)</div>
+              <div className="card-title">Manual Order Ticket (Market / Limit / Stop-Limit / Trailing / Bracket)</div>
               <div className="grid-2">
                 <button
                   className={ordSide === "buy" ? "btn-ok" : ""}
@@ -1034,20 +1120,41 @@ export function PaperTradingPage() {
                   SELL
                 </button>
               </div>
-              <div className="grid-2">
+              <div className="grid-3">
+                <div className="form-row">
+                  <label>Symbol</label>
+                  <input
+                    list="paper-session-symbols"
+                    value={ordSymbol}
+                    onChange={(e) => setOrdSymbol(e.target.value.toUpperCase())}
+                    placeholder={live.symbol}
+                    aria-label="Order Symbol"
+                  />
+                  <datalist id="paper-session-symbols">
+                    {sessionSymbols.map((sym) => (
+                      <option key={sym} value={sym} />
+                    ))}
+                  </datalist>
+                </div>
                 <div className="form-row">
                   <label>Order Type</label>
                   <select
                     value={ordType}
                     onChange={(e) =>
                       setOrdType(
-                        e.target.value as "market" | "limit" | "stop" | "trailing_stop"
+                        e.target.value as
+                          | "market"
+                          | "limit"
+                          | "stop"
+                          | "stop_limit"
+                          | "trailing_stop"
                       )
                     }
                   >
                     <option value="market">Market</option>
                     <option value="limit">Limit</option>
                     <option value="stop">Stop Trigger</option>
+                    <option value="stop_limit">Stop-Limit</option>
                     <option value="trailing_stop">Trailing Stop</option>
                   </select>
                 </div>
@@ -1061,9 +1168,9 @@ export function PaperTradingPage() {
                   />
                 </div>
               </div>
-              {(ordType === "limit" || ordType === "stop") && (
+              {ordType === "limit" && (
                 <div className="form-row">
-                  <label>{ordType === "limit" ? "Limit Price" : "Stop Price"}</label>
+                  <label>Limit Price</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1071,6 +1178,42 @@ export function PaperTradingPage() {
                     onChange={(e) => setOrdPrice(e.target.value)}
                     placeholder={live.last_tick?.price.toFixed(2) ?? ""}
                   />
+                </div>
+              )}
+              {ordType === "stop" && (
+                <div className="form-row">
+                  <label>Stop Price</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={ordStopPrice}
+                    onChange={(e) => setOrdStopPrice(e.target.value)}
+                    placeholder={live.last_tick?.price.toFixed(2) ?? ""}
+                  />
+                </div>
+              )}
+              {ordType === "stop_limit" && (
+                <div className="grid-2">
+                  <div className="form-row">
+                    <label>Stop Trigger Price</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={ordStopPrice}
+                      onChange={(e) => setOrdStopPrice(e.target.value)}
+                      placeholder={live.last_tick?.price.toFixed(2) ?? ""}
+                    />
+                  </div>
+                  <div className="form-row">
+                    <label>Limit Execution Price</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={ordPrice}
+                      onChange={(e) => setOrdPrice(e.target.value)}
+                      placeholder={live.last_tick?.price.toFixed(2) ?? ""}
+                    />
+                  </div>
                 </div>
               )}
               {ordType === "trailing_stop" && (
@@ -1368,6 +1511,20 @@ export function PaperTradingPage() {
           </div>
         </>
       )}
+
+      <ModalDialog
+        open={confirmDeleteOpen}
+        title="Delete stopped session?"
+        description={
+          live
+            ? `Remove stopped session "${live.project_name} (${live.symbol})" from active workstation memory?`
+            : undefined
+        }
+        confirmLabel="Delete Session"
+        danger
+        onConfirm={() => void handleDeleteSession()}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
     </div>
   );
 }

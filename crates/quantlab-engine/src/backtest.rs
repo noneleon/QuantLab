@@ -35,6 +35,8 @@ pub enum BacktestStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacktestRequest {
+    #[serde(default)]
+    pub run_id: Option<String>,
     pub project_id: String,
     pub dataset: String,
     #[serde(default)]
@@ -42,7 +44,7 @@ pub struct BacktestRequest {
     #[serde(default)]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: Option<RiskConfig>,
     #[serde(default)]
     pub benchmark_symbol: Option<String>,
 }
@@ -115,7 +117,10 @@ pub fn run_backtest(
     object_store: &mut HashMap<String, String>,
     stream_tx: Option<&broadcast::Sender<EngineStreamEvent>>,
 ) -> Result<BacktestRunRecord> {
-    let id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let id = run_id
+        .or_else(|| req.run_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let created_at = chrono::Utc::now().to_rfc3339();
     let exec_cfg = req.execution.normalized();
 
@@ -166,7 +171,8 @@ pub fn run_backtest(
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
     let mut portfolio = PortfolioAccountant::new(exec_cfg.initial_cash);
-    let mut risk = RiskGate::new(req.risk.clone(), exec_cfg.initial_cash);
+    let effective_risk = req.risk.clone().unwrap_or_default();
+    let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::new(exec_cfg.clone());
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();

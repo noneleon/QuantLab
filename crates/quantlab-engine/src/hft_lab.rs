@@ -90,7 +90,7 @@ pub struct HftLatencySweepRequest {
     #[serde(default = "default_hft_execution_config")]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: Option<RiskConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +422,7 @@ pub fn run_hft_latency_sweep(
             let mut exec = base_exec.clone();
             exec.simulated_latency_us = lat_us;
             let bt_req = BacktestRequest {
+                run_id: None,
                 project_id: req.project_id.clone(),
                 dataset: req.dataset.clone(),
                 parameters: req.parameters.clone(),

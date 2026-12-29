@@ -108,11 +108,12 @@ fn rhai_avellaneda_stoikov_hft_market_maker_earns_maker_rebates_with_fifo_queue(
     .normalized();
 
     let req = BacktestRequest {
+        run_id: None,
         project_id: project.id.clone(),
         dataset: "hft-btc-1ms".into(),
         parameters: project.manifest.parameters.clone().into_iter().collect(),
         execution: exec,
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
         benchmark_symbol: None,
     };
 
@@ -184,7 +185,7 @@ fn python_ofi_stat_arb_hft_sniper_and_rayon_latency_sweep_work() {
                 ..ExecutionConfig::default()
             }
             .normalized(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
         },
         &projects,
         &catalog,

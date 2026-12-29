@@ -49,7 +49,7 @@ pub struct OptimizationRequest {
     #[serde(default)]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: Option<RiskConfig>,
 }
 
 fn default_max_trials() -> usize {
@@ -192,6 +192,7 @@ pub fn run_optimization(
                 params.insert(k, v);
             }
             let bt_req = BacktestRequest {
+                run_id: None,
                 project_id: project.id.clone(),
                 dataset: dataset_info.name.clone(),
                 parameters: params.clone(),
@@ -392,7 +393,7 @@ mod tests {
             walk_forward_split: None,
             base_parameters: HashMap::new(),
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
         };
         let (combos, total) = build_parameter_grid(&req);
         assert_eq!(total, 100);

@@ -73,11 +73,12 @@ fn dynamic_rhai_tick_backtest_runs_sub_millisecond() {
     let runtime_dir = repo_root().join("runtime");
 
     let req = BacktestRequest {
+        run_id: None,
         project_id: proj.id.clone(),
         dataset: info.name.clone(),
         parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("BTCUSDT".into()),
     };
     let mut obj_store = HashMap::new();
@@ -187,11 +188,12 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
     let runtime_dir = repo_root().join("runtime");
 
     let req = BacktestRequest {
+        run_id: None,
         project_id: proj.id.clone(),
         dataset: info.name.clone(),
         parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("SPY".into()),
     };
     let mut obj_store = HashMap::new();
@@ -262,11 +264,12 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
         &info,
         &events,
         &BacktestRequest {
+            run_id: None,
             project_id: pairs_proj.id.clone(),
             dataset: info.name.clone(),
             parameters: HashMap::new(),
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
             benchmark_symbol: Some("SPY".into()),
         },
         &mut HashMap::new(),
@@ -332,11 +335,12 @@ fn dynamic_python_qcalgorithm_backtest_executes() {
     params.insert("slow".into(), json!(15));
 
     let req = BacktestRequest {
+        run_id: None,
         project_id: proj.id.clone(),
         dataset: info.name.clone(),
         parameters: params,
         execution: ExecutionConfig::default(),
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("SPY".into()),
     };
     let mut obj_store = HashMap::new();
@@ -418,7 +422,7 @@ fn parallel_grid_optimization_runs_all_trials() {
         walk_forward_split: Some(0.7),
         base_parameters: HashMap::from([("symbol".into(), json!("SPY"))]),
         execution: ExecutionConfig::default(),
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
     };
 
     let res = run_optimization(&proj, &proj_dir, &runtime_dir, &info, &events, &opt_req).unwrap();
@@ -494,11 +498,12 @@ fn on_order_event_executes_followup_orders_and_on_orderbook_dispatches() {
         created_at: String::new(),
     };
     let req = BacktestRequest {
+        run_id: None,
         project_id: proj.id.clone(),
         dataset: info.name.clone(),
         parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
-        risk: RiskConfig::default(),
+        risk: Some(RiskConfig::default()),
         benchmark_symbol: Some("BTCUSDT".into()),
     };
     let rec = run_backtest(

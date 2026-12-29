@@ -311,6 +311,7 @@ export function BacktestsPage() {
                         style={{ padding: "3px 4px" }}
                         onClick={() => void handleDelete(it.id)}
                         title="Delete backtest record"
+                        aria-label={`Delete backtest ${it.project_name}`}
                       >
                         <IconTrash size={12} />
                       </button>

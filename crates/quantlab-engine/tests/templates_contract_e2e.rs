@@ -93,11 +93,12 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
 
         let max_slice = events.len().min(1_200);
         let req = BacktestRequest {
+            run_id: None,
             project_id: project.id.clone(),
             dataset: ds_info.name.clone(),
             parameters: params,
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
         };
         let mut obj_store = HashMap::new();
@@ -146,11 +147,12 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
         &tick_ds,
         &tick_events[..500],
         &BacktestRequest {
+            run_id: None,
             project_id: mm_proj.id.clone(),
             dataset: tick_ds.name.clone(),
             parameters: edge_params,
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
         },
         &mut HashMap::new(),
@@ -177,11 +179,12 @@ fn all_starter_templates_validate_resolve_seeded_datasets_and_execute_cleanly() 
         &daily_ds,
         &daily_events[..900],
         &BacktestRequest {
+            run_id: None,
             project_id: pairs_proj.id.clone(),
             dataset: daily_ds.name.clone(),
             parameters: pair_params,
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: Some(RiskConfig::default()),
             benchmark_symbol: None,
         },
         &mut HashMap::new(),

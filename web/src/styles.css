@@ -1061,6 +1061,12 @@ table.data-table tr:hover td {
   box-shadow: var(--shadow-lg);
 }
 
+.modal-title {
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
 .cmd-palette {
   width: min(560px, 100%);
   background: var(--bg-elevated);

@@ -12,6 +12,7 @@ import {
 } from "../api";
 import { CandlestickTradesChart } from "../components/Charts";
 import { IconTrash } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
 
 type PublicProvider = "binance" | "yahoo" | "coinbase" | "ibkr";
@@ -61,6 +62,8 @@ export function DataCatalogPage() {
 
   const [resampleSecs, setResampleSecs] = useState<number>(300);
   const [resampling, setResampling] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [pendingDeleteName, setPendingDeleteName] = useState<string | null>(null);
 
   const load = async () => {
     const list = await api.listDatasets();
@@ -162,6 +165,19 @@ export function DataCatalogPage() {
     }
   };
 
+  const handleExportCsv = async (name: string) => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const filename = await api.downloadDatasetCsv(name);
+      notify(`Exported dataset CSV (${filename})`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
   const handleGenerate = async () => {
     try {
       const info =
@@ -207,8 +223,8 @@ export function DataCatalogPage() {
     }
   };
 
-  const handleDelete = async (name: string) => {
-    if (!window.confirm(`Delete dataset ${name}?`)) return;
+  const confirmDeleteDataset = async (name: string) => {
+    setPendingDeleteName(null);
     try {
       await api.deleteDataset(name);
       if (selected?.info.name === name) setSelected(null);
@@ -549,7 +565,9 @@ export function DataCatalogPage() {
                   <td onClick={(e) => e.stopPropagation()}>
                     <button
                       className="btn-ghost btn-sm"
-                      onClick={() => void handleDelete(d.name)}
+                      title={`Delete dataset ${d.name}`}
+                      aria-label={`Delete dataset ${d.name}`}
+                      onClick={() => setPendingDeleteName(d.name)}
                     >
                       <IconTrash size={12} />
                     </button>
@@ -615,12 +633,14 @@ export function DataCatalogPage() {
                   >
                     {resampling ? "Resampling..." : "Build Parquet"}
                   </button>
-                  <a
-                    className="btn btn-sm"
-                    href={`/api/datasets/${encodeURIComponent(selected.info.name)}/export`}
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={exportingCsv}
+                    onClick={() => void handleExportCsv(selected.info.name)}
                   >
-                    Export CSV
-                  </a>
+                    {exportingCsv ? "Exporting..." : "Export CSV"}
+                  </button>
                 </div>
               </div>
 
@@ -691,6 +711,22 @@ export function DataCatalogPage() {
           )}
         </div>
       </div>
+
+      <ModalDialog
+        open={pendingDeleteName !== null}
+        title="Delete dataset?"
+        description={
+          pendingDeleteName
+            ? `Permanently delete dataset "${pendingDeleteName}" from the Snappy Parquet catalog?`
+            : undefined
+        }
+        confirmLabel="Delete Dataset"
+        danger
+        onConfirm={() => {
+          if (pendingDeleteName) void confirmDeleteDataset(pendingDeleteName);
+        }}
+        onCancel={() => setPendingDeleteName(null)}
+      />
     </div>
   );
 }

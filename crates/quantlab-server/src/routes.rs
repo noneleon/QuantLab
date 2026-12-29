@@ -1133,10 +1133,13 @@ async fn delete_backtest(
 
 async fn execute_backtest(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<BacktestRequest>,
+    Json(mut req): Json<BacktestRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let rec = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st_bg.db.get_default_risk());
+        }
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
@@ -1145,7 +1148,7 @@ async fn execute_backtest(
         let tx = st_bg.stream_tx.clone();
 
         let rec = run_backtest(
-            None,
+            req.run_id.clone(),
             &project,
             &project_dir,
             &runtime_dir,
@@ -1259,10 +1262,13 @@ async fn list_optimizations(State(st): State<Arc<AppState>>) -> ApiResult<Value>
 
 async fn execute_optimization(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<OptimizationRequest>,
+    Json(mut req): Json<OptimizationRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let res = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st_bg.db.get_default_risk());
+        }
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
@@ -1295,9 +1301,12 @@ async fn execute_hft_analyze(
 
 async fn execute_hft_latency_sweep(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<HftLatencySweepRequest>,
+    Json(mut req): Json<HftLatencySweepRequest>,
 ) -> ApiResult<Value> {
     let res = run_blocking(move || {
+        if req.risk.is_none() {
+            req.risk = Some(st.db.get_default_risk());
+        }
         run_hft_latency_sweep(&req, &st.projects, &st.catalog, &st.runtime_dir)
     })
     .await?;
@@ -1327,17 +1336,21 @@ async fn delete_paper_session(
 
 async fn deploy_paper(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<PaperDeployRequest>,
+    Json(mut req): Json<PaperDeployRequest>,
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let proj_id = req.project_id.clone();
-    let (project, project_dir, store_map) = run_blocking(move || {
+    let (project, project_dir, store_map, default_risk) = run_blocking(move || {
         let project = st_bg.projects.get_project(&proj_id)?;
         let project_dir = st_bg.projects.project_dir(&proj_id)?;
         let store_map = st_bg.db.load_object_store_map()?;
-        Ok((project, project_dir, store_map))
+        let default_risk = st_bg.db.get_default_risk();
+        Ok((project, project_dir, store_map, default_risk))
     })
     .await?;
+    if req.risk.is_none() {
+        req.risk = Some(default_risk);
+    }
     let snap = st
         .paper
         .deploy(project, project_dir, st.runtime_dir.clone(), req, store_map)

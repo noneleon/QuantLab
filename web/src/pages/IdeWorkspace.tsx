@@ -1,3 +1,4 @@
+import type { EditorState } from "@codemirror/state";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -10,7 +11,6 @@ import {
   fmtTimeShort,
   fmtUsd,
   parseDiagnosticLine,
-  wsUrl,
   type AccountType,
   type BacktestRunRecord,
   type BrokeragePreset,
@@ -20,6 +20,7 @@ import {
   type LogEntry,
   type MonteCarloResult,
   type PlotPoint,
+  type RiskConfig,
   type StrategyLanguage,
   type StrategyProject,
   type ValidationOutcome,
@@ -46,7 +47,10 @@ import {
   IconTrash,
   IconZap,
 } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
+import { setIdeHasDirtyTabs } from "../dirtyGuard";
+import { useReconnectingWebSocket } from "../hooks/useReconnectingWebSocket";
 
 interface OpenTab {
   path: string;
@@ -63,6 +67,24 @@ type ResultTab =
   | "latency"
   | "plots"
   | "logs";
+
+type IdeDialogState =
+  | { kind: "clone"; defaultName: string }
+  | { kind: "delete_project" }
+  | { kind: "reset_template" }
+  | { kind: "rename_file"; oldPath: string }
+  | { kind: "delete_file"; path: string }
+  | { kind: "switch_project"; targetProjectId: string }
+  | { kind: "close_tab"; path: string };
+
+const FALLBACK_RISK: RiskConfig = {
+  max_order_qty: 10000,
+  max_order_notional: 500000,
+  max_position_weight: 1.5,
+  max_drawdown_pct: 35,
+  fat_finger_bps: 500,
+  kill_switch_active: false,
+};
 
 const ORDER_SNIPPETS: { title: string; rhai: string; py: string; desc: string }[] = [
   {
@@ -143,8 +165,13 @@ export function IdeWorkspace() {
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string>("");
   const [jumpToLine, setJumpToLine] = useState<{ line: number; seq: number } | null>(null);
+  const editorStateCacheRef = useRef<Map<string, EditorState>>(new Map());
+  const [cacheEpoch, setCacheEpoch] = useState(0);
 
   const [selectedDataset, setSelectedDataset] = useState<string>("synth-spy-1m");
+  const [benchmarkSymbol, setBenchmarkSymbol] = useState<string>("");
+  const [overrideRisk, setOverrideRisk] = useState<boolean>(false);
+  const [riskCfg, setRiskCfg] = useState<RiskConfig>(FALLBACK_RISK);
   const [params, setParams] = useState<Record<string, string>>({});
   const [newParamKey, setNewParamKey] = useState("");
   const [newParamVal, setNewParamVal] = useState("");
@@ -176,28 +203,73 @@ export function IdeWorkspace() {
 
   const [newFileName, setNewFileName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
+  const [dialog, setDialog] = useState<IdeDialogState | null>(null);
 
   const runningRef = useRef(false);
   runningRef.current = running;
+  const activeRunIdRef = useRef<string | null>(null);
+
+  const hasDirtyTabs = useMemo(
+    () => tabs.some((t) => t.content !== t.savedContent),
+    [tabs]
+  );
+
+  useEffect(() => {
+    setIdeHasDirtyTabs(hasDirtyTabs);
+  }, [hasDirtyTabs]);
+
+  useEffect(() => {
+    return () => {
+      setIdeHasDirtyTabs(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasDirtyTabs) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasDirtyTabs]);
+
+  const requestSwitchProject = useCallback(
+    (nextId: string) => {
+      if (!nextId || nextId === activeProjectId) return;
+      if (hasDirtyTabs) {
+        setDialog({ kind: "switch_project", targetProjectId: nextId });
+        return;
+      }
+      setActiveProjectId(nextId);
+    },
+    [activeProjectId, hasDirtyTabs]
+  );
 
   useEffect(() => {
     const qp = searchParams.get("project");
     if (qp && qp !== activeProjectId) {
-      setActiveProjectId(qp);
+      if (activeProjectId && hasDirtyTabs) {
+        setDialog({ kind: "switch_project", targetProjectId: qp });
+      } else {
+        setActiveProjectId(qp);
+      }
     }
-  }, [searchParams, activeProjectId]);
+  }, [searchParams, activeProjectId, hasDirtyTabs]);
 
   const refreshCatalog = useCallback(async () => {
-    const [projs, tmpls, dsets, inds] = await Promise.all([
+    const [projs, tmpls, dsets, inds, savedRisk] = await Promise.all([
       api.listProjects(),
       api.listTemplates(),
       api.listDatasets(),
       api.indicators(),
+      api.getRiskDefaults().catch(() => FALLBACK_RISK),
     ]);
     setProjects(projs);
     setTemplates(tmpls);
     setDatasets(dsets);
     setIndicatorsCatalog(inds);
+    setRiskCfg((prev) => (prev === FALLBACK_RISK ? savedRisk : prev));
     if (!activeProjectId && projs[0]) {
       setActiveProjectId(projs[0].id);
     }
@@ -263,39 +335,45 @@ export function IdeWorkspace() {
     }
   };
 
-  useEffect(() => {
-    let ws: WebSocket | null = null;
+  const handleEngineWsMessage = useCallback((rawData: string) => {
     try {
-      ws = new WebSocket(wsUrl("/ws/engine"));
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data as string) as
-            | { type: "progress"; pct: number; p99_us: number; equity: number }
-            | { type: "log"; entry: LogEntry };
-          if (msg.type === "progress") {
-            setProgress({ pct: msg.pct, p99_us: msg.p99_us, equity: msg.equity });
-          } else if (msg.type === "log") {
-            setLiveLogs((prev) => [...prev.slice(-300), msg.entry]);
-          }
-        } catch {
-          // ignore
-        }
-      };
+      const msg = JSON.parse(rawData) as
+        | { type: "progress"; run_id?: string; pct: number; p99_us: number; equity: number }
+        | { type: "log"; run_id?: string; entry: LogEntry };
+      if (!activeRunIdRef.current || msg.run_id !== activeRunIdRef.current) {
+        return;
+      }
+      if (msg.type === "progress") {
+        setProgress({ pct: msg.pct, p99_us: msg.p99_us, equity: msg.equity });
+      } else if (msg.type === "log") {
+        setLiveLogs((prev) => [...prev.slice(-300), msg.entry]);
+      }
     } catch {
-      // ignore
+      // ignore malformed frames
     }
-    return () => ws?.close();
   }, []);
 
+  const { status: engineWsStatus } = useReconnectingWebSocket(
+    "/ws/engine",
+    handleEngineWsMessage
+  );
+
   const openFile = useCallback(async (projectId: string, path: string) => {
+    let foundExisting = false;
+    setTabs((prev) => {
+      if (prev.some((t) => t.path === path)) {
+        foundExisting = true;
+        return prev;
+      }
+      return prev;
+    });
+    if (foundExisting) {
+      setActiveTabPath(path);
+      return;
+    }
     const f = await api.readFile(projectId, path);
     setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.path === f.path);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { path: f.path, content: f.content, savedContent: f.content };
-        return next;
-      }
+      if (prev.some((t) => t.path === f.path)) return prev;
       return [...prev, { path: f.path, content: f.content, savedContent: f.content }];
     });
     setActiveTabPath(f.path);
@@ -317,6 +395,7 @@ export function IdeWorkspace() {
         if (proj.manifest.default_dataset) {
           setSelectedDataset(proj.manifest.default_dataset);
         }
+        setBenchmarkSymbol("");
         const isHft =
           proj.manifest.tags?.some((t) => t.toLowerCase() === "hft") ?? false;
         setExecCfg((prev) =>
@@ -342,7 +421,11 @@ export function IdeWorkspace() {
         }
         setParams(pMap);
         setTabs([]);
-        await openFile(proj.id, proj.manifest.entry_file);
+        const entry = await api.readFile(proj.id, proj.manifest.entry_file);
+        if (!cancelled) {
+          setTabs([{ path: entry.path, content: entry.content, savedContent: entry.content }]);
+          setActiveTabPath(entry.path);
+        }
       })
       .catch((e: Error) => {
         if (!cancelled) setErrorMsg(e.message);
@@ -350,14 +433,43 @@ export function IdeWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId, openFile]);
+  }, [activeProjectId]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activeTabPath) ?? null,
     [tabs, activeTabPath]
   );
 
+  const selectedDatasetInfo = useMemo(
+    () => datasets.find((d) => d.name === selectedDataset) ?? null,
+    [datasets, selectedDataset]
+  );
+
   const isDirty = (t: OpenTab) => t.content !== t.savedContent;
+
+  const closeTabImmediate = useCallback(
+    (path: string) => {
+      if (activeProject) {
+        editorStateCacheRef.current.delete(`${activeProject.id}:${path}:${cacheEpoch}`);
+      }
+      setTabs((prev) => {
+        const rest = prev.filter((x) => x.path !== path);
+        if (activeTabPath === path && rest[0]) {
+          setActiveTabPath(rest[0].path);
+        }
+        return rest;
+      });
+    },
+    [activeProject, activeTabPath, cacheEpoch]
+  );
+
+  const handleRequestCloseTab = (tab: OpenTab) => {
+    if (isDirty(tab)) {
+      setDialog({ kind: "close_tab", path: tab.path });
+      return;
+    }
+    closeTabImmediate(tab.path);
+  };
 
   const updateActiveContent = useCallback(
     (next: string) => {
@@ -453,6 +565,11 @@ export function IdeWorkspace() {
 
   const handleRunBacktest = useCallback(async () => {
     if (!activeProject || runningRef.current) return;
+    const runId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeRunIdRef.current = runId;
     setErrorMsg("");
     setStatusMsg("");
     setRunning(true);
@@ -472,10 +589,15 @@ export function IdeWorkspace() {
         return;
       }
       const rec = await api.runBacktest({
+        run_id: runId,
         project_id: activeProject.id,
         dataset: selectedDataset,
         parameters: parsedParams(),
         execution: buildEffectiveExecCfg(),
+        risk: overrideRisk ? riskCfg : undefined,
+        benchmark_symbol: benchmarkSymbol.trim()
+          ? benchmarkSymbol.trim().toUpperCase()
+          : null,
       });
       setResult(rec);
       setLiveLogs(rec.logs);
@@ -488,16 +610,20 @@ export function IdeWorkspace() {
       setErrorMsg((e as Error).message);
       notify((e as Error).message, "err");
     } finally {
+      activeRunIdRef.current = null;
       setProgress(null);
       setRunning(false);
     }
   }, [
     activeProject,
+    benchmarkSymbol,
     buildEffectiveExecCfg,
     execCfg.initial_cash,
     focusDiagnostic,
     notify,
+    overrideRisk,
     parsedParams,
+    riskCfg,
     saveAllDirty,
     selectedDataset,
   ]);
@@ -545,6 +671,7 @@ export function IdeWorkspace() {
         start_price: sym.includes("BTC") ? 68500 : 485,
         parameters: p,
         execution: execCfg,
+        risk: overrideRisk ? riskCfg : undefined,
       });
       notify(`Deployed ${activeProject.manifest.name} to Live Paper Engine`, "ok");
       navigate(`/paper?session=${encodeURIComponent(snap.id)}`);
@@ -574,10 +701,13 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleCloneProject = async () => {
+  const handleCloneProject = () => {
     if (!activeProject) return;
-    const nextName = window.prompt("Enter cloned project name:", `${activeProject.id}-copy`);
-    if (!nextName?.trim()) return;
+    setDialog({ kind: "clone", defaultName: `${activeProject.id}-copy` });
+  };
+
+  const executeCloneProject = async (nextName: string) => {
+    if (!activeProject || !nextName.trim()) return;
     try {
       const cloned = await api.cloneProject(activeProject.id, nextName.trim());
       await refreshCatalog();
@@ -588,13 +718,18 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleDeleteProject = async () => {
+  const handleDeleteProject = () => {
     if (!activeProject) return;
-    if (!window.confirm(`Delete strategy project "${activeProject.manifest.name}"?`)) return;
+    setDialog({ kind: "delete_project" });
+  };
+
+  const executeDeleteProject = async () => {
+    if (!activeProject) return;
     try {
       await api.deleteProject(activeProject.id);
       const list = await api.listProjects();
       setProjects(list);
+      setTabs([]);
       setActiveProjectId(list[0]?.id ?? "");
       notify("Strategy project deleted", "info");
     } catch (e) {
@@ -626,17 +761,17 @@ export function IdeWorkspace() {
     [activeProject, templates]
   );
 
-  const handleResetTemplate = async () => {
+  const handleResetTemplate = () => {
     if (!activeProject || !hasMatchingTemplate) return;
-    if (
-      !window.confirm(
-        `Reset "${activeProject.manifest.name}" back to its original starter template? Unsaved changes will be overwritten.`
-      )
-    ) {
-      return;
-    }
+    setDialog({ kind: "reset_template" });
+  };
+
+  const executeResetTemplate = async () => {
+    if (!activeProject || !hasMatchingTemplate) return;
     try {
       const restored = await api.resetProject(activeProject.id, activeProject.id);
+      editorStateCacheRef.current.clear();
+      setCacheEpoch((n) => n + 1);
       setActiveProject(restored);
       setErrorMsg("");
       setValidation(null);
@@ -646,21 +781,32 @@ export function IdeWorkspace() {
         pMap[k] = String(v);
       }
       setParams(pMap);
-      setTabs([]);
-      await openFile(restored.id, restored.manifest.entry_file);
+      const entry = await api.readFile(restored.id, restored.manifest.entry_file);
+      setTabs([{ path: entry.path, content: entry.content, savedContent: entry.content }]);
+      setActiveTabPath(entry.path);
       notify(`Restored ${restored.manifest.name} to starter template`, "ok");
     } catch (e) {
       notify((e as Error).message, "err");
     }
   };
 
-  const handleRenameFile = async (oldPath: string) => {
+  const handleRenameFile = (oldPath: string) => {
     if (!activeProject || oldPath === "strategy.toml") return;
-    const nextPath = window.prompt("Enter new filename:", oldPath);
-    if (!nextPath?.trim() || nextPath.trim() === oldPath) return;
+    setDialog({ kind: "rename_file", oldPath });
+  };
+
+  const executeRenameFile = async (oldPath: string, nextPath: string) => {
+    if (!activeProject || !nextPath.trim() || nextPath.trim() === oldPath) return;
     try {
       await saveAllDirty();
       const info = await api.renameFile(activeProject.id, oldPath, nextPath.trim());
+      const oldCacheKey = `${activeProject.id}:${oldPath}:${cacheEpoch}`;
+      const newCacheKey = `${activeProject.id}:${info.path}:${cacheEpoch}`;
+      const cachedState = editorStateCacheRef.current.get(oldCacheKey);
+      if (cachedState) {
+        editorStateCacheRef.current.delete(oldCacheKey);
+        editorStateCacheRef.current.set(newCacheKey, cachedState);
+      }
       let nextManifest = activeProject.manifest;
       if (activeProject.manifest.entry_file === oldPath) {
         const updatedProj = await api.updateManifest(activeProject.id, {
@@ -681,11 +827,16 @@ export function IdeWorkspace() {
     }
   };
 
-  const handleDeleteFile = async (path: string) => {
+  const handleDeleteFile = (path: string) => {
     if (!activeProject || path === "strategy.toml") return;
-    if (!window.confirm(`Delete file ${path}?`)) return;
+    setDialog({ kind: "delete_file", path });
+  };
+
+  const executeDeleteFile = async (path: string) => {
+    if (!activeProject || path === "strategy.toml") return;
     try {
       await api.deleteFile(activeProject.id, path);
+      editorStateCacheRef.current.delete(`${activeProject.id}:${path}:${cacheEpoch}`);
       setTabs((prev) => prev.filter((t) => t.path !== path));
       const refreshed = await api.getProject(activeProject.id);
       setActiveProject(refreshed);
@@ -737,11 +888,6 @@ export function IdeWorkspace() {
     }
     return null;
   }, [activeTabPath, errorMsg, validation]);
-
-  const hasDirtyTabs = useMemo(
-    () => tabs.some((t) => t.content !== t.savedContent),
-    [tabs]
-  );
 
   const showExplorerPane = isCompactIde ? compactPane === "explorer" : !hideSidebar;
   const showEditorPane = !isCompactIde || compactPane === "editor";
@@ -803,8 +949,16 @@ export function IdeWorkspace() {
                 {projects.map((p) => (
                   <div
                     key={p.id}
+                    role="button"
+                    tabIndex={0}
                     className={`tree-item ${p.id === activeProjectId ? "active" : ""}`}
-                    onClick={() => setActiveProjectId(p.id)}
+                    onClick={() => requestSwitchProject(p.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        requestSwitchProject(p.id);
+                      }
+                    }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {p.manifest.name}
@@ -873,10 +1027,20 @@ export function IdeWorkspace() {
                 {activeProject?.files.map((f) => (
                   <div
                     key={f.path}
+                    role="button"
+                    tabIndex={0}
                     className={`tree-item ${f.path === activeTabPath ? "active" : ""}`}
                     onClick={() => {
                       void openFile(activeProject.id, f.path);
                       if (isCompactIde) setCompactPane("editor");
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        void openFile(activeProject.id, f.path);
+                        if (isCompactIde) setCompactPane("editor");
+                      }
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -1039,6 +1203,7 @@ export function IdeWorkspace() {
                 value={selectedDataset}
                 onChange={(e) => setSelectedDataset(e.target.value)}
                 style={{ maxWidth: 205 }}
+                aria-label="Backtest dataset"
               >
                 {datasets.map((d) => (
                   <option key={d.name} value={d.name}>
@@ -1049,11 +1214,12 @@ export function IdeWorkspace() {
               <button
                 className="btn-sm"
                 onClick={() => setShowExecPopover((v) => !v)}
-                title="Configure brokerage preset, account type, warm-up, and date range"
+                title="Configure brokerage preset, account type, warm-up, benchmark, risk override, and date range"
               >
                 {execCfg.brokerage_preset === "custom"
                   ? `$${Math.round(execCfg.initial_cash / 1000)}k · ${execCfg.fee_bps}bps`
                   : execCfg.brokerage_preset.toUpperCase()}
+                {overrideRisk ? " · RISK*" : ""}
               </button>
               <button
                 className={`btn-sm ${showApiDocs ? "btn-accent" : ""}`}
@@ -1086,7 +1252,7 @@ export function IdeWorkspace() {
             </div>
           </div>
 
-          {/* QuantConnect-style Brokerage Model, Warmup & Date Range Drawer */}
+          {/* QuantConnect-style Brokerage Model, Warmup, Benchmark, Risk & Date Range Drawer */}
           {showExecPopover && (
             <div
               style={{
@@ -1216,6 +1382,22 @@ export function IdeWorkspace() {
                 />
               </label>
               <label style={{ fontSize: 11 }}>
+                Benchmark
+                <input
+                  list="ide-benchmark-symbols"
+                  value={benchmarkSymbol}
+                  onChange={(e) => setBenchmarkSymbol(e.target.value.toUpperCase())}
+                  placeholder={selectedDatasetInfo?.symbols[0] ?? "Auto"}
+                  style={{ width: 82, marginLeft: 5 }}
+                  title="Benchmark symbol for Alpha, Beta, and Information Ratio"
+                />
+                <datalist id="ide-benchmark-symbols">
+                  {(selectedDatasetInfo?.symbols ?? []).map((sym) => (
+                    <option key={sym} value={sym} />
+                  ))}
+                </datalist>
+              </label>
+              <label style={{ fontSize: 11 }}>
                 Start Date
                 <input
                   type="date"
@@ -1255,6 +1437,77 @@ export function IdeWorkspace() {
                 >
                   Clear Range
                 </button>
+              )}
+              <label
+                style={{
+                  fontSize: 11,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  cursor: "pointer",
+                }}
+                title="Override global Pre-Trade Risk Gate defaults from Engine & Settings for this run"
+              >
+                <input
+                  type="checkbox"
+                  checked={overrideRisk}
+                  onChange={(e) => setOverrideRisk(e.target.checked)}
+                />
+                Override Risk Gate
+              </label>
+              {overrideRisk && (
+                <>
+                  <label style={{ fontSize: 11 }}>
+                    Max Qty
+                    <input
+                      type="number"
+                      min={0.001}
+                      value={riskCfg.max_order_qty}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_order_qty: Number(e.target.value) })
+                      }
+                      style={{ width: 72, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max Notional($)
+                    <input
+                      type="number"
+                      min={1}
+                      value={riskCfg.max_order_notional}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_order_notional: Number(e.target.value) })
+                      }
+                      style={{ width: 88, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max Lev(x)
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0.1}
+                      value={riskCfg.max_position_weight}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_position_weight: Number(e.target.value) })
+                      }
+                      style={{ width: 58, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label style={{ fontSize: 11 }}>
+                    Max DD(%)
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={100}
+                      value={riskCfg.max_drawdown_pct}
+                      onChange={(e) =>
+                        setRiskCfg({ ...riskCfg, max_drawdown_pct: Number(e.target.value) })
+                      }
+                      style={{ width: 56, marginLeft: 4 }}
+                    />
+                  </label>
+                </>
               )}
             </div>
           )}
@@ -1355,17 +1608,18 @@ export function IdeWorkspace() {
                   {isDirty(t) ? " •" : ""}
                 </span>
                 {tabs.length > 1 && (
-                  <span
-                    style={{ opacity: 0.6 }}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ opacity: 0.7, padding: "0 3px", lineHeight: 1 }}
+                    aria-label={`Close tab ${t.path}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      const rest = tabs.filter((x) => x.path !== t.path);
-                      setTabs(rest);
-                      if (activeTabPath === t.path && rest[0]) setActiveTabPath(rest[0].path);
+                      handleRequestCloseTab(t);
                     }}
                   >
                     ×
-                  </span>
+                  </button>
                 )}
               </div>
             ))}
@@ -1375,6 +1629,8 @@ export function IdeWorkspace() {
             <CodeEditor
               value={activeTab.content}
               filename={activeTab.path}
+              docKey={`${activeProject?.id ?? ""}:${activeTab.path}:${cacheEpoch}`}
+              stateCacheRef={editorStateCacheRef}
               onChange={updateActiveContent}
               onSave={saveAllDirty}
               onRun={handleRunBacktest}
@@ -1416,9 +1672,30 @@ export function IdeWorkspace() {
                 <span className="muted">Ctrl+S Save · F5 Backtest · Ctrl+K Command Palette</span>
               )}
             </div>
-            {activeProject && (
-              <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
-            )}
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+              <span
+                className="muted mono"
+                style={{
+                  fontSize: 10.5,
+                  color:
+                    engineWsStatus === "connected"
+                      ? "var(--ok)"
+                      : engineWsStatus === "reconnecting"
+                        ? "var(--warn)"
+                        : undefined,
+                }}
+                title="Engine telemetry WebSocket status"
+              >
+                {engineWsStatus === "connected"
+                  ? "● WS LIVE"
+                  : engineWsStatus === "reconnecting"
+                    ? "↻ WS RECONNECTING"
+                    : "○ WS CONNECTING"}
+              </span>
+              {activeProject && (
+                <span className="muted ide-diag-sha">SHA {activeProject.tree_hash.slice(0, 8)}</span>
+              )}
+            </div>
           </div>
         </section>
       )}
@@ -1799,9 +2076,26 @@ export function IdeWorkspace() {
 
       {/* New Dynamic Strategy Project Modal */}
       {showNewModal && (
-        <div className="modal-backdrop" onClick={() => setShowNewModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: "0 0 12px" }}>Create Dynamic Strategy Project</h3>
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowNewModal(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setShowNewModal(false);
+            }
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ide-new-proj-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="ide-new-proj-title" style={{ margin: "0 0 12px" }}>
+              Create Dynamic Strategy Project
+            </h3>
             <div className="form-grid">
               <div className="form-row">
                 <label>Project Name</label>
@@ -1859,6 +2153,89 @@ export function IdeWorkspace() {
           </div>
         </div>
       )}
+
+      <ModalDialog
+        open={dialog !== null}
+        mode={
+          dialog?.kind === "clone" || dialog?.kind === "rename_file"
+            ? "prompt"
+            : "confirm"
+        }
+        title={
+          dialog?.kind === "clone"
+            ? "Clone strategy project"
+            : dialog?.kind === "delete_project"
+              ? "Delete strategy project?"
+              : dialog?.kind === "reset_template"
+                ? "Reset to starter template?"
+                : dialog?.kind === "rename_file"
+                  ? "Rename project file"
+                  : dialog?.kind === "delete_file"
+                    ? "Delete project file?"
+                    : dialog?.kind === "switch_project"
+                      ? "Discard unsaved edits?"
+                      : dialog?.kind === "close_tab"
+                        ? "Close unsaved file tab?"
+                        : ""
+        }
+        description={
+          dialog?.kind === "clone"
+            ? "Enter a name for the cloned strategy project:"
+            : dialog?.kind === "delete_project"
+              ? `Permanently delete strategy project "${activeProject?.manifest.name ?? ""}" and all of its workspace files?`
+              : dialog?.kind === "reset_template"
+                ? `Restore "${activeProject?.manifest.name ?? ""}" back to its original starter template? Unsaved changes will be overwritten.`
+                : dialog?.kind === "rename_file"
+                  ? `Enter the new filename for "${dialog.oldPath}":`
+                  : dialog?.kind === "delete_file"
+                    ? `Delete file "${dialog.path}" from "${activeProject?.manifest.name ?? ""}"?`
+                    : dialog?.kind === "switch_project"
+                      ? "You have unsaved edits in open tabs. Switching projects will discard unsaved file changes."
+                      : dialog?.kind === "close_tab"
+                        ? `Tab "${dialog.path}" has unsaved edits. Close and discard changes?`
+                        : undefined
+        }
+        defaultValue={
+          dialog?.kind === "clone"
+            ? dialog.defaultName
+            : dialog?.kind === "rename_file"
+              ? dialog.oldPath
+              : ""
+        }
+        confirmLabel={
+          dialog?.kind === "clone"
+            ? "Clone Project"
+            : dialog?.kind === "delete_project"
+              ? "Delete Project"
+              : dialog?.kind === "reset_template"
+                ? "Reset Template"
+                : dialog?.kind === "rename_file"
+                  ? "Rename File"
+                  : dialog?.kind === "delete_file"
+                    ? "Delete File"
+                    : dialog?.kind === "switch_project"
+                      ? "Discard & Switch"
+                      : "Discard & Close"
+        }
+        danger={dialog?.kind !== "clone" && dialog?.kind !== "rename_file"}
+        onConfirm={(val) => {
+          const cur = dialog;
+          setDialog(null);
+          if (!cur) return;
+          if (cur.kind === "clone") void executeCloneProject(val);
+          else if (cur.kind === "delete_project") void executeDeleteProject();
+          else if (cur.kind === "reset_template") void executeResetTemplate();
+          else if (cur.kind === "rename_file") void executeRenameFile(cur.oldPath, val);
+          else if (cur.kind === "delete_file") void executeDeleteFile(cur.path);
+          else if (cur.kind === "switch_project") {
+            setIdeHasDirtyTabs(false);
+            setActiveProjectId(cur.targetProjectId);
+          } else if (cur.kind === "close_tab") {
+            closeTabImmediate(cur.path);
+          }
+        }}
+        onCancel={() => setDialog(null)}
+      />
     </div>
   );
 }

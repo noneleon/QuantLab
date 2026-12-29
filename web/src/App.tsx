@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
 import { api, type HealthInfo } from "./api";
@@ -21,7 +21,9 @@ import {
   IconSunMoon,
   IconZap,
 } from "./components/Icons";
+import { ModalDialog } from "./components/ModalDialog";
 import { ToastProvider } from "./components/Toast";
+import { getIdeHasDirtyTabs, setIdeHasDirtyTabs } from "./dirtyGuard";
 import { ThemeProvider, useTheme } from "./theme";
 
 const IdeWorkspace = lazy(() =>
@@ -102,6 +104,24 @@ function AppInner() {
     typeof window !== "undefined" ? window.innerWidth >= 1180 : true
   );
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [pendingNavTo, setPendingNavTo] = useState<string | null>(null);
+
+  const requestNavigate = useCallback(
+    (to: string) => {
+      const currentFull = `${location.pathname}${location.search}`;
+      if (to === currentFull) return;
+      const leavingIdeWithDirty =
+        location.pathname === "/" &&
+        to !== "/" &&
+        getIdeHasDirtyTabs();
+      if (leavingIdeWithDirty) {
+        setPendingNavTo(to);
+        return;
+      }
+      navigate(to);
+    },
+    [location.pathname, location.search, navigate]
+  );
 
   useEffect(() => {
     const loadHealth = () => {
@@ -156,6 +176,17 @@ function AppInner() {
                     end={item.to === "/"}
                     className={({ isActive }) => `rail-link ${isActive ? "active" : ""}`}
                     title={item.title}
+                    aria-label={item.title}
+                    onClick={(e) => {
+                      if (
+                        location.pathname === "/" &&
+                        item.to !== "/" &&
+                        getIdeHasDirtyTabs()
+                      ) {
+                        e.preventDefault();
+                        setPendingNavTo(item.to);
+                      }
+                    }}
                   >
                     <Icon size={17} />
                     {expanded && <span>{item.title}</span>}
@@ -226,8 +257,9 @@ function AppInner() {
             <div className="topbar-right">
               <button
                 className="btn-sm topbar-manual-btn"
-                onClick={() => navigate("/manual")}
+                onClick={() => requestNavigate("/manual")}
                 title="Open Interactive User Manual"
+                aria-label="Open Interactive User Manual"
               >
                 <IconBook size={13} /> <span className="topbar-btn-label">Manual</span>
               </button>
@@ -324,6 +356,25 @@ function AppInner() {
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
         onToggleTheme={toggleTheme}
+        onNavigateRequest={requestNavigate}
+      />
+
+      <ModalDialog
+        open={pendingNavTo !== null}
+        title="Discard unsaved strategy changes?"
+        description="You have unsaved edits in the Strategy IDE. Leaving or switching projects will discard unsaved file changes."
+        confirmLabel="Discard & Continue"
+        cancelLabel="Stay in Editor"
+        danger
+        onConfirm={() => {
+          const target = pendingNavTo;
+          setPendingNavTo(null);
+          if (target) {
+            setIdeHasDirtyTabs(false);
+            navigate(target);
+          }
+        }}
+        onCancel={() => setPendingNavTo(null)}
       />
     </ToastProvider>
   );
