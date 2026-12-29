@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.0.1 headless quantitative trading CLI"
+    about = "QuantLab v3.0.2 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -168,7 +168,7 @@ enum BacktestAction {
         /// Override market/stop slippage in bps.
         #[arg(long)]
         slippage_bps: Option<f64>,
-        /// Override fill model (`close`, `next_open`, or `midpoint`).
+        /// Override fill model (`next_open` or `close`).
         #[arg(long)]
         fill_mode: Option<String>,
         /// Optional path to write standalone HTML tearsheet report.

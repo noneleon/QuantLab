@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
-    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.0.1 starting...");
+    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.0.2 starting...");
     tracing::info!("  Repo root  : {}", repo_root.display());
     tracing::info!("  Data root  : {}", data_root.display());
     tracing::info!("  Web dist   : {}", web_dist.display());
@@ -100,8 +100,9 @@ async fn main() -> Result<()> {
         .with_alert_dispatcher(alerts.clone())
         .with_archive_data_root(data_root.clone())
         .with_loopback_overrides(allow_loopback_test_overrides);
-    let recorder =
-        LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
+    let recorder = LiveFeedRecorderManager::new()
+        .with_secret_vault(vault.clone())
+        .with_loopback_overrides(allow_loopback_test_overrides);
     let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
     let state = Arc::new(AppState {

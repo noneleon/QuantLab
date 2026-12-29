@@ -126,7 +126,17 @@ fn parse_alpaca_order(val: &Value) -> Option<Order> {
     })
 }
 
-fn parse_alpaca_activity_fill(val: &Value) -> Option<Fill> {
+/// Strips Alpaca's `YYYYMMDDHHMMSSsss::` activity timestamp prefix so REST activity
+/// fills and `trade_updates` WebSocket fills converge on the identical execution UUID.
+pub fn canonical_alpaca_exec_id(raw_id: &str) -> &str {
+    let trimmed = raw_id.trim();
+    match trimmed.rsplit_once("::") {
+        Some((_, suffix)) if !suffix.trim().is_empty() => suffix.trim(),
+        _ => trimmed,
+    }
+}
+
+pub fn parse_alpaca_activity_fill(val: &Value) -> Option<Fill> {
     let act_id = val.get("id")?.as_str()?;
     let oid = val
         .get("order_id")
@@ -156,8 +166,9 @@ fn parse_alpaca_activity_fill(val: &Value) -> Option<Fill> {
         .and_then(|x| x.as_str())
         .and_then(|s| parse_timestamp_ns(s))
         .unwrap_or_else(now_ns);
+    let exec_id = canonical_alpaca_exec_id(act_id);
     Some(Fill {
-        fill_id: format!("alp-f-{act_id}"),
+        fill_id: format!("alp-e-{exec_id}"),
         order_id: format!("alp-{oid}"),
         symbol: sym,
         side,
@@ -193,18 +204,30 @@ pub fn parse_alpaca_ws_event(raw_json: &str) -> Option<BrokerEvent> {
                 .and_then(|x| x.as_str())
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(ord.avg_fill_price);
-            let exec_id = data
+            let fill_id = match data
                 .get("execution_id")
                 .and_then(|x| x.as_str())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("{}-{qty:.8}", ord.id));
+                .map(canonical_alpaca_exec_id)
+                .filter(|s| !s.is_empty())
+            {
+                Some(exec_id) => format!("alp-e-{exec_id}"),
+                None => format!(
+                    "alp-e-fb-{}-{}-{qty:.8}-{px:.8}",
+                    ord.id,
+                    if ord.side == OrderSide::Sell {
+                        "S"
+                    } else {
+                        "B"
+                    }
+                ),
+            };
             let ts_ns = data
                 .get("timestamp")
                 .and_then(|x| x.as_str())
                 .and_then(|s| parse_timestamp_ns(s))
                 .unwrap_or_else(now_ns);
             Some(BrokerEvent::Fill(Fill {
-                fill_id: format!("alp-ws-{exec_id}"),
+                fill_id,
                 order_id: ord.id,
                 symbol: ord.symbol,
                 side: ord.side,

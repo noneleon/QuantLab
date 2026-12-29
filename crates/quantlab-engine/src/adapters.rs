@@ -820,21 +820,17 @@ pub async fn stream_okx_public_ws_url(
     Ok(())
 }
 
-/// Streams real-time Alpaca Market Data v2 (`quotes` + `trades`) over IEX (or SIP for live).
+/// Streams real-time Alpaca Market Data v2 (`quotes` + `trades`) over IEX.
 pub async fn stream_alpaca_public_ws(
     symbol: String,
     api_key: String,
     api_secret: String,
-    is_live: bool,
+    _is_live: bool,
     tx: mpsc::Sender<LiveMarketPacket>,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let sym_upper = validate_market_symbol(&symbol)?;
-    let url = if is_live {
-        "wss://stream.data.alpaca.markets/v2/iex"
-    } else {
-        "wss://stream.data.alpaca.markets/v2/iex"
-    };
+    let url = "wss://stream.data.alpaca.markets/v2/iex";
     stream_alpaca_public_ws_url(sym_upper, url, &api_key, &api_secret, tx, stop_rx).await
 }
 

@@ -368,14 +368,95 @@ pub fn parse_binance_user_stream_event(raw_json: &str) -> Option<BrokerEvent> {
 }
 
 #[derive(Debug, Clone)]
-struct PendingSpotBracket {
+struct PendingBinanceBracket {
+    is_futures: bool,
     symbol: String,
     exit_side: OrderSide,
     target_qty: f64,
     filled_qty: f64,
+    seen_fill_ids: std::collections::HashSet<String>,
     take_profit: Option<f64>,
     stop_loss: Option<f64>,
     cid: String,
+}
+
+fn parse_binance_rest_trade(is_futures: bool, val: &Value, default_symbol: &str) -> Option<Fill> {
+    let tid = val.get("id")?.to_string().trim_matches('"').to_string();
+    let oid = val
+        .get("orderId")
+        .map(|x| x.to_string().trim_matches('"').to_string())
+        .unwrap_or_else(|| "0".into());
+    let sym = val
+        .get("symbol")
+        .and_then(|x| x.as_str())
+        .unwrap_or(default_symbol)
+        .to_uppercase();
+    let qty = val
+        .get("qty")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| x.as_f64())
+        })
+        .unwrap_or(0.0);
+    if qty <= 0.0 {
+        return None;
+    }
+    let px = val
+        .get("price")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| x.as_f64())
+        })
+        .unwrap_or(0.0);
+    let side = if is_futures {
+        if val.get("side").and_then(|x| x.as_str()) == Some("SELL") {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        }
+    } else if val.get("isBuyer").and_then(|x| x.as_bool()) == Some(false) {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let fee = val
+        .get("commission")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| x.as_f64())
+        })
+        .unwrap_or(0.0);
+    let realized_pnl = val
+        .get("realizedPnl")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| x.as_f64())
+        })
+        .unwrap_or(0.0);
+    let is_maker = val
+        .get("isMaker")
+        .or_else(|| val.get("maker"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let ts_ns = val.get("time").and_then(|x| x.as_i64()).unwrap_or(0) * 1_000_000;
+    let prefix = if is_futures { "bf" } else { "bn" };
+    Some(Fill {
+        fill_id: format!("{prefix}-t-{tid}"),
+        order_id: format!("{prefix}-{oid}"),
+        symbol: sym,
+        side,
+        quantity: qty,
+        price: px,
+        fee,
+        slippage: 0.0,
+        ts_ns,
+        realized_pnl,
+        is_maker,
+    })
 }
 
 fn side_key(side: OrderSide) -> &'static str {
@@ -417,8 +498,9 @@ struct BinanceRestCore {
     account_id: Option<String>,
     listen_key: Option<String>,
     open_orders: BTreeMap<String, Order>,
+    tracked_symbols: std::collections::BTreeSet<String>,
     active_quotes: BTreeMap<(String, &'static str, String), String>,
-    pending_spot_brackets: BTreeMap<String, PendingSpotBracket>,
+    pending_brackets: BTreeMap<String, PendingBinanceBracket>,
     event_tx: Option<tokio::sync::mpsc::Sender<BrokerEvent>>,
     event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
     ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -453,8 +535,9 @@ impl BinanceRestCore {
             account_id: None,
             listen_key: None,
             open_orders: BTreeMap::new(),
+            tracked_symbols: std::collections::BTreeSet::new(),
             active_quotes: BTreeMap::new(),
-            pending_spot_brackets: BTreeMap::new(),
+            pending_brackets: BTreeMap::new(),
             event_tx: None,
             event_rx: None,
             ws_stop_tx: None,
@@ -495,6 +578,14 @@ impl BinanceRestCore {
             "/fapi/v1/openOrders"
         } else {
             "/api/v3/openOrders"
+        }
+    }
+
+    fn trades_path(&self) -> &'static str {
+        if self.is_futures {
+            "/fapi/v1/userTrades"
+        } else {
+            "/api/v3/myTrades"
         }
     }
 
@@ -868,6 +959,9 @@ impl BinanceRestCore {
 
     async fn connect(&mut self) -> Result<BrokerAccountSnapshot> {
         let acct = self.fetch_account().await?;
+        for sym in acct.positions.keys() {
+            self.tracked_symbols.insert(sym.to_uppercase());
+        }
         self.account_id = Some(acct.account_id.clone());
         self.create_listen_key().await;
         self.spawn_user_stream_and_keepalive();
@@ -936,7 +1030,7 @@ impl BinanceRestCore {
         }
     }
 
-    async fn submit_spot_exit_bracket(&self, pending: &PendingSpotBracket) {
+    async fn submit_spot_exit_bracket(&self, pending: &PendingBinanceBracket) {
         let exit_side_str = side_key(pending.exit_side).to_string();
         if let (Some(tp), Some(sl)) = (pending.take_profit, pending.stop_loss) {
             let params = vec![
@@ -1011,40 +1105,60 @@ impl BinanceRestCore {
         }
     }
 
-    async fn maybe_trigger_spot_bracket(&mut self, ev: &BrokerEvent) {
-        if self.is_futures || self.pending_spot_brackets.is_empty() {
+    async fn dispatch_pending_bracket(&self, pending: &PendingBinanceBracket) {
+        if pending.is_futures {
+            self.submit_futures_bracket_legs(
+                &pending.symbol,
+                pending.exit_side,
+                pending.target_qty,
+                pending.take_profit,
+                pending.stop_loss,
+                &pending.cid,
+            )
+            .await;
+        } else {
+            self.submit_spot_exit_bracket(pending).await;
+        }
+    }
+
+    async fn maybe_trigger_pending_bracket(&mut self, ev: &BrokerEvent) {
+        if self.pending_brackets.is_empty() {
             return;
         }
         let trigger_id = match ev {
             BrokerEvent::Fill(f) => {
-                if let Some(pb) = self.pending_spot_brackets.get_mut(&f.order_id) {
-                    pb.filled_qty += f.quantity;
+                if let Some(pb) = self.pending_brackets.get_mut(&f.order_id) {
+                    if pb.seen_fill_ids.insert(f.fill_id.clone()) {
+                        pb.filled_qty += f.quantity;
+                    }
                     (pb.filled_qty + 1e-12 >= pb.target_qty).then(|| f.order_id.clone())
                 } else {
                     None
                 }
             }
             BrokerEvent::OrderUpdate(o) if o.status == OrderStatus::Filled => self
-                .pending_spot_brackets
+                .pending_brackets
                 .contains_key(&o.id)
                 .then(|| o.id.clone()),
             BrokerEvent::OrderUpdate(o)
                 if matches!(o.status, OrderStatus::Cancelled | OrderStatus::RiskRejected) =>
             {
-                self.pending_spot_brackets.remove(&o.id);
+                self.pending_brackets.remove(&o.id);
                 None
             }
             _ => None,
         };
         if let Some(oid) = trigger_id {
-            if let Some(pending) = self.pending_spot_brackets.remove(&oid) {
-                self.submit_spot_exit_bracket(&pending).await;
+            if let Some(pending) = self.pending_brackets.remove(&oid) {
+                self.dispatch_pending_bracket(&pending).await;
             }
         }
     }
 
     async fn submit_order(&mut self, req: &OrderRequest) -> Result<Order> {
         self.seq += 1;
+        let sym_u = req.symbol.to_uppercase();
+        self.tracked_symbols.insert(sym_u.clone());
         let cid = req
             .client_order_id
             .as_deref()
@@ -1060,39 +1174,29 @@ impl BinanceRestCore {
             self.open_orders.insert(ord.id.clone(), ord.clone());
         }
 
-        // Attach bracket TP/SL safely:
-        // - Futures: `reduceOnly=true` TAKE_PROFIT_MARKET / STOP_MARKET with explicit warning on error
-        // - Spot: defer OCO submission until parent entry reaches `Filled` (avoid unbacked exit orders)
+        // Attach bracket TP/SL safely across both Spot and USD-M Futures:
+        // Only submit exit legs immediately when the parent entry is already `Filled`;
+        // otherwise defer until `poll_event()` or `reconcile()` confirms full fill.
         if req.take_profit.is_some() || req.stop_loss.is_some() {
             let exit_side = match req.side {
                 OrderSide::Buy => OrderSide::Sell,
                 OrderSide::Sell => OrderSide::Buy,
             };
-            if self.is_futures {
-                self.submit_futures_bracket_legs(
-                    &req.symbol,
-                    exit_side,
-                    req.quantity,
-                    req.take_profit,
-                    req.stop_loss,
-                    &cid,
-                )
-                .await;
+            let pending = PendingBinanceBracket {
+                is_futures: self.is_futures,
+                symbol: sym_u,
+                exit_side,
+                target_qty: req.quantity,
+                filled_qty: ord.filled_qty,
+                seen_fill_ids: std::collections::HashSet::new(),
+                take_profit: req.take_profit,
+                stop_loss: req.stop_loss,
+                cid,
+            };
+            if ord.status == OrderStatus::Filled {
+                self.dispatch_pending_bracket(&pending).await;
             } else {
-                let pending = PendingSpotBracket {
-                    symbol: req.symbol.to_uppercase(),
-                    exit_side,
-                    target_qty: req.quantity,
-                    filled_qty: ord.filled_qty,
-                    take_profit: req.take_profit,
-                    stop_loss: req.stop_loss,
-                    cid,
-                };
-                if ord.status == OrderStatus::Filled {
-                    self.submit_spot_exit_bracket(&pending).await;
-                } else {
-                    self.pending_spot_brackets.insert(ord.id.clone(), pending);
-                }
+                self.pending_brackets.insert(ord.id.clone(), pending);
             }
         }
         Ok(ord)
@@ -1108,6 +1212,7 @@ impl BinanceRestCore {
         tag: &str,
     ) -> Result<Vec<Order>> {
         let sym_u = symbol.to_uppercase();
+        self.tracked_symbols.insert(sym_u.clone());
         let mut placed = Vec::new();
         let bid_target = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0);
         let ask_target = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0);
@@ -1304,6 +1409,7 @@ impl BinanceRestCore {
             o.updated_ts_ns = now_ns();
         }
         self.active_quotes.retain(|_, v| v != order_id);
+        self.pending_brackets.remove(order_id);
         Ok(())
     }
 
@@ -1321,6 +1427,7 @@ impl BinanceRestCore {
             let sym_u = sym.to_uppercase();
             self.open_orders.retain(|_, o| o.symbol != sym_u);
             self.active_quotes.retain(|(s, _, _), _| s != &sym_u);
+            self.pending_brackets.retain(|_, pb| pb.symbol != sym_u);
         } else {
             let syms: Vec<String> = self
                 .open_orders
@@ -1344,6 +1451,7 @@ impl BinanceRestCore {
             }
             self.open_orders.clear();
             self.active_quotes.clear();
+            self.pending_brackets.clear();
         }
         Ok(cancelled)
     }
@@ -1388,6 +1496,9 @@ impl BinanceRestCore {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_uppercase();
+                if !sym.is_empty() {
+                    self.tracked_symbols.insert(sym.clone());
+                }
                 let side = if item.get("side").and_then(|x| x.as_str()) == Some("SELL") {
                     OrderSide::Sell
                 } else {
@@ -1411,18 +1522,64 @@ impl BinanceRestCore {
                 open.push(ord);
             }
         }
+        for sym in acct.positions.keys() {
+            if !sym.is_empty() {
+                self.tracked_symbols.insert(sym.to_uppercase());
+            }
+        }
+        let mut query_syms: std::collections::BTreeSet<String> = self.tracked_symbols.clone();
+        for pb in self.pending_brackets.values() {
+            query_syms.insert(pb.symbol.clone());
+        }
+        let mut recent_fills = Vec::new();
+        let mut seen_trade_ids = std::collections::HashSet::new();
+        let mut warnings = Vec::new();
+        for sym in query_syms {
+            let tparams = vec![
+                ("symbol".to_string(), sym.clone()),
+                ("limit".to_string(), "50".to_string()),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            match self
+                .signed_request("GET", self.trades_path(), &tparams)
+                .await
+            {
+                Ok(tval) => {
+                    if let Some(arr) = tval.as_array() {
+                        for item in arr {
+                            if let Some(f) = parse_binance_rest_trade(self.is_futures, item, &sym) {
+                                if seen_trade_ids.insert(f.fill_id.clone()) {
+                                    recent_fills.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Binance {} trade reconcile failed for {sym}: {err}",
+                        self.venue.label()
+                    ));
+                }
+            }
+        }
+        recent_fills.sort_by_key(|f| f.ts_ns);
+        for fill in &recent_fills {
+            let ev = BrokerEvent::Fill(fill.clone());
+            self.maybe_trigger_pending_bracket(&ev).await;
+        }
         Ok(BrokerReconciliation {
             account: acct,
             open_orders: open,
-            recent_fills: Vec::new(),
-            warnings: Vec::new(),
+            recent_fills,
+            warnings,
         })
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
         let ev = crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await;
         if let Some(ref e) = ev {
-            self.maybe_trigger_spot_bracket(e).await;
+            self.maybe_trigger_pending_bracket(e).await;
         }
         Ok(ev)
     }

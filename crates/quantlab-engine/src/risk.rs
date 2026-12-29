@@ -225,6 +225,12 @@ impl RiskGate {
         self.rate_state.lock().total_fills += 1;
     }
 
+    /// Returns `(total_orders_submitted, total_cancels, total_fills)`.
+    pub fn order_rate_stats(&self) -> (u64, u64, u64) {
+        let st = self.rate_state.lock();
+        (st.total_orders_submitted, st.total_cancels, st.total_fills)
+    }
+
     /// Checks realized adverse arrival slippage (bps) on a fill and returns an anomaly message
     /// when `max_realized_slippage_bps` is breached consecutively.
     pub fn record_arrival_slippage(&self, fill: &Fill, arrival_price: f64) -> Option<String> {

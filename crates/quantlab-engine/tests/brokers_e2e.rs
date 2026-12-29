@@ -13,6 +13,7 @@ use quantlab_engine::brokers::{
 use quantlab_engine::ibkr::ExecutionVenue;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -974,4 +975,593 @@ async fn v301_bybit_okx_and_alpaca_public_ws_market_feeds_stream_real_ticks() {
     assert!((apkt.tick.bid - 500.1).abs() < 1e-6);
     let _ = astop_tx.send(true);
     let _ = ah.await;
+}
+
+#[tokio::test]
+async fn v302_binance_futures_defers_reduce_only_brackets_until_fill_e2e() {
+    use futures_util::SinkExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let order_seq = Arc::new(AtomicU64::new(200));
+    let seq_clone = order_seq.clone();
+    let (port, seen) = spawn_mock_http_server(move |method, path, _, _body| {
+        if path.starts_with("/fapi/v2/account") {
+            return (
+                200,
+                r#"{"availableBalance":"50000","totalMarginBalance":"50000","positions":[]}"#
+                    .into(),
+            );
+        }
+        if path.starts_with("/fapi/v1/listenKey") {
+            return (200, r#"{"listenKey":"lk-fut-brk"}"#.into());
+        }
+        if path.starts_with("/fapi/v1/openOrders") {
+            return (200, "[]".into());
+        }
+        if path.starts_with("/fapi/v1/userTrades") {
+            return (200, "[]".into());
+        }
+        if method == "POST" && path.starts_with("/fapi/v1/order") {
+            let oid = seq_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            return (
+                200,
+                format!(r#"{{"orderId":{oid},"status":"NEW","executedQty":"0","avgPrice":"0"}}"#),
+            );
+        }
+        if method == "DELETE" && path.starts_with("/fapi/v1/order") {
+            return (200, r#"{"status":"CANCELED"}"#.into());
+        }
+        (200, "{}".into())
+    })
+    .await;
+
+    let (push_tx, push_rx) = mpsc::channel::<String>(16);
+    let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
+    let rx_bg = push_rx.clone();
+    let ws_port = spawn_mock_ws_server(move |mut ws| {
+        let rx_inner = rx_bg.clone();
+        async move {
+            let mut guard = rx_inner.lock().await;
+            while let Some(msg) = guard.recv().await {
+                if ws.send(WsMsg::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+
+    let vault = make_vault("bn-fut-defer", None);
+    let mut fut = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BinanceFuturesTestnet,
+        Some("bn-fut-defer"),
+        false,
+        Some(&format!("http://127.0.0.1:{port}")),
+        Some(&format!("ws://127.0.0.1:{ws_port}")),
+        true,
+        &vault,
+    )
+    .unwrap();
+    fut.connect().await.unwrap();
+
+    // Parent 1 (orderId 201): resting Limit entry MUST NOT submit TP/SL legs before fill!
+    let mut p1 = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+    p1.limit_price = Some(68000.0);
+    p1.take_profit = Some(71000.0);
+    p1.stop_loss = Some(66000.0);
+    p1.client_order_id = Some("f-fill".into());
+    let ord1 = fut.submit_order(&p1, 68000.0).await.unwrap();
+    assert_eq!(ord1.id, "bf-201");
+    assert_eq!(ord1.status, OrderStatus::Accepted);
+
+    {
+        let reqs = seen.lock().await;
+        let bracket_posts = reqs
+            .iter()
+            .filter(|(m, p, _, _)| {
+                m == "POST" && (p.contains("TAKE_PROFIT_MARKET") || p.contains("STOP_MARKET"))
+            })
+            .count();
+        assert_eq!(
+            bracket_posts, 0,
+            "Resting Futures Limit entry must defer reduceOnly TP/SL legs until fill"
+        );
+    }
+
+    // Push full WS fill for bf-201 -> both reduceOnly legs MUST now be submitted!
+    push_tx
+        .send(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"BTCUSDT","S":"BUY","i":201,"c":"f-fill","x":"TRADE","X":"FILLED","q":"1.0","z":"1.0","l":"1.0","L":"68000.0","ap":"68000.0","t":9001,"T":1700000000100,"n":"0.1","rp":"0","m":true}}"#.into())
+        .await
+        .unwrap();
+    let mut saw_fill = false;
+    for _ in 0..25 {
+        if let Ok(Some(BrokerEvent::Fill(f))) = fut.poll_event(Duration::from_millis(30)).await {
+            assert_eq!(f.order_id, "bf-201");
+            assert_eq!(f.fill_id, "bf-t-9001");
+            saw_fill = true;
+            break;
+        }
+    }
+    assert!(saw_fill, "Expected Futures WS fill for bf-201");
+    {
+        let reqs = seen.lock().await;
+        let tp_ok = reqs.iter().any(|(m, p, _, _)| {
+            m == "POST"
+                && p.contains("type=TAKE_PROFIT_MARKET")
+                && p.contains("reduceOnly=true")
+                && p.contains("newClientOrderId=f-fill-tp")
+        });
+        let sl_ok = reqs.iter().any(|(m, p, _, _)| {
+            m == "POST"
+                && p.contains("type=STOP_MARKET")
+                && p.contains("reduceOnly=true")
+                && p.contains("newClientOrderId=f-fill-sl")
+        });
+        assert!(
+            tp_ok && sl_ok,
+            "Expected deferred reduceOnly TP/SL legs for f-fill, saw: {:?}",
+            *reqs
+        );
+    }
+
+    // Parent 2: cancelled over WS -> ZERO bracket legs posted.
+    let mut p2 = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+    p2.limit_price = Some(67000.0);
+    p2.take_profit = Some(72000.0);
+    p2.stop_loss = Some(65000.0);
+    p2.client_order_id = Some("f-cxl-ws".into());
+    let ord2 = fut.submit_order(&p2, 67000.0).await.unwrap();
+    let ord2_num: u64 = ord2.id.strip_prefix("bf-").unwrap().parse().unwrap();
+    push_tx
+        .send(format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"BTCUSDT","S":"BUY","i":{ord2_num},"c":"f-cxl-ws","x":"CANCELED","X":"CANCELED","q":"1.0","z":"0","l":"0","L":"0","ap":"0","t":0,"T":1700000000200}}}}"#))
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        if let Ok(Some(BrokerEvent::OrderUpdate(o))) =
+            fut.poll_event(Duration::from_millis(30)).await
+        {
+            if o.id == ord2.id && o.status == OrderStatus::Cancelled {
+                break;
+            }
+        }
+    }
+    push_tx
+        .send(format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"BTCUSDT","S":"BUY","i":{ord2_num},"c":"f-cxl-ws","x":"TRADE","X":"FILLED","q":"1.0","z":"1.0","l":"1.0","L":"67000.0","ap":"67000.0","t":9002,"T":1700000000210}}}}"#))
+        .await
+        .unwrap();
+    let _ = fut.poll_event(Duration::from_millis(100)).await;
+
+    // Parent 3: cancelled via REST -> ZERO bracket legs even after stale fill event.
+    let mut p3 = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.0);
+    p3.limit_price = Some(66500.0);
+    p3.take_profit = Some(72000.0);
+    p3.stop_loss = Some(64500.0);
+    p3.client_order_id = Some("f-cxl-rest".into());
+    let ord3 = fut.submit_order(&p3, 66500.0).await.unwrap();
+    let ord3_num: u64 = ord3.id.strip_prefix("bf-").unwrap().parse().unwrap();
+    fut.cancel_order(&ord3.id).await.unwrap();
+    push_tx
+        .send(format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"BTCUSDT","S":"BUY","i":{ord3_num},"c":"f-cxl-rest","x":"TRADE","X":"FILLED","q":"1.0","z":"1.0","l":"1.0","L":"66500.0","ap":"66500.0","t":9003,"T":1700000000300}}}}"#))
+        .await
+        .unwrap();
+    let _ = fut.poll_event(Duration::from_millis(100)).await;
+
+    {
+        let reqs = seen.lock().await;
+        assert!(
+            !reqs.iter().any(|(_, p, _, _)| p.contains("f-cxl-ws-tp")
+                || p.contains("f-cxl-ws-sl")
+                || p.contains("f-cxl-rest-tp")
+                || p.contains("f-cxl-rest-sl")),
+            "Cancelled Futures parents must never fire deferred bracket legs: {:?}",
+            *reqs
+        );
+    }
+    fut.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn v302_broker_ws_fill_dispatches_on_order_event_and_routes_followup_e2e() {
+    use futures_util::SinkExt;
+    use quantlab_core::{Resolution, StrategyLanguage};
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::paper::{PaperDeployRequest, PaperEngineManager};
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v302_cb_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+    let proj = store
+        .create_project(
+            "WS Callback Parity Test",
+            "v3.0.2 broker WS callback E2E",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let script = r#"
+        fn initialize(ctx) {
+            ctx.state_set("entered", false);
+            ctx.state_set("followup_sent", false);
+        }
+        fn on_tick(ctx, tick) {
+            if !ctx.state_get("entered") {
+                ctx.state_set("entered", true);
+                ctx.market_order(tick.symbol, 1.0);
+            }
+        }
+        fn on_order_event(ctx, ord) {
+            if ord.status == "filled" && !ctx.state_get("followup_sent") {
+                let h = ctx.history(ord.symbol, 1, "minute");
+                ctx.log("WS_CB_FIRED id=" + ord.id + " hist=" + h.len().to_string());
+                ctx.state_set("followup_sent", true);
+                ctx.market_order(ord.symbol, 0.5);
+            }
+        }
+    "#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let (push_tx, push_rx) = mpsc::channel::<String>(16);
+    let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
+    let rx_bg = push_rx.clone();
+    let ws_port = spawn_mock_ws_server(move |mut ws| {
+        let rx_inner = rx_bg.clone();
+        async move {
+            let mut guard = rx_inner.lock().await;
+            while let Some(msg) = guard.recv().await {
+                if ws.send(WsMsg::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+
+    let order_seq = Arc::new(AtomicU64::new(1000));
+    let seq_bg = order_seq.clone();
+    let tx_bg = push_tx.clone();
+    let (http_port, seen_http) = spawn_mock_http_server(move |method, path, _, _body| {
+        if path.starts_with("/api/v3/account") {
+            return (
+                200,
+                r#"{"balances":[{"asset":"USDT","free":"100000.0","locked":"0.0"}]}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v3/userDataStream") {
+            return (200, r#"{"listenKey":"lk-cb"}"#.into());
+        }
+        if path.starts_with("/api/v3/openOrders") || path.starts_with("/api/v3/myTrades") {
+            return (200, "[]".into());
+        }
+        if method == "POST" && path.starts_with("/api/v3/order") {
+            let oid = seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if oid == 1001 {
+                let ts_ms = chrono::Utc::now().timestamp_millis();
+                let ev = format!(
+                    r#"{{"e":"executionReport","s":"BTCUSDT","S":"BUY","i":{oid},"c":"entry","q":"1.0","z":"1.0","l":"1.0","L":"68000.0","x":"TRADE","X":"FILLED","t":555,"T":{ts_ms},"n":"0.0","m":false}}"#
+                );
+                let tx = tx_bg.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = tx.send(ev).await;
+                });
+            }
+            return (
+                200,
+                format!(r#"{{"orderId":{oid},"status":"NEW","executedQty":"0","avgPrice":"0"}}"#),
+            );
+        }
+        (200, "{}".into())
+    })
+    .await;
+
+    let vault = make_vault("bn-ws-cb", None);
+    let mgr = PaperEngineManager::new()
+        .with_secret_vault(vault)
+        .with_loopback_overrides(true);
+    let snap = mgr
+        .deploy(
+            proj.clone(),
+            proj_dir,
+            repo_root.join("runtime"),
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "BTCUSDT".into(),
+                execution_venue: ExecutionVenue::BinanceSpotTestnet,
+                feed_source: MarketFeedSource::SimulatedTick,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 20,
+                start_price: 68_000.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: Some(RiskConfig::default()),
+                ibkr: Default::default(),
+                credential_profile: Some("bn-ws-cb".into()),
+                arm_live_trading: false,
+                broker_endpoint_override: Some(format!("http://127.0.0.1:{http_port}")),
+                ws_endpoint_override: Some(format!("ws://127.0.0.1:{ws_port}")),
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut cb_seen = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(cur) = mgr.get(&snap.id) {
+            if cur
+                .logs
+                .iter()
+                .any(|l| l.message.contains("WS_CB_FIRED id=bn-1001"))
+            {
+                cb_seen = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        cb_seen,
+        "Expected broker WS Fill to fire strategy on_order_event"
+    );
+
+    // Confirm follow-up order was routed to POST /api/v3/order!
+    let mut order_posts = 0usize;
+    for _ in 0..40 {
+        order_posts = seen_http
+            .lock()
+            .await
+            .iter()
+            .filter(|(m, p, _, _)| m == "POST" && p.starts_with("/api/v3/order"))
+            .count();
+        if order_posts >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        order_posts >= 2,
+        "Expected entry + on_order_event follow-up POST /api/v3/order, got {order_posts}"
+    );
+    let _ = mgr.stop(&snap.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn v302_alpaca_dedup_binance_reconcile_trades_and_no_double_apply_e2e() {
+    use quantlab_core::{Resolution, StrategyLanguage};
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::brokers::alpaca::{parse_alpaca_activity_fill, parse_alpaca_ws_event};
+    use quantlab_engine::paper::{PaperDeployRequest, PaperEngineManager};
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    // 1. Verify Alpaca WS vs REST canonical fill_id deduplication (YYYYMMDDHHMMSSsss::uuid prefix stripped).
+    let rest_val: Value = serde_json::json!({
+        "id": "20261229120000123::exec-uuid-42",
+        "order_id": "ord-99",
+        "symbol": "SPY",
+        "side": "buy",
+        "qty": "5",
+        "price": "500.25",
+        "transaction_time": "2026-12-29T12:00:00Z"
+    });
+    let ws_txt = r#"{"stream":"trade_updates","data":{"event":"fill","execution_id":"exec-uuid-42","qty":"5","price":"500.25","timestamp":"2026-12-29T12:00:00Z","order":{"id":"ord-99","symbol":"SPY","side":"buy","type":"limit","qty":"5","filled_qty":"5","filled_avg_price":"500.25","status":"filled"}}}"#;
+    let rest_fill = parse_alpaca_activity_fill(&rest_val).unwrap();
+    let ws_fill = match parse_alpaca_ws_event(ws_txt).unwrap() {
+        BrokerEvent::Fill(f) => f,
+        other => panic!("expected Fill, got {other:?}"),
+    };
+    assert_eq!(rest_fill.fill_id, "alp-e-exec-uuid-42");
+    assert_eq!(ws_fill.fill_id, rest_fill.fill_id);
+
+    // Fallback ID when WS omits execution_id starts with `alp-e-fb-` for secondary dedup guard.
+    let ws_no_exec = r#"{"stream":"trade_updates","data":{"event":"fill","qty":"3","price":"499.5","timestamp":"2026-12-29T12:00:05Z","order":{"id":"ord-100","symbol":"SPY","side":"sell","type":"limit","qty":"3","filled_qty":"3","filled_avg_price":"499.5","status":"filled"}}}"#;
+    let ws_fb = match parse_alpaca_ws_event(ws_no_exec).unwrap() {
+        BrokerEvent::Fill(f) => f,
+        other => panic!("expected Fill, got {other:?}"),
+    };
+    assert!(
+        ws_fb.fill_id.starts_with("alp-e-fb-"),
+        "Expected fallback Alpaca fill ID prefix, got {}",
+        ws_fb.fill_id
+    );
+
+    // 2. Verify Binance USD-M Futures reconcile() recovers /fapi/v1/userTrades with `bf-t-*` matching WS 1-to-1.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (fport, _) = spawn_mock_http_server(move |_m, path, _, _| {
+        if path.starts_with("/fapi/v2/account") {
+            return (
+                200,
+                r#"{"availableBalance":"40000","totalMarginBalance":"40000","positions":[{"symbol":"BTCUSDT","positionAmt":"0.5","entryPrice":"68000","unrealizedProfit":"0"}]}"#.into(),
+            );
+        }
+        if path.starts_with("/fapi/v1/listenKey") {
+            return (200, r#"{"listenKey":"lk-rec-fut"}"#.into());
+        }
+        if path.starts_with("/fapi/v1/openOrders") {
+            return (200, "[]".into());
+        }
+        if path.starts_with("/fapi/v1/userTrades") {
+            return (
+                200,
+                format!(
+                    r#"[{{"id":99,"orderId":888,"symbol":"BTCUSDT","side":"BUY","qty":"0.5","price":"68000.0","commission":"0.5","realizedPnl":"0","maker":true,"time":{now_ms}}}]"#
+                ),
+            );
+        }
+        (200, "{}".into())
+    })
+    .await;
+    let fvault = make_vault("bf-rec-prof", None);
+    let mut fadapter = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BinanceFuturesTestnet,
+        Some("bf-rec-prof"),
+        false,
+        Some(&format!("http://127.0.0.1:{fport}")),
+        Some("ws://127.0.0.1:9"),
+        true,
+        &fvault,
+    )
+    .unwrap();
+    fadapter.connect().await.unwrap();
+    let frec = fadapter.reconcile().await.unwrap();
+    assert_eq!(frec.recent_fills.len(), 1);
+    assert_eq!(frec.recent_fills[0].fill_id, "bf-t-99");
+    let ws_fut = parse_binance_user_stream_event(
+        r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"BTCUSDT","S":"BUY","i":888,"x":"TRADE","X":"FILLED","q":"0.5","z":"0.5","l":"0.5","L":"68000.0","t":99,"T":1700000000000,"n":"0.5","rp":"0","m":true}}"#,
+    )
+    .unwrap();
+    match ws_fut {
+        BrokerEvent::Fill(f) => assert_eq!(f.fill_id, frec.recent_fills[0].fill_id),
+        other => panic!("expected Futures Fill, got {other:?}"),
+    }
+    fadapter.disconnect().await.unwrap();
+
+    // 3. Verify Binance Spot periodic reconcile() in run_broker_adapter_session:
+    //    - Filters out pre-session fill (`bn-t-1`, 1 hour old)
+    //    - Recovers in-session fill (`bn-t-2`) & fires `on_order_event`
+    //    - Does NOT double-apply fill cash on top of `rec.account.cash` (stays exactly 95000.0)
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v302_rec_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+    let proj = store
+        .create_project(
+            "Reconcile Parity Test",
+            "v3.0.2 reconcile parity E2E",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let script = r#"
+        fn initialize(ctx) {}
+        fn on_order_event(ctx, ord) {
+            ctx.log("REC_CB_FIRED id=" + ord.id + " status=" + ord.status);
+        }
+    "#;
+    store.write_file(&proj.id, "main.rhai", script).unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let pre_session_ms = now_ms - 3_600_000;
+    let (sport, _) = spawn_mock_http_server(move |_m, path, _, _| {
+        if path.starts_with("/api/v3/account") {
+            return (
+                200,
+                r#"{"balances":[{"asset":"USDT","free":"95000.0","locked":"0.0"},{"asset":"BTC","free":"1.0","locked":"0.0"}]}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v3/userDataStream") {
+            return (200, r#"{"listenKey":"lk-rec-spot"}"#.into());
+        }
+        if path.starts_with("/api/v3/openOrders") {
+            return (200, "[]".into());
+        }
+        if path.starts_with("/api/v3/myTrades") {
+            return (
+                200,
+                format!(
+                    r#"[
+                        {{"id":1,"orderId":5001,"symbol":"BTCUSDT","isBuyer":true,"qty":"1.0","price":"5000.0","commission":"0.0","isMaker":true,"time":{pre_session_ms}}},
+                        {{"id":2,"orderId":5002,"symbol":"BTCUSDT","isBuyer":true,"qty":"1.0","price":"5000.0","commission":"0.0","isMaker":true,"time":{now_ms}}}
+                    ]"#
+                ),
+            );
+        }
+        (200, "{}".into())
+    })
+    .await;
+
+    let svault = make_vault("bn-rec-spot", None);
+    let mgr = PaperEngineManager::new()
+        .with_secret_vault(svault)
+        .with_loopback_overrides(true)
+        .with_reconcile_interval(Duration::from_millis(60));
+    let snap = mgr
+        .deploy(
+            proj.clone(),
+            proj_dir,
+            repo_root.join("runtime"),
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "BTCUSDT".into(),
+                execution_venue: ExecutionVenue::BinanceSpotTestnet,
+                feed_source: MarketFeedSource::SimulatedTick,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 40,
+                start_price: 5_000.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: Some(RiskConfig::default()),
+                ibkr: Default::default(),
+                credential_profile: Some("bn-rec-spot".into()),
+                arm_live_trading: false,
+                broker_endpoint_override: Some(format!("http://127.0.0.1:{sport}")),
+                ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut matched_rec = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(cur) = mgr.get(&snap.id) {
+            if !cur.recent_fills.is_empty()
+                && cur
+                    .logs
+                    .iter()
+                    .any(|l| l.message.contains("REC_CB_FIRED id=bn-5002"))
+            {
+                let ids: Vec<&str> = cur
+                    .recent_fills
+                    .iter()
+                    .map(|f| f.fill_id.as_str())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    vec!["bn-t-2"],
+                    "Pre-session fill bn-t-1 must be filtered out"
+                );
+                assert!(
+                    (cur.portfolio.cash - 95_000.0).abs() < 1e-6,
+                    "Expected authoritative rec.account cash 95000.0 with zero double-application, got {}",
+                    cur.portfolio.cash
+                );
+                matched_rec = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        matched_rec,
+        "Expected periodic reconcile() to recover bn-t-2 and fire on_order_event"
+    );
+    let _ = mgr.stop(&snap.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_ws);
 }

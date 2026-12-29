@@ -939,6 +939,7 @@ export interface RecorderStartRequest {
   sim_interval_ms?: number;
   sim_start_price?: number;
   ibkr?: IbkrConfig;
+  credential_profile?: string;
   ws_endpoint_override?: string;
 }
 

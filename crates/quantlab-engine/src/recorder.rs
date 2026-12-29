@@ -14,6 +14,7 @@ use crate::adapters::{
     normalize_binance_stream_symbol, stream_binance_book_ticker_url, stream_binance_hft_l2_url,
     validate_loopback_ws_override, validate_market_symbol, LiveMarketPacket, MarketFeedSource,
 };
+use crate::brokers::SecretVault;
 use crate::ibkr::{stream_ibkr_recorder_packets, validate_ibkr_symbol_spec, IbkrConfig};
 use crate::paper::{run_sim_tick_feed, synthesize_l2_book};
 
@@ -56,6 +57,9 @@ pub struct RecorderStartRequest {
     pub sim_start_price: f64,
     #[serde(default)]
     pub ibkr: Option<IbkrConfig>,
+    /// Optional OS Keyring credential profile ID used for authenticated feeds such as `AlpacaWs`.
+    #[serde(default)]
+    pub credential_profile: Option<String>,
     /// Optional loopback-only (`ws://127.0.0.1:<port>...`) WebSocket endpoint override for local testing.
     #[serde(default)]
     pub ws_endpoint_override: Option<String>,
@@ -99,6 +103,7 @@ pub struct LiveFeedRecorderManager {
     max_active: usize,
     max_stopped: usize,
     allow_loopback_overrides: bool,
+    vault: Option<Arc<dyn SecretVault>>,
 }
 
 impl Default for LiveFeedRecorderManager {
@@ -126,11 +131,17 @@ impl LiveFeedRecorderManager {
             max_active: DEFAULT_MAX_ACTIVE_RECORDERS,
             max_stopped: DEFAULT_MAX_STOPPED_RECORDERS,
             allow_loopback_overrides: false,
+            vault: None,
         }
     }
 
     pub fn with_loopback_overrides(mut self, allowed: bool) -> Self {
         self.allow_loopback_overrides = allowed;
+        self
+    }
+
+    pub fn with_secret_vault(mut self, vault: Arc<dyn SecretVault>) -> Self {
+        self.vault = Some(vault);
         self
     }
 
@@ -308,6 +319,32 @@ impl LiveFeedRecorderManager {
             error: None,
         };
 
+        let alpaca_creds: Option<(String, String)> = if req.feed_source
+            == MarketFeedSource::AlpacaWs
+        {
+            if let Some(prof_id) = req
+                .credential_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let vault = self.vault.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "SecretVault is not configured on LiveFeedRecorderManager; cannot load Alpaca credential profile '{prof_id}'"
+                    )
+                })?;
+                let c = vault.load_broker_credentials(prof_id)?;
+                Some((c.api_key, c.api_secret))
+            } else {
+                Some((
+                    std::env::var("APCA_API_KEY_ID").unwrap_or_default(),
+                    std::env::var("APCA_API_SECRET_KEY").unwrap_or_default(),
+                ))
+            }
+        } else {
+            None
+        };
+
         let shared_snap = Arc::new(RwLock::new(init_snap.clone()));
         let (stop_tx, stop_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
@@ -383,8 +420,7 @@ impl LiveFeedRecorderManager {
                         }
                     }
                     MarketFeedSource::AlpacaWs => {
-                        let api_key = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
-                        let api_secret = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
+                        let (api_key, api_secret) = alpaca_creds.unwrap_or_default();
                         if let Some(url) = ws_override {
                             crate::adapters::stream_alpaca_public_ws_url(
                                 feed_sym,
