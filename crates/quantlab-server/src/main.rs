@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
-    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.0.2 starting...");
+    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.1.0 starting...");
     tracing::info!("  Repo root  : {}", repo_root.display());
     tracing::info!("  Data root  : {}", data_root.display());
     tracing::info!("  Web dist   : {}", web_dist.display());

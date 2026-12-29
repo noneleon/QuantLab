@@ -22,7 +22,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
     badge: "01 · GETTING STARTED",
     title: "Quick Start, Architecture & Theme Modes",
     summary:
-      "QuantLab v2.4 is a 100% self-hosted quantitative research, backtesting, optimization, portfolio construction, and live IBKR / paper execution workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
+      "QuantLab v3.1.0 is a 100% self-hosted quantitative research, backtesting, cross-sectional factor analytics, async optimization, portfolio construction, multi-currency FX accounting, and live IBKR / multi-broker execution workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
     keywords: "quickstart start.ps1 rust architecture light dark theme shortcuts ctrl+k f5 port 8765",
     bullets: [
       "Zero Cloud Lock-In: All strategies, Snappy Apache Parquet datasets, SQLite backtest archives, and persistent Object Store keys remain strictly on your local disk.",
@@ -264,7 +264,7 @@ class BollingerBreakout(QCAlgorithm):
     badge: "10 · HFT MICROSTRUCTURE LAB",
     title: "High-Frequency Trading (HFT) Microstructure, FIFO Queue Position & Maker Rebates",
     summary:
-      "QuantLab v2.5 includes a dedicated O(1) Rust market microstructure engine, FIFO queue-ahead fill modeling, Maker Rebate / Taker Fee tiers, microsecond gateway latency simulation, and Rayon parallel latency-decay sweeps.",
+      "QuantLab v3.1.0 includes a dedicated O(1) Rust market microstructure engine, FIFO queue-ahead fill modeling, Maker Rebate / Taker Fee tiers, microsecond gateway latency simulation, and Rayon parallel latency-decay sweeps.",
     keywords: "hft high frequency trading microprice stoikov obi ofi cont kukanov vpin toxicity kyle lambda fifo queue position maker rebate post only ioc fok quote_two_sided latency sweep avellaneda",
     bullets: [
       "O(1) Streaming Microstructure Indicators (quantlab-core): Computes Stoikov volume-weighted Microprice & divergence (bps), L1 & exponentially weighted L5 Order Book Imbalance (OBI), Cont-Kukanov-Stoikov Order Flow Imbalance (OFI) & Z-Score, Lee-Ready signed Trade Flow Imbalance (TFI), Easley-Lopez de Prado-O'Hara Order-Flow Toxicity (VPIN), EWMA Tick Realized Volatility (bps), Kyle's Lambda price impact, and Tick Arrival Rate (Hz).",
@@ -320,7 +320,7 @@ export function ManualPage() {
     <div className="page-pad">
       <div className="page-header">
         <div>
-          <h1>QuantLab v2.5 User Manual &amp; Developer Guide</h1>
+          <h1>QuantLab v3.1.0 User Manual &amp; Developer Guide</h1>
           <div className="muted">
             Complete operational reference for Strategy IDE, HFT Microstructure Lab, Rhai &amp; Python QCAlgorithm APIs, 21 Rust Indicators, Data Center, Portfolio Lab, and IBKR Live / Paper Risk Controls (also saved at <code className="mono">docs/USER_MANUAL.md</code>)
           </div>

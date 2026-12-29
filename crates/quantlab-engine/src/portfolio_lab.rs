@@ -129,6 +129,8 @@ pub struct MetaPortfolioSpec {
     pub broker_endpoint_override: Option<String>,
     #[serde(default)]
     pub ws_endpoint_override: Option<String>,
+    #[serde(default)]
+    pub ibkr: crate::ibkr::IbkrConfig,
     pub created_at: String,
 }
 

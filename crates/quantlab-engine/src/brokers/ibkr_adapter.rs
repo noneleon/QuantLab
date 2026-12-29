@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use quantlab_core::{now_ns, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position};
+use quantlab_core::{
+    now_ns, Fill, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position, Tick,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -32,8 +34,14 @@ pub struct IbkrTwsAdapter {
     socket: Option<IbkrSocket>,
     open_orders: BTreeMap<i64, Order>,
     ql_to_ib: HashMap<String, i64>,
+    req_id_to_symbol: HashMap<i32, String>,
     positions: BTreeMap<String, Position>,
     last_prices: HashMap<String, f64>,
+    last_bids: HashMap<String, f64>,
+    last_asks: HashMap<String, f64>,
+    cash_balances: BTreeMap<String, f64>,
+    equity: f64,
+    buying_power: Option<f64>,
     account_id: Option<String>,
     order_seq: u64,
 }
@@ -46,8 +54,14 @@ impl IbkrTwsAdapter {
             socket: None,
             open_orders: BTreeMap::new(),
             ql_to_ib: HashMap::new(),
+            req_id_to_symbol: HashMap::new(),
             positions: BTreeMap::new(),
             last_prices: HashMap::new(),
+            last_bids: HashMap::new(),
+            last_asks: HashMap::new(),
+            cash_balances: BTreeMap::new(),
+            equity: 0.0,
+            buying_power: None,
             account_id: None,
             order_seq: 0,
         }
@@ -107,9 +121,11 @@ impl BrokerAdapter for IbkrTwsAdapter {
             .as_mut()
             .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
         for (i, sym) in symbols.iter().enumerate() {
-            let contract = IbkrContractSpec::from_config(sym, &self.cfg);
-            sock.req_mkt_data((i as i32) + 1001, &contract, false)
-                .await?;
+            let norm = sym.trim().to_uppercase();
+            let req_id = (i as i32) + 1001;
+            let contract = IbkrContractSpec::from_config(&norm, &self.cfg);
+            sock.req_mkt_data(req_id, &contract, false).await?;
+            self.req_id_to_symbol.insert(req_id, norm);
         }
         Ok(())
     }
@@ -313,6 +329,45 @@ impl BrokerAdapter for IbkrTwsAdapter {
             .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
         match tokio::time::timeout(wait, sock.recv_event()).await {
             Err(_) => Ok(None),
+            Ok(Ok(IbkrInboundEvent::TickPrice {
+                req_id,
+                tick_type,
+                price,
+                size,
+            })) => {
+                if price.is_finite() && price > 0.0 {
+                    if let Some(sym) = self.req_id_to_symbol.get(&req_id).cloned() {
+                        match tick_type {
+                            1 => {
+                                self.last_bids.insert(sym.clone(), price);
+                            }
+                            2 => {
+                                self.last_asks.insert(sym.clone(), price);
+                            }
+                            4 | 9 => {
+                                self.last_prices.insert(sym.clone(), price);
+                            }
+                            _ => {}
+                        }
+                        if matches!(tick_type, 1 | 2 | 4 | 9) {
+                            let last_px = self.last_prices.get(&sym).copied().unwrap_or(price);
+                            let bid = self.last_bids.get(&sym).copied().unwrap_or(last_px);
+                            let ask = self.last_asks.get(&sym).copied().unwrap_or(last_px);
+                            return Ok(Some(BrokerEvent::Tick(Tick {
+                                symbol: sym,
+                                ts_ns: now_ns(),
+                                price: last_px,
+                                size: size.max(1.0),
+                                bid,
+                                ask,
+                                bid_size: size.max(1.0),
+                                ask_size: size.max(1.0),
+                            })));
+                        }
+                    }
+                }
+                Ok(None)
+            }
             Ok(Ok(IbkrInboundEvent::OrderStatus {
                 order_id,
                 status,
@@ -328,6 +383,144 @@ impl BrokerAdapter for IbkrTwsAdapter {
                     }
                     ord.updated_ts_ns = now_ns();
                     return Ok(Some(BrokerEvent::OrderUpdate(ord.clone())));
+                }
+                Ok(None)
+            }
+            Ok(Ok(IbkrInboundEvent::ExecutionData {
+                order_id,
+                symbol,
+                exec_id,
+                side,
+                shares,
+                price,
+                cum_qty,
+                avg_price,
+                ..
+            })) => {
+                let sym = symbol.trim().to_uppercase();
+                let ord_side = if side.eq_ignore_ascii_case("SLD") {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                };
+                if let Some(ord) = self.open_orders.get_mut(&order_id) {
+                    ord.filled_qty = cum_qty.max(ord.filled_qty);
+                    if avg_price > 0.0 {
+                        ord.avg_fill_price = avg_price;
+                    }
+                    if ord.filled_qty >= ord.quantity - 1e-9 && ord.quantity > 0.0 {
+                        ord.status = OrderStatus::Filled;
+                    } else if ord.filled_qty > 0.0 {
+                        ord.status = OrderStatus::PartiallyFilled;
+                    }
+                    ord.updated_ts_ns = now_ns();
+                }
+                let fill = Fill {
+                    fill_id: format!("ib-e-{exec_id}"),
+                    order_id: format!("ib-{order_id}"),
+                    symbol: sym,
+                    side: ord_side,
+                    quantity: shares,
+                    price,
+                    fee: 0.0,
+                    slippage: 0.0,
+                    ts_ns: now_ns(),
+                    realized_pnl: 0.0,
+                    is_maker: false,
+                };
+                Ok(Some(BrokerEvent::Fill(fill)))
+            }
+            Ok(Ok(IbkrInboundEvent::AccountValue {
+                key,
+                value,
+                currency,
+                account,
+            })) => {
+                if let Ok(num) = value.trim().parse::<f64>() {
+                    if num.is_finite() {
+                        let ccy = if currency.trim().is_empty() {
+                            self.cfg.currency.clone()
+                        } else {
+                            currency.trim().to_uppercase()
+                        };
+                        match key.as_str() {
+                            "TotalCashBalance" | "CashBalance" => {
+                                self.cash_balances.insert(ccy, num);
+                                let acct_id = if account.trim().is_empty() {
+                                    self.account_id.clone().unwrap_or_default()
+                                } else {
+                                    account
+                                };
+                                let cash = self
+                                    .cash_balances
+                                    .get(&self.cfg.currency)
+                                    .copied()
+                                    .unwrap_or(num);
+                                return Ok(Some(BrokerEvent::Account(BrokerAccountSnapshot {
+                                    account_id: acct_id,
+                                    currency: self.cfg.currency.clone(),
+                                    cash,
+                                    equity: self.equity,
+                                    buying_power: self.buying_power,
+                                    positions: self.positions.clone(),
+                                    cash_balances: self.cash_balances.clone(),
+                                })));
+                            }
+                            "NetLiquidation" => {
+                                self.equity = num;
+                            }
+                            "BuyingPower" => {
+                                self.buying_power = Some(num);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Ok(Ok(IbkrInboundEvent::PortfolioValue {
+                symbol,
+                position,
+                market_price,
+                avg_cost,
+                unrealized_pnl,
+                realized_pnl,
+                ..
+            })) => {
+                let sym = symbol.trim().to_uppercase();
+                if position.abs() <= 1e-12 {
+                    self.positions.remove(&sym);
+                } else {
+                    self.positions.insert(
+                        sym.clone(),
+                        make_ibkr_position(
+                            &sym,
+                            position,
+                            avg_cost,
+                            market_price,
+                            Some(unrealized_pnl),
+                            realized_pnl,
+                        ),
+                    );
+                }
+                Ok(None)
+            }
+            Ok(Ok(IbkrInboundEvent::Position(pos))) => {
+                let sym = pos.symbol.trim().to_uppercase();
+                if pos.quantity.abs() <= 1e-12 {
+                    self.positions.remove(&sym);
+                } else {
+                    self.positions.insert(
+                        sym.clone(),
+                        make_ibkr_position(
+                            &sym,
+                            pos.quantity,
+                            pos.avg_cost,
+                            pos.avg_cost,
+                            None,
+                            0.0,
+                        ),
+                    );
                 }
                 Ok(None)
             }

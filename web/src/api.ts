@@ -742,6 +742,7 @@ export interface MetaPortfolioSpec {
   arm_live_trading?: boolean;
   broker_endpoint_override?: string | null;
   ws_endpoint_override?: string | null;
+  ibkr?: Partial<IbkrConfig>;
   created_at: string;
 }
 

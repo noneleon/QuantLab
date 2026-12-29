@@ -39,6 +39,9 @@ export function PortfolioLabPage() {
   const [credentials, setCredentials] = useState<CredentialProfileMeta[]>([]);
   const [metaCredProfile, setMetaCredProfile] = useState("");
   const [metaArmLive, setMetaArmLive] = useState(false);
+  const [ibkrHost, setIbkrHost] = useState("127.0.0.1");
+  const [ibkrPort, setIbkrPort] = useState(7497);
+  const [ibkrAccount, setIbkrAccount] = useState("");
   const [metas, setMetas] = useState<MetaPortfolioSpec[]>([]);
   const [result, setResult] = useState<PortfolioCombineResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -108,6 +111,8 @@ export function PortfolioLabPage() {
     }
   };
 
+  const isIbkrMetaVenue =
+    metaVenue === "ibkr_paper" || metaVenue === "ibkr_live";
   const isLiveMetaVenue =
     metaVenue === "binance_spot_live" ||
     metaVenue === "binance_futures_live" ||
@@ -129,9 +134,18 @@ export function PortfolioLabPage() {
         rebalance_every_steps: rebalSteps,
         rebalance_cost_bps: rebalCostBps,
         execution_venue: metaVenue,
-        feed_source: metaFeed,
-        credential_profile: metaCredProfile || null,
+        feed_source: isIbkrMetaVenue ? "ibkr_tws" : metaFeed,
+        credential_profile: isIbkrMetaVenue ? null : metaCredProfile || null,
         arm_live_trading: isLiveMetaVenue ? metaArmLive : false,
+        ibkr: isIbkrMetaVenue
+          ? {
+              host: ibkrHost.trim() || "127.0.0.1",
+              port: Math.max(1, Math.min(65535, Math.round(ibkrPort))),
+              mode: metaVenue === "ibkr_live" ? "live" : "paper",
+              expected_account: ibkrAccount.trim(),
+              arm_live_trading: metaVenue === "ibkr_live" && metaArmLive,
+            }
+          : undefined,
         components: result.allocations.map((a) => ({
           project_id: a.project_id || runMap.get(a.run_id)?.project_id || "",
           project_name: a.project_name,
@@ -411,9 +425,18 @@ export function PortfolioLabPage() {
                         const v = e.target.value as ExecutionVenue;
                         setMetaVenue(v);
                         setMetaArmLive(false);
+                        if (v === "ibkr_paper") {
+                          setMetaFeed("ibkr_tws");
+                          setIbkrPort(7497);
+                        } else if (v === "ibkr_live") {
+                          setMetaFeed("ibkr_tws");
+                          setIbkrPort(7496);
+                        }
                       }}
                     >
                       <option value="local_paper">Local Paper (Safe Default)</option>
+                      <option value="ibkr_paper">IBKR Paper (TWS/GW 7497/4002)</option>
+                      <option value="ibkr_live">IBKR Live (ARM · 7496/4001)</option>
                       <option value="binance_spot_testnet">Binance Spot Testnet</option>
                       <option value="binance_futures_testnet">Binance Futures Testnet</option>
                       <option value="bybit_testnet">Bybit V5 Testnet</option>
@@ -429,10 +452,12 @@ export function PortfolioLabPage() {
                   <div className="form-row" style={{ minWidth: 165, margin: 0 }}>
                     <label>Market Feed</label>
                     <select
-                      value={metaFeed}
+                      value={isIbkrMetaVenue ? "ibkr_tws" : metaFeed}
+                      disabled={isIbkrMetaVenue}
                       onChange={(e) => setMetaFeed(e.target.value as MarketFeedSource)}
                     >
                       <option value="simulated_tick">Simulated Tick (Paper)</option>
+                      <option value="ibkr_tws">IBKR TWS Live Feed</option>
                       <option value="binance_ws">Binance L1 WS</option>
                       <option value="binance_hft_l2">Binance HFT L2 WS</option>
                       <option value="bybit_ws">Bybit V5 WS</option>
@@ -440,21 +465,50 @@ export function PortfolioLabPage() {
                       <option value="alpaca_ws">Alpaca IEX WS</option>
                     </select>
                   </div>
-                  {metaVenue !== "local_paper" && (
-                    <div className="form-row" style={{ minWidth: 150, margin: 0 }}>
-                      <label>Credential Profile</label>
-                      <select
-                        value={metaCredProfile}
-                        onChange={(e) => setMetaCredProfile(e.target.value)}
-                      >
-                        <option value="">Select profile...</option>
-                        {credentials.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.label} ({c.provider})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  {isIbkrMetaVenue ? (
+                    <>
+                      <div className="form-row" style={{ width: 120, margin: 0 }}>
+                        <label>IBKR Host</label>
+                        <input
+                          value={ibkrHost}
+                          onChange={(e) => setIbkrHost(e.target.value)}
+                          placeholder="127.0.0.1"
+                        />
+                      </div>
+                      <div className="form-row" style={{ width: 78, margin: 0 }}>
+                        <label>Port</label>
+                        <input
+                          type="number"
+                          value={ibkrPort}
+                          onChange={(e) => setIbkrPort(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="form-row" style={{ width: 125, margin: 0 }}>
+                        <label>Account ID</label>
+                        <input
+                          value={ibkrAccount}
+                          onChange={(e) => setIbkrAccount(e.target.value)}
+                          placeholder={metaVenue === "ibkr_live" ? "U1234567" : "DU1234567"}
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    metaVenue !== "local_paper" && (
+                      <div className="form-row" style={{ minWidth: 150, margin: 0 }}>
+                        <label>Credential Profile</label>
+                        <select
+                          value={metaCredProfile}
+                          onChange={(e) => setMetaCredProfile(e.target.value)}
+                        >
+                          <option value="">Select profile...</option>
+                          {credentials.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label} ({c.provider})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )
                   )}
                   <button className="btn-ok" onClick={handleSaveMeta}>
                     Save as Executable Meta-Portfolio

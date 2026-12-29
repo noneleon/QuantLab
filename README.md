@@ -1,19 +1,19 @@
-# QuantLab v3.0.2
+# QuantLab v3.1.0
 
-**Local-First Rust Sub-Millisecond Quantitative Research, HFT Microstructure, ONNX ML Inference & Multi-Broker Execution Workstation**
+**Local-First Rust Sub-Millisecond Quantitative Research, HFT Microstructure, ONNX ML Inference, Factor Analytics & Multi-Broker Execution Workstation**
 
-[![Version](https://img.shields.io/badge/version-3.0.2-0284c7)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-3.1.0-0284c7)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f97316)](Cargo.toml)
-[![Python SDK](https://img.shields.io/badge/python_sdk-3.0.2-3b82f6)](python/pyproject.toml)
+[![Python SDK](https://img.shields.io/badge/python_sdk-3.1.0-3b82f6)](python/pyproject.toml)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-10b981)](LICENSE)
 
 QuantLab is a self-hosted, local-first quantitative trading platform engineered in **Rust** (`Axum` + `Tokio` + `Rayon` + Apache `Parquet` + `SQLite WAL` + `ort` ONNX Runtime) paired with a **12-page React 19 + TypeScript + CodeMirror 6 + Lightweight Charts v5 Web Workstation**, a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
 
-It combines **QuantConnect LEAN (`QCAlgorithm`) developer ergonomics** with **microsecond-class native Rust execution**, **L2 order-book & FIFO queue-position HFT simulation**, **institutional Walk-Forward / Bayesian TPE optimization**, **7-solver Portfolio Lab & executable multi-sleeve Meta-Portfolios**, and **unified paper/live routing across 13 broker venues**—without cloud lock-in, telemetry leakage, or per-node subscription fees.
+It combines **QuantConnect LEAN (`QCAlgorithm`) developer ergonomics** with **microsecond-class native Rust execution**, **multi-currency FX cash ledgers & auto corporate-action/funding sync**, **L2 order-book & FIFO queue-position HFT simulation**, **Web Cross-Sectional Factor Tearsheets**, **async cancelable 5,000-trial Walk-Forward / Bayesian TPE optimization**, **7-solver Portfolio Lab & quiet-market-reconciled multi-sleeve Meta-Portfolios (incl. IBKR Paper & Armed Live)**, and **unified paper/live routing across 13 broker venues**—without cloud lock-in, telemetry leakage, or per-node subscription fees.
 
 ---
 
-## Key Capabilities (v3.0.2)
+## Key Capabilities (v3.1.0)
 
 ### 1. Dual Low-Latency Strategy Runtimes & In-Process ONNX Inference
 - **Embedded Rhai AST Runtime (`~5–35 μs` P50/event)**: Zero-IPC in-process Rust scripting sandboxed with `max_operations` loop protection, multi-file helper module assembly, and direct zero-copy access to indicators, microstructure signals, and history buffers.
@@ -60,7 +60,7 @@ QuantLab/
 │   ├── quantlab-server/    # Axum REST + WebSocket daemon, SQLite WAL persistence, 4-layer localhost security gate
 │   └── quantlab-cli/       # Headless `quantlab` CLI for datasets, projects, CI backtest gates, optimization & paper
 ├── python/
-│   ├── quantlab/           # `quantlab-sdk` v3.0.2: QuantBook Arrow loader, Alphalens-style factor IC/quantiles, Purged CV
+│   ├── quantlab/           # `quantlab-sdk` v3.1.0: QuantBook Arrow loader, Alphalens-style factor IC/quantiles, Purged CV
 │   └── tests/              # Python SDK unit test suite
 ├── runtime/
 │   └── python_worker.py    # Persistent resident QCAlgorithm Python execution bridge
@@ -196,19 +196,19 @@ Because QuantLab executes user code and connects to live brokerage sockets and e
 
 ---
 
-## Subsystem Completeness & `v3.1+` Roadmap
+## Subsystem Completeness & Future Roadmap
 
-QuantLab `v3.0.2` completes the core single-machine quantitative research, HFT simulation, ONNX inference, optimization, portfolio construction, and multi-broker spot/futures/equities execution stack. The matrix below summarizes current production readiness and remaining institutional extensions planned for `v3.1+`:
+QuantLab `v3.1.0` completes the single-machine institutional quantitative research, multi-currency accounting, auto corporate-action/funding sync, Cross-Sectional Factor Tearsheet, async cancelable optimization queue, HFT L2 simulation, ONNX inference, and 13-venue + IBKR Meta-Portfolio execution stack:
 
-| Subsystem | Maturity | Current Scope (`v3.0.2`) & Remaining `v3.1+` Extensions |
+| Subsystem | Maturity | Current Scope (`v3.1.0`) & Future Extensions |
 | :--- | :---: | :--- |
 | **Core Event Engine, Primitives & ONNX** | **100%** | 22 $O(1)$ indicators, microstructure, `history()`, `ExchangeCalendar`, `ScheduledRule`, consolidators, universe selection, in-process `ort` ONNX. |
-| **Data Catalog & Live Parquet Recorder** | **95%** | Snappy Parquet/CSV/JSONL, L1/L2 schemas, SHA-256 provenance, Binance/Yahoo/Coinbase/IBKR fetchers, live recorder. *(`v3.1+`: automated historical split/dividend/funding-rate feed sync.)* |
-| **HFT L2 Matching & Latency Lab** | **95%** | 5-level L2 replay, FIFO queue-ahead depletion, `Post-Only` (`GTX`), maker rebates, Rayon latency-decay sweep. *(`v3.1+`: Level-3 order-by-order MBO PCAP replay.)* |
-| **Multi-Broker OMS, Vault & Risk Gate** | **95%** | 13 venues, private user-data WS, 15s REST `reconcile()`, deferred Spot/Futures brackets, OS Keyring vault, full pre-trade/intraday `RiskGate` & webhooks. *(`v3.1+`: TWAP/VWAP/Iceberg child-order execution algos.)* |
-| **Optimizer & 7-Solver Portfolio Lab** | **90%** | Grid/Random/LHS/Bayesian TPE, Rolling/Anchored WFO, `DSR`/`PBO`, 7 solvers incl. `MinCVaR` & `HRP`, executable Meta-Portfolios. *(`v3.1+`: async cancelable background optimization queue & IBKR Meta-Portfolio routing.)* |
-| **Web Workstation, CLI & Python SDK** | **90%** | 12-page React 19 IDE, headless `quantlab` CLI with CI gates, Python `QuantBook` + factor/Purged-CV SDK. *(`v3.1+`: interactive cross-sectional Factor Tearsheet UI in `ResearchPage`.)* |
-| **Multi-Currency Ledger & Options Chains** | **Planned (`v3.1+`)** | Single base-currency cash ledger with FX notional scaling today; multi-currency cash balances/FX sweeps and Options chains, IV surfaces & Greeks ($\Delta, \Gamma, \Theta, \mathcal{V}$) are slated for `v3.1+`. |
+| **Data Catalog & Live Parquet Recorder** | **100%** | Snappy Parquet/CSV/JSONL, L1/L2 schemas, SHA-256 provenance, SSRF-guarded Binance Spot/Futures, Bybit V5, OKX V5, Yahoo `div,split`, Coinbase, Stooq, IBKR fetchers, auto 8h perp funding sync, vaulted live WS recorder. |
+| **Multi-Currency Cash Book & FX Ledger** | **100%** | Backward-compatible `cash_balances` map (`cash == sum_c bal_c * fx`), `auto_fx_sweep` with spread bps, Margin FX debit borrow carry, reconcile-safe live perp funding settlement. |
+| **HFT L2 Matching & Latency Lab** | **95%** | 5-level L2 replay, FIFO queue-ahead depletion, `Post-Only` (`GTX`), maker rebates, Rayon latency-decay sweep. *(Future: Level-3 order-by-order MBO PCAP replay.)* |
+| **Multi-Broker OMS, Vault & Risk Gate** | **95%** | 13 venues, private user-data WS, quiet-market 25 ms drain + 15 s REST `reconcile()`, deferred Spot/Futures brackets, OS Keyring vault, full pre-trade/intraday `RiskGate` & webhooks. *(Future: TWAP/VWAP/Iceberg child-order execution algos.)* |
+| **Optimizer & 7-Solver Portfolio Lab** | **100%** | Async cancelable `OptimizationJobManager` up to 5,000 trials (10 Hz `/ws/engine`), Grid/Random/LHS/Bayesian TPE, Rolling/Anchored WFO, `DSR`/`PBO`, 7 solvers incl. `MinCVaR` & `HRP`, executable Meta-Portfolios incl. IBKR Paper & Armed Live. |
+| **Web Workstation, CLI & Python SDK** | **95%** | 12-page React 19 IDE with **Cross-Sectional Factor Tearsheet** tab & currency breakdown pills, headless `quantlab` CLI with `--provider`/`--include-actions` & CI gates, Python `QuantBook` + factor/Purged-CV SDK. *(Future: Options chains, IV surfaces & Greeks.)* |
 
 ---
 

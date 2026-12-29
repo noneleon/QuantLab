@@ -18,7 +18,7 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.0.2";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.1.0";
 
 /// Rejects private, link-local, multicast, unspecified, documentation, and (unless explicitly
 /// opted in for validated loopback tests) loopback IP addresses to block outbound SSRF.

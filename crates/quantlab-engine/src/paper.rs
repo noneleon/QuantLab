@@ -1043,23 +1043,64 @@ impl PaperEngineManager {
         }
 
         let venue = spec.execution_venue;
-        if venue.is_ibkr() {
-            return Err(anyhow!(
-                "Meta-portfolio currently supports Local Paper and API BrokerAdapter venues (Binance, Bybit, OKX, Alpaca)"
-            ));
-        }
         let effective_feed = resolve_effective_feed(
             venue,
             spec.feed_source,
             spec.feed_source != MarketFeedSource::SimulatedTick,
         )?;
 
+        let mut ibkr_cfg = spec.ibkr.clone();
+        if venue.is_ibkr() {
+            match venue {
+                ExecutionVenue::IbkrPaper => {
+                    ibkr_cfg.mode = IbkrTradingMode::Paper;
+                    ibkr_cfg.arm_live_trading = false;
+                }
+                ExecutionVenue::IbkrLive => {
+                    ibkr_cfg.mode = IbkrTradingMode::Live;
+                    ibkr_cfg.arm_live_trading = spec.arm_live_trading;
+                }
+                _ => {}
+            }
+            crate::ibkr::validate_pre_connect_safety(&ibkr_cfg)?;
+            for comp_spec in &spec.components {
+                let s = comp_spec.symbol.trim();
+                if !s.is_empty() {
+                    crate::ibkr::validate_ibkr_symbol_spec(s)?;
+                }
+            }
+        }
+
+        let mut unique_symbols_pre: Vec<String> = Vec::new();
+        for comp_spec in &spec.components {
+            let sym = comp_spec.symbol.trim().to_uppercase();
+            let sym = if sym.is_empty() {
+                "SPY".to_string()
+            } else {
+                sym
+            };
+            if !unique_symbols_pre.contains(&sym) {
+                unique_symbols_pre.push(sym);
+            }
+        }
+
         let mut connected_broker: Option<(
             Box<dyn BrokerAdapter>,
             crate::brokers::BrokerAccountSnapshot,
         )> = None;
         let mut alpaca_creds: Option<BrokerCredentials> = None;
-        if venue.requires_credentials() {
+        if venue.is_ibkr() {
+            let mut adapter = crate::brokers::IbkrTwsAdapter::new(venue, ibkr_cfg.clone());
+            let mut acct = adapter.connect().await?;
+            // Attempt an initial best-effort balance/position sync; continue cleanly if single-socket mock TWS declines a second connection.
+            if let Ok(rec) = adapter.reconcile().await {
+                acct = rec.account;
+            }
+            adapter
+                .subscribe_market_data(&unique_symbols_pre, false)
+                .await?;
+            connected_broker = Some((Box::new(adapter), acct));
+        } else if venue.requires_credentials() {
             if matches!(
                 venue,
                 ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive
@@ -1257,23 +1298,29 @@ impl PaperEngineManager {
 
         let persist_store = self.persist_store.clone();
         let alerts = self.alert_dispatcher.clone();
+        let reconcile_interval = self.reconcile_interval;
         let sid = id.clone();
 
         tokio::spawn(async move {
             let (pkt_tx, mut pkt_rx) = mpsc::channel::<LiveMarketPacket>(512);
-            for (i, sym) in unique_symbols.iter().enumerate() {
-                let start_px = 100.0 + (i as f64) * 50.0;
-                spawn_public_market_feed(
-                    effective_feed,
-                    venue,
-                    sym.clone(),
-                    start_px,
-                    150,
-                    alpaca_creds.clone(),
-                    pkt_tx.clone(),
-                    stop_rx.clone(),
-                );
-            }
+            let ibkr_pkt_tx = if venue.is_ibkr() {
+                Some(pkt_tx.clone())
+            } else {
+                for (i, sym) in unique_symbols.iter().enumerate() {
+                    let start_px = 100.0 + (i as f64) * 50.0;
+                    spawn_public_market_feed(
+                        effective_feed,
+                        venue,
+                        sym.clone(),
+                        start_px,
+                        150,
+                        alpaca_creds.clone(),
+                        pkt_tx.clone(),
+                        stop_rx.clone(),
+                    );
+                }
+                None
+            };
             drop(pkt_tx);
 
             let symbol_specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
@@ -1299,12 +1346,14 @@ impl PaperEngineManager {
             let mut kill_switch_active = risk.config.kill_switch_active;
             let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
             let mut broker_opt = connected_broker.map(|(a, _)| a);
+            let has_broker = broker_opt.is_some();
             let mut broker_open_orders: BTreeMap<String, Order> = BTreeMap::new();
             let mut broker_recent_orders: Vec<Order> = Vec::new();
             let mut broker_recent_fills: Vec<Fill> = Vec::new();
             let mut seen_fill_ids: HashSet<String> = HashSet::new();
             let mut seen_fallback_keys: HashSet<FallbackFillKey> = HashSet::new();
             let mut seen_all_fill_keys: HashSet<FallbackFillKey> = HashSet::new();
+            let session_start_ts_ns = now_ns().saturating_sub(SESSION_CLOCK_SKEW_NS);
             let mut microstructure = MicrostructureRegistry::new();
             let mut object_store = initial_object_store;
             let mut last_prices: HashMap<String, f64> = HashMap::new();
@@ -1313,12 +1362,28 @@ impl PaperEngineManager {
             let mut last_broadcast = Instant::now();
             let mut stop_rx = stop_rx;
 
+            let mut event_poll_timer = tokio::time::interval(Duration::from_millis(25));
+            event_poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            event_poll_timer.tick().await;
+
+            let mut reconcile_timer =
+                tokio::time::interval(reconcile_interval.max(Duration::from_millis(20)));
+            reconcile_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            reconcile_timer.tick().await;
+
             loop {
                 let mut new_logs: Vec<LogEntry> = Vec::new();
                 let mut last_tick: Option<Tick> = None;
                 let mut force_broadcast = false;
+                let mut do_reconcile = false;
 
                 tokio::select! {
+                    _ = event_poll_timer.tick(), if has_broker => {
+                        // Wake up on quiet markets to drain private WS / TWS events.
+                    }
+                    _ = reconcile_timer.tick(), if has_broker => {
+                        do_reconcile = true;
+                    }
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
                             break;
@@ -1683,8 +1748,32 @@ impl PaperEngineManager {
                             pending_evs.push(ev);
                         }
                     }
+                    let mut pending_cb_orders: Vec<Order> = Vec::new();
                     for ev in pending_evs {
-                        let maybe_cb_ord: Option<Order> = match ev {
+                        match ev {
+                            crate::brokers::BrokerEvent::Tick(tick) => {
+                                if let Some(ref tx) = ibkr_pkt_tx {
+                                    let _ = tx.try_send(LiveMarketPacket {
+                                        tick,
+                                        orderbook: None,
+                                        seq_id: None,
+                                        book_update_id: None,
+                                        funding_rate_bps: None,
+                                        next_funding_ts_ns: None,
+                                    });
+                                }
+                            }
+                            crate::brokers::BrokerEvent::Account(acct) => {
+                                if !acct.cash_balances.is_empty() {
+                                    portfolio.reset_cash_balances(acct.cash_balances);
+                                } else if acct.cash.is_finite() {
+                                    portfolio.set_base_cash(acct.cash);
+                                }
+                                if !acct.positions.is_empty() {
+                                    portfolio.positions = acct.positions;
+                                }
+                                force_broadcast = true;
+                            }
                             crate::brokers::BrokerEvent::OrderUpdate(ord) => {
                                 let prev_status = broker_open_orders
                                     .get(&ord.id)
@@ -1703,15 +1792,17 @@ impl PaperEngineManager {
                                     &mut broker_recent_orders,
                                 );
                                 force_broadcast = true;
-                                (prev_status != Some(ord_cb.status)
+                                if prev_status != Some(ord_cb.status)
                                     && matches!(
                                         ord_cb.status,
                                         OrderStatus::Filled
                                             | OrderStatus::PartiallyFilled
                                             | OrderStatus::Cancelled
                                             | OrderStatus::RiskRejected
-                                    ))
-                                .then_some(ord_cb)
+                                    )
+                                {
+                                    pending_cb_orders.push(ord_cb);
+                                }
                             }
                             crate::brokers::BrokerEvent::Fill(mut fill) => {
                                 if is_new_broker_fill(
@@ -1744,9 +1835,7 @@ impl PaperEngineManager {
                                         broker_recent_fills.remove(0);
                                     }
                                     force_broadcast = true;
-                                    Some(ord_snap)
-                                } else {
-                                    None
+                                    pending_cb_orders.push(ord_snap);
                                 }
                             }
                             crate::brokers::BrokerEvent::Warning(msg) => {
@@ -1755,130 +1844,205 @@ impl PaperEngineManager {
                                     level: "WARN".into(),
                                     message: msg,
                                 });
-                                None
                             }
-                            _ => None,
+                            crate::brokers::BrokerEvent::Disconnected(reason) => {
+                                new_logs.push(LogEntry {
+                                    ts_ns: now_ns(),
+                                    level: "ERROR".into(),
+                                    message: format!(
+                                        "Meta-Portfolio broker disconnected: {reason}"
+                                    ),
+                                });
+                                force_broadcast = true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if do_reconcile {
+                        if let Some(ref mut adapter) = broker_opt {
+                            match adapter.reconcile().await {
+                                Ok(rec) => {
+                                    for w in rec.warnings {
+                                        new_logs.push(LogEntry {
+                                            ts_ns: now_ns(),
+                                            level: "WARN".into(),
+                                            message: w,
+                                        });
+                                    }
+                                    // Overwrite authoritative remote cash and positions first; do NOT
+                                    // call `portfolio.apply_fill` again on top of `rec.account`.
+                                    if !rec.account.cash_balances.is_empty() {
+                                        portfolio
+                                            .reset_cash_balances(rec.account.cash_balances.clone());
+                                    } else if rec.account.cash.is_finite() {
+                                        portfolio.set_base_cash(rec.account.cash);
+                                    }
+                                    portfolio.positions = rec.account.positions;
+                                    for o in rec.open_orders {
+                                        broker_open_orders.insert(o.id.clone(), o);
+                                    }
+                                    portfolio.mark_to_market(&last_prices);
+                                    for fill in rec.recent_fills {
+                                        if fill.ts_ns < session_start_ts_ns {
+                                            continue;
+                                        }
+                                        if is_new_broker_fill(
+                                            &fill,
+                                            &mut seen_fill_ids,
+                                            &mut seen_fallback_keys,
+                                            &mut seen_all_fill_keys,
+                                        ) {
+                                            let arrival_px = last_prices
+                                                .get(&fill.symbol)
+                                                .copied()
+                                                .unwrap_or(fill.price);
+                                            risk.record_fill();
+                                            check_fill_slippage_guard(
+                                                &risk,
+                                                &fill,
+                                                arrival_px,
+                                                &sid,
+                                                &mut new_logs,
+                                                alerts.as_ref(),
+                                            );
+                                            let ord_snap = synthesize_or_update_order_from_fill(
+                                                &fill,
+                                                &mut broker_open_orders,
+                                                &mut broker_recent_orders,
+                                            );
+                                            broker_recent_fills.push(fill);
+                                            if broker_recent_fills.len() > 200 {
+                                                broker_recent_fills.remove(0);
+                                            }
+                                            force_broadcast = true;
+                                            pending_cb_orders.push(ord_snap);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    new_logs.push(LogEntry {
+                                        ts_ns: now_ns(),
+                                        level: "WARN".into(),
+                                        message: format!("Reconciliation warning: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    for cb_ord in pending_cb_orders {
+                        let cb_ts = if cb_ord.updated_ts_ns > 0 {
+                            cb_ord.updated_ts_ns
+                        } else {
+                            now_ns()
                         };
-                        if let Some(cb_ord) = maybe_cb_ord {
-                            let cb_ts = if cb_ord.updated_ts_ns > 0 {
-                                cb_ord.updated_ts_ns
-                            } else {
-                                now_ns()
-                            };
-                            let tag_matches: Vec<usize> = children
+                        let tag_matches: Vec<usize> = children
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| cb_ord.tag.starts_with(&format!("meta:{}:", c.name)))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let target_indices: Vec<usize> = if !tag_matches.is_empty() {
+                            tag_matches
+                        } else {
+                            children
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, c)| {
-                                    cb_ord.tag.starts_with(&format!("meta:{}:", c.name))
+                                    c.symbol
+                                        .split(',')
+                                        .any(|s| s.trim().eq_ignore_ascii_case(&cb_ord.symbol))
                                 })
                                 .map(|(i, _)| i)
+                                .collect()
+                        };
+                        portfolio.mark_to_market(&last_prices);
+                        let cb_snap = portfolio.snapshot(cb_ts);
+                        let allow_follow_up = !kill_switch_active
+                            && !risk.daily_loss_triggered
+                            && 1 <= MAX_LIVE_EVENT_CHAIN_DEPTH;
+                        for ci in target_indices {
+                            let child = &mut children[ci];
+                            let follow_acts = dispatch_live_order_event(
+                                child.runtime.as_mut(),
+                                &cb_ord,
+                                cb_ts,
+                                &cb_snap,
+                                &child.indicators,
+                                &microstructure,
+                                &last_prices,
+                                &mut object_store,
+                                persist_store.as_ref(),
+                                &child.primitives.shared_history,
+                                &mut new_logs,
+                            );
+                            child
+                                .runtime
+                                .flush_dynamic_indicators(&mut child.indicators);
+                            let scaled_acts: Vec<StrategyAction> = follow_acts
+                                .into_iter()
+                                .map(|mut a| {
+                                    match &mut a.kind {
+                                        StrategyActionKind::SubmitOrder { request } => {
+                                            request.quantity *= child.weight.max(0.0);
+                                            if !request.tag.starts_with("meta:") {
+                                                request.tag =
+                                                    format!("meta:{}:{}", child.name, request.tag);
+                                            }
+                                        }
+                                        StrategyActionKind::SetHoldings {
+                                            target_weight,
+                                            tag,
+                                            ..
+                                        } => {
+                                            *target_weight *= child.weight;
+                                            if !tag.starts_with("meta:") {
+                                                *tag = format!("meta:{}:{tag}", child.name);
+                                            }
+                                        }
+                                        StrategyActionKind::RebalancePortfolio { targets, tag } => {
+                                            for v in targets.values_mut() {
+                                                *v *= child.weight;
+                                            }
+                                            if !tag.starts_with("meta:") {
+                                                *tag = format!("meta:{}:{tag}", child.name);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    a
+                                })
                                 .collect();
-                            let target_indices: Vec<usize> = if !tag_matches.is_empty() {
-                                tag_matches
-                            } else {
-                                children
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, c)| {
-                                        c.symbol
-                                            .split(',')
-                                            .any(|s| s.trim().eq_ignore_ascii_case(&cb_ord.symbol))
-                                    })
-                                    .map(|(i, _)| i)
-                                    .collect()
-                            };
-                            portfolio.mark_to_market(&last_prices);
-                            let cb_snap = portfolio.snapshot(cb_ts);
-                            let allow_follow_up = !kill_switch_active
-                                && !risk.daily_loss_triggered
-                                && 1 <= MAX_LIVE_EVENT_CHAIN_DEPTH;
-                            for ci in target_indices {
-                                let child = &mut children[ci];
-                                let follow_acts = dispatch_live_order_event(
-                                    child.runtime.as_mut(),
-                                    &cb_ord,
+                            if let Some(ref mut adapter) = broker_opt {
+                                let default_px = last_prices
+                                    .get(&cb_ord.symbol.to_uppercase())
+                                    .copied()
+                                    .unwrap_or(cb_ord.avg_fill_price.max(0.01));
+                                execute_broker_action_queue(
+                                    &sid,
+                                    scaled_acts,
+                                    default_px,
                                     cb_ts,
-                                    &cb_snap,
-                                    &child.indicators,
-                                    &microstructure,
+                                    allow_follow_up,
+                                    adapter.as_mut(),
+                                    &risk,
+                                    &portfolio,
+                                    &exec_cfg,
                                     &last_prices,
+                                    &mut child.indicators,
+                                    &mut child.consolidators,
+                                    &mut child.primary_consolidators,
+                                    &mut child.schedules,
+                                    &mut child.primitives,
                                     &mut object_store,
                                     persist_store.as_ref(),
-                                    &child.primitives.shared_history,
+                                    &mut broker_open_orders,
+                                    &mut broker_recent_orders,
                                     &mut new_logs,
-                                );
-                                child
-                                    .runtime
-                                    .flush_dynamic_indicators(&mut child.indicators);
-                                let scaled_acts: Vec<StrategyAction> = follow_acts
-                                    .into_iter()
-                                    .map(|mut a| {
-                                        match &mut a.kind {
-                                            StrategyActionKind::SubmitOrder { request } => {
-                                                request.quantity *= child.weight.max(0.0);
-                                                if !request.tag.starts_with("meta:") {
-                                                    request.tag = format!(
-                                                        "meta:{}:{}",
-                                                        child.name, request.tag
-                                                    );
-                                                }
-                                            }
-                                            StrategyActionKind::SetHoldings {
-                                                target_weight,
-                                                tag,
-                                                ..
-                                            } => {
-                                                *target_weight *= child.weight;
-                                                if !tag.starts_with("meta:") {
-                                                    *tag = format!("meta:{}:{tag}", child.name);
-                                                }
-                                            }
-                                            StrategyActionKind::RebalancePortfolio {
-                                                targets,
-                                                tag,
-                                            } => {
-                                                for v in targets.values_mut() {
-                                                    *v *= child.weight;
-                                                }
-                                                if !tag.starts_with("meta:") {
-                                                    *tag = format!("meta:{}:{tag}", child.name);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                        a
-                                    })
-                                    .collect();
-                                if let Some(ref mut adapter) = broker_opt {
-                                    let default_px = last_prices
-                                        .get(&cb_ord.symbol.to_uppercase())
-                                        .copied()
-                                        .unwrap_or(cb_ord.avg_fill_price.max(0.01));
-                                    execute_broker_action_queue(
-                                        &sid,
-                                        scaled_acts,
-                                        default_px,
-                                        cb_ts,
-                                        allow_follow_up,
-                                        adapter.as_mut(),
-                                        &risk,
-                                        &portfolio,
-                                        &exec_cfg,
-                                        &last_prices,
-                                        &mut child.indicators,
-                                        &mut child.consolidators,
-                                        &mut child.primary_consolidators,
-                                        &mut child.schedules,
-                                        &mut child.primitives,
-                                        &mut object_store,
-                                        persist_store.as_ref(),
-                                        &mut broker_open_orders,
-                                        &mut broker_recent_orders,
-                                        &mut new_logs,
-                                        alerts.as_ref(),
-                                    )
-                                    .await;
-                                }
+                                    alerts.as_ref(),
+                                )
+                                .await;
                             }
                         }
                     }
