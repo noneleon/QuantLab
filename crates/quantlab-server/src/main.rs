@@ -1,8 +1,3 @@
-mod db;
-mod http_client;
-mod routes;
-mod security;
-
 use anyhow::Result;
 use axum::{
     http::{header::SET_COOKIE, HeaderValue, StatusCode, Uri},
@@ -12,6 +7,14 @@ use axum::{
 use quantlab_data::DataCatalog;
 use quantlab_engine::{EngineStreamEvent, ObjectStorePersistFn, PaperEngineManager};
 use quantlab_runtime::StrategyProjectStore;
+use quantlab_server::{
+    db::PlatformDb,
+    routes::{build_api_router, AppState},
+    security::{
+        attach_hardening_headers, build_loopback_cors_layer, localhost_security_gate,
+        SecurityConfig,
+    },
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,12 +22,6 @@ use tokio::sync::broadcast;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-
-use crate::db::PlatformDb;
-use crate::routes::{build_api_router, AppState};
-use crate::security::{
-    attach_hardening_headers, build_loopback_cors_layer, localhost_security_gate, SecurityConfig,
-};
 
 #[tokio::main]
 async fn main() -> Result<()> {

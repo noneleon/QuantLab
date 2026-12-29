@@ -1254,3 +1254,114 @@ impl StrategyRuntime for RhaiStrategyRuntime {
         self.flush_pending_registrations(indicators, &mut dummy_cons, &mut dummy_sched);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rhai_max_operations_sandbox_terminates_infinite_loop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ql_rhai_loop_{}_{}",
+            std::process::id(),
+            quantlab_core::now_ns()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("main.rhai"),
+            r#"
+            fn initialize(ctx) {
+                let x = 0;
+                loop {
+                    x += 1;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let mut rt = RhaiStrategyRuntime::load(&tmp, "main.rhai", HashMap::new()).unwrap();
+        let params = HashMap::new();
+        let mut inds = IndicatorRegistry::new();
+        let mut cons = ConsolidatorRegistry::new();
+        let mut sched = Vec::new();
+        let obj = HashMap::new();
+        let mut init_ctx = StrategyInitContext {
+            parameters: &params,
+            indicators: &mut inds,
+            consolidators: &mut cons,
+            schedules: &mut sched,
+            object_store: &obj,
+        };
+        let err = rt
+            .initialize(&mut init_ctx)
+            .expect_err("Infinite loop must be terminated by max_operations");
+        assert!(
+            err.to_string().to_lowercase().contains("operations")
+                || err.to_string().to_lowercase().contains("too many"),
+            "Unexpected sandbox error message: {err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rhai_multi_file_helpers_assemble_and_syntax_errors_report_line_numbers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ql_rhai_multi_{}_{}",
+            std::process::id(),
+            quantlab_core::now_ns()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("alpha_helper.rhai"),
+            "fn compute_target_qty(base) { base * 3.0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("main.rhai"),
+            r#"
+            fn initialize(ctx) {
+                let q = compute_target_qty(2.0);
+                ctx.market_order("SPY", q);
+            }
+            "#,
+        )
+        .unwrap();
+
+        let mut rt = RhaiStrategyRuntime::load(&tmp, "main.rhai", HashMap::new()).unwrap();
+        let params = HashMap::new();
+        let mut inds = IndicatorRegistry::new();
+        let mut cons = ConsolidatorRegistry::new();
+        let mut sched = Vec::new();
+        let obj = HashMap::new();
+        let mut init_ctx = StrategyInitContext {
+            parameters: &params,
+            indicators: &mut inds,
+            consolidators: &mut cons,
+            schedules: &mut sched,
+            object_store: &obj,
+        };
+        let actions = rt.initialize(&mut init_ctx).unwrap();
+        assert_eq!(actions.len(), 1);
+        match &actions[0].kind {
+            StrategyActionKind::SubmitOrder { request } => {
+                assert_eq!(request.symbol, "SPY");
+                assert!((request.quantity - 6.0).abs() < 1e-9);
+            }
+            other => panic!("Expected SubmitOrder from helper call, got {other:?}"),
+        }
+
+        // Introduce syntax error on a known line and verify line diagnostic is present
+        fs::write(
+            tmp.join("main.rhai"),
+            "fn initialize(ctx) {\n    let broken = ;\n}\n",
+        )
+        .unwrap();
+        let compile_err = compile_rhai_project(&tmp, "main.rhai").unwrap_err();
+        assert!(
+            compile_err.to_string().contains("line"),
+            "Expected line number in Rhai compile error: {compile_err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

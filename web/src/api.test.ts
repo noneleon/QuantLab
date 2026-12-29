@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  api,
   fmtAdapterStatus,
   fmtExecutionVenue,
   fmtLatencyUs,
@@ -8,6 +9,8 @@ import {
   fmtProvenance,
   fmtUsd,
   parseDiagnosticLine,
+  resetSessionTokenCache,
+  wsUrl,
 } from "./api";
 
 describe("formatters & diagnostics", () => {
@@ -39,5 +42,82 @@ describe("formatters & diagnostics", () => {
     ).toBe(23);
     expect(parseDiagnosticLine("Syntax error: Expecting ';' (line 14, position 5)")).toBe(14);
     expect(parseDiagnosticLine("No line info here")).toBeNull();
+  });
+});
+
+describe("API security headers, CSRF meta token & CSV export", () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    resetSessionTokenCache();
+    document.head.innerHTML = "";
+    document.body.innerHTML = "";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    resetSessionTokenCache();
+    vi.restoreAllMocks();
+  });
+
+  it("builds same-origin WebSocket URLs without leaking session tokens in query strings", () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "secret-csrf-token-123");
+    document.head.appendChild(meta);
+
+    const url = wsUrl("/ws/engine");
+    expect(url).toMatch(/^wss?:\/\/.+\/ws\/engine$/);
+    expect(url).not.toContain("token=");
+    expect(url).not.toContain("secret-csrf-token-123");
+  });
+
+  it("injects X-QuantLab-Token from meta tag and X-Requested-With on API requests", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "meta-capability-token-999");
+    document.head.appendChild(meta);
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("X-QuantLab-Token")).toBe("meta-capability-token-999");
+      expect(headers.get("X-Requested-With")).toBe("QuantLabWorkstation");
+      return new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const res = await api.health();
+    expect(res.status).toBe("ok");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("parses dynamic Content-Disposition filename in downloadDatasetCsv", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "quantlab-csrf-token");
+    meta.setAttribute("content", "csv-export-tok");
+    document.head.appendChild(meta);
+
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    const fetchMock = vi.fn(async () => {
+      return new Response("timestamp,symbol,open,high,low,close,volume\n", {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="synth-spy-5m.csv"',
+        },
+      });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const filename = await api.downloadDatasetCsv("synth-spy-5m");
+    expect(filename).toBe("synth-spy-5m.csv");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
   });
 });

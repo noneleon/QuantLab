@@ -383,3 +383,75 @@ pub fn bars_to_csv(bars: &[Bar]) -> Result<String> {
     let bytes = wtr.into_inner()?;
     Ok(String::from_utf8(bytes)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_csv_missing_required_headers_and_skips_bad_rows() {
+        let missing_open = b"timestamp,high,low,close\n2024-01-01,10,9,9.5\n";
+        assert!(parse_bars_csv(missing_open, "SPY").is_err());
+
+        let missing_ts = b"open,high,low,close\n10,11,9,10.5\n";
+        assert!(parse_bars_csv(missing_ts, "SPY").is_err());
+
+        let missing_tick_px = b"timestamp,size\n1700000000,5\n";
+        assert!(parse_ticks_csv(missing_tick_px, "BTCUSDT").is_err());
+
+        let mixed_rows = b"timestamp,symbol,open,high,low,close,volume\n\
+            2024-01-02 09:30:00,spy,100,102,99,101,1500\n\
+            not-a-date,spy,100,102,99,101,1500\n\
+            2024-01-02 09:31:00,,101,bad_num,100,102,900\n\
+            2024-01-02 09:32:00,  ,101,103,100,102.5,2500\n";
+        let bars = parse_bars_csv(mixed_rows, "QQQ").unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].symbol, "SPY");
+        assert_eq!(bars[1].symbol, "QQQ");
+        assert!((bars[1].close - 102.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_corrupt_parquet_files_gracefully() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "ql_corrupt_pq_{}.parquet",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_path, b"NOT_A_VALID_PARQUET_MAGIC_PAYLOAD").unwrap();
+        assert!(read_bars_parquet(&tmp_path).is_err());
+        assert!(read_ticks_parquet(&tmp_path).is_err());
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn sanitizes_csv_formula_injection_prefixes() {
+        for dangerous in [
+            "=CMD|' /C calc'!A0",
+            "+SUM(A1:A2)",
+            "-2+3",
+            "@IMPORTXML()",
+            "  =HYPERLINK(\"http://evil\")",
+            "\t=1+1",
+            "\r=1+1",
+        ] {
+            let safe = sanitize_csv_cell(dangerous);
+            assert!(
+                safe.starts_with('\''),
+                "Expected leading apostrophe escape for {dangerous:?}, got {safe:?}"
+            );
+        }
+        assert_eq!(sanitize_csv_cell("BTCUSDT"), "BTCUSDT");
+
+        let csv_out = bars_to_csv(&[Bar {
+            symbol: "=EVIL()".into(),
+            ts_ns: 1_700_000_000_000_000_000,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+            volume: 100.0,
+        }])
+        .unwrap();
+        assert!(csv_out.contains("'=EVIL()"));
+    }
+}
