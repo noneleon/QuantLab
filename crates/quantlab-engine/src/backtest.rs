@@ -396,6 +396,64 @@ pub fn run_backtest(
         }
     }
 
+    // Flush any final partial/closing consolidated bars before end-of-algorithm hook.
+    if !consolidators.is_empty() {
+        if let Some(last_evt) = active_events.last() {
+            let last_ts = last_evt.ts_ns();
+            let last_sym = last_evt.symbol().to_uppercase();
+            let last_px = last_evt.last_price();
+            let flushed = consolidators.flush_all();
+            if !flushed.is_empty() {
+                let snap = portfolio.snapshot(last_ts);
+                let mut flush_actions = Vec::new();
+                {
+                    let view = RuntimeContextView {
+                        ts_ns: last_ts,
+                        is_warming_up: false,
+                        portfolio: &snap,
+                        indicators: &indicators,
+                        microstructure: &microstructure,
+                        last_prices: &last_prices,
+                        object_store,
+                    };
+                    for c_evt in flushed {
+                        flush_actions.extend(runtime.on_consolidated_bar(
+                            c_evt.period_secs,
+                            &c_evt.bar,
+                            &view,
+                        )?);
+                    }
+                }
+                if !flush_actions.is_empty() {
+                    process_actions(
+                        flush_actions,
+                        false,
+                        matches!(last_evt, MarketEvent::Bar(_)),
+                        0,
+                        last_ts,
+                        &last_sym,
+                        last_px,
+                        None,
+                        runtime.as_mut(),
+                        &indicators,
+                        &microstructure,
+                        &mut consolidators,
+                        &mut schedules,
+                        &risk,
+                        &mut matcher,
+                        &mut portfolio,
+                        &last_prices,
+                        object_store,
+                        &mut logs,
+                        &mut plots,
+                        stream_tx,
+                        &id,
+                    )?;
+                }
+            }
+        }
+    }
+
     // End-of-algorithm hook
     if let Some(last_evt) = active_events.last() {
         let final_snap = portfolio.snapshot(last_evt.ts_ns());

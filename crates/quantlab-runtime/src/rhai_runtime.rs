@@ -53,6 +53,7 @@ enum PendingIndicator {
     StdDev(String, usize),
     ZScore(String, usize),
     Vwap(String),
+    RollingVwap(String, usize),
     Obv(String),
 }
 
@@ -237,6 +238,12 @@ impl ScriptContext {
         let sym = s.to_uppercase();
         self.inner.lock().pending_indicators.push(PendingIndicator::Vwap(sym.clone()));
         format!("vwap:{sym}").into()
+    }
+    fn rolling_vwap(&mut self, s: ImmutableString, p: i64) -> ImmutableString {
+        let sym = s.to_uppercase();
+        let p = p.max(1) as usize;
+        self.inner.lock().pending_indicators.push(PendingIndicator::RollingVwap(sym.clone(), p));
+        format!("rolling_vwap:{sym}:{p}").into()
     }
     fn obv(&mut self, s: ImmutableString) -> ImmutableString {
         let sym = s.to_uppercase();
@@ -769,6 +776,7 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("stddev", ScriptContext::stddev)
         .register_fn("zscore", ScriptContext::zscore)
         .register_fn("vwap", ScriptContext::vwap)
+        .register_fn("rolling_vwap", ScriptContext::rolling_vwap)
         .register_fn("obv", ScriptContext::obv)
         .register_fn("ind_ready", ScriptContext::ind_ready)
         .register_fn("ind_value", ScriptContext::ind_value)
@@ -988,6 +996,7 @@ impl RhaiStrategyRuntime {
                 PendingIndicator::StdDev(s, p) => { registry.register_stddev(&s, p); }
                 PendingIndicator::ZScore(s, p) => { registry.register_zscore(&s, p); }
                 PendingIndicator::Vwap(s) => { registry.register_vwap(&s); }
+                PendingIndicator::RollingVwap(s, p) => { registry.register_rolling_vwap(&s, p); }
                 PendingIndicator::Obv(s) => { registry.register_obv(&s); }
             }
         }

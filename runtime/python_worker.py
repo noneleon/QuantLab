@@ -399,6 +399,9 @@ class QCAlgorithm:
         self._pending_indicators.append({"kind": "vwap", "symbol": sym})
         return IndicatorHandle(f"vwap:{sym}", self)
 
+    def rolling_vwap(self, symbol: str, period: int = 20) -> IndicatorHandle:
+        return self._reg_p("rolling_vwap", symbol, max(1, int(period)))
+
     def obv(self, symbol: str) -> IndicatorHandle:
         sym = symbol.upper()
         self._pending_indicators.append({"kind": "obv", "symbol": sym})

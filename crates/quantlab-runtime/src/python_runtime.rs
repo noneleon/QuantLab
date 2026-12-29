@@ -577,6 +577,7 @@ impl PythonStrategyRuntime {
                 "stddev" => { reg.register_stddev(&item.symbol, p); }
                 "zscore" => { reg.register_zscore(&item.symbol, p); }
                 "vwap" => { reg.register_vwap(&item.symbol); }
+                "rolling_vwap" => { reg.register_rolling_vwap(&item.symbol, p); }
                 "obv" => { reg.register_obv(&item.symbol); }
                 _ => {}
             }
