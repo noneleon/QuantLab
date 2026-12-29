@@ -193,3 +193,107 @@ is_int = true
 
     let _ = fs::remove_dir_all(&tmp_data);
 }
+
+#[test]
+fn v301_cli_symbol_execution_overrides_and_paper_flags() {
+    let bin = env!("CARGO_BIN_EXE_quantlab");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_data = std::env::temp_dir().join(format!("ql_cli_v301_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_data).unwrap();
+
+    let csv_path = tmp_data.join("spy_bars.csv");
+    let mut csv = String::from("timestamp,open,high,low,close,volume\n");
+    for i in 0..40i64 {
+        let px = 400.0 + i as f64 * 0.5;
+        let ts = 1_704_067_200 + i * 60;
+        csv.push_str(&format!(
+            "{ts},{px:.2},{:.2},{:.2},{px:.2},500\n",
+            px + 0.5,
+            px - 0.5
+        ));
+    }
+    fs::write(&csv_path, csv).unwrap();
+
+    // --symbol SPY on `data import --name spy-1m`
+    let out_imp = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--data-dir",
+            tmp_data.to_str().unwrap(),
+            "--json",
+            "data",
+            "import",
+            "--file",
+            csv_path.to_str().unwrap(),
+            "--name",
+            "spy-1m",
+            "--symbol",
+            "SPY",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_imp.status.success(),
+        "data import --symbol failed: {}",
+        String::from_utf8_lossy(&out_imp.stderr)
+    );
+    let imp_json: serde_json::Value = serde_json::from_slice(&out_imp.stdout).unwrap();
+    assert_eq!(imp_json["dataset"]["symbols"][0], "SPY");
+
+    // --initial-cash / --fee-bps / --slippage-bps / --fill-mode close
+    let out_bt = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--data-dir",
+            tmp_data.to_str().unwrap(),
+            "--json",
+            "backtest",
+            "run",
+            "--project",
+            "sma_crossover_rhai",
+            "--dataset",
+            "spy-1m",
+            "--params",
+            "symbol=SPY",
+            "--initial-cash",
+            "250000",
+            "--fee-bps",
+            "5.0",
+            "--slippage-bps",
+            "2.0",
+            "--fill-mode",
+            "close",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_bt.status.success(),
+        "backtest run with overrides failed: {}",
+        String::from_utf8_lossy(&out_bt.stderr)
+    );
+    let bt_json: serde_json::Value = serde_json::from_slice(&out_bt.stdout).unwrap();
+    let final_eq = bt_json["metrics"]["final_equity"].as_f64().unwrap();
+    assert!(
+        final_eq > 200_000.0 && final_eq < 350_000.0,
+        "Expected --initial-cash 250000 reflected in final_equity, got {final_eq}"
+    );
+
+    // --credential-profile and --arm-live exposed on `paper start --help`
+    let out_help = Command::new(bin)
+        .args(["paper", "start", "--help"])
+        .output()
+        .unwrap();
+    assert!(out_help.status.success());
+    let help_txt = String::from_utf8_lossy(&out_help.stdout);
+    assert!(help_txt.contains("--credential-profile"));
+    assert!(help_txt.contains("--arm-live"));
+
+    let _ = fs::remove_dir_all(&tmp_data);
+}

@@ -571,6 +571,7 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 credential_profile: None,
                 arm_live_trading: false,
                 broker_endpoint_override: None,
+                ws_endpoint_override: None,
             },
             HashMap::new(),
         )
@@ -738,6 +739,7 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
                 credential_profile: None,
                 arm_live_trading: false,
                 broker_endpoint_override: None,
+                ws_endpoint_override: None,
             },
             HashMap::new(),
         )
@@ -995,6 +997,7 @@ fn on_tick(ctx, tick) {
                 credential_profile: None,
                 arm_live_trading: false,
                 broker_endpoint_override: None,
+                ws_endpoint_override: None,
             },
             HashMap::new(),
         )

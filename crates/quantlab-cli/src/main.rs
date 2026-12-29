@@ -5,8 +5,8 @@ use hyper::body::Bytes;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use quantlab_core::{
-    AssetClass, BarConsolidator, DataProvenance, ExecutionConfig, MarketEvent, Resolution,
-    StrategyLanguage,
+    AssetClass, BarConsolidator, BarFillMode, DataProvenance, ExecutionConfig, MarketEvent,
+    Resolution, StrategyLanguage,
 };
 use quantlab_data::DataCatalog;
 use quantlab_engine::{
@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.0 headless quantitative trading CLI"
+    about = "QuantLab v3.0.1 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -86,6 +86,9 @@ enum DataAction {
         file: PathBuf,
         #[arg(long)]
         name: String,
+        /// Explicit ticker symbol fallback when source rows omit a `symbol` column.
+        #[arg(long)]
+        symbol: Option<String>,
         #[arg(long, default_value = "equity")]
         asset_class: String,
         #[arg(long, default_value = "minute")]
@@ -156,6 +159,18 @@ enum BacktestAction {
         /// Optional JSON object of parameter overrides.
         #[arg(long)]
         params_json: Option<String>,
+        /// Override starting portfolio cash ($).
+        #[arg(long)]
+        initial_cash: Option<f64>,
+        /// Override taker/default commission fee in bps.
+        #[arg(long)]
+        fee_bps: Option<f64>,
+        /// Override market/stop slippage in bps.
+        #[arg(long)]
+        slippage_bps: Option<f64>,
+        /// Override fill model (`close`, `next_open`, or `midpoint`).
+        #[arg(long)]
+        fill_mode: Option<String>,
         /// Optional path to write standalone HTML tearsheet report.
         #[arg(long)]
         html_out: Option<PathBuf>,
@@ -193,6 +208,12 @@ enum PaperAction {
         venue: String,
         #[arg(long, default_value = "simulated_tick")]
         feed: String,
+        /// OS Keyring credential profile name for API-based broker venues.
+        #[arg(long)]
+        credential_profile: Option<String>,
+        /// Explicitly arm live real-capital trading (required for live venues).
+        #[arg(long, default_value_t = false)]
+        arm_live: bool,
     },
     /// Inspect running paper/live sessions.
     Status {
@@ -385,6 +406,7 @@ async fn run() -> Result<()> {
             DataAction::Import {
                 file,
                 name,
+                symbol,
                 asset_class,
                 resolution,
             } => {
@@ -395,11 +417,23 @@ async fn run() -> Result<()> {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("data.csv");
+                let default_sym = symbol
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_uppercase())
+                    .unwrap_or_else(|| {
+                        name.split(['-', '_'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name)
+                            .to_uppercase()
+                    });
                 let (info, report) = catalog.import_file(
                     &name,
                     "Imported via quantlab-cli",
                     fname,
-                    &name.to_uppercase(),
+                    &default_sym,
                     ac,
                     res,
                     DataProvenance::RealHistorical,
@@ -409,7 +443,10 @@ async fn run() -> Result<()> {
                 emit_output(
                     cli.json,
                     &json!({ "dataset": info, "validation": report }),
-                    format!("Imported '{}' ({} rows)", info.name, info.row_count),
+                    format!(
+                        "Imported '{}' (default symbol {}, {} rows)",
+                        info.name, default_sym, info.row_count
+                    ),
                 );
             }
             DataAction::Fetch {
@@ -567,6 +604,10 @@ async fn run() -> Result<()> {
                 dataset,
                 params,
                 params_json,
+                initial_cash,
+                fee_bps,
+                slippage_bps,
+                fill_mode,
                 html_out,
                 min_sharpe,
                 max_drawdown,
@@ -577,12 +618,35 @@ async fn run() -> Result<()> {
                 let catalog = DataCatalog::open(&data_dir)?;
                 let (info, events) = catalog.load_events(&dataset)?;
                 let parameters = parse_param_overrides(&params, params_json.as_deref())?;
+                let mut execution = ExecutionConfig::default();
+                if let Some(cash) = initial_cash {
+                    execution.initial_cash = cash.max(1.0);
+                }
+                if let Some(fee) = fee_bps {
+                    execution.fee_bps = fee;
+                }
+                if let Some(slip) = slippage_bps {
+                    execution.slippage_bps = slip.max(0.0);
+                }
+                if let Some(fm) = fill_mode {
+                    execution.bar_fill_mode = match fm.trim().to_ascii_lowercase().as_str() {
+                        "same_bar_close" | "samebarclose" | "close" => BarFillMode::SameBarClose,
+                        "next_bar_open" | "nextbaropen" | "next_open" | "open" => {
+                            BarFillMode::NextBarOpen
+                        }
+                        other => {
+                            return Err(anyhow!(
+                                "Unsupported --fill-mode '{other}' (expected next_open or close)"
+                            ));
+                        }
+                    };
+                }
                 let req = BacktestRequest {
                     run_id: None,
                     project_id: proj.id.clone(),
                     dataset: info.name.clone(),
                     parameters,
-                    execution: ExecutionConfig::default(),
+                    execution,
                     risk: None,
                     benchmark_symbol: None,
                 };
@@ -673,18 +737,25 @@ async fn run() -> Result<()> {
                 symbol,
                 venue,
                 feed,
+                credential_profile,
+                arm_live,
             } => {
+                let mut body = json!({
+                    "project_id": project,
+                    "symbol": symbol,
+                    "execution_venue": venue,
+                    "feed_source": feed,
+                    "arm_live_trading": arm_live,
+                });
+                if let Some(prof) = credential_profile {
+                    body["credential_profile"] = json!(prof);
+                }
                 let resp = daemon_request(
                     &cli.server_url,
                     &data_dir,
                     Method::POST,
                     "/api/paper",
-                    Some(json!({
-                        "project_id": project,
-                        "symbol": symbol,
-                        "execution_venue": venue,
-                        "feed_source": feed,
-                    })),
+                    Some(body),
                 )
                 .await?;
                 emit_output(

@@ -12,6 +12,7 @@ pub mod optimizer;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;
+pub mod primitives;
 pub mod reconcile;
 pub mod recorder;
 pub mod report;

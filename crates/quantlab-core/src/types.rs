@@ -307,6 +307,8 @@ pub struct OrderRequest {
     #[serde(default)]
     pub post_only: bool,
     #[serde(default)]
+    pub td_mode: Option<String>,
+    #[serde(default)]
     pub tag: String,
 }
 
@@ -327,6 +329,7 @@ impl OrderRequest {
             oco_group: None,
             time_in_force: TimeInForce::Gtc,
             post_only: false,
+            td_mode: None,
             tag: String::new(),
         }
     }

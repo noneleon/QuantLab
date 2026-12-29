@@ -1,0 +1,14 @@
+name = "Dynamic Universe & Calendar Rotation (Python QCAlgorithm)"
+description = "Cross-sectional momentum rotation using NYSE ExchangeCalendar schedule rules, dynamic Coarse/Fine universe selection, and rolling history() windows."
+language = "python"
+entry_file = "main.py"
+default_dataset = "synth-us-daily"
+resolution = "daily"
+tags = ["python", "universe", "calendar", "schedule", "history"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+top_n = 2
+lookback_bars = 10
+min_dollar_volume = 1000.0
+target_gross = 0.90

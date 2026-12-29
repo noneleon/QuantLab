@@ -58,7 +58,12 @@ export function PaperTradingPage() {
   const [venue, setVenue] = useState<ExecutionVenue>("local_paper");
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [feedSource, setFeedSource] = useState<
-    "simulated_tick" | "binance_ws" | "binance_hft_l2"
+    | "simulated_tick"
+    | "binance_ws"
+    | "binance_hft_l2"
+    | "bybit_ws"
+    | "okx_ws"
+    | "alpaca_ws"
   >("simulated_tick");
   const [tickMs, setTickMs] = useState(50);
   const [startPx, setStartPx] = useState(68500);
@@ -699,7 +704,13 @@ export function PaperTradingPage() {
                   value={feedSource}
                   onChange={(e) =>
                     setFeedSource(
-                      e.target.value as "simulated_tick" | "binance_ws" | "binance_hft_l2"
+                      e.target.value as
+                        | "simulated_tick"
+                        | "binance_ws"
+                        | "binance_hft_l2"
+                        | "bybit_ws"
+                        | "okx_ws"
+                        | "alpaca_ws"
                     )
                   }
                 >
@@ -708,6 +719,9 @@ export function PaperTradingPage() {
                     Binance Vision HFT L2 (depth5@100ms + aggTrade)
                   </option>
                   <option value="binance_ws">Binance Vision L1 bookTicker WS</option>
+                  <option value="bybit_ws">Bybit V5 Public WS (L2 + Ticker)</option>
+                  <option value="okx_ws">OKX V5 Public WS (books5 + Ticker)</option>
+                  <option value="alpaca_ws">Alpaca Markets WS (IEX Quotes + Trades)</option>
                 </select>
               </div>
               <div className="form-row" style={{ width: 84 }}>

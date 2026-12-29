@@ -1084,3 +1084,109 @@ fn on_orderbook(ctx, ob) {
     // Dollar depth impact relative to top bid 101.0: (101.0 - 100.45) * 10 = $5.50
     assert!((rec.fills[1].slippage - 5.50).abs() < 1e-6);
 }
+
+#[test]
+fn v301_runtime_order_rate_and_cancel_ratio_throttling_allows_flatten() {
+    use quantlab_core::{OrderRequest, OrderSide, OrderStatus, OrderType, TimeInForce};
+    use quantlab_engine::matching::MatchingEngine;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::risk::RiskGate;
+
+    let mut risk_cfg = RiskConfig::default();
+    risk_cfg.max_orders_per_sec = 2;
+    risk_cfg.max_orders_per_min = 3;
+    risk_cfg.max_cancel_to_fill_ratio = 2.0;
+    risk_cfg.cancel_ratio_min_orders = 2;
+    let risk = RiskGate::new(risk_cfg, 100_000.0);
+    let exec = ExecutionConfig::default();
+    let mut portfolio = PortfolioAccountant::new(100_000.0);
+    let mut matcher = MatchingEngine::new(exec);
+
+    // First 2 non-reducing buys inside 1 second succeed
+    let t0 = 1_700_000_000_000_000_000_i64;
+    for i in 0..2 {
+        let req = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+        let (ord, fill) = matcher.submit_order(
+            req,
+            t0 + i * 100_000_000,
+            100.0,
+            None,
+            false,
+            &risk,
+            &mut portfolio,
+        );
+        assert_eq!(ord.status, OrderStatus::Filled);
+        assert!(fill.is_some());
+    }
+    // 3rd order in same second MUST be rate-throttled!
+    let req3 = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    let (ord3, _) = matcher.submit_order(
+        req3,
+        t0 + 200_000_000,
+        100.0,
+        None,
+        false,
+        &risk,
+        &mut portfolio,
+    );
+    assert_eq!(ord3.status, OrderStatus::RiskRejected);
+    assert!(ord3
+        .reject_reason
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("rate"));
+
+    // Risk-reducing / kill-switch-flatten sell MUST bypass throttling even inside the same second!
+    let mut flat = OrderRequest::simple("AAPL".into(), OrderSide::Sell, OrderType::Market, 2.0);
+    flat.time_in_force = TimeInForce::Ioc;
+    flat.tag = "kill-switch-flatten".into();
+    let (ord_flat, _) = matcher.submit_order(
+        flat,
+        t0 + 250_000_000,
+        100.0,
+        None,
+        false,
+        &risk,
+        &mut portfolio,
+    );
+    assert_eq!(ord_flat.status, OrderStatus::Filled);
+    assert!(
+        portfolio
+            .positions
+            .get("AAPL")
+            .map(|p| p.quantity.abs())
+            .unwrap_or(0.0)
+            < 1e-9
+    );
+
+    // Advance 2s so per-sec resets, test per-min (3 total non-reducing allowed: 2 already used -> 1 left)
+    let t1 = t0 + 2_000_000_000;
+    let req4 = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    let (ord4, _) = matcher.submit_order(req4, t1, 100.0, None, false, &risk, &mut portfolio);
+    assert_eq!(ord4.status, OrderStatus::Filled);
+    let req5 = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    let (ord5, _) = matcher.submit_order(
+        req5,
+        t1 + 2_000_000_000,
+        100.0,
+        None,
+        false,
+        &risk,
+        &mut portfolio,
+    );
+    assert_eq!(ord5.status, OrderStatus::RiskRejected);
+
+    // Advance 61s, inflate cancels -> cancel-to-fill ratio guard triggers!
+    let t2 = t1 + 65_000_000_000;
+    for _ in 0..20 {
+        risk.record_cancel();
+    }
+    let req6 = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 1.0);
+    let (ord6, _) = matcher.submit_order(req6, t2, 100.0, None, false, &risk, &mut portfolio);
+    assert_eq!(ord6.status, OrderStatus::RiskRejected);
+    assert!(ord6
+        .reject_reason
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("cancel-to-fill"));
+}

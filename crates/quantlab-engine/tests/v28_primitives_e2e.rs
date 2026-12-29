@@ -342,3 +342,106 @@ fn on_bar(ctx, bar) {
     assert!(res.deflated_sharpe_ratio >= 0.0 && res.deflated_sharpe_ratio <= 1.0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn v301_paper_session_supports_history_schedule_rules_and_universe_selection() {
+    use chrono::Timelike;
+    use quantlab_engine::ibkr::{ExecutionVenue, IbkrConfig};
+    use quantlab_engine::{MarketFeedSource, PaperDeployRequest, PaperEngineManager};
+
+    let now_utc = chrono::Utc::now();
+    let hh = now_utc.hour();
+    let mm = now_utc.minute();
+    let code = format!(
+        r#"
+fn initialize(ctx) {{
+    ctx.set_calendar("crypto24x7");
+    ctx.schedule_rule("live_now", "every_trading_day", "at:{hh:02}:{mm:02}", "crypto24x7");
+    ctx.register_universe(2, 1, 0.0, 0.0);
+    ctx.state_set("hist_logged", 0);
+    ctx.state_set("sched_logged", 0);
+}}
+
+fn on_universe_selection(ctx, candidates) {{
+    let out = [];
+    if candidates.len() > 0 {{
+        out.push(candidates[0].symbol);
+    }}
+    out
+}}
+
+fn on_securities_changed(ctx, added, removed) {{
+    ctx.log("PAPER_UNIVERSE_CHANGED=" + added.len().to_string());
+}}
+
+fn on_schedule(ctx, name) {{
+    if name == "live_now" && ctx.state_int("sched_logged", 0) == 0 {{
+        ctx.state_set("sched_logged", 1);
+        ctx.log("PAPER_SCHED_FIRED=" + name);
+    }}
+}}
+
+fn on_tick(ctx, tick) {{
+    let h = ctx.history(tick.symbol, 1, "minute");
+    if h.len() >= 1 && ctx.state_int("hist_logged", 0) == 0 {{
+        ctx.state_set("hist_logged", 1);
+        ctx.log("PAPER_HISTORY_OK n=" + h.len().to_string());
+    }}
+}}
+"#
+    );
+    let (mut proj, dir) = temp_project("paper_v28", StrategyLanguage::Rhai, "main.rhai", &code);
+    proj.manifest.resolution = Resolution::Tick;
+    let mgr = PaperEngineManager::new();
+    let snap = mgr
+        .deploy(
+            proj.clone(),
+            dir.clone(),
+            repo_runtime_dir(),
+            PaperDeployRequest {
+                project_id: proj.id.clone(),
+                symbol: "BTCUSDT".into(),
+                execution_venue: ExecutionVenue::LocalPaper,
+                feed_source: MarketFeedSource::SimulatedTick,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 15,
+                start_price: 68000.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: None,
+                ibkr: IbkrConfig::default(),
+                credential_profile: None,
+                arm_live_trading: false,
+                broker_endpoint_override: None,
+                ws_endpoint_override: None,
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut joined = String::new();
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let cur = mgr.get(&snap.id).unwrap();
+        joined = cur
+            .logs
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.contains("PAPER_HISTORY_OK") && joined.contains("PAPER_SCHED_FIRED=live_now") {
+            break;
+        }
+    }
+    let _ = mgr.stop(&snap.id).await;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        joined.contains("PAPER_HISTORY_OK"),
+        "Expected live paper history() hit, logs: {joined}"
+    );
+    assert!(
+        joined.contains("PAPER_SCHED_FIRED=live_now"),
+        "Expected live paper scheduled rule fire, logs: {joined}"
+    );
+}

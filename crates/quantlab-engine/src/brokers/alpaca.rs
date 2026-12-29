@@ -1,7 +1,8 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use quantlab_core::{
-    now_ns, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position, TimeInForce,
+    now_ns, parse_timestamp_ns, Fill, Order, OrderRequest, OrderSide, OrderStatus, OrderType,
+    Position, TimeInForce,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -38,14 +39,211 @@ fn map_alpaca_status(raw: &str) -> OrderStatus {
     }
 }
 
+fn parse_alpaca_order(val: &Value) -> Option<Order> {
+    let ex_id = val.get("id")?.as_str()?;
+    let sym = val.get("symbol")?.as_str()?.to_uppercase();
+    let side = if val.get("side").and_then(|x| x.as_str()) == Some("sell") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let otype = match val.get("type").and_then(|x| x.as_str()).unwrap_or("limit") {
+        "market" => OrderType::Market,
+        "stop" => OrderType::Stop,
+        "stop_limit" => OrderType::StopLimit,
+        "trailing_stop" => OrderType::TrailingStop,
+        _ => OrderType::Limit,
+    };
+    let tif = match val
+        .get("time_in_force")
+        .and_then(|x| x.as_str())
+        .unwrap_or("gtc")
+    {
+        "ioc" => TimeInForce::Ioc,
+        "fok" => TimeInForce::Fok,
+        "day" => TimeInForce::Day,
+        _ => TimeInForce::Gtc,
+    };
+    let ts_ns = val
+        .get("updated_at")
+        .or_else(|| val.get("submitted_at"))
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_timestamp_ns(s))
+        .unwrap_or_else(now_ns);
+    Some(Order {
+        id: format!("alp-{ex_id}"),
+        client_order_id: val
+            .get("client_order_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        symbol: sym,
+        side,
+        order_type: otype,
+        quantity: val
+            .get("qty")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        filled_qty: val
+            .get("filled_qty")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        avg_fill_price: val
+            .get("filled_avg_price")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0),
+        limit_price: val
+            .get("limit_price")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok()),
+        stop_price: val
+            .get("stop_price")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok()),
+        trailing_amount: None,
+        trailing_pct: val
+            .get("trail_percent")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse().ok()),
+        take_profit: None,
+        stop_loss: None,
+        oco_group: None,
+        time_in_force: tif,
+        post_only: false,
+        queue_ahead_qty: 0.0,
+        effective_ts_ns: ts_ns,
+        pending_cancel_ts_ns: None,
+        status: map_alpaca_status(val.get("status").and_then(|x| x.as_str()).unwrap_or("new")),
+        fee: 0.0,
+        slippage: 0.0,
+        created_ts_ns: ts_ns,
+        updated_ts_ns: ts_ns,
+        reject_reason: None,
+        tag: String::new(),
+    })
+}
+
+fn parse_alpaca_activity_fill(val: &Value) -> Option<Fill> {
+    let act_id = val.get("id")?.as_str()?;
+    let oid = val
+        .get("order_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown");
+    let sym = val.get("symbol")?.as_str()?.to_uppercase();
+    let qty: f64 = val
+        .get("qty")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    if qty <= 0.0 {
+        return None;
+    }
+    let px: f64 = val
+        .get("price")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let side = if val.get("side").and_then(|x| x.as_str()) == Some("sell") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let ts_ns = val
+        .get("transaction_time")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_timestamp_ns(s))
+        .unwrap_or_else(now_ns);
+    Some(Fill {
+        fill_id: format!("alp-f-{act_id}"),
+        order_id: format!("alp-{oid}"),
+        symbol: sym,
+        side,
+        quantity: qty,
+        price: px,
+        fee: 0.0,
+        slippage: 0.0,
+        ts_ns,
+        realized_pnl: 0.0,
+        is_maker: false,
+    })
+}
+
+/// Decodes an Alpaca `trade_updates` private WebSocket frame into a normalized `BrokerEvent`.
+pub fn parse_alpaca_ws_event(raw_json: &str) -> Option<BrokerEvent> {
+    let v: Value = serde_json::from_str(raw_json).ok()?;
+    if v.get("stream").and_then(|x| x.as_str()) != Some("trade_updates") {
+        return None;
+    }
+    let data = v.get("data")?;
+    let ev_name = data.get("event")?.as_str()?;
+    let order_val = data.get("order")?;
+    match ev_name {
+        "partial_fill" | "fill" => {
+            let ord = parse_alpaca_order(order_val)?;
+            let qty: f64 = data
+                .get("qty")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(ord.filled_qty);
+            let px: f64 = data
+                .get("price")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(ord.avg_fill_price);
+            let exec_id = data
+                .get("execution_id")
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}-{qty:.8}", ord.id));
+            let ts_ns = data
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .and_then(|s| parse_timestamp_ns(s))
+                .unwrap_or_else(now_ns);
+            Some(BrokerEvent::Fill(Fill {
+                fill_id: format!("alp-ws-{exec_id}"),
+                order_id: ord.id,
+                symbol: ord.symbol,
+                side: ord.side,
+                quantity: qty,
+                price: px,
+                fee: 0.0,
+                slippage: 0.0,
+                ts_ns,
+                realized_pnl: 0.0,
+                is_maker: false,
+            }))
+        }
+        "new" | "accepted" | "canceled" | "cancelled" | "rejected" | "expired" => {
+            let mut ord = parse_alpaca_order(order_val)?;
+            ord.status = map_alpaca_status(ev_name);
+            Some(BrokerEvent::OrderUpdate(ord))
+        }
+        _ => None,
+    }
+}
+
 pub struct AlpacaAdapter {
     venue: ExecutionVenue,
     creds: BrokerCredentials,
     base_url: String,
+    ws_url: String,
     arm_live_trading: bool,
     connected: bool,
     account_id: Option<String>,
     open_orders: BTreeMap<String, Order>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
+    ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ws_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for AlpacaAdapter {
+    fn drop(&mut self) {
+        self.stop_ws_task();
+    }
 }
 
 impl AlpacaAdapter {
@@ -59,11 +257,132 @@ impl AlpacaAdapter {
             venue,
             creds,
             base_url: base_url.trim_end_matches('/').to_string(),
+            ws_url: venue.default_ws_url().to_string(),
             arm_live_trading,
             connected: false,
             account_id: None,
             open_orders: BTreeMap::new(),
+            event_rx: None,
+            ws_stop_tx: None,
+            ws_task: None,
         }
+    }
+
+    pub fn with_ws_url(mut self, ws_url: String) -> Self {
+        self.ws_url = ws_url;
+        self
+    }
+
+    fn stop_ws_task(&mut self) {
+        if let Some(tx) = self.ws_stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = self.ws_task.take() {
+            h.abort();
+        }
+    }
+
+    fn spawn_private_ws(&mut self) {
+        self.stop_ws_task();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<BrokerEvent>(256);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        self.event_rx = Some(ev_rx);
+        self.ws_stop_tx = Some(stop_tx);
+
+        let ws_url = self.ws_url.clone();
+        let creds = self.creds.clone();
+        let venue_label = self.venue.label().to_string();
+        self.ws_task = Some(tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                match tokio_tungstenite::connect_async(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let (mut write, mut read) = ws_stream.split();
+                        let auth = json!({
+                            "action": "authenticate",
+                            "data": {
+                                "key_id": creds.api_key,
+                                "secret_key": creds.api_secret,
+                            }
+                        });
+                        let _ = write.send(Message::Text(auth.to_string().into())).await;
+                        let listen = json!({
+                            "action": "listen",
+                            "data": {
+                                "streams": ["trade_updates"]
+                            }
+                        });
+                        let _ = write.send(Message::Text(listen.to_string().into())).await;
+
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if let Some(ev) = parse_alpaca_ws_event(&txt) {
+                                                let _ = ev_tx.send(ev).await;
+                                            }
+                                        }
+                                        Some(Ok(Message::Binary(bin))) => {
+                                            if let Ok(txt) = std::str::from_utf8(&bin) {
+                                                if let Some(ev) = parse_alpaca_ws_event(txt) {
+                                                    let _ = ev_tx.send(ev).await;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            if !*stop_rx.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Disconnected(format!(
+                                                    "{venue_label} trade_updates WS closed"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        Some(Err(err)) => {
+                                            if !*stop_rx.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                                    "{venue_label} trade_updates WS error: {err}"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !*stop_rx.borrow() {
+                            let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                "{venue_label} trade_updates WS connect failed: {err}"
+                            )));
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }));
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
@@ -210,11 +529,14 @@ impl BrokerAdapter for AlpacaAdapter {
     async fn connect(&mut self) -> Result<BrokerAccountSnapshot> {
         let acct = self.fetch_account().await?;
         self.account_id = Some(acct.account_id.clone());
+        self.spawn_private_ws();
         self.connected = true;
         Ok(acct)
     }
 
     async fn disconnect(&mut self) -> Result<()> {
+        self.stop_ws_task();
+        self.event_rx = None;
         self.connected = false;
         Ok(())
     }
@@ -370,18 +692,54 @@ impl BrokerAdapter for AlpacaAdapter {
 
     async fn reconcile(&mut self) -> Result<BrokerReconciliation> {
         let acct = self.fetch_account().await?;
+        let mut warnings = Vec::new();
+        let mut open = Vec::new();
+
+        match self.call("GET", "/v2/orders?status=open", None).await {
+            Ok(val) => {
+                if let Some(arr) = val.as_array() {
+                    self.open_orders.clear();
+                    for item in arr {
+                        if let Some(ord) = parse_alpaca_order(item) {
+                            if ord.status.is_open() {
+                                self.open_orders.insert(ord.id.clone(), ord.clone());
+                                open.push(ord);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("Alpaca open orders reconcile failed: {err}"));
+                open = self.open_orders.values().cloned().collect();
+            }
+        }
+
+        let mut recent_fills = Vec::new();
+        match self.call("GET", "/v2/account/activities/FILL", None).await {
+            Ok(val) => {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(f) = parse_alpaca_activity_fill(item) {
+                            recent_fills.push(f);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("Alpaca fills reconcile failed: {err}"));
+            }
+        }
+
         Ok(BrokerReconciliation {
             account: acct,
-            open_orders: self.open_orders.values().cloned().collect(),
-            recent_fills: Vec::new(),
-            warnings: Vec::new(),
+            open_orders: open,
+            recent_fills,
+            warnings,
         })
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
-        if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-        }
-        Ok(None)
+        Ok(crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await)
     }
 }

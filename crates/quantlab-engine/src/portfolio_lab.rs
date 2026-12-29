@@ -65,6 +65,8 @@ pub struct StrategyAllocationItem {
     pub run_id: String,
     pub project_id: String,
     pub project_name: String,
+    #[serde(default)]
+    pub primary_symbol: String,
     pub weight: f64,
     pub standalone_return_pct: f64,
     pub standalone_sharpe: f64,
@@ -115,6 +117,18 @@ pub struct MetaPortfolioSpec {
     pub execution: ExecutionConfig,
     #[serde(default)]
     pub risk: Option<RiskConfig>,
+    #[serde(default)]
+    pub execution_venue: crate::ibkr::ExecutionVenue,
+    #[serde(default)]
+    pub feed_source: crate::adapters::MarketFeedSource,
+    #[serde(default)]
+    pub credential_profile: Option<String>,
+    #[serde(default)]
+    pub arm_live_trading: bool,
+    #[serde(default)]
+    pub broker_endpoint_override: Option<String>,
+    #[serde(default)]
+    pub ws_endpoint_override: Option<String>,
     pub created_at: String,
 }
 
@@ -598,10 +612,22 @@ pub fn combine_backtest_portfolios(
     let mut allocations = Vec::with_capacity(n);
     for (i, r) in runs.iter().enumerate() {
         avg_standalone_dd += target_weights[i] * r.metrics.max_drawdown_pct;
+        let primary_symbol = r
+            .parameters
+            .get("symbol")
+            .or_else(|| r.parameters.get("leg_a"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_uppercase())
+            .or_else(|| r.chart_bars.first().map(|b| b.symbol.to_uppercase()))
+            .or_else(|| r.fills.first().map(|f| f.symbol.to_uppercase()))
+            .or_else(|| r.orders.first().map(|o| o.symbol.to_uppercase()))
+            .unwrap_or_default();
         allocations.push(StrategyAllocationItem {
             run_id: r.id.clone(),
             project_id: r.project_id.clone(),
             project_name: r.project_name.clone(),
+            primary_symbol,
             weight: target_weights[i],
             standalone_return_pct: r.metrics.total_return_pct,
             standalone_sharpe: r.metrics.sharpe_ratio,

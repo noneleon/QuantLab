@@ -367,17 +367,70 @@ pub fn parse_binance_user_stream_event(raw_json: &str) -> Option<BrokerEvent> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingSpotBracket {
+    symbol: String,
+    exit_side: OrderSide,
+    target_qty: f64,
+    filled_qty: f64,
+    take_profit: Option<f64>,
+    stop_loss: Option<f64>,
+    cid: String,
+}
+
+fn side_key(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+fn strip_binance_prefix(order_id: &str) -> &str {
+    order_id
+        .strip_prefix("bn-")
+        .or_else(|| order_id.strip_prefix("bf-"))
+        .unwrap_or(order_id)
+}
+
+fn url_encode_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 struct BinanceRestCore {
     venue: ExecutionVenue,
     is_futures: bool,
     creds: BrokerCredentials,
     base_url: String,
+    ws_url: String,
+    keepalive_interval: Duration,
     arm_live_trading: bool,
     connected: bool,
     account_id: Option<String>,
     listen_key: Option<String>,
     open_orders: BTreeMap<String, Order>,
+    active_quotes: BTreeMap<(String, &'static str, String), String>,
+    pending_spot_brackets: BTreeMap<String, PendingSpotBracket>,
+    event_tx: Option<tokio::sync::mpsc::Sender<BrokerEvent>>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
+    ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ws_task: Option<tokio::task::JoinHandle<()>>,
+    keepalive_task: Option<tokio::task::JoinHandle<()>>,
     seq: u64,
+}
+
+impl Drop for BinanceRestCore {
+    fn drop(&mut self) {
+        self.stop_background_tasks();
+    }
 }
 
 impl BinanceRestCore {
@@ -393,12 +446,39 @@ impl BinanceRestCore {
             is_futures,
             creds,
             base_url: base_url.trim_end_matches('/').to_string(),
+            ws_url: venue.default_ws_url().trim_end_matches('/').to_string(),
+            keepalive_interval: Duration::from_secs(25 * 60),
             arm_live_trading,
             connected: false,
             account_id: None,
             listen_key: None,
             open_orders: BTreeMap::new(),
+            active_quotes: BTreeMap::new(),
+            pending_spot_brackets: BTreeMap::new(),
+            event_tx: None,
+            event_rx: None,
+            ws_stop_tx: None,
+            ws_task: None,
+            keepalive_task: None,
             seq: 0,
+        }
+    }
+
+    fn emit_warning(&self, msg: String) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.try_send(BrokerEvent::Warning(msg));
+        }
+    }
+
+    fn stop_background_tasks(&mut self) {
+        if let Some(tx) = self.ws_stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = self.ws_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.keepalive_task.take() {
+            h.abort();
         }
     }
 
@@ -604,6 +684,134 @@ impl BinanceRestCore {
         }
     }
 
+    fn spawn_user_stream_and_keepalive(&mut self) {
+        self.stop_background_tasks();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<BrokerEvent>(256);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        self.event_tx = Some(ev_tx.clone());
+        self.event_rx = Some(ev_rx);
+        self.ws_stop_tx = Some(stop_tx);
+
+        let Some(listen_key) = self.listen_key.clone() else {
+            return;
+        };
+
+        // 1. Background PUT listenKey keepalive task (25-minute default)
+        let ka_base = self.base_url.clone();
+        let ka_path = self.listen_key_path().to_string();
+        let ka_key = self.creds.api_key.clone();
+        let ka_lk = listen_key.clone();
+        let ka_interval = self.keepalive_interval;
+        let ka_tx = ev_tx.clone();
+        let mut ka_stop = stop_rx.clone();
+        let venue_label = self.venue.label().to_string();
+        self.keepalive_task = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ka_interval);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = ka_stop.changed() => {
+                        if *ka_stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let url = format!("{ka_base}{ka_path}?listenKey={ka_lk}");
+                        let headers = [("X-MBX-APIKEY", ka_key.as_str())];
+                        match http_request("PUT", &url, &headers, None, Some(Duration::from_secs(10))).await {
+                            Ok(resp) if resp.is_success() => {}
+                            Ok(resp) => {
+                                let _ = ka_tx.try_send(BrokerEvent::Warning(format!(
+                                    "{venue_label} listenKey keepalive failed HTTP {}: {}",
+                                    resp.status,
+                                    resp.text_lossy()
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = ka_tx.try_send(BrokerEvent::Warning(format!(
+                                    "{venue_label} listenKey keepalive error: {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+
+        // 2. Private User Data WebSocket reader with exponential-backoff reconnect
+        let ws_endpoint = format!("{}/{listen_key}", self.ws_url.trim_end_matches('/'));
+        let ws_label = self.venue.label().to_string();
+        let mut ws_stop = stop_rx;
+        self.ws_task = Some(tokio::spawn(async move {
+            use futures_util::StreamExt;
+            use tokio_tungstenite::tungstenite::Message;
+
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if *ws_stop.borrow() {
+                    break;
+                }
+                match tokio_tungstenite::connect_async(&ws_endpoint).await {
+                    Ok((ws_stream, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let (_, mut read) = ws_stream.split();
+                        loop {
+                            tokio::select! {
+                                _ = ws_stop.changed() => {
+                                    if *ws_stop.borrow() {
+                                        return;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            if let Some(ev) = parse_binance_user_stream_event(&txt) {
+                                                let _ = ev_tx.send(ev).await;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            if !*ws_stop.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Disconnected(format!(
+                                                    "{ws_label} user-data stream closed"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        Some(Err(err)) => {
+                                            if !*ws_stop.borrow() {
+                                                let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                                    "{ws_label} user-data stream error: {err}"
+                                                )));
+                                            }
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !*ws_stop.borrow() {
+                            let _ = ev_tx.try_send(BrokerEvent::Warning(format!(
+                                "{ws_label} user-data WS connect failed: {err}"
+                            )));
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = ws_stop.changed() => {
+                        if *ws_stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }));
+    }
+
     fn parse_order_response(&self, req: &OrderRequest, cid: &str, val: &Value) -> Order {
         let ts_ns = now_ns();
         let ex_id = val
@@ -662,8 +870,177 @@ impl BinanceRestCore {
         let acct = self.fetch_account().await?;
         self.account_id = Some(acct.account_id.clone());
         self.create_listen_key().await;
+        self.spawn_user_stream_and_keepalive();
         self.connected = true;
         Ok(acct)
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        self.stop_background_tasks();
+        self.event_rx = None;
+        self.event_tx = None;
+        self.listen_key = None;
+        self.connected = false;
+        Ok(())
+    }
+
+    async fn submit_futures_bracket_legs(
+        &self,
+        symbol: &str,
+        exit_side: OrderSide,
+        qty: f64,
+        tp: Option<f64>,
+        sl: Option<f64>,
+        cid: &str,
+    ) {
+        let side = side_key(exit_side).to_string();
+        if let Some(tp_px) = tp {
+            let params = vec![
+                ("symbol".to_string(), symbol.to_uppercase()),
+                ("side".to_string(), side.clone()),
+                ("type".to_string(), "TAKE_PROFIT_MARKET".to_string()),
+                ("quantity".to_string(), fmt_num(qty)),
+                ("stopPrice".to_string(), fmt_num(tp_px)),
+                ("reduceOnly".to_string(), "true".to_string()),
+                ("newClientOrderId".to_string(), format!("{cid}-tp")),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            if let Err(err) = self
+                .signed_request("POST", self.order_path(), &params)
+                .await
+            {
+                self.emit_warning(format!(
+                    "Binance Futures TP bracket leg rejected for {symbol} ({cid}): {err}"
+                ));
+            }
+        }
+        if let Some(sl_px) = sl {
+            let params = vec![
+                ("symbol".to_string(), symbol.to_uppercase()),
+                ("side".to_string(), side),
+                ("type".to_string(), "STOP_MARKET".to_string()),
+                ("quantity".to_string(), fmt_num(qty)),
+                ("stopPrice".to_string(), fmt_num(sl_px)),
+                ("reduceOnly".to_string(), "true".to_string()),
+                ("newClientOrderId".to_string(), format!("{cid}-sl")),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            if let Err(err) = self
+                .signed_request("POST", self.order_path(), &params)
+                .await
+            {
+                self.emit_warning(format!(
+                    "Binance Futures SL bracket leg rejected for {symbol} ({cid}): {err}"
+                ));
+            }
+        }
+    }
+
+    async fn submit_spot_exit_bracket(&self, pending: &PendingSpotBracket) {
+        let exit_side_str = side_key(pending.exit_side).to_string();
+        if let (Some(tp), Some(sl)) = (pending.take_profit, pending.stop_loss) {
+            let params = vec![
+                ("symbol".to_string(), pending.symbol.to_uppercase()),
+                ("side".to_string(), exit_side_str),
+                ("quantity".to_string(), fmt_num(pending.target_qty)),
+                ("price".to_string(), fmt_num(tp)),
+                ("stopPrice".to_string(), fmt_num(sl)),
+                ("stopLimitPrice".to_string(), fmt_num(sl)),
+                ("stopLimitTimeInForce".to_string(), "GTC".to_string()),
+                (
+                    "listClientOrderId".to_string(),
+                    format!("{}-oco", pending.cid),
+                ),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            if let Err(err) = self
+                .signed_request("POST", "/api/v3/orderList/oco", &params)
+                .await
+            {
+                self.emit_warning(format!(
+                    "Binance Spot OCO exit bracket rejected for {} ({}): {err}",
+                    pending.symbol, pending.cid
+                ));
+            }
+        } else if let Some(tp) = pending.take_profit {
+            let mut tp_req = OrderRequest::simple(
+                pending.symbol.clone(),
+                pending.exit_side,
+                OrderType::Limit,
+                pending.target_qty,
+            );
+            tp_req.limit_price = Some(tp);
+            let params = build_binance_order_params(
+                &tp_req,
+                false,
+                timestamp_ms(),
+                &format!("{}-tp", pending.cid),
+            );
+            if let Err(err) = self
+                .signed_request("POST", self.order_path(), &params)
+                .await
+            {
+                self.emit_warning(format!(
+                    "Binance Spot TP exit rejected for {} ({}): {err}",
+                    pending.symbol, pending.cid
+                ));
+            }
+        } else if let Some(sl) = pending.stop_loss {
+            let mut sl_req = OrderRequest::simple(
+                pending.symbol.clone(),
+                pending.exit_side,
+                OrderType::Stop,
+                pending.target_qty,
+            );
+            sl_req.stop_price = Some(sl);
+            let params = build_binance_order_params(
+                &sl_req,
+                false,
+                timestamp_ms(),
+                &format!("{}-sl", pending.cid),
+            );
+            if let Err(err) = self
+                .signed_request("POST", self.order_path(), &params)
+                .await
+            {
+                self.emit_warning(format!(
+                    "Binance Spot SL exit rejected for {} ({}): {err}",
+                    pending.symbol, pending.cid
+                ));
+            }
+        }
+    }
+
+    async fn maybe_trigger_spot_bracket(&mut self, ev: &BrokerEvent) {
+        if self.is_futures || self.pending_spot_brackets.is_empty() {
+            return;
+        }
+        let trigger_id = match ev {
+            BrokerEvent::Fill(f) => {
+                if let Some(pb) = self.pending_spot_brackets.get_mut(&f.order_id) {
+                    pb.filled_qty += f.quantity;
+                    (pb.filled_qty + 1e-12 >= pb.target_qty).then(|| f.order_id.clone())
+                } else {
+                    None
+                }
+            }
+            BrokerEvent::OrderUpdate(o) if o.status == OrderStatus::Filled => self
+                .pending_spot_brackets
+                .contains_key(&o.id)
+                .then(|| o.id.clone()),
+            BrokerEvent::OrderUpdate(o)
+                if matches!(o.status, OrderStatus::Cancelled | OrderStatus::RiskRejected) =>
+            {
+                self.pending_spot_brackets.remove(&o.id);
+                None
+            }
+            _ => None,
+        };
+        if let Some(oid) = trigger_id {
+            if let Some(pending) = self.pending_spot_brackets.remove(&oid) {
+                self.submit_spot_exit_bracket(&pending).await;
+            }
+        }
     }
 
     async fn submit_order(&mut self, req: &OrderRequest) -> Result<Order> {
@@ -683,55 +1060,39 @@ impl BinanceRestCore {
             self.open_orders.insert(ord.id.clone(), ord.clone());
         }
 
-        // Attach bracket TP/SL protective exit legs if requested
+        // Attach bracket TP/SL safely:
+        // - Futures: `reduceOnly=true` TAKE_PROFIT_MARKET / STOP_MARKET with explicit warning on error
+        // - Spot: defer OCO submission until parent entry reaches `Filled` (avoid unbacked exit orders)
         if req.take_profit.is_some() || req.stop_loss.is_some() {
             let exit_side = match req.side {
                 OrderSide::Buy => OrderSide::Sell,
                 OrderSide::Sell => OrderSide::Buy,
             };
-            if let Some(tp) = req.take_profit {
-                let mut tp_req = OrderRequest::simple(
-                    req.symbol.clone(),
+            if self.is_futures {
+                self.submit_futures_bracket_legs(
+                    &req.symbol,
                     exit_side,
-                    OrderType::Limit,
                     req.quantity,
-                );
-                tp_req.limit_price = Some(tp);
-                tp_req.tag = format!("{}:tp", req.tag);
-                let _ = self
-                    .signed_request(
-                        "POST",
-                        self.order_path(),
-                        &build_binance_order_params(
-                            &tp_req,
-                            self.is_futures,
-                            timestamp_ms(),
-                            &format!("{cid}-tp"),
-                        ),
-                    )
-                    .await;
-            }
-            if let Some(sl) = req.stop_loss {
-                let mut sl_req = OrderRequest::simple(
-                    req.symbol.clone(),
+                    req.take_profit,
+                    req.stop_loss,
+                    &cid,
+                )
+                .await;
+            } else {
+                let pending = PendingSpotBracket {
+                    symbol: req.symbol.to_uppercase(),
                     exit_side,
-                    OrderType::Stop,
-                    req.quantity,
-                );
-                sl_req.stop_price = Some(sl);
-                sl_req.tag = format!("{}:sl", req.tag);
-                let _ = self
-                    .signed_request(
-                        "POST",
-                        self.order_path(),
-                        &build_binance_order_params(
-                            &sl_req,
-                            self.is_futures,
-                            timestamp_ms(),
-                            &format!("{cid}-sl"),
-                        ),
-                    )
-                    .await;
+                    target_qty: req.quantity,
+                    filled_qty: ord.filled_qty,
+                    take_profit: req.take_profit,
+                    stop_loss: req.stop_loss,
+                    cid,
+                };
+                if ord.status == OrderStatus::Filled {
+                    self.submit_spot_exit_bracket(&pending).await;
+                } else {
+                    self.pending_spot_brackets.insert(ord.id.clone(), pending);
+                }
             }
         }
         Ok(ord)
@@ -746,32 +1107,186 @@ impl BinanceRestCore {
         ask_size: f64,
         tag: &str,
     ) -> Result<Vec<Order>> {
-        let _ = self.cancel_all(Some(symbol)).await;
+        let sym_u = symbol.to_uppercase();
         let mut placed = Vec::new();
-        if let Some(bp) = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0) {
-            let mut req =
-                OrderRequest::simple(symbol.into(), OrderSide::Buy, OrderType::Limit, bid_size);
-            req.limit_price = Some(bp);
-            req.post_only = true;
-            req.tag = tag.to_string();
-            placed.push(self.submit_order(&req).await?);
+        let bid_target = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0);
+        let ask_target = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0);
+
+        let bid_key = (sym_u.clone(), "BUY", tag.to_string());
+        let ask_key = (sym_u.clone(), "SELL", tag.to_string());
+        let existing_bid = self.active_quotes.get(&bid_key).cloned();
+        let existing_ask = self.active_quotes.get(&ask_key).cloned();
+
+        // Cancel sides that are being pulled
+        if bid_target.is_none() {
+            if let Some(old_id) = existing_bid.as_deref() {
+                let _ = self.cancel_order(old_id).await;
+                self.active_quotes.remove(&bid_key);
+            }
         }
-        if let Some(ap) = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0) {
-            let mut req =
-                OrderRequest::simple(symbol.into(), OrderSide::Sell, OrderType::Limit, ask_size);
-            req.limit_price = Some(ap);
+        if ask_target.is_none() {
+            if let Some(old_id) = existing_ask.as_deref() {
+                let _ = self.cancel_order(old_id).await;
+                self.active_quotes.remove(&ask_key);
+            }
+        }
+
+        // Futures batch-create path when placing two fresh quotes simultaneously
+        if self.is_futures
+            && existing_bid.is_none()
+            && existing_ask.is_none()
+            && bid_target.is_some()
+            && ask_target.is_some()
+        {
+            let bp = bid_target.unwrap();
+            let ap = ask_target.unwrap();
+            self.seq += 1;
+            let bid_cid = format!("ql-q-{}-b", self.seq);
+            self.seq += 1;
+            let ask_cid = format!("ql-q-{}-a", self.seq);
+            let batch = serde_json::json!([
+                {
+                    "symbol": sym_u,
+                    "side": "BUY",
+                    "type": "LIMIT",
+                    "timeInForce": "GTX",
+                    "quantity": fmt_num(bid_size),
+                    "price": fmt_num(bp),
+                    "newClientOrderId": bid_cid,
+                },
+                {
+                    "symbol": sym_u,
+                    "side": "SELL",
+                    "type": "LIMIT",
+                    "timeInForce": "GTX",
+                    "quantity": fmt_num(ask_size),
+                    "price": fmt_num(ap),
+                    "newClientOrderId": ask_cid,
+                }
+            ]);
+            let params = vec![
+                (
+                    "batchOrders".to_string(),
+                    url_encode_value(&batch.to_string()),
+                ),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            let val = self
+                .signed_request("POST", "/fapi/v1/batchOrders", &params)
+                .await?;
+            if let Some(arr) = val.as_array() {
+                for (idx, item) in arr.iter().enumerate() {
+                    let (side, px, sz, cid, qkey) = if idx == 0 {
+                        (
+                            OrderSide::Buy,
+                            bp,
+                            bid_size,
+                            bid_cid.as_str(),
+                            bid_key.clone(),
+                        )
+                    } else {
+                        (
+                            OrderSide::Sell,
+                            ap,
+                            ask_size,
+                            ask_cid.as_str(),
+                            ask_key.clone(),
+                        )
+                    };
+                    let mut req = OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, sz);
+                    req.limit_price = Some(px);
+                    req.post_only = true;
+                    req.tag = tag.to_string();
+                    let ord = self.parse_order_response(&req, cid, item);
+                    if ord.status.is_open() {
+                        self.open_orders.insert(ord.id.clone(), ord.clone());
+                    }
+                    self.active_quotes.insert(qkey, ord.id.clone());
+                    placed.push(ord);
+                }
+                return Ok(placed);
+            }
+        }
+
+        for (side, target_px, sz, existing_id, qkey) in [
+            (OrderSide::Buy, bid_target, bid_size, existing_bid, bid_key),
+            (OrderSide::Sell, ask_target, ask_size, existing_ask, ask_key),
+        ] {
+            let Some(px) = target_px else {
+                continue;
+            };
+            let mut req = OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, sz);
+            req.limit_price = Some(px);
             req.post_only = true;
             req.tag = tag.to_string();
-            placed.push(self.submit_order(&req).await?);
+
+            if let Some(old_id) = existing_id {
+                let clean_id = strip_binance_prefix(&old_id).to_string();
+                self.seq += 1;
+                let cid = format!("ql-q-{}-{}", timestamp_ms(), self.seq);
+                if self.is_futures {
+                    let params = vec![
+                        ("symbol".to_string(), sym_u.clone()),
+                        ("orderId".to_string(), clean_id),
+                        ("side".to_string(), side_key(side).to_string()),
+                        ("quantity".to_string(), fmt_num(sz)),
+                        ("price".to_string(), fmt_num(px)),
+                        ("timestamp".to_string(), timestamp_ms().to_string()),
+                    ];
+                    match self.signed_request("PUT", "/fapi/v1/order", &params).await {
+                        Ok(val) => {
+                            let ord = self.parse_order_response(&req, &cid, &val);
+                            self.open_orders.remove(&old_id);
+                            if ord.status.is_open() {
+                                self.open_orders.insert(ord.id.clone(), ord.clone());
+                            }
+                            self.active_quotes.insert(qkey, ord.id.clone());
+                            placed.push(ord);
+                            continue;
+                        }
+                        Err(err) => {
+                            self.emit_warning(format!(
+                                "Binance Futures PUT amend failed for {old_id}, falling back to submit: {err}"
+                            ));
+                        }
+                    }
+                } else {
+                    let mut params = build_binance_order_params(&req, false, timestamp_ms(), &cid);
+                    params.push(("cancelReplaceMode".to_string(), "ALLOW_FAILURE".to_string()));
+                    params.push(("cancelOrderId".to_string(), clean_id));
+                    match self
+                        .signed_request("POST", "/api/v3/order/cancelReplace", &params)
+                        .await
+                    {
+                        Ok(val) => {
+                            let new_val = val.get("newOrderResponse").unwrap_or(&val);
+                            let ord = self.parse_order_response(&req, &cid, new_val);
+                            self.open_orders.remove(&old_id);
+                            if ord.status.is_open() {
+                                self.open_orders.insert(ord.id.clone(), ord.clone());
+                            }
+                            self.active_quotes.insert(qkey, ord.id.clone());
+                            placed.push(ord);
+                            continue;
+                        }
+                        Err(err) => {
+                            self.emit_warning(format!(
+                                "Binance Spot cancelReplace failed for {old_id}, falling back to submit: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let ord = self.submit_order(&req).await?;
+            self.active_quotes.insert(qkey, ord.id.clone());
+            placed.push(ord);
         }
         Ok(placed)
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
-        let clean_id = order_id
-            .strip_prefix("bn-")
-            .or_else(|| order_id.strip_prefix("bf-"))
-            .unwrap_or(order_id);
+        let clean_id = strip_binance_prefix(order_id);
         let sym = self
             .open_orders
             .get(order_id)
@@ -788,6 +1303,7 @@ impl BinanceRestCore {
             o.status = OrderStatus::Cancelled;
             o.updated_ts_ns = now_ns();
         }
+        self.active_quotes.retain(|_, v| v != order_id);
         Ok(())
     }
 
@@ -804,6 +1320,7 @@ impl BinanceRestCore {
             cancelled += res.as_array().map(Vec::len).unwrap_or(1);
             let sym_u = sym.to_uppercase();
             self.open_orders.retain(|_, o| o.symbol != sym_u);
+            self.active_quotes.retain(|(s, _, _), _| s != &sym_u);
         } else {
             let syms: Vec<String> = self
                 .open_orders
@@ -826,6 +1343,7 @@ impl BinanceRestCore {
                 }
             }
             self.open_orders.clear();
+            self.active_quotes.clear();
         }
         Ok(cancelled)
     }
@@ -900,6 +1418,14 @@ impl BinanceRestCore {
             warnings: Vec::new(),
         })
     }
+
+    async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
+        let ev = crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await;
+        if let Some(ref e) = ev {
+            self.maybe_trigger_spot_bracket(e).await;
+        }
+        Ok(ev)
+    }
 }
 
 pub struct BinanceSpotAdapter {
@@ -916,6 +1442,16 @@ impl BinanceSpotAdapter {
         Self {
             core: BinanceRestCore::new(venue, false, creds, base_url, arm_live_trading),
         }
+    }
+
+    pub fn with_ws_url(mut self, ws_url: String) -> Self {
+        self.core.ws_url = ws_url.trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.core.keepalive_interval = interval.max(Duration::from_millis(50));
+        self
     }
 }
 
@@ -940,9 +1476,7 @@ impl BrokerAdapter for BinanceSpotAdapter {
         self.core.connect().await
     }
     async fn disconnect(&mut self) -> Result<()> {
-        self.core.connected = false;
-        self.core.listen_key = None;
-        Ok(())
+        self.core.disconnect().await
     }
     async fn subscribe_market_data(&mut self, _symbols: &[String], _depth_l2: bool) -> Result<()> {
         Ok(())
@@ -976,10 +1510,7 @@ impl BrokerAdapter for BinanceSpotAdapter {
         self.core.reconcile().await
     }
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
-        if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-        }
-        Ok(None)
+        self.core.poll_event(wait).await
     }
 }
 
@@ -997,6 +1528,16 @@ impl BinanceUsdmFuturesAdapter {
         Self {
             core: BinanceRestCore::new(venue, true, creds, base_url, arm_live_trading),
         }
+    }
+
+    pub fn with_ws_url(mut self, ws_url: String) -> Self {
+        self.core.ws_url = ws_url.trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.core.keepalive_interval = interval.max(Duration::from_millis(50));
+        self
     }
 }
 
@@ -1021,9 +1562,7 @@ impl BrokerAdapter for BinanceUsdmFuturesAdapter {
         self.core.connect().await
     }
     async fn disconnect(&mut self) -> Result<()> {
-        self.core.connected = false;
-        self.core.listen_key = None;
-        Ok(())
+        self.core.disconnect().await
     }
     async fn subscribe_market_data(&mut self, _symbols: &[String], _depth_l2: bool) -> Result<()> {
         Ok(())
@@ -1057,9 +1596,6 @@ impl BrokerAdapter for BinanceUsdmFuturesAdapter {
         self.core.reconcile().await
     }
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
-        if !wait.is_zero() {
-            tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-        }
-        Ok(None)
+        self.core.poll_event(wait).await
     }
 }

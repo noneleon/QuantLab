@@ -1,0 +1,15 @@
+name = "ONNX Microstructure Alpha (Rhai μs)"
+description = "Sub-millisecond tick strategy scoring live OFI z-score, L1 order-book imbalance, and microprice divergence through an in-process Rust ONNX Runtime linear model."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-ticks"
+resolution = "tick"
+tags = ["rhai", "onnx", "ml", "microstructure", "hft"]
+updated_at = "2026-12-29T00:00:00Z"
+
+[parameters]
+symbol = "BTCUSDT"
+order_qty = 0.05
+max_inventory = 0.25
+entry_threshold = 0.65
+exit_threshold = 0.10

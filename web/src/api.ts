@@ -156,7 +156,14 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
 };
 
 export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2";
-export type MarketFeedSource = "simulated_tick" | "binance_ws" | "binance_hft_l2" | "ibkr_tws";
+export type MarketFeedSource =
+  | "simulated_tick"
+  | "binance_ws"
+  | "binance_hft_l2"
+  | "bybit_ws"
+  | "okx_ws"
+  | "alpaca_ws"
+  | "ibkr_tws";
 
 export interface SymbolProperties {
   symbol: string;
@@ -692,6 +699,7 @@ export interface PortfolioCombineResult {
     run_id: string;
     project_id?: string;
     project_name: string;
+    primary_symbol?: string;
     weight: number;
     standalone_return_pct: number;
     standalone_sharpe: number;
@@ -723,6 +731,12 @@ export interface MetaPortfolioSpec {
   }[];
   execution?: ExecutionConfig;
   risk?: RiskConfig | null;
+  execution_venue?: ExecutionVenue;
+  feed_source?: MarketFeedSource;
+  credential_profile?: string | null;
+  arm_live_trading?: boolean;
+  broker_endpoint_override?: string | null;
+  ws_endpoint_override?: string | null;
   created_at: string;
 }
 
