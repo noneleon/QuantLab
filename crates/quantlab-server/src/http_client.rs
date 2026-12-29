@@ -121,6 +121,15 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
 /// SSRF-guarded async HTTP/HTTPS GET client resolving and verifying every target/redirect IP
 /// against `validate_outbound_ip`.
 pub async fn http_get_public_bytes(url: &str, allow_loopback: bool) -> Result<Vec<u8>> {
+    http_get_public_bytes_with_headers(url, &[], allow_loopback).await
+}
+
+/// SSRF-guarded async HTTP/HTTPS GET client with optional custom request headers (e.g. Alpaca API keys).
+pub async fn http_get_public_bytes_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    allow_loopback: bool,
+) -> Result<Vec<u8>> {
     let mut current_url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let uri: Uri = current_url
@@ -146,14 +155,18 @@ pub async fn http_get_public_bytes(url: &str, allow_loopback: bool) -> Result<Ve
             format!("{host}:{port}")
         };
 
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method("GET")
             .uri(path_and_query)
             .header("Host", &host_header)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
-            .header("Connection", "close")
+            .header("Connection", "close");
+        for &(hk, hv) in extra_headers {
+            builder = builder.header(hk, hv);
+        }
+        let req = builder
             .body(Empty::<Bytes>::new())
             .context("Failed to construct HTTP GET request")?;
 
@@ -853,6 +866,415 @@ pub async fn fetch_perp_funding_history(
     Ok(all)
 }
 
+fn json_f64_opt(v: Option<&Value>) -> f64 {
+    v.and_then(|x| {
+        x.as_f64()
+            .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+    })
+    .filter(|n| n.is_finite())
+    .unwrap_or(0.0)
+}
+
+/// Parses Bybit V5 `/v5/market/tickers?category=option&baseCoin={BTC|ETH|SOL}` into an `OptionChainSnapshot`.
+pub fn parse_bybit_options_snapshot(
+    base_coin: &str,
+    body: &[u8],
+    ts_ns: i64,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let val: Value = serde_json::from_slice(body).context("Invalid Bybit options JSON")?;
+    let list = val
+        .pointer("/result/list")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Missing result.list in Bybit options response"))?;
+    let mut contracts = Vec::with_capacity(list.len());
+    let mut und_px = 0.0_f64;
+    let base_u = base_coin.trim().to_uppercase();
+    for item in list {
+        let Some(sym_raw) = item.get("symbol").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let Some(spec) = quantlab_core::parse_option_symbol(sym_raw) else {
+            continue;
+        };
+        let u = json_f64_opt(item.get("underlyingPrice"));
+        if u > 0.0 {
+            und_px = u;
+        }
+        let bid = json_f64_opt(item.get("bid1Price"));
+        let ask = json_f64_opt(item.get("ask1Price"));
+        let bid_size = json_f64_opt(item.get("bid1Size"));
+        let ask_size = json_f64_opt(item.get("ask1Size"));
+        let volume = json_f64_opt(item.get("volume24h"));
+        let open_interest = json_f64_opt(item.get("openInterest"));
+        let mark_iv = json_f64_opt(item.get("markIv"));
+        let delta = json_f64_opt(item.get("delta"));
+        let gamma = json_f64_opt(item.get("gamma"));
+        let vega = json_f64_opt(item.get("vega"));
+        let theta = json_f64_opt(item.get("theta"));
+        let greeks = if delta != 0.0 || gamma != 0.0 || vega != 0.0 || theta != 0.0 {
+            Some(quantlab_core::OptionGreeks {
+                delta,
+                gamma,
+                theta_per_day: theta,
+                vega_per_vol_pt: vega,
+                rho: 0.0,
+                vanna: 0.0,
+                volga: 0.0,
+            })
+        } else {
+            None
+        };
+        contracts.push(quantlab_core::OptionContractQuote {
+            symbol: sym_raw.to_uppercase(),
+            underlying: spec.underlying,
+            expiry_ymd: spec.expiry_ymd,
+            expiry_ts_ns: spec.expiry_ts_ns,
+            strike: spec.strike,
+            right: spec.right,
+            exercise_style: spec.exercise_style,
+            settlement: spec.settlement,
+            multiplier: spec.multiplier,
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+            volume,
+            open_interest,
+            mark_iv,
+            greeks,
+        });
+    }
+    if und_px <= 0.0 {
+        und_px = contracts.first().map(|c| c.strike).unwrap_or(1.0).max(1e-6);
+    }
+    Ok(quantlab_core::OptionChainSnapshot {
+        underlying: base_u,
+        ts_ns,
+        underlying_price: und_px,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.0,
+        contracts,
+    })
+}
+
+/// Parses OKX V5 `/api/v5/public/opt-summary` merged with `/api/v5/market/tickers?instType=OPTION`.
+pub fn parse_okx_options_snapshot(
+    uly: &str,
+    summary_body: &[u8],
+    tickers_body: &[u8],
+    ts_ns: i64,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let sum_val: Value =
+        serde_json::from_slice(summary_body).context("Invalid OKX opt-summary JSON")?;
+    let tik_val: Value =
+        serde_json::from_slice(tickers_body).context("Invalid OKX option tickers JSON")?;
+    let mut ticker_map: std::collections::HashMap<String, &Value> =
+        std::collections::HashMap::new();
+    if let Some(arr) = tik_val.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("instId").and_then(|s| s.as_str()) {
+                ticker_map.insert(id.to_uppercase(), item);
+            }
+        }
+    }
+    let data = sum_val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Missing data array in OKX opt-summary response"))?;
+    let und_root = uly.split('-').next().unwrap_or(uly).trim().to_uppercase();
+    let mut und_px = 0.0_f64;
+    let mut contracts = Vec::with_capacity(data.len());
+    for item in data {
+        let Some(inst_id) = item.get("instId").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let inst_u = inst_id.to_uppercase();
+        // OKX symbols like `BTC-USD-261226-95000-C` normalize to `BTC-20261226-95000-C`.
+        let parsed = quantlab_core::parse_option_symbol(&inst_u).or_else(|| {
+            let parts: Vec<&str> = inst_u.split('-').collect();
+            if parts.len() == 5 && parts[2].len() == 6 {
+                let compact = format!("{}-20{}-{}-{}", parts[0], parts[2], parts[3], parts[4]);
+                quantlab_core::parse_option_symbol(&compact)
+            } else {
+                None
+            }
+        });
+        let Some(spec) = parsed else {
+            continue;
+        };
+        let t_opt = ticker_map.get(&inst_u).copied();
+        let bid = t_opt.map(|t| json_f64_opt(t.get("bidPx"))).unwrap_or(0.0);
+        let ask = t_opt.map(|t| json_f64_opt(t.get("askPx"))).unwrap_or(0.0);
+        let bid_size = t_opt.map(|t| json_f64_opt(t.get("bidSz"))).unwrap_or(0.0);
+        let ask_size = t_opt.map(|t| json_f64_opt(t.get("askSz"))).unwrap_or(0.0);
+        let volume = t_opt.map(|t| json_f64_opt(t.get("vol24h"))).unwrap_or(0.0);
+        let u = json_f64_opt(item.get("fwdPx"));
+        if u > 0.0 {
+            und_px = u;
+        }
+        let mark_iv = json_f64_opt(item.get("markVol"));
+        let delta = json_f64_opt(item.get("delta"));
+        let gamma = json_f64_opt(item.get("gamma"));
+        let vega = json_f64_opt(item.get("vega"));
+        let theta = json_f64_opt(item.get("theta"));
+        contracts.push(quantlab_core::OptionContractQuote {
+            symbol: inst_u,
+            underlying: spec.underlying,
+            expiry_ymd: spec.expiry_ymd,
+            expiry_ts_ns: spec.expiry_ts_ns,
+            strike: spec.strike,
+            right: spec.right,
+            exercise_style: spec.exercise_style,
+            settlement: spec.settlement,
+            multiplier: spec.multiplier,
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+            volume,
+            open_interest: json_f64_opt(item.get("openInterest")),
+            mark_iv,
+            greeks: Some(quantlab_core::OptionGreeks {
+                delta,
+                gamma,
+                theta_per_day: theta,
+                vega_per_vol_pt: vega,
+                rho: 0.0,
+                vanna: 0.0,
+                volga: 0.0,
+            }),
+        });
+    }
+    if und_px <= 0.0 {
+        und_px = contracts.first().map(|c| c.strike).unwrap_or(1.0).max(1e-6);
+    }
+    Ok(quantlab_core::OptionChainSnapshot {
+        underlying: und_root,
+        ts_ns,
+        underlying_price: und_px,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.0,
+        contracts,
+    })
+}
+
+/// Parses Deribit `/api/v2/public/get_book_summary_by_currency?currency={BTC|ETH}&kind=option`.
+pub fn parse_deribit_options_snapshot(
+    currency: &str,
+    body: &[u8],
+    ts_ns: i64,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let val: Value = serde_json::from_slice(body).context("Invalid Deribit options JSON")?;
+    let list = val
+        .get("result")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Missing result array in Deribit options response"))?;
+    let cur_u = currency.trim().to_uppercase();
+    let mut und_px = 0.0_f64;
+    let mut contracts = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(name) = item.get("instrument_name").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let Some(spec) = quantlab_core::parse_option_symbol(name) else {
+            continue;
+        };
+        let u = json_f64_opt(item.get("underlying_price"));
+        if u > 0.0 {
+            und_px = u;
+        }
+        // Deribit quotes option prices in base coin; convert to quote USD when underlying price > 0.
+        let scale = if u > 0.0 { u } else { 1.0 };
+        let bid = json_f64_opt(item.get("bid_price")) * scale;
+        let ask = json_f64_opt(item.get("ask_price")) * scale;
+        let mark_iv_pct = json_f64_opt(item.get("mark_iv"));
+        let mark_iv = if mark_iv_pct > 2.0 {
+            mark_iv_pct / 100.0
+        } else {
+            mark_iv_pct
+        };
+        contracts.push(quantlab_core::OptionContractQuote {
+            symbol: name.to_uppercase(),
+            underlying: spec.underlying,
+            expiry_ymd: spec.expiry_ymd,
+            expiry_ts_ns: spec.expiry_ts_ns,
+            strike: spec.strike,
+            right: spec.right,
+            exercise_style: spec.exercise_style,
+            settlement: quantlab_core::SettlementKind::InverseCoin,
+            multiplier: spec.multiplier,
+            bid,
+            ask,
+            bid_size: 0.0,
+            ask_size: 0.0,
+            volume: json_f64_opt(item.get("volume")),
+            open_interest: json_f64_opt(item.get("open_interest")),
+            mark_iv,
+            greeks: None,
+        });
+    }
+    if und_px <= 0.0 {
+        und_px = contracts.first().map(|c| c.strike).unwrap_or(1.0).max(1e-6);
+    }
+    Ok(quantlab_core::OptionChainSnapshot {
+        underlying: cur_u,
+        ts_ns,
+        underlying_price: und_px,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.0,
+        contracts,
+    })
+}
+
+/// Parses Alpaca `/v1beta1/options/snapshots/{underlying_symbol}` into an `OptionChainSnapshot`.
+pub fn parse_alpaca_options_snapshot(
+    underlying: &str,
+    body: &[u8],
+    ts_ns: i64,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let val: Value = serde_json::from_slice(body).context("Invalid Alpaca options JSON")?;
+    let snaps = val
+        .get("snapshots")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("Missing snapshots object in Alpaca options response"))?;
+    let und_u = underlying.trim().to_uppercase();
+    let mut contracts = Vec::with_capacity(snaps.len());
+    for (occ_sym, snap) in snaps {
+        let parsed = quantlab_core::parse_option_symbol(occ_sym).or_else(|| {
+            let s = occ_sym.trim();
+            if s.len() > 15 && s.len() < 21 {
+                let split = s.len() - 15;
+                let root = &s[..split];
+                let tail = &s[split..];
+                if root.chars().all(|c| c.is_ascii_alphabetic())
+                    && tail.len() == 15
+                    && tail[..6].chars().all(|c| c.is_ascii_digit())
+                    && matches!(tail.as_bytes()[6], b'C' | b'P' | b'c' | b'p')
+                    && tail[7..].chars().all(|c| c.is_ascii_digit())
+                {
+                    let padded = format!("{root:<6}{tail}");
+                    return quantlab_core::parse_option_symbol(&padded);
+                }
+            }
+            None
+        });
+        let Some(spec) = parsed else {
+            continue;
+        };
+        let lq = snap.get("latestQuote");
+        let lt = snap.get("latestTrade");
+        let g = snap.get("greeks");
+        let greeks = g.map(|gv| quantlab_core::OptionGreeks {
+            delta: json_f64_opt(gv.get("delta")),
+            gamma: json_f64_opt(gv.get("gamma")),
+            theta_per_day: json_f64_opt(gv.get("theta")),
+            vega_per_vol_pt: json_f64_opt(gv.get("vega")),
+            rho: json_f64_opt(gv.get("rho")),
+            vanna: 0.0,
+            volga: 0.0,
+        });
+        contracts.push(quantlab_core::OptionContractQuote {
+            symbol: occ_sym.to_uppercase(),
+            underlying: spec.underlying,
+            expiry_ymd: spec.expiry_ymd,
+            expiry_ts_ns: spec.expiry_ts_ns,
+            strike: spec.strike,
+            right: spec.right,
+            exercise_style: spec.exercise_style,
+            settlement: spec.settlement,
+            multiplier: spec.multiplier,
+            bid: lq.map(|q| json_f64_opt(q.get("bp"))).unwrap_or(0.0),
+            ask: lq.map(|q| json_f64_opt(q.get("ap"))).unwrap_or(0.0),
+            bid_size: lq.map(|q| json_f64_opt(q.get("bs"))).unwrap_or(0.0),
+            ask_size: lq.map(|q| json_f64_opt(q.get("as"))).unwrap_or(0.0),
+            volume: lt.map(|t| json_f64_opt(t.get("s"))).unwrap_or(0.0),
+            open_interest: 0.0,
+            mark_iv: json_f64_opt(snap.get("impliedVolatility")),
+            greeks,
+        });
+    }
+    let und_px = contracts.first().map(|c| c.strike).unwrap_or(1.0).max(1e-6);
+    Ok(quantlab_core::OptionChainSnapshot {
+        underlying: und_u,
+        ts_ns,
+        underlying_price: und_px,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.0,
+        contracts,
+    })
+}
+
+/// Fetches a live option-chain snapshot from Bybit, OKX, Deribit, or authenticated Alpaca.
+pub async fn fetch_option_chain_snapshot(
+    provider: &str,
+    symbol: &str,
+    alpaca_creds: Option<(&str, &str)>,
+    loopback_base: Option<&str>,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let allow_loopback = loopback_base.is_some();
+    let ts_ns = quantlab_core::now_ns();
+    let prov = provider.to_ascii_lowercase();
+    let sym_clean = symbol.trim().to_uppercase();
+    match prov.as_str() {
+        "bybit_options" => {
+            let base_coin = sym_clean
+                .strip_suffix("USDT")
+                .or_else(|| sym_clean.strip_suffix("USD"))
+                .unwrap_or(&sym_clean);
+            let coin_enc = percent_encode_component(base_coin);
+            let base = loopback_base.unwrap_or("https://api.bybit.com");
+            let url = format!("{base}/v5/market/tickers?category=option&baseCoin={coin_enc}");
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            parse_bybit_options_snapshot(base_coin, &body, ts_ns)
+        }
+        "okx_options" => {
+            let uly = if sym_clean.contains('-') {
+                sym_clean.clone()
+            } else {
+                let root = sym_clean
+                    .strip_suffix("USDT")
+                    .or_else(|| sym_clean.strip_suffix("USD"))
+                    .unwrap_or(&sym_clean);
+                format!("{root}-USD")
+            };
+            let uly_enc = percent_encode_component(&uly);
+            let base = loopback_base.unwrap_or("https://www.okx.com");
+            let sum_url = format!("{base}/api/v5/public/opt-summary?uly={uly_enc}");
+            let tik_url = format!("{base}/api/v5/market/tickers?instType=OPTION&uly={uly_enc}");
+            let sum_body = http_get_public_bytes(&sum_url, allow_loopback).await?;
+            let tik_body = http_get_public_bytes(&tik_url, allow_loopback).await?;
+            parse_okx_options_snapshot(&uly, &sum_body, &tik_body, ts_ns)
+        }
+        "deribit_options" => {
+            let cur = sym_clean
+                .strip_suffix("USDT")
+                .or_else(|| sym_clean.strip_suffix("USD"))
+                .unwrap_or(&sym_clean);
+            let cur_enc = percent_encode_component(cur);
+            let base = loopback_base.unwrap_or("https://www.deribit.com");
+            let url = format!(
+                "{base}/api/v2/public/get_book_summary_by_currency?currency={cur_enc}&kind=option"
+            );
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            parse_deribit_options_snapshot(cur, &body, ts_ns)
+        }
+        "alpaca_options" => {
+            let (api_key, api_secret) = alpaca_creds
+                .ok_or_else(|| anyhow!("alpaca_options requires SecretVault credential_profile or APCA_API_KEY_ID / APCA_API_SECRET_KEY"))?;
+            let sym_enc = percent_encode_component(&sym_clean);
+            let base = loopback_base.unwrap_or("https://data.alpaca.markets");
+            let url = format!("{base}/v1beta1/options/snapshots/{sym_enc}?limit=200");
+            let headers = [
+                ("APCA-API-KEY-ID", api_key),
+                ("APCA-API-SECRET-KEY", api_secret),
+            ];
+            let body = http_get_public_bytes_with_headers(&url, &headers, allow_loopback).await?;
+            parse_alpaca_options_snapshot(&sym_clean, &body, ts_ns)
+        }
+        other => bail!("Unsupported option chain provider: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,6 +1459,35 @@ mod tests {
         assert_eq!(earns.len(), 2);
         assert!((earns[0].surprise_pct.unwrap() - 15.0).abs() < 1e-9);
         assert!(earns[1].eps_actual.is_none());
+    }
+
+    #[test]
+    fn option_chain_snapshot_parsers_handle_bybit_okx_deribit_and_alpaca() {
+        let ts = 1_700_000_000_000_000_000_i64;
+        let bybit = br#"{"result":{"list":[{"symbol":"BTC-26DEC26-95000-C","underlyingPrice":"96000","bid1Price":"2500","ask1Price":"2600","bid1Size":"1.5","ask1Size":"2.0","volume24h":"10","openInterest":"120","markIv":"0.52","delta":"0.55","gamma":"0.0001","vega":"85","theta":"-42"}]}}"#;
+        let by_snap = parse_bybit_options_snapshot("BTC", bybit, ts).unwrap();
+        assert_eq!(by_snap.underlying, "BTC");
+        assert_eq!(by_snap.contracts.len(), 1);
+        assert!((by_snap.contracts[0].strike - 95_000.0).abs() < 1e-6);
+        assert!((by_snap.contracts[0].mark_iv - 0.52).abs() < 1e-6);
+
+        let okx_sum = br#"{"data":[{"instId":"BTC-USD-261226-95000-C","fwdPx":"96100","markVol":"0.51","delta":"0.54","gamma":"0.0001","vega":"82","theta":"-40","openInterest":"75"}]}"#;
+        let okx_tik = br#"{"data":[{"instId":"BTC-USD-261226-95000-C","bidPx":"2400","askPx":"2550","bidSz":"3","askSz":"2","vol24h":"12"}]}"#;
+        let okx_snap = parse_okx_options_snapshot("BTC-USD", okx_sum, okx_tik, ts).unwrap();
+        assert_eq!(okx_snap.contracts.len(), 1);
+        assert!((okx_snap.contracts[0].bid - 2400.0).abs() < 1e-6);
+
+        let deribit = br#"{"result":[{"instrument_name":"BTC-26DEC26-95000-C","underlying_price":96000.0,"bid_price":0.025,"ask_price":0.027,"volume":5.0,"open_interest":400.0,"mark_iv":53.0}]}"#;
+        let dr_snap = parse_deribit_options_snapshot("BTC", deribit, ts).unwrap();
+        assert_eq!(dr_snap.contracts.len(), 1);
+        assert!((dr_snap.contracts[0].bid - 2400.0).abs() < 1e-3);
+        assert!((dr_snap.contracts[0].mark_iv - 0.53).abs() < 1e-6);
+
+        let alpaca = br#"{"snapshots":{"SPY261218C00580000":{"latestQuote":{"bp":12.5,"ap":12.8,"bs":10,"as":8},"latestTrade":{"s":4},"impliedVolatility":0.21,"greeks":{"delta":0.52,"gamma":0.03,"theta":-0.11,"vega":0.28,"rho":0.09}}}}"#;
+        let al_snap = parse_alpaca_options_snapshot("SPY", alpaca, ts).unwrap();
+        assert_eq!(al_snap.contracts.len(), 1);
+        assert!((al_snap.contracts[0].bid - 12.5).abs() < 1e-6);
+        assert!((al_snap.contracts[0].mark_iv - 0.21).abs() < 1e-6);
     }
 
     #[tokio::test]

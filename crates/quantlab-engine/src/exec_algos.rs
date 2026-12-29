@@ -506,10 +506,84 @@ impl ExecAlgoScheduler {
         to_cancel
     }
 
+    /// Exports one parent algo state (including exact RNG word position) for WAL persistence.
+    pub fn export_algo(&self, parent_id: &str) -> Option<ManagedAlgoSnapshot> {
+        self.algos.get(parent_id).map(|s| s.to_snapshot())
+    }
+
+    /// Exports all active and completed parent algo states for SQLite WAL crash recovery.
+    pub fn export_state(&self) -> ExecAlgoSchedulerState {
+        ExecAlgoSchedulerState {
+            algos: self
+                .algos
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_snapshot()))
+                .collect(),
+            order_to_parent: self.order_to_parent.clone(),
+            pending_self_fill_vol: self.pending_self_fill_vol.clone(),
+            next_seq: self.next_seq,
+        }
+    }
+
+    /// Restores persisted parent algo schedules and exact RNG cursors after restart.
+    pub fn restore_state(&mut self, state: ExecAlgoSchedulerState) {
+        self.algos = state
+            .algos
+            .into_iter()
+            .map(|(k, snap)| (k, ManagedAlgoState::from_snapshot(snap)))
+            .collect();
+        self.order_to_parent = state.order_to_parent;
+        self.pending_self_fill_vol = state.pending_self_fill_vol;
+        self.next_seq = state.next_seq.max(1);
+    }
+
     #[cfg(test)]
     fn seed_for(&self, parent_id: &str) -> Option<u64> {
         self.algos.get(parent_id).map(|s| s.seed)
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleBucketSnapshot {
+    pub due_ts_ns: TimestampNs,
+    pub target_cum_qty: f64,
+    pub dispatched: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ManagedAlgoSnapshot {
+    pub order: ParentAlgoOrder,
+    pub seed: u64,
+    #[serde(default)]
+    pub rng_word_pos: u128,
+    #[serde(default)]
+    pub schedule: Vec<ScheduleBucketSnapshot>,
+    #[serde(default)]
+    pub pending_pov_ext_vol: f64,
+    #[serde(default)]
+    pub next_replenish_ts_ns: TimestampNs,
+    #[serde(default)]
+    pub cum_exec_notional: f64,
+    #[serde(default)]
+    pub cum_exec_qty: f64,
+    #[serde(default)]
+    pub cum_mkt_notional: f64,
+    #[serde(default)]
+    pub cum_mkt_vol: f64,
+    #[serde(default)]
+    pub last_urgency_override: Option<ChildUrgency>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExecAlgoSchedulerState {
+    #[serde(default)]
+    pub algos: BTreeMap<String, ManagedAlgoSnapshot>,
+    #[serde(default)]
+    pub order_to_parent: HashMap<String, String>,
+    #[serde(default)]
+    pub pending_self_fill_vol: HashMap<String, f64>,
+    #[serde(default)]
+    pub next_seq: u64,
 }
 
 impl ManagedAlgoState {
@@ -526,6 +600,56 @@ impl ManagedAlgoState {
             cum_mkt_notional: 0.0,
             cum_mkt_vol: 0.0,
             last_urgency_override: None,
+        }
+    }
+
+    fn to_snapshot(&self) -> ManagedAlgoSnapshot {
+        ManagedAlgoSnapshot {
+            order: self.order.clone(),
+            seed: self.seed,
+            rng_word_pos: self.rng.get_word_pos(),
+            schedule: self
+                .schedule
+                .iter()
+                .map(|b| ScheduleBucketSnapshot {
+                    due_ts_ns: b.due_ts_ns,
+                    target_cum_qty: b.target_cum_qty,
+                    dispatched: b.dispatched,
+                })
+                .collect(),
+            pending_pov_ext_vol: self.pending_pov_ext_vol,
+            next_replenish_ts_ns: self.next_replenish_ts_ns,
+            cum_exec_notional: self.cum_exec_notional,
+            cum_exec_qty: self.cum_exec_qty,
+            cum_mkt_notional: self.cum_mkt_notional,
+            cum_mkt_vol: self.cum_mkt_vol,
+            last_urgency_override: self.last_urgency_override,
+        }
+    }
+
+    fn from_snapshot(snap: ManagedAlgoSnapshot) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(snap.seed);
+        rng.set_word_pos(snap.rng_word_pos);
+        Self {
+            order: snap.order,
+            seed: snap.seed,
+            rng,
+            schedule: snap
+                .schedule
+                .into_iter()
+                .map(|b| ScheduleBucket {
+                    due_ts_ns: b.due_ts_ns,
+                    target_cum_qty: b.target_cum_qty,
+                    dispatched: b.dispatched,
+                })
+                .collect(),
+            pending_pov_ext_vol: snap.pending_pov_ext_vol,
+            next_replenish_ts_ns: snap.next_replenish_ts_ns,
+            cum_exec_notional: snap.cum_exec_notional,
+            cum_exec_qty: snap.cum_exec_qty,
+            cum_mkt_notional: snap.cum_mkt_notional,
+            cum_mkt_vol: snap.cum_mkt_vol,
+            last_urgency_override: snap.last_urgency_override,
         }
     }
 }

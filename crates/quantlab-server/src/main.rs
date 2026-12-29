@@ -96,10 +96,18 @@ async fn main() -> Result<()> {
     );
     let paper = PaperEngineManager::new()
         .with_object_store_sink(store_sink)
+        .with_session_journal(db.clone())
         .with_secret_vault(vault.clone())
         .with_alert_dispatcher(alerts.clone())
         .with_archive_data_root(data_root.clone())
         .with_loopback_overrides(allow_loopback_test_overrides);
+    let crashed = paper.recover_on_startup();
+    if !crashed.is_empty() {
+        tracing::warn!(
+            "Recovered {} interrupted live/paper session(s) from SQLite WAL on startup",
+            crashed.len()
+        );
+    }
     let recorder = LiveFeedRecorderManager::new()
         .with_secret_vault(vault.clone())
         .with_loopback_overrides(allow_loopback_test_overrides);

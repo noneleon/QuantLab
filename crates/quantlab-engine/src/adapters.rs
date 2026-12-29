@@ -30,6 +30,8 @@ pub struct LiveMarketPacket {
     pub funding_rate_bps: Option<f64>,
     /// Next venue-scheduled funding settlement timestamp in epoch nanoseconds.
     pub next_funding_ts_ns: Option<i64>,
+    /// Optional live option chain snapshot emitted by option chain feeds/recorders.
+    pub option_chain: Option<std::sync::Arc<quantlab_core::OptionChainSnapshot>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +272,7 @@ pub async fn stream_binance_book_ticker_url(
                                     book_update_id: update_id,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()
@@ -388,6 +391,7 @@ pub async fn stream_binance_hft_l2_url(
                                 book_update_id: update_id,
                                 funding_rate_bps: None,
                                 next_funding_ts_ns: None,
+                                option_chain: None,
                             })
                             .await
                             .is_err()
@@ -433,6 +437,7 @@ pub async fn stream_binance_hft_l2_url(
                                 book_update_id: None,
                                 funding_rate_bps: None,
                                 next_funding_ts_ns: None,
+                                option_chain: None,
                             })
                             .await
                             .is_err()
@@ -596,6 +601,7 @@ pub async fn stream_bybit_public_ws_url(
                                 book_update_id: update_id,
                                 funding_rate_bps: None,
                                 next_funding_ts_ns: None,
+                                option_chain: None,
                             })
                             .await
                             .is_err()
@@ -656,6 +662,7 @@ pub async fn stream_bybit_public_ws_url(
                                 book_update_id: None,
                                 funding_rate_bps,
                                 next_funding_ts_ns,
+                                option_chain: None,
                             })
                             .await
                             .is_err()
@@ -794,6 +801,7 @@ pub async fn stream_okx_public_ws_url(
                                     book_update_id: seq_id,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()
@@ -835,6 +843,7 @@ pub async fn stream_okx_public_ws_url(
                                     book_update_id: None,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()
@@ -951,6 +960,7 @@ pub async fn stream_alpaca_public_ws_url(
                                     book_update_id: None,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()
@@ -982,6 +992,7 @@ pub async fn stream_alpaca_public_ws_url(
                                     book_update_id: None,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()

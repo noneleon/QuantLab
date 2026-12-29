@@ -378,13 +378,14 @@ pub fn parse_binance_user_stream_event(raw_json: &str) -> Option<BrokerEvent> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PendingBinanceBracket {
     is_futures: bool,
     symbol: String,
     exit_side: OrderSide,
     target_qty: f64,
     filled_qty: f64,
+    #[serde(default)]
     seen_fill_ids: std::collections::HashSet<String>,
     take_profit: Option<f64>,
     stop_loss: Option<f64>,
@@ -1604,6 +1605,22 @@ impl BinanceRestCore {
         }
         Ok(ev)
     }
+
+    fn export_deferred_brackets(&self) -> BTreeMap<String, Value> {
+        self.pending_brackets
+            .iter()
+            .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|val| (k.clone(), val)))
+            .collect()
+    }
+
+    fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
+        for (oid, val) in brackets {
+            let pb: PendingBinanceBracket = serde_json::from_value(val.clone())?;
+            self.tracked_symbols.insert(pb.symbol.to_uppercase());
+            self.pending_brackets.insert(oid.clone(), pb);
+        }
+        Ok(())
+    }
 }
 
 pub struct BinanceSpotAdapter {
@@ -1690,6 +1707,12 @@ impl BrokerAdapter for BinanceSpotAdapter {
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
         self.core.poll_event(wait).await
     }
+    fn export_deferred_brackets(&self) -> BTreeMap<String, Value> {
+        self.core.export_deferred_brackets()
+    }
+    fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
+        self.core.restore_deferred_brackets(brackets)
+    }
 }
 
 pub struct BinanceUsdmFuturesAdapter {
@@ -1775,5 +1798,11 @@ impl BrokerAdapter for BinanceUsdmFuturesAdapter {
     }
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
         self.core.poll_event(wait).await
+    }
+    fn export_deferred_brackets(&self) -> BTreeMap<String, Value> {
+        self.core.export_deferred_brackets()
+    }
+    fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
+        self.core.restore_deferred_brackets(brackets)
     }
 }

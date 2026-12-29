@@ -23,9 +23,9 @@ use quantlab_engine::{
     run_backtest, run_factor_tearsheet_with_pit, run_hft_latency_sweep, run_monte_carlo,
     run_optimization, run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
     FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
-    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
-    OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
-    RecorderStartRequest, ResearchRequest,
+    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, LiveSessionJournal,
+    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
+    PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -242,9 +242,15 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
+        .route("/api/paper/persisted", get(list_persisted_paper_sessions))
         .route(
             "/api/paper/{id}",
             get(get_paper_session).delete(delete_paper_session),
+        )
+        .route("/api/paper/{id}/resume", post(resume_paper_session))
+        .route(
+            "/api/paper/{id}/flatten-orphans",
+            post(flatten_orphan_paper_session),
         )
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
@@ -1030,6 +1036,9 @@ struct FetchPublicDatasetReq {
     /// Automatically ingest splits, dividends, or perpetual 8h funding-rate schedules.
     #[serde(default = "default_true_flag")]
     pub include_actions: bool,
+    /// Optional OS Keyring credential profile ID for authenticated providers (e.g. `alpaca_options`).
+    #[serde(default)]
+    pub credential_profile: Option<String>,
     /// Optional loopback-only (`http://127.0.0.1:<port>`) base URL override for deterministic local/CI pagination tests.
     #[serde(default)]
     pub loopback_base_url: Option<String>,
@@ -1257,6 +1266,83 @@ async fn fetch_public_dataset(
     let append_to_existing = req.append_to_existing;
 
     match req.provider.to_ascii_lowercase().as_str() {
+        prov @ ("bybit_options" | "okx_options" | "deribit_options" | "alpaca_options") => {
+            let alpaca_creds: Option<(String, String)> = if prov == "alpaca_options" {
+                if let Some(pid) = req
+                    .credential_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let c = st.vault.load_broker_credentials(pid)?;
+                    Some((c.api_key, c.api_secret))
+                } else {
+                    let k = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
+                    let s = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
+                    if !k.is_empty() && !s.is_empty() {
+                        Some((k, s))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let creds_ref = alpaca_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
+            let snapshot = crate::http_client::fetch_option_chain_snapshot(
+                prov,
+                &raw_sym,
+                creds_ref,
+                loopback_base.as_deref(),
+            )
+            .await?;
+            let ds_name = req
+                .dataset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}-{}-options",
+                        prov.trim_end_matches("_options"),
+                        raw_sym.to_lowercase().replace(['/', '-'], "_")
+                    )
+                });
+            let cat = st.catalog.clone();
+            let desc = format!(
+                "Real option chain snapshot fetched from {prov} for {} ({} contracts)",
+                snapshot.underlying,
+                snapshot.contracts.len()
+            );
+            let mut chains = vec![snapshot];
+            if append_to_existing {
+                let ds_lookup = ds_name.clone();
+                if let Ok(existing) = tokio::task::spawn_blocking({
+                    let c = cat.clone();
+                    move || c.get(&ds_lookup)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                {
+                    if let Ok(mut prev) = quantlab_data::io::read_option_chains_parquet(
+                        std::path::Path::new(&existing.file_path),
+                    ) {
+                        prev.extend(chains);
+                        chains = prev;
+                    }
+                }
+            }
+            let info = tokio::task::spawn_blocking(move || {
+                cat.save_option_chains_dataset(
+                    &ds_name,
+                    &desc,
+                    quantlab_core::DataProvenance::RealHistorical,
+                    chains,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("option chain save failed: {e}"))??;
+            Ok(Json(serde_json::json!({ "dataset": info })))
+        }
         "binance" | "binance_vision" | "binance_futures" => {
             let is_futures = req.provider.eq_ignore_ascii_case("binance_futures");
             let mut sym = raw_sym.replace(['-', '/', '_'], "");
@@ -2215,6 +2301,16 @@ struct FetchIbkrDatasetReq {
     pub max_pages: Option<usize>,
     #[serde(default)]
     pub pacing_ms: Option<u64>,
+    #[serde(default)]
+    pub fetch_option_chain: bool,
+    #[serde(default)]
+    pub underlying_con_id: Option<i32>,
+    #[serde(default)]
+    pub max_expiries: Option<usize>,
+    #[serde(default)]
+    pub max_strikes: Option<usize>,
+    #[serde(default)]
+    pub spot_hint: Option<f64>,
 }
 
 fn default_ibkr_duration() -> String {
@@ -2246,6 +2342,38 @@ async fn fetch_ibkr_dataset(
                 .unwrap_or_default()
         }
     };
+    if req.fetch_option_chain {
+        let snapshot = quantlab_engine::fetch_ibkr_option_chain(
+            &cfg,
+            &raw_sym,
+            req.underlying_con_id.unwrap_or(0),
+            req.max_expiries.unwrap_or(2),
+            req.max_strikes.unwrap_or(8),
+            req.spot_hint.unwrap_or(0.0),
+        )
+        .await?;
+        let ds_name = req
+            .dataset_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ibkr-{}-options", raw_sym.to_lowercase()));
+        let desc = format!(
+            "IBKR TWS OCC option chain snapshot for {raw_sym} ({} contracts)",
+            snapshot.contracts.len()
+        );
+        let cat = st.catalog.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            cat.save_option_chains_dataset(
+                &ds_name,
+                &desc,
+                quantlab_core::DataProvenance::RealHistorical,
+                vec![snapshot],
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("IBKR option chain save failed: {e}"))??;
+        return Ok(Json(serde_json::json!({ "dataset": info })));
+    }
     let bar_lower = req.bar_size.to_ascii_lowercase();
     let tag_bar = bar_lower.replace(' ', "");
     let ds_name = req
@@ -2983,6 +3111,43 @@ async fn execute_hft_latency_sweep(
 
 async fn list_paper_sessions(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(st.paper.list()))
+}
+
+async fn list_persisted_paper_sessions(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(st.paper.list_persisted_sessions()))
+}
+
+async fn resume_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let st_bg = st.clone();
+    let sid = id.clone();
+    let (project, project_dir, store_map) = run_blocking(move || {
+        let rec = st_bg
+            .db
+            .get_session(&sid)?
+            .ok_or_else(|| anyhow::anyhow!("Persisted session not found: {sid}"))?;
+        let cfg: quantlab_engine::PersistedSessionConfig = serde_json::from_str(&rec.config_json)?;
+        let project = st_bg.projects.get_project(&cfg.deploy.project_id)?;
+        let project_dir = st_bg.projects.project_dir(&cfg.deploy.project_id)?;
+        let store_map = st_bg.db.load_object_store_map()?;
+        Ok((project, project_dir, store_map))
+    })
+    .await?;
+    let snap = st
+        .paper
+        .resume_session(&id, project, project_dir, st.runtime_dir.clone(), store_map)
+        .await?;
+    Ok(Json(json!(snap)))
+}
+
+async fn flatten_orphan_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.paper.flatten_orphan_session(&id).await?;
+    Ok(Json(json!(snap)))
 }
 
 async fn get_paper_session(

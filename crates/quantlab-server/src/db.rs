@@ -108,7 +108,34 @@ impl PlatformDb {
                 created_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_meta_portfolios_created_at ON meta_portfolios(created_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_meta_portfolios_created_at ON meta_portfolios(created_at DESC);
+             CREATE TABLE IF NOT EXISTS live_sessions (
+                session_id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                portfolio_snapshot_json TEXT NOT NULL,
+                risk_state_json TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_live_sessions_status ON live_sessions(status, updated_at DESC);
+             CREATE TABLE IF NOT EXISTS oms_order_journal (
+                session_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                venue_order_id TEXT,
+                parent_algo_id TEXT,
+                order_json TEXT NOT NULL,
+                deferred_bracket_json TEXT,
+                status TEXT NOT NULL,
+                updated_ts_ns INTEGER NOT NULL,
+                PRIMARY KEY (session_id, order_id)
+             );
+             CREATE TABLE IF NOT EXISTS algo_parent_snapshots (
+                session_id TEXT NOT NULL,
+                parent_id TEXT NOT NULL,
+                algo_state_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, parent_id)
+             );",
         )?;
 
         let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
@@ -527,6 +554,195 @@ impl PlatformDb {
     pub fn delete_meta_portfolio(&self, id: &str) -> Result<()> {
         let conn = self.write_conn.lock();
         conn.execute("DELETE FROM meta_portfolios WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+impl quantlab_engine::LiveSessionJournal for PlatformDb {
+    fn save_session(&self, rec: &quantlab_engine::LiveSessionRecord) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO live_sessions (
+                session_id, config_json, status, portfolio_snapshot_json,
+                risk_state_json, started_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                rec.session_id,
+                rec.config_json,
+                rec.status.as_str(),
+                rec.portfolio_snapshot_json,
+                rec.risk_state_json,
+                rec.started_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_session(&self, session_id: &str) -> Result<Option<quantlab_engine::LiveSessionRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, config_json, status, portfolio_snapshot_json,
+                    risk_state_json, started_at, updated_at
+             FROM live_sessions WHERE session_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![session_id], |r| {
+            let status_raw: String = r.get(2)?;
+            Ok(quantlab_engine::LiveSessionRecord {
+                session_id: r.get(0)?,
+                config_json: r.get(1)?,
+                status: quantlab_engine::LiveSessionStatus::parse_lossy(&status_raw),
+                portfolio_snapshot_json: r.get(3)?,
+                risk_state_json: r.get(4)?,
+                started_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_sessions(&self, limit: usize) -> Result<Vec<quantlab_engine::LiveSessionRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, config_json, status, portfolio_snapshot_json,
+                    risk_state_json, started_at, updated_at
+             FROM live_sessions ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let status_raw: String = r.get(2)?;
+            Ok(quantlab_engine::LiveSessionRecord {
+                session_id: r.get(0)?,
+                config_json: r.get(1)?,
+                status: quantlab_engine::LiveSessionStatus::parse_lossy(&status_raw),
+                portfolio_snapshot_json: r.get(3)?,
+                risk_state_json: r.get(4)?,
+                started_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn mark_session_status(
+        &self,
+        session_id: &str,
+        status: quantlab_engine::LiveSessionStatus,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "UPDATE live_sessions SET status = ?1, updated_at = ?2 WHERE session_id = ?3",
+            params![status.as_str(), now, session_id],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_oms_order(&self, entry: &quantlab_engine::OmsOrderJournalEntry) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO oms_order_journal (
+                session_id, order_id, venue_order_id, parent_algo_id,
+                order_json, deferred_bracket_json, status, updated_ts_ns
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                entry.session_id,
+                entry.order_id,
+                entry.venue_order_id,
+                entry.parent_algo_id,
+                entry.order_json,
+                entry.deferred_bracket_json,
+                entry.status,
+                entry.updated_ts_ns,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn list_oms_orders(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<quantlab_engine::OmsOrderJournalEntry>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, order_id, venue_order_id, parent_algo_id,
+                    order_json, deferred_bracket_json, status, updated_ts_ns
+             FROM oms_order_journal WHERE session_id = ?1 ORDER BY updated_ts_ns ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(quantlab_engine::OmsOrderJournalEntry {
+                session_id: r.get(0)?,
+                order_id: r.get(1)?,
+                venue_order_id: r.get(2)?,
+                parent_algo_id: r.get(3)?,
+                order_json: r.get(4)?,
+                deferred_bracket_json: r.get(5)?,
+                status: r.get(6)?,
+                updated_ts_ns: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn delete_oms_orders(&self, session_id: &str) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "DELETE FROM oms_order_journal WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_algo_snapshot(&self, entry: &quantlab_engine::AlgoParentSnapshotEntry) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO algo_parent_snapshots (
+                session_id, parent_id, algo_state_json
+             ) VALUES (?1,?2,?3)",
+            params![entry.session_id, entry.parent_id, entry.algo_state_json],
+        )?;
+        Ok(())
+    }
+
+    fn list_algo_snapshots(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<quantlab_engine::AlgoParentSnapshotEntry>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, parent_id, algo_state_json
+             FROM algo_parent_snapshots WHERE session_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(quantlab_engine::AlgoParentSnapshotEntry {
+                session_id: r.get(0)?,
+                parent_id: r.get(1)?,
+                algo_state_json: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn delete_algo_snapshots(&self, session_id: &str) -> Result<()> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "DELETE FROM algo_parent_snapshots WHERE session_id = ?1",
+            params![session_id],
+        )?;
         Ok(())
     }
 }

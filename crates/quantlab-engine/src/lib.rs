@@ -34,8 +34,8 @@ pub use hft_lab::{
 };
 pub use ibkr::{
     check_ibkr_connection, fetch_ibkr_historical_bars, fetch_ibkr_historical_bars_paginated,
-    ExecutionVenue, IbkrConfig, IbkrConnectionStatus, IbkrContractOverride, IbkrHistoricalRequest,
-    IbkrTradingMode,
+    fetch_ibkr_option_chain, ExecutionVenue, IbkrConfig, IbkrConnectionStatus,
+    IbkrContractOverride, IbkrHistoricalRequest, IbkrTradingMode,
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
@@ -45,8 +45,10 @@ pub use optimizer::{
     MAX_SYNC_OPTIMIZATION_TRIALS,
 };
 pub use paper::{
-    ManualOrderRequest, ObjectStorePersistFn, PaperDeployRequest, PaperEngineManager,
-    PaperSessionSnapshot, PaperWsEvent,
+    AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
+    LiveSessionStatus, ManualOrderRequest, ObjectStorePersistFn, OmsOrderJournalEntry,
+    PaperDeployRequest, PaperEngineManager, PaperSessionSnapshot, PaperWsEvent,
+    PersistedSessionConfig,
 };
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,

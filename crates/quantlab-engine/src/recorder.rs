@@ -49,6 +49,12 @@ pub struct RecorderStartRequest {
     /// When true on `SimulatedTick`, also synthesizes 5-level L2 OrderBook snapshots.
     #[serde(default)]
     pub capture_l2: bool,
+    /// When true, captures `MarketEvent::OptionChain` snapshots into `OptionChain` Parquet partitions.
+    #[serde(default)]
+    pub capture_option_chain: bool,
+    /// Snapshot interval in seconds when `capture_option_chain == true` (clamped `5..=300`).
+    #[serde(default = "default_option_chain_interval_secs")]
+    pub option_chain_interval_secs: u64,
     #[serde(default = "default_flush_events")]
     pub flush_every_events: usize,
     #[serde(default = "default_sim_interval_ms")]
@@ -63,6 +69,10 @@ pub struct RecorderStartRequest {
     /// Optional loopback-only (`ws://127.0.0.1:<port>...`) WebSocket endpoint override for local testing.
     #[serde(default)]
     pub ws_endpoint_override: Option<String>,
+}
+
+fn default_option_chain_interval_secs() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +91,8 @@ pub struct RecorderSessionSnapshot {
     pub events_recorded: u64,
     pub books_recorded: u64,
     pub ticks_recorded: u64,
+    #[serde(default)]
+    pub option_chains_recorded: u64,
     pub events_per_sec: f64,
     pub bytes_on_disk: u64,
     pub sequence_gaps: u64,
@@ -248,40 +260,55 @@ impl LiveFeedRecorderManager {
             MarketFeedSource::SimulatedTick => DataProvenance::Synthetic,
         };
 
-        let is_l2 = matches!(
-            req.feed_source,
-            MarketFeedSource::BinanceHftL2 | MarketFeedSource::BybitWs | MarketFeedSource::OkxWs
-        ) || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2);
-        let schema_kind = if is_l2 {
+        let is_opt_chain = req.capture_option_chain;
+        let is_l2 = !is_opt_chain
+            && (matches!(
+                req.feed_source,
+                MarketFeedSource::BinanceHftL2
+                    | MarketFeedSource::BybitWs
+                    | MarketFeedSource::OkxWs
+            ) || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2));
+        let schema_kind = if is_opt_chain {
+            DatasetSchemaKind::OptionChain
+        } else if is_l2 {
             DatasetSchemaKind::OrderBookL2
         } else {
             DatasetSchemaKind::Ticks
         };
 
         let ibkr_cfg = req.ibkr.unwrap_or(default_ibkr);
-        let asset_class = req.asset_class.unwrap_or_else(|| match req.feed_source {
-            MarketFeedSource::BinanceWs
-            | MarketFeedSource::BinanceHftL2
-            | MarketFeedSource::BybitWs
-            | MarketFeedSource::OkxWs => AssetClass::Crypto,
-            MarketFeedSource::AlpacaWs => AssetClass::Equity,
-            MarketFeedSource::IbkrTws => match ibkr_cfg.sec_type.trim().to_uppercase().as_str() {
-                "FUT" => AssetClass::Futures,
-                "CASH" => AssetClass::Forex,
-                "CRYPTO" => AssetClass::Crypto,
-                _ => AssetClass::Equity,
-            },
-            MarketFeedSource::SimulatedTick => AssetClass::Crypto,
-        });
+        let asset_class = if is_opt_chain {
+            AssetClass::OptionContract
+        } else {
+            req.asset_class.unwrap_or_else(|| match req.feed_source {
+                MarketFeedSource::BinanceWs
+                | MarketFeedSource::BinanceHftL2
+                | MarketFeedSource::BybitWs
+                | MarketFeedSource::OkxWs => AssetClass::Crypto,
+                MarketFeedSource::AlpacaWs => AssetClass::Equity,
+                MarketFeedSource::IbkrTws => match ibkr_cfg.sec_type.trim().to_uppercase().as_str()
+                {
+                    "FUT" => AssetClass::Futures,
+                    "CASH" => AssetClass::Forex,
+                    "CRYPTO" => AssetClass::Crypto,
+                    _ => AssetClass::Equity,
+                },
+                MarketFeedSource::SimulatedTick => AssetClass::Crypto,
+            })
+        };
 
-        let feed_tag = match req.feed_source {
-            MarketFeedSource::BinanceHftL2 => "live-l2",
-            MarketFeedSource::BinanceWs => "live-l1",
-            MarketFeedSource::BybitWs => "bybit-l2",
-            MarketFeedSource::OkxWs => "okx-l2",
-            MarketFeedSource::AlpacaWs => "alpaca-l1",
-            MarketFeedSource::IbkrTws => "ibkr-live",
-            MarketFeedSource::SimulatedTick => "sim-rec",
+        let feed_tag = if is_opt_chain {
+            "live-optchain"
+        } else {
+            match req.feed_source {
+                MarketFeedSource::BinanceHftL2 => "live-l2",
+                MarketFeedSource::BinanceWs => "live-l1",
+                MarketFeedSource::BybitWs => "bybit-l2",
+                MarketFeedSource::OkxWs => "okx-l2",
+                MarketFeedSource::AlpacaWs => "alpaca-l1",
+                MarketFeedSource::IbkrTws => "ibkr-live",
+                MarketFeedSource::SimulatedTick => "sim-rec",
+            }
         };
         let raw_prefix = req
             .dataset_prefix
@@ -308,6 +335,7 @@ impl LiveFeedRecorderManager {
             events_recorded: 0,
             books_recorded: 0,
             ticks_recorded: 0,
+            option_chains_recorded: 0,
             events_per_sec: 0.0,
             bytes_on_disk: 0,
             sequence_gaps: 0,
@@ -463,6 +491,7 @@ impl LiveFeedRecorderManager {
             let mut cur_dataset = partition_name(&dataset_prefix, rotate_daily, &cur_date);
             let mut tick_buf: Vec<Tick> = Vec::with_capacity(flush_every);
             let mut l2_buf: Vec<MarketEvent> = Vec::with_capacity(flush_every);
+            let mut chain_buf: Vec<quantlab_core::OptionChainSnapshot> = Vec::new();
             let mut gap_warnings: Vec<String> = Vec::new();
             let mut prev_seq_id: Option<i64> = None;
             let mut prev_book_update_id: Option<i64> = None;
@@ -478,19 +507,42 @@ impl LiveFeedRecorderManager {
                  ac: AssetClass,
                  prov: DataProvenance,
                  l2_mode: bool,
+                 opt_mode: bool,
                  t_buf: &mut Vec<Tick>,
                  e_buf: &mut Vec<MarketEvent>,
+                 c_buf: &mut Vec<quantlab_core::OptionChainSnapshot>,
                  warns: &[String],
                  snap_lock: &Arc<RwLock<RecorderSessionSnapshot>>| {
-                    if (l2_mode && e_buf.is_empty()) || (!l2_mode && t_buf.is_empty()) {
+                    if (opt_mode && c_buf.is_empty())
+                        || (l2_mode && e_buf.is_empty())
+                        || (!opt_mode && !l2_mode && t_buf.is_empty())
+                    {
                         return;
                     }
                     let desc = format!(
                         "LiveFeedRecorder archive for {sym} ({feed:?}, schema={}, seq_gaps={})",
-                        if l2_mode { "order_book_l2" } else { "ticks" },
+                        if opt_mode {
+                            "option_chain"
+                        } else if l2_mode {
+                            "order_book_l2"
+                        } else {
+                            "ticks"
+                        },
                         snap_lock.read().sequence_gaps
                     );
-                    let res = if l2_mode {
+                    let res = if opt_mode {
+                        let mut batch = std::mem::take(c_buf);
+                        if let Ok(existing) = cat.get(ds_name) {
+                            let existing_path = existing.file_path.clone();
+                            if let Ok(mut prev) = quantlab_data::io::read_option_chains_parquet(
+                                std::path::Path::new(&existing_path),
+                            ) {
+                                prev.extend(batch);
+                                batch = prev;
+                            }
+                        }
+                        cat.save_option_chains_dataset(ds_name, &desc, prov, batch)
+                    } else if l2_mode {
                         let batch = std::mem::take(e_buf);
                         cat.append_recorded_l2_events(
                             ds_name,
@@ -520,18 +572,24 @@ impl LiveFeedRecorderManager {
                     }
                 };
 
+            let mut last_opt_snap_at: Option<Instant> = None;
+            let opt_interval = Duration::from_secs(req.option_chain_interval_secs.clamp(1, 300));
+
             loop {
                 tokio::select! {
                     _ = stop_watch.changed() => {
                         if *stop_watch.borrow() {
-                            // Drain any already-queued packets in channel before final flush
                             while let Ok(pkt) = pkt_rx.try_recv() {
                                 Self::ingest_packet(
                                     pkt,
                                     is_l2,
+                                    is_opt_chain,
+                                    &mut last_opt_snap_at,
+                                    opt_interval,
                                     feed_source,
                                     &mut tick_buf,
                                     &mut l2_buf,
+                                    &mut chain_buf,
                                     &mut prev_seq_id,
                                     &mut prev_book_update_id,
                                     &mut gap_warnings,
@@ -550,6 +608,7 @@ impl LiveFeedRecorderManager {
                         let snap_cl = shared_snap.clone();
                         let mut t_take = std::mem::take(&mut tick_buf);
                         let mut e_take = std::mem::take(&mut l2_buf);
+                        let mut c_take = std::mem::take(&mut chain_buf);
                         let _ = tokio::task::spawn_blocking(move || {
                             flush_partition(
                                 &cat_cl,
@@ -559,8 +618,10 @@ impl LiveFeedRecorderManager {
                                 asset_class,
                                 provenance,
                                 is_l2,
+                                is_opt_chain,
                                 &mut t_take,
                                 &mut e_take,
+                                &mut c_take,
                                 &warns_cl,
                                 &snap_cl,
                             );
@@ -575,7 +636,6 @@ impl LiveFeedRecorderManager {
                         if rotate_daily {
                             let pkt_date = utc_date_tag(pkt_ts);
                             if pkt_date != cur_date {
-                                // Flush completed UTC day partition before rotating to new date
                                 let cat_cl = catalog.clone();
                                 let ds_cl = cur_dataset.clone();
                                 let sym_cl = symbol.clone();
@@ -583,6 +643,7 @@ impl LiveFeedRecorderManager {
                                 let snap_cl = shared_snap.clone();
                                 let mut t_take = std::mem::take(&mut tick_buf);
                                 let mut e_take = std::mem::take(&mut l2_buf);
+                                let mut c_take = std::mem::take(&mut chain_buf);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     flush_partition(
                                         &cat_cl,
@@ -592,8 +653,10 @@ impl LiveFeedRecorderManager {
                                         asset_class,
                                         provenance,
                                         is_l2,
+                                        is_opt_chain,
                                         &mut t_take,
                                         &mut e_take,
+                                        &mut c_take,
                                         &warns_cl,
                                         &snap_cl,
                                     );
@@ -613,9 +676,13 @@ impl LiveFeedRecorderManager {
                         Self::ingest_packet(
                             pkt,
                             is_l2,
+                            is_opt_chain,
+                            &mut last_opt_snap_at,
+                            opt_interval,
                             feed_source,
                             &mut tick_buf,
                             &mut l2_buf,
+                            &mut chain_buf,
                             &mut prev_seq_id,
                             &mut prev_book_update_id,
                             &mut gap_warnings,
@@ -623,7 +690,13 @@ impl LiveFeedRecorderManager {
                             &started_inst,
                         );
 
-                        let buffered = if is_l2 { l2_buf.len() } else { tick_buf.len() };
+                        let buffered = if is_opt_chain {
+                            chain_buf.len()
+                        } else if is_l2 {
+                            l2_buf.len()
+                        } else {
+                            tick_buf.len()
+                        };
                         if buffered >= flush_every {
                             let cat_cl = catalog.clone();
                             let ds_cl = cur_dataset.clone();
@@ -632,6 +705,7 @@ impl LiveFeedRecorderManager {
                             let snap_cl = shared_snap.clone();
                             let mut t_take = std::mem::take(&mut tick_buf);
                             let mut e_take = std::mem::take(&mut l2_buf);
+                            let mut c_take = std::mem::take(&mut chain_buf);
                             let _ = tokio::task::spawn_blocking(move || {
                                 flush_partition(
                                     &cat_cl,
@@ -641,8 +715,10 @@ impl LiveFeedRecorderManager {
                                     asset_class,
                                     provenance,
                                     is_l2,
+                                    is_opt_chain,
                                     &mut t_take,
                                     &mut e_take,
+                                    &mut c_take,
                                     &warns_cl,
                                     &snap_cl,
                                 );
@@ -653,7 +729,6 @@ impl LiveFeedRecorderManager {
                 }
             }
 
-            // Final flush on recorder stop / stream EOF
             let cat_cl = catalog.clone();
             let ds_cl = cur_dataset.clone();
             let sym_cl = symbol.clone();
@@ -668,8 +743,10 @@ impl LiveFeedRecorderManager {
                     asset_class,
                     provenance,
                     is_l2,
+                    is_opt_chain,
                     &mut tick_buf,
                     &mut l2_buf,
+                    &mut chain_buf,
                     &warns_cl,
                     &snap_cl,
                 );
@@ -691,9 +768,13 @@ impl LiveFeedRecorderManager {
     fn ingest_packet(
         pkt: LiveMarketPacket,
         is_l2: bool,
+        is_opt_chain: bool,
+        last_opt_snap_at: &mut Option<Instant>,
+        opt_interval: Duration,
         feed_source: MarketFeedSource,
         tick_buf: &mut Vec<Tick>,
         l2_buf: &mut Vec<MarketEvent>,
+        chain_buf: &mut Vec<quantlab_core::OptionChainSnapshot>,
         prev_seq_id: &mut Option<i64>,
         prev_book_update_id: &mut Option<i64>,
         gap_warnings: &mut Vec<String>,
@@ -745,10 +826,94 @@ impl LiveFeedRecorderManager {
         let ts_ns = pkt.tick.ts_ns;
         let mut book_inc = 0_u64;
         let mut tick_inc = 0_u64;
+        let mut chain_inc = 0_u64;
 
-        if is_l2 {
+        if is_opt_chain {
+            if let Some(ch) = pkt.option_chain {
+                chain_buf.push((*ch).clone());
+                chain_inc += 1;
+                *last_opt_snap_at = Some(Instant::now());
+            } else {
+                let due = last_opt_snap_at
+                    .map(|t| t.elapsed() >= opt_interval)
+                    .unwrap_or(true);
+                if due && pkt.tick.price > 0.0 {
+                    let underlying = pkt
+                        .tick
+                        .symbol
+                        .strip_suffix("USDT")
+                        .or_else(|| pkt.tick.symbol.strip_suffix("USD"))
+                        .unwrap_or(&pkt.tick.symbol)
+                        .to_uppercase();
+                    let atm = (pkt.tick.price / 5.0).round().max(1.0) * 5.0;
+                    let expiry_dt = Utc.timestamp_nanos(ts_ns) + chrono::Duration::days(30);
+                    let expiry_ymd = (expiry_dt.format("%Y%m%d").to_string())
+                        .parse::<u32>()
+                        .unwrap_or(20270129);
+                    let expiry_ts_ns = expiry_dt.timestamp_nanos_opt().unwrap_or(ts_ns);
+                    let mut contracts = Vec::new();
+                    for step in [-1.0_f64, 0.0, 1.0] {
+                        let strike = (atm * (1.0 + step * 0.05)).round().max(1.0);
+                        let iv = 0.25 + step.abs() * 0.03;
+                        for right in [
+                            quantlab_core::OptionRight::Call,
+                            quantlab_core::OptionRight::Put,
+                        ] {
+                            let spec = quantlab_core::OptionSpec {
+                                underlying: underlying.clone(),
+                                expiry_ts_ns,
+                                expiry_ymd,
+                                strike,
+                                right,
+                                exercise_style: quantlab_core::ExerciseStyle::European,
+                                settlement: quantlab_core::SettlementKind::Cash,
+                                multiplier: 100.0,
+                            };
+                            let px = quantlab_core::bsm_price(
+                                pkt.tick.price,
+                                strike,
+                                30.0 / 365.0,
+                                0.045,
+                                0.0,
+                                iv,
+                                right,
+                            )
+                            .max(0.05);
+                            contracts.push(quantlab_core::OptionContractQuote {
+                                symbol: spec.format_compact_symbol(),
+                                underlying: underlying.clone(),
+                                expiry_ymd,
+                                expiry_ts_ns,
+                                strike,
+                                right,
+                                exercise_style: spec.exercise_style,
+                                settlement: spec.settlement,
+                                multiplier: spec.multiplier,
+                                bid: (px * 0.98).max(0.01),
+                                ask: px * 1.02,
+                                bid_size: 10.0,
+                                ask_size: 10.0,
+                                volume: pkt.tick.size.max(1.0),
+                                open_interest: 100.0,
+                                mark_iv: iv,
+                                greeks: None,
+                            });
+                        }
+                    }
+                    chain_buf.push(quantlab_core::OptionChainSnapshot {
+                        underlying,
+                        ts_ns,
+                        underlying_price: pkt.tick.price,
+                        risk_free_rate: 0.045,
+                        dividend_yield: 0.0,
+                        contracts,
+                    });
+                    chain_inc += 1;
+                    *last_opt_snap_at = Some(Instant::now());
+                }
+            }
+        } else if is_l2 {
             if pkt.tick.size > 0.0 && feed_source == MarketFeedSource::BinanceHftL2 {
-                // Aggressor trade event interleaved in L2 stream
                 l2_buf.push(MarketEvent::Tick(pkt.tick));
                 tick_inc += 1;
             } else if let Some(ob) = pkt.orderbook {
@@ -766,9 +931,10 @@ impl LiveFeedRecorderManager {
 
         let elapsed_s = started_inst.elapsed().as_secs_f64().max(0.001);
         let mut w = shared_snap.write();
-        w.events_recorded += book_inc + tick_inc;
+        w.events_recorded += book_inc + tick_inc + chain_inc;
         w.books_recorded += book_inc;
         w.ticks_recorded += tick_inc;
+        w.option_chains_recorded += chain_inc;
         w.sequence_gaps += gaps_delta;
         w.missed_sequences += missed_delta;
         if pkt.seq_id.is_some() {

@@ -620,6 +620,8 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 trailing_pct: None,
                 take_profit: None,
                 stop_loss: None,
+                extended_hours: false,
+                time_in_force: Default::default(),
             },
         )
         .await
@@ -650,6 +652,8 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 trailing_pct: None,
                 take_profit: None,
                 stop_loss: None,
+                extended_hours: false,
+                time_in_force: Default::default(),
             },
         )
         .await
