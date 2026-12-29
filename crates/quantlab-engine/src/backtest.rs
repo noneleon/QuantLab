@@ -107,6 +107,15 @@ pub enum EngineStreamEvent {
         status: BacktestStatus,
         error: Option<String>,
     },
+    OptimizationProgress {
+        job_id: String,
+        completed: usize,
+        total: usize,
+        pct: f64,
+        best_objective: Option<f64>,
+        elapsed_ms: f64,
+        status: String,
+    },
 }
 
 pub fn run_backtest(

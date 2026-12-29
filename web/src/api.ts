@@ -806,6 +806,71 @@ export interface OptimizationResult {
   pbo_estimate?: number;
 }
 
+export type FactorPreset =
+  | "momentum_roc"
+  | "mean_reversion_zscore"
+  | "rsi"
+  | "realized_volatility"
+  | "volume_shock"
+  | "vwap_deviation";
+
+export interface PeriodICStats {
+  period: number;
+  mean_pearson_ic: number;
+  mean_rank_ic: number;
+  ic_std: number;
+  ic_ir: number;
+  t_stat: number;
+  hit_rate_pct: number;
+  rank_ic_series: [number, number][];
+  rolling_rank_ic: [number, number][];
+  quantile_mean_returns: number[];
+  quantile_cumulative: [number, number][][];
+  long_short_mean_return: number;
+  long_short_cumulative: [number, number][];
+  mean_turnover: number;
+  mean_turnover_pct: number;
+}
+
+export interface FactorTearsheetReport {
+  factor: string;
+  lookback: number;
+  direction: number;
+  zscore_normalize: boolean;
+  dataset_names: string[];
+  symbols: string[];
+  periods: number[];
+  quantiles: number;
+  observations: number;
+  factor_autocorr_lag1: number;
+  by_period: Record<string, PeriodICStats>;
+}
+
+export type OptimizationJobStatus =
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface OptimizationJobSnapshot {
+  job_id: string;
+  project_id: string;
+  dataset: string;
+  method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
+  objective: string;
+  status: OptimizationJobStatus;
+  completed: number;
+  total: number;
+  pct: number;
+  best_objective: number | null;
+  elapsed_ms: number;
+  created_at: string;
+  finished_at: string | null;
+  error: string | null;
+  result_id: string | null;
+  result?: OptimizationResult | null;
+}
+
 export interface Position {
   symbol: string;
   quantity: number;
@@ -1455,6 +1520,22 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  runFactorTearsheet: (body: {
+    dataset?: string;
+    datasets?: string[];
+    factor: FactorPreset;
+    lookback: number;
+    direction?: number;
+    zscore_normalize?: boolean;
+    periods: number[];
+    quantiles: number;
+  }) =>
+    req<FactorTearsheetReport>("/api/research/factor-tearsheet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
   analyzeHft: (body: { dataset: string; symbol?: string }) =>
     req<HftMicrostructureReport>("/api/hft/analyze", {
       method: "POST",
@@ -1530,6 +1611,36 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  listOptimizationJobs: () =>
+    req<OptimizationJobSnapshot[]>("/api/optimizations/jobs"),
+  getOptimizationJob: (jobId: string) =>
+    req<OptimizationJobSnapshot>(
+      `/api/optimizations/jobs/${encodeURIComponent(jobId)}`
+    ),
+  startOptimizationJob: (body: {
+    project_id: string;
+    dataset: string;
+    method: "grid" | "random" | "latin_hypercube" | "bayesian_tpe";
+    param_ranges: ParamRange[];
+    max_trials: number;
+    objective: string;
+    walk_forward_split: number | null;
+    walk_forward_mode?: "single" | "rolling" | "anchored";
+    walk_forward_windows?: number | null;
+    base_parameters: Record<string, unknown>;
+    execution: ExecutionConfig;
+    risk?: RiskConfig | null;
+  }) =>
+    req<OptimizationJobSnapshot>("/api/optimizations/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  cancelOptimizationJob: (jobId: string) =>
+    req<OptimizationJobSnapshot>(
+      `/api/optimizations/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" }
+    ),
 
   listPaperSessions: () => req<PaperSessionSnapshot[]>("/api/paper"),
   deployPaper: (body: {

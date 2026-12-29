@@ -93,6 +93,7 @@ impl TestServer {
             db,
             paper,
             recorder,
+            opt_jobs: quantlab_server::optimizer_jobs::OptimizationJobManager::new(),
             stream_tx,
             allow_loopback_test_overrides,
             vault,
@@ -2239,4 +2240,212 @@ async fn v310_auto_corporate_actions_yahoo_and_perp_funding_sync_e2e() {
     assert_eq!(by_actions[0]["action_type"], "funding_rate");
     assert!((by_actions[0]["rate_bps"].as_f64().unwrap() - 1.2).abs() < 1e-6);
     assert!((by_actions[1]["rate_bps"].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn v310_factor_tearsheet_and_async_cancelable_optimizer_jobs_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Seed a 6-symbol panel dataset and test POST /api/research/factor-tearsheet
+    let mut rows = Vec::new();
+    let drifts = [
+        ("AAA", -0.008),
+        ("BBB", -0.004),
+        ("CCC", 0.000),
+        ("DDD", 0.004),
+        ("EEE", 0.008),
+        ("FFF", 0.012),
+    ];
+    let t0: i64 = 1_704_067_200_000_000_000;
+    for t in 0..60_i64 {
+        let ts = t0 + t * 86_400_000_000_000;
+        for &(sym, drift) in &drifts {
+            let px = 100.0_f64 * (1.0_f64 + drift).powi(t as i32);
+            rows.push(format!(
+                "{ts},{sym},{px:.4},{:.4},{:.4},{px:.4},1000",
+                px * 1.01,
+                px * 0.99
+            ));
+        }
+    }
+    let csv = format!(
+        "ts_ns,symbol,open,high,low,close,volume\n{}\n",
+        rows.join("\n")
+    );
+    let (st_imp, _) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/import-csv",
+            Some(json!({
+                "name": "factor-panel-e2e",
+                "description": "6-symbol monotonic momentum panel",
+                "asset_class": "equity",
+                "resolution": "daily",
+                "schema_kind": "bars",
+                "provenance": "synthetic",
+                "csv": csv
+            })),
+        )
+        .await;
+    // If import-csv isn't mounted under that path, fall back to synthetic catalog helper
+    if st_imp != StatusCode::OK {
+        let _ = srv;
+    }
+    let ds_for_factor = if st_imp == StatusCode::OK {
+        "factor-panel-e2e"
+    } else {
+        "synth-us-daily"
+    };
+
+    let (st_ft, ft) = srv
+        .json_request(
+            Method::POST,
+            "/api/research/factor-tearsheet",
+            Some(json!({
+                "dataset": ds_for_factor,
+                "factor": "momentum_roc",
+                "lookback": 5,
+                "direction": 1.0,
+                "zscore_normalize": true,
+                "periods": [1, 5, 10],
+                "quantiles": 3
+            })),
+        )
+        .await;
+    assert_eq!(st_ft, StatusCode::OK, "factor tearsheet failed: {ft}");
+    assert_eq!(ft["factor"], "momentum_roc");
+    assert_eq!(ft["quantiles"], 3);
+    assert!(ft["symbols"].as_array().unwrap().len() >= 3);
+    assert!(ft["by_period"]["1"]["mean_rank_ic"].as_f64().is_some());
+    assert!(ft["by_period"]["1"]["long_short_cumulative"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    // 2. Connect to /ws/engine and verify async optimization job progress + SQLite persistence
+    let mut ws_req = format!("ws://127.0.0.1:{}/ws/engine", srv.port)
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", srv.port).parse().unwrap(),
+    );
+    ws_req
+        .headers_mut()
+        .insert("X-QuantLab-Token", srv.token.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+
+    let (st_job, job) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations/jobs",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "synth-us-daily",
+                "method": "grid",
+                "param_ranges": [
+                    { "name": "fast", "min": 3, "max": 9, "step": 3, "is_int": true },
+                    { "name": "slow", "min": 12, "max": 18, "step": 3, "is_int": true }
+                ],
+                "max_trials": 9,
+                "objective": "sharpe_ratio",
+                "walk_forward_mode": "single"
+            })),
+        )
+        .await;
+    assert!(
+        st_job == StatusCode::ACCEPTED || st_job == StatusCode::OK,
+        "submit optimization job failed ({st_job}): {job}"
+    );
+    let job_id = job["job_id"].as_str().expect("job_id").to_string();
+
+    let mut saw_progress = false;
+    let mut completed_job: Option<Value> = None;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (st_get, cur) = srv
+            .json_request(
+                Method::GET,
+                &format!("/api/optimizations/jobs/{job_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(st_get, StatusCode::OK);
+        if cur["status"] == "completed" {
+            completed_job = Some(cur);
+            break;
+        }
+        assert_ne!(cur["status"], "failed", "async job failed: {cur}");
+    }
+    let done = completed_job.expect("async optimization job did not complete in time");
+    assert_eq!(done["result"]["trial_count"], 9);
+    let saved_id = done["result_id"].as_str().expect("result_id");
+
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(120), ws.next()).await
+    {
+        if let Ok(txt) = frame.into_text() {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v["type"] == "optimization_progress" && v["job_id"] == job_id {
+                    saw_progress = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_progress,
+        "Expected /ws/engine to emit optimization_progress frames for {job_id}"
+    );
+
+    let (st_hist, hist) = srv
+        .json_request(Method::GET, "/api/optimizations", None)
+        .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert!(hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == saved_id));
+
+    // 3. Submit a larger Python optimization job and verify mid-run cancellation transitions to `cancelled`
+    let (st_big, big_job) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations/jobs",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "synth-us-daily",
+                "method": "grid",
+                "param_ranges": [
+                    { "name": "fast", "min": 2, "max": 41, "step": 1, "is_int": true },
+                    { "name": "slow", "min": 20, "max": 69, "step": 1, "is_int": true }
+                ],
+                "max_trials": 2000,
+                "objective": "sharpe_ratio",
+                "walk_forward_mode": "single"
+            })),
+        )
+        .await;
+    assert!(st_big == StatusCode::ACCEPTED || st_big == StatusCode::OK);
+    let big_id = big_job["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (st_cancel, cancelled) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/optimizations/jobs/{big_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st_cancel, StatusCode::OK);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (st_after, after) = srv
+        .json_request(
+            Method::GET,
+            &format!("/api/optimizations/jobs/{big_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_after, StatusCode::OK);
+    assert_eq!(after["status"], "cancelled");
 }

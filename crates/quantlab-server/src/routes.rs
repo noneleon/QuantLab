@@ -20,11 +20,12 @@ use quantlab_data::{
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
-    run_backtest, run_hft_latency_sweep, run_monte_carlo, run_optimization, run_quantbook_research,
-    BacktestRequest, BacktestStatus, EngineStreamEvent, HftAnalyzeRequest, HftLatencySweepRequest,
-    IbkrConfig, IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager,
-    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
-    PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
+    run_backtest, run_factor_tearsheet, run_hft_latency_sweep, run_monte_carlo, run_optimization,
+    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
+    FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
+    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
+    OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
+    RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -43,6 +44,7 @@ use crate::http_client::{
     fetch_perp_funding_history, http_get_public_bytes, normalize_stooq_symbol, parse_stooq_csv,
     parse_yahoo_corporate_actions, percent_encode_component, validate_public_symbol,
 };
+use crate::optimizer_jobs::OptimizationJobManager;
 
 pub struct AppState {
     pub repo_root: PathBuf,
@@ -52,6 +54,7 @@ pub struct AppState {
     pub db: Arc<PlatformDb>,
     pub paper: PaperEngineManager,
     pub recorder: LiveFeedRecorderManager,
+    pub opt_jobs: OptimizationJobManager,
     pub stream_tx: broadcast::Sender<EngineStreamEvent>,
     pub allow_loopback_test_overrides: bool,
     pub vault: Arc<dyn quantlab_engine::brokers::SecretVault>,
@@ -191,6 +194,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         // QuantBook Local Rust Research, HFT Microstructure Lab & Multi-Strategy Portfolio Combiner
         .route("/api/research/analyze", post(execute_research))
+        .route(
+            "/api/research/factor-tearsheet",
+            post(execute_factor_tearsheet),
+        )
         .route("/api/hft/analyze", post(execute_hft_analyze))
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
@@ -203,10 +210,19 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             "/api/portfolio/meta/{id}/deploy",
             post(deploy_meta_portfolio_route),
         )
-        // Parameter Optimization (Rayon Parallel + Walk-Forward)
+        // Parameter Optimization (Rayon Parallel + Walk-Forward + Async Cancelable Job Queue)
         .route(
             "/api/optimizations",
             get(list_optimizations).post(execute_optimization),
+        )
+        .route(
+            "/api/optimizations/jobs",
+            get(list_optimization_jobs).post(submit_optimization_job),
+        )
+        .route("/api/optimizations/jobs/{id}", get(get_optimization_job))
+        .route(
+            "/api/optimizations/jobs/{id}/cancel",
+            post(cancel_optimization_job),
         )
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
@@ -2499,6 +2515,43 @@ async fn execute_research(
     Ok(Json(json!(rep)))
 }
 
+async fn execute_factor_tearsheet(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<FactorTearsheetRequest>,
+) -> ApiResult<Value> {
+    let rep = run_blocking(move || {
+        let mut names: Vec<String> = Vec::new();
+        if !req.datasets.is_empty() {
+            for d in &req.datasets {
+                let t = d.trim();
+                if !t.is_empty() && !names.iter().any(|x| x == t) {
+                    names.push(t.to_string());
+                }
+            }
+        } else if let Some(ref single) = req.dataset {
+            let t = single.trim();
+            if !t.is_empty() {
+                names.push(t.to_string());
+            }
+        }
+        if names.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Select a multi-symbol dataset or a basket of datasets for factor analysis"
+            ));
+        }
+        let mut combined_events: Vec<MarketEvent> = Vec::new();
+        let mut resolved_names: Vec<String> = Vec::with_capacity(names.len());
+        for name in &names {
+            let (info, mut events) = st.catalog.load_events(name)?;
+            resolved_names.push(info.name);
+            combined_events.append(&mut events);
+        }
+        run_factor_tearsheet(resolved_names, &combined_events, &req)
+    })
+    .await?;
+    Ok(Json(json!(rep)))
+}
+
 async fn execute_portfolio_combine(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PortfolioCombineRequest>,
@@ -2621,6 +2674,41 @@ async fn execute_optimization(
     })
     .await?;
     Ok(Json(json!(res)))
+}
+
+async fn list_optimization_jobs(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    Ok(Json(json!(st.opt_jobs.list())))
+}
+
+async fn submit_optimization_job(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<OptimizationRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let snap = st.opt_jobs.submit(
+        req,
+        &st.projects,
+        st.catalog.clone(),
+        st.db.clone(),
+        st.runtime_dir.clone(),
+        st.stream_tx.clone(),
+    )?;
+    Ok((StatusCode::ACCEPTED, Json(json!(snap))))
+}
+
+async fn get_optimization_job(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.opt_jobs.get(&id)?;
+    Ok(Json(json!(snap)))
+}
+
+async fn cancel_optimization_job(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.opt_jobs.cancel(&id)?;
+    Ok(Json(json!(snap)))
 }
 
 // --- HFT Microstructure Profiler & Rayon Gateway-Latency Sweep ---

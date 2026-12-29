@@ -113,6 +113,7 @@ async fn main() -> Result<()> {
         db,
         paper,
         recorder,
+        opt_jobs: quantlab_server::optimizer_jobs::OptimizationJobManager::new(),
         stream_tx,
         allow_loopback_test_overrides,
         vault,
