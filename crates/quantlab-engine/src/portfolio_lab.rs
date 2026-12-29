@@ -696,6 +696,7 @@ mod tests {
             rolling_metrics: Vec::new(),
             logs: Vec::new(),
             plots: Vec::new(),
+            algo_orders: Vec::new(),
             dirty_object_store_keys: Vec::new(),
         }
     }

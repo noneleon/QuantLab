@@ -149,9 +149,18 @@ class PortfolioView:
         self.unrealized_pnl: float = float(d.get("unrealized_pnl", 0.0))
         self.realized_pnl: float = float(d.get("realized_pnl", 0.0))
         self.total_fees: float = float(d.get("total_fees", 0.0))
+        self.greeks: dict[str, Any] = dict(d.get("portfolio_greeks") or {})
+        self.stress_margin_req: float = float(d.get("stress_margin_req", 0.0))
         self._positions: dict[str, PositionView] = {
             k.upper(): PositionView(v) for k, v in (d.get("positions") or {}).items()
         }
+
+    def delta(self, underlying: str = "") -> float:
+        u = str(underlying).strip().upper()
+        if not u:
+            return float(self.greeks.get("net_delta_dollars", 0.0))
+        by_u = self.greeks.get("by_underlying") or {}
+        return float((by_u.get(u) or {}).get("net_delta_dollars", 0.0))
 
     @property
     def invested(self) -> bool:
@@ -328,6 +337,9 @@ class QCAlgorithm:
         pass
 
     def on_orderbook(self, book: dict[str, Any]) -> None:
+        pass
+
+    def on_option_chain(self, chain: dict[str, Any]) -> None:
         pass
 
     def on_consolidated_bar(self, period_secs: int, bar: BarData) -> None:
@@ -707,6 +719,250 @@ class QCAlgorithm:
             }
         )
 
+    def twap_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 60,
+        slice_count: int = 6,
+        jitter_pct: float = 0.10,
+        urgency: str = "midpoint_or_touch_peg",
+        limit_price: float | None = None,
+        seed: int | None = None,
+        tag: str = "py-twap",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "seed": int(seed) if seed is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "twap",
+                        "duration_secs": max(0, int(duration_secs)),
+                        "slice_count": max(1, min(500, int(slice_count))),
+                        "jitter_pct": max(0.0, min(0.35, float(jitter_pct))),
+                        "urgency": str(urgency),
+                    },
+                },
+            }
+        )
+
+    def vwap_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 300,
+        bucket_count: int = 10,
+        profile: str = "historical_intraday_curve",
+        microstructure_tilt: bool = True,
+        max_lag_pct: float = 0.20,
+        limit_price: float | None = None,
+        seed: int | None = None,
+        tag: str = "py-vwap",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "seed": int(seed) if seed is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "vwap",
+                        "duration_secs": max(0, int(duration_secs)),
+                        "bucket_count": max(1, min(500, int(bucket_count))),
+                        "profile": str(profile),
+                        "microstructure_tilt": bool(microstructure_tilt),
+                        "max_lag_pct": max(0.0, float(max_lag_pct)),
+                    },
+                },
+            }
+        )
+
+    def pov_order(
+        self,
+        symbol: str,
+        quantity: float,
+        participation_rate: float = 0.10,
+        min_child_qty: float = 0.0,
+        max_child_qty: float = 0.0,
+        limit_price: float | None = None,
+        tag: str = "py-pov",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "pov",
+                        "participation_rate": max(0.001, min(0.50, float(participation_rate))),
+                        "min_child_qty": max(0.0, float(min_child_qty)),
+                        "max_child_qty": max(0.0, float(max_child_qty)),
+                    },
+                },
+            }
+        )
+
+    def iceberg_order(
+        self,
+        symbol: str,
+        quantity: float,
+        display_qty: float,
+        limit_price: float | None = None,
+        display_variance_pct: float = 0.10,
+        post_only: bool = True,
+        replenish_delay_ms: int = 0,
+        prefer_venue_native: bool = False,
+        tag: str = "py-iceberg",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        self._actions.append(
+            {
+                "action": "submit_algo_order",
+                "spec": {
+                    "symbol": str(symbol).upper(),
+                    "side": "buy" if quantity > 0 else "sell",
+                    "total_quantity": abs(float(quantity)),
+                    "limit_price": float(limit_price) if limit_price is not None else None,
+                    "tag": str(tag),
+                    "params": {
+                        "algo": "iceberg",
+                        "display_qty": max(0.0, float(display_qty)),
+                        "display_variance_pct": max(0.0, min(0.25, float(display_variance_pct))),
+                        "post_only": bool(post_only),
+                        "replenish_delay_ms": max(0, int(replenish_delay_ms)),
+                        "prefer_venue_native": bool(prefer_venue_native),
+                    },
+                },
+            }
+        )
+
+    def cancel_algo(self, parent_id: str) -> None:
+        self._actions.append({"action": "cancel_algo_order", "parent_id": str(parent_id)})
+
+    def set_option_filter(
+        self,
+        dte_range: tuple[float, float] | None = None,
+        abs_delta_range: tuple[float, float] | None = None,
+        max_strikes_around_atm: int | None = None,
+        min_open_interest: float | None = None,
+        rights: list[str] | None = None,
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "set_option_filter",
+                "filter": {
+                    "dte_range": list(dte_range) if dte_range is not None else None,
+                    "abs_delta_range": list(abs_delta_range) if abs_delta_range is not None else None,
+                    "max_strikes_around_atm": int(max_strikes_around_atm) if max_strikes_around_atm is not None else None,
+                    "min_open_interest": float(min_open_interest) if min_open_interest is not None else None,
+                    "rights": list(rights) if rights is not None else None,
+                },
+            }
+        )
+
+    def submit_combo(
+        self,
+        underlying: str,
+        legs: list[dict[str, Any]],
+        quantity: float = 1.0,
+        kind: str = "custom",
+        net_limit_price: float | None = None,
+        tag: str = "",
+        combo_id: str | None = None,
+    ) -> None:
+        norm_legs = []
+        for leg in legs:
+            norm_legs.append(
+                {
+                    "symbol": str(leg["symbol"]).upper(),
+                    "side": str(leg.get("side", "buy")).lower(),
+                    "ratio": max(1, int(leg.get("ratio", 1))),
+                    "con_id": int(leg["con_id"]) if leg.get("con_id") else None,
+                }
+            )
+        self._actions.append(
+            {
+                "action": "submit_combo",
+                "combo": {
+                    "combo_id": combo_id,
+                    "kind": str(kind).lower(),
+                    "underlying": str(underlying).upper(),
+                    "quantity": abs(float(quantity)),
+                    "legs": norm_legs,
+                    "net_limit_price": float(net_limit_price) if net_limit_price is not None else None,
+                    "tag": str(tag),
+                },
+            }
+        )
+
+    def iron_condor(
+        self,
+        underlying: str,
+        long_put: str,
+        short_put: str,
+        short_call: str,
+        long_call: str,
+        quantity: float = 1.0,
+        min_credit: float | None = None,
+        tag: str = "",
+    ) -> None:
+        net_lim = -abs(float(min_credit)) if (min_credit is not None and float(min_credit) > 0.0) else None
+        self.submit_combo(
+            underlying=underlying,
+            kind="iron_condor",
+            quantity=quantity,
+            net_limit_price=net_lim,
+            tag=tag,
+            legs=[
+                {"symbol": long_put, "side": "buy", "ratio": 1},
+                {"symbol": short_put, "side": "sell", "ratio": 1},
+                {"symbol": short_call, "side": "sell", "ratio": 1},
+                {"symbol": long_call, "side": "buy", "ratio": 1},
+            ],
+        )
+
+    def vertical_spread(
+        self,
+        underlying: str,
+        buy_symbol: str,
+        sell_symbol: str,
+        quantity: float = 1.0,
+        net_limit_price: float | None = None,
+        tag: str = "",
+    ) -> None:
+        self.submit_combo(
+            underlying=underlying,
+            kind="vertical",
+            quantity=quantity,
+            net_limit_price=net_limit_price,
+            tag=tag,
+            legs=[
+                {"symbol": buy_symbol, "side": "buy", "ratio": 1},
+                {"symbol": sell_symbol, "side": "sell", "ratio": 1},
+            ],
+        )
+
     def modify_order(
         self,
         order_id: str,
@@ -997,6 +1253,9 @@ def main() -> None:
             elif op == "on_orderbook":
                 _sync(algo, msg)
                 algo.on_orderbook(msg.get("orderbook") or {})
+            elif op == "on_option_chain":
+                _sync(algo, msg)
+                algo.on_option_chain(msg.get("chain") or {})
             elif op == "on_consolidated_bar":
                 _sync(algo, msg)
                 algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))

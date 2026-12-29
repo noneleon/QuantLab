@@ -1,12 +1,15 @@
-# QuantConnect Cloud / LEAN vs. QuantLab v3.1.0 (Native Rust Local Edition)
+# QuantConnect Cloud / LEAN vs. QuantLab v3.2.0 (Native Rust Local Edition)
 
-This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.1.0 (100% Self-Hosted Native Rust Edition)**.
+This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.2.0 (100% Self-Hosted Native Rust Edition)**.
 
-| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.1.0 Local Rust Implementation | Status |
+| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.2.0 Local Rust Implementation | Status |
 |---|---|---|---|
-| **Core Event Engine** | C# / .NET LEAN Event Loop | **Native Rust Nanosecond-Clock Event Engine** (Tick / Second / Minute / Hour / Daily + 5-level L2 OrderBook replay) | Active |
+| **Core Event Engine** | C# / .NET LEAN Event Loop | **Native Rust Nanosecond-Clock Event Engine** (Tick / Second / Minute / Hour / Daily + 5-level L2 OrderBook + `OptionChain` replay) | Active |
 | **Dynamic Strategy Runtimes** | Python (`pythonnet`) + C# | **Zero-Hardcoded Dual Runtimes + ONNX**:<br>1. **Rhai** embedded Rust AST (~5-35 μs P50)<br>2. **Python `QCAlgorithm`** persistent stdio IPC worker (~30-150 μs P50)<br>3. **In-process Rust ONNX (`ort 2.0`)** zero-copy inference | Active |
 | **Streaming Indicators** | Built-in streaming indicators | **22 Native Rust O(1) Indicators**: SMA, EMA, DEMA, TEMA, WMA, RSI, Stochastic, Williams %R, CCI, ROC, Momentum, MACD, Bollinger, Keltner, Donchian, ATR, ADX (+DI/-DI), StdDev, Z-Score, Session VWAP, Rolling VWAP, OBV | Active |
+| **Algorithmic Execution Layer** | Basic execution models | **Shared Backtest & Live `ExecAlgoScheduler`**: TWAP, VWAP (U-curve / history-learned + VPIN/OFI tilt), POV (self-volume excluded), Iceberg (hybrid native `icebergQty`/`displaySize` + synthetic fallback), two-tier `RiskGate`, atomic kill-switch `abort_all()`, TCA Implementation Shortfall | Active |
+| **Options Pricing, IV & SVI** | C# QLNet option pricing | **Pure-Rust Sub-Microsecond Derivatives Kernel**: OCC/compact/crypto option specs, `OptionChain` Snappy Parquet catalog, BSM / Black-76 / Barone-Adesi-Whaley / 64-step CRR Binomial, zero-NaN Halley-Brent IV, 1st+2nd order Greeks (`vanna`/`volga`), 5-param SVI smile fitting, Rust-side `OptionChainFilter` IPC pre-pruning, physical/cash expiry & assignment engine | Active |
+| **Multi-Leg Combos & Stress Margin** | Multi-leg combo tickets | **Atomic 2-to-4-Leg Combo OMS** (`iron_condor`, `vertical_spread`, `submit_combo`), zero orphan fills on uncrossed limits, native **IBKR `BAG` (`ComboLeg`)** TCP wire encoding, Bybit V5 (`category=option`) & OKX V5 (`tdMode=cross`) legged option routing, `PortfolioGreeks` + **21-point Spot × IV SPAN Stress Margin** + Delta/Gamma/Vega `RiskGate` | Active |
 | **Backtest-to-Live Primitives** | History, Calendar, Universe, Consolidate | **Full Parity in Backtest & Live/Paper**: `HistoryBuffer` (20k bars/sym), DST-aware `ExchangeCalendar` (NYSE/CME/FX/Crypto), `ScheduledRule`, dynamic Coarse/Fine universe selection (`on_securities_changed`), `BarConsolidator` | Active |
 | **Multi-Currency Ledger & Actions** | Multi-currency cash book & splits/dividends | **Backward-Compatible Multi-Currency Cash Book**: `base_currency`, `cash_balances` map with `cash == sum_c bal_c * fx`, `auto_fx_sweep` + spread bps, Margin FX borrow carry, auto Yahoo `div,split` & Binance/Bybit/OKX 8h perp funding sync, reconcile-safe live perp funding | Active |
 | **HFT L2 Matching & Queue Sim** | Basic L1 fill model | **5-Level L2 Walk-the-Book VWAP**, FIFO top-of-book queue-ahead depletion, `Post-Only` (`GTX`) crossing cancel, maker rebates/taker fees, gateway latency injection, Rayon latency-decay sweep | Active |

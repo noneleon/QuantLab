@@ -1847,3 +1847,192 @@ async fn v310_meta_portfolio_quiet_market_ws_and_reconcile_e2e() {
     let _ = mgr.stop(&snap.id).await;
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn v320_native_iceberg_binance_spot_and_alpaca_synthetic_fallback_e2e() {
+    use quantlab_engine::brokers::binance::build_binance_order_params;
+    use quantlab_engine::exec_algos::{supports_native_iceberg, ExecAlgoScheduler};
+
+    let mut req = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
+    req.limit_price = Some(50_000.0);
+    req.display_qty = Some(0.5);
+    let params = build_binance_order_params(&req, false, 1_700_000_000_000, "cid-ice");
+    assert!(
+        params
+            .iter()
+            .any(|(k, v)| k == "icebergQty" && (v.parse::<f64>().unwrap_or(0.0) - 0.5).abs() < 1e-6),
+        "Expected Binance Spot icebergQty=0.5 in params: {params:?}"
+    );
+    assert!(supports_native_iceberg(ExecutionVenue::BinanceSpotTestnet));
+    assert!(!supports_native_iceberg(ExecutionVenue::AlpacaPaper));
+
+    let mut sched = ExecAlgoScheduler::new();
+    let specs = quantlab_core::SymbolPropertiesRegistry::new("USD", None);
+    let pf = quantlab_core::PortfolioSnapshot {
+        cash: 100_000.0,
+        equity: 100_000.0,
+        free_margin: 100_000.0,
+        ..Default::default()
+    };
+    let mut risk = quantlab_engine::risk::RiskGate::new(RiskConfig::default(), 100_000.0);
+    let (parent, init_children, warn) = sched.submit(
+        quantlab_core::AlgoOrderSpec {
+            parent_id: Some("ice-alpaca".into()),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            total_quantity: 100.0,
+            limit_price: Some(150.0),
+            params: quantlab_core::AlgoParams::Iceberg {
+                display_qty: 20.0,
+                display_variance_pct: 0.0,
+                post_only: true,
+                replenish_delay_ms: 0,
+                prefer_venue_native: true,
+            },
+            seed: Some(7),
+            tag: "fallback".into(),
+        },
+        0,
+        150.0,
+        Some((149.95, 150.05)),
+        &pf,
+        &risk,
+        &ExecutionConfig::default(),
+        &specs,
+        ExecutionVenue::AlpacaPaper,
+        None,
+        &[],
+    );
+    assert!(!parent.native_routed);
+    assert!(warn.unwrap_or_default().contains("synthetic"));
+    assert_eq!(init_children.len(), 1);
+    assert!((init_children[0].quantity - 20.0).abs() < 1e-6);
+    sched.register_child_order("ice-alpaca", "alp-child-1");
+
+    risk.config.kill_switch_active = true;
+    let (leaked, cancelled) = sched.on_timer(
+        5_000_000_000,
+        &std::collections::HashMap::from([("AAPL".into(), 150.0)]),
+        &std::collections::HashMap::new(),
+        &risk,
+        &specs,
+    );
+    assert!(leaked.is_empty());
+    assert_eq!(cancelled, vec!["alp-child-1".to_string()]);
+    assert_eq!(
+        sched.get("ice-alpaca").unwrap().status,
+        quantlab_core::ParentAlgoStatus::RiskHalted
+    );
+}
+
+#[tokio::test]
+async fn v320_bybit_and_okx_option_combo_routing_e2e() {
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind};
+    use quantlab_engine::brokers::{BybitAdapter, OkxAdapter};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_option_mock(
+        venue: &'static str,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    seen_c.lock().await.push((first_line.clone(), body));
+                    let resp_body = if venue == "bybit" {
+                        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"byb-opt-1"}}"#
+                            .to_string()
+                    } else {
+                        r#"{"code":"0","msg":"","data":[{"ordId":"okx-opt-1"}]}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    let (byb_url, byb_seen) = spawn_option_mock("bybit").await;
+    let mut byb = BybitAdapter::new(
+        ExecutionVenue::BybitTestnet,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: None,
+        },
+        byb_url,
+        false,
+    );
+    let combo = ComboOrderRequest {
+        combo_id: Some("btc-opt-vert".into()),
+        kind: ComboStrategyKind::Vertical,
+        underlying: "BTC".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "BTC-26DEC26-95000-C".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            ComboLeg {
+                symbol: "BTC-26DEC26-100000-C".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: None,
+        tag: "opt-test".into(),
+    };
+    let (byb_ords, byb_warns) = byb.submit_combo(&combo, 95_000.0).await.unwrap();
+    assert_eq!(byb_ords.len(), 2);
+    assert!(byb_warns.iter().any(|w| w.contains("Legged execution")));
+    let b_reqs = byb_seen.lock().await;
+    assert_eq!(b_reqs.len(), 2);
+    assert!(b_reqs
+        .iter()
+        .all(|(_, b)| b.contains("\"category\":\"option\"")));
+
+    let (okx_url, okx_seen) = spawn_option_mock("okx").await;
+    let mut okx = OkxAdapter::new(
+        ExecutionVenue::OkxDemo,
+        BrokerCredentials {
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: Some("p".into()),
+        },
+        okx_url,
+        false,
+    )
+    .unwrap();
+    let (okx_ords, okx_warns) = okx.submit_combo(&combo, 95_000.0).await.unwrap();
+    assert_eq!(okx_ords.len(), 2);
+    assert!(okx_warns.iter().any(|w| w.contains("Legged execution")));
+    let o_reqs = okx_seen.lock().await;
+    assert_eq!(o_reqs.len(), 2);
+    assert!(o_reqs
+        .iter()
+        .all(|(_, b)| b.contains("\"tdMode\":\"cross\"")));
+}

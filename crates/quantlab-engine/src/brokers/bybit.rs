@@ -64,6 +64,18 @@ fn side_key(side: OrderSide) -> &'static str {
     }
 }
 
+/// Infers Bybit V5 order `category`: `"option"` for crypto option contracts, otherwise `default_cat`.
+pub fn infer_bybit_category<'a>(symbol: &str, default_cat: &'a str) -> &'a str {
+    let up = symbol.trim().to_uppercase();
+    if quantlab_core::parse_option_symbol(&up).is_some()
+        || ((up.ends_with("-C") || up.ends_with("-P")) && up.matches('-').count() >= 3)
+    {
+        "option"
+    } else {
+        default_cat
+    }
+}
+
 /// Computes Bybit V5 HMAC-SHA256 signature over `timestamp + api_key + recv_window + payload`.
 pub fn sign_bybit_v5(timestamp: &str, api_key: &str, payload: &str, api_secret: &str) -> String {
     let mut mac = HmacSha256::new_from_slice(api_secret.as_bytes()).expect("HMAC key");
@@ -162,6 +174,7 @@ fn parse_bybit_order_item(item: &Value) -> Option<Order> {
         queue_ahead_qty: 0.0,
         effective_ts_ns: ts_ns,
         pending_cancel_ts_ns: None,
+        parent_algo_id: None,
         status: map_bybit_status(
             item.get("orderStatus")
                 .and_then(|x| x.as_str())
@@ -606,6 +619,8 @@ impl BrokerAdapter for BybitAdapter {
     }
 
     async fn submit_order(&mut self, req: &OrderRequest, _ref_price: f64) -> Result<Order> {
+        let sym_up = req.symbol.to_uppercase();
+        let cat = infer_bybit_category(&sym_up, self.category);
         let tif = if req.post_only {
             "PostOnly"
         } else {
@@ -616,8 +631,8 @@ impl BrokerAdapter for BybitAdapter {
             }
         };
         let mut payload = json!({
-            "category": self.category,
-            "symbol": req.symbol.to_uppercase(),
+            "category": cat,
+            "symbol": sym_up,
             "side": side_key(req.side),
             "orderType": match req.order_type { OrderType::Market => "Market", _ => "Limit" },
             "qty": req.quantity.to_string(),
@@ -634,6 +649,11 @@ impl BrokerAdapter for BybitAdapter {
         }
         if let Some(sl) = req.stop_loss {
             payload["stopLoss"] = json!(sl.to_string());
+        }
+        if let Some(dq) = req.display_qty {
+            if dq.is_finite() && dq > 0.0 && dq < req.quantity {
+                payload["displayQty"] = json!(dq.to_string());
+            }
         }
         let val = self
             .signed_call("POST", "/v5/order/create", "", Some(payload))
@@ -664,6 +684,7 @@ impl BrokerAdapter for BybitAdapter {
             queue_ahead_qty: 0.0,
             effective_ts_ns: ts,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -780,6 +801,7 @@ impl BrokerAdapter for BybitAdapter {
                             queue_ahead_qty: 0.0,
                             effective_ts_ns: ts,
                             pending_cancel_ts_ns: None,
+                            parent_algo_id: None,
                             status: OrderStatus::Accepted,
                             fee: 0.0,
                             slippage: 0.0,
@@ -820,8 +842,9 @@ impl BrokerAdapter for BybitAdapter {
             .get(order_id)
             .map(|o| o.symbol.clone())
             .ok_or_else(|| anyhow!("Unknown Bybit order id: {order_id}"))?;
+        let cat = infer_bybit_category(&sym, self.category);
         let payload = json!({
-            "category": self.category,
+            "category": cat,
             "symbol": sym,
             "orderId": ex_id,
         });
@@ -940,5 +963,55 @@ impl BrokerAdapter for BybitAdapter {
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
         Ok(crate::brokers::poll_event_from_rx(&mut self.event_rx, wait).await)
+    }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &quantlab_core::ComboOrderRequest,
+        ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        if combo.legs.len() < 2 || combo.legs.len() > 4 {
+            bail!(
+                "Bybit V5 combo requires 2 to 4 legs (got {})",
+                combo.legs.len()
+            );
+        }
+        let mut warnings = vec![
+            "Legged execution warning: Bybit V5 submits multi-leg option combos sequentially with best-effort rollback on leg failure".to_string(),
+        ];
+        let mut submitted = Vec::with_capacity(combo.legs.len());
+        for (idx, leg) in combo.legs.iter().enumerate() {
+            let mut req = OrderRequest::simple(
+                leg.symbol.to_uppercase(),
+                leg.side,
+                OrderType::Market,
+                combo.quantity * (leg.ratio.max(1) as f64),
+            );
+            req.tag = if combo.tag.is_empty() {
+                format!("combo-byb-leg{}", idx + 1)
+            } else {
+                combo.tag.clone()
+            };
+            match self.submit_order(&req, ref_price).await {
+                Ok(ord) => submitted.push(ord),
+                Err(err) => {
+                    for prev in &submitted {
+                        if let Err(ce) = self.cancel_order(&prev.id).await {
+                            warnings.push(format!(
+                                "Rollback cancel failed for leg {} ({}): {ce}",
+                                prev.symbol, prev.id
+                            ));
+                        }
+                    }
+                    bail!(
+                        "Bybit combo aborted on leg {} ({}): {err} (attempted rollback on {} prior legs)",
+                        idx + 1,
+                        leg.symbol,
+                        submitted.len()
+                    );
+                }
+            }
+        }
+        Ok((submitted, warnings))
     }
 }

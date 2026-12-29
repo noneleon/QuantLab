@@ -1,3 +1,4 @@
+pub mod algo;
 pub mod calendar;
 pub mod consolidator;
 pub mod contracts;
@@ -5,8 +6,10 @@ pub mod history;
 pub mod indicators;
 pub mod latency;
 pub mod microstructure;
+pub mod options;
 pub mod types;
 
+pub use algo::*;
 pub use calendar::{DateRule, ExchangeCalendar, ScheduledRule, TimeRule};
 pub use consolidator::{BarConsolidator, ConsolidatedBarEvent, ConsolidatorRegistry};
 pub use contracts::*;
@@ -19,4 +22,5 @@ pub use latency::{LatencyBucket, LatencyReport, LatencyTracker};
 pub use microstructure::{
     MicrostructureRegistry, MicrostructureSnapshot, SymbolMicrostructureTracker,
 };
+pub use options::*;
 pub use types::*;

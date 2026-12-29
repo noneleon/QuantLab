@@ -107,7 +107,7 @@ pub fn run_quantbook_research(
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) => {}
+            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
         }
     }
 
@@ -552,7 +552,7 @@ fn extract_bars_by_symbol(events: &[MarketEvent]) -> BTreeMap<String, Vec<Bar>> 
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) => {}
+            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
         }
     }
     for (sym, ticks) in ticks_by_sym {

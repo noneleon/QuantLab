@@ -32,6 +32,12 @@ pub struct PortfolioAccountant {
     /// Signed base-currency cost basis (`quantity * avg_cost * entry_unit_scale`) so equity,
     /// unrealized PnL, and realized PnL remain exact across contract multipliers and FX moves.
     open_base_cost: HashMap<String, f64>,
+    /// Latest implied volatility per option contract symbol (fallback 0.30 if unavailable).
+    pub option_vols: HashMap<String, f64>,
+    /// Latest underlying spot price per symbol for option Greeks and SPAN stress revaluation.
+    pub spot_prices: HashMap<String, f64>,
+    /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
+    pub risk_free_rate: f64,
 }
 
 impl PortfolioAccountant {
@@ -75,6 +81,9 @@ impl PortfolioAccountant {
             total_traded_notional: 0.0,
             open_fee_cost: HashMap::new(),
             open_base_cost: HashMap::new(),
+            option_vols: HashMap::new(),
+            spot_prices: HashMap::new(),
+            risk_free_rate: 0.045,
         }
     }
 
@@ -587,23 +596,148 @@ impl PortfolioAccountant {
         total_cost_base
     }
 
+    /// Caches underlying spot price and per-contract implied volatilities from an incoming OptionChain snapshot.
+    pub fn update_option_chain(&mut self, chain: &quantlab_core::OptionChainSnapshot) {
+        if chain.underlying_price.is_finite() && chain.underlying_price > 0.0 {
+            self.spot_prices
+                .insert(chain.underlying.to_uppercase(), chain.underlying_price);
+        }
+        if chain.risk_free_rate.is_finite() {
+            self.risk_free_rate = chain.risk_free_rate;
+        }
+        for c in &chain.contracts {
+            if c.mark_iv.is_finite() && c.mark_iv > 1e-4 {
+                self.option_vols.insert(c.symbol.to_uppercase(), c.mark_iv);
+                if let Some(spec) = quantlab_core::parse_option_symbol(&c.symbol) {
+                    self.option_vols.insert(spec.format_occ_symbol(), c.mark_iv);
+                    self.option_vols
+                        .insert(spec.format_compact_symbol(), c.mark_iv);
+                }
+            }
+        }
+    }
+
+    pub fn set_option_iv(&mut self, symbol: &str, iv: f64) {
+        if iv.is_finite() && iv > 1e-4 {
+            let sym = symbol.trim().to_uppercase();
+            self.option_vols.insert(sym.clone(), iv);
+            if let Some(spec) = quantlab_core::parse_option_symbol(&sym) {
+                self.option_vols.insert(spec.format_occ_symbol(), iv);
+                self.option_vols.insert(spec.format_compact_symbol(), iv);
+            }
+        }
+    }
+
+    pub fn set_spot_price(&mut self, symbol: &str, spot: f64) {
+        if spot.is_finite() && spot > 0.0 {
+            self.spot_prices.insert(symbol.trim().to_uppercase(), spot);
+        }
+    }
+
     pub fn snapshot(&self, ts_ns: TimestampNs) -> PortfolioSnapshot {
         let mut holdings_value = 0.0;
         let mut unrealized_pnl = 0.0;
         let mut initial_margin_req = 0.0;
         let mut maintenance_margin_req = 0.0;
 
+        let mut option_underlyings = std::collections::HashSet::new();
+        let mut parsed_specs: HashMap<String, quantlab_core::OptionSpec> = HashMap::new();
+        for (sym, pos) in &self.positions {
+            if pos.quantity.abs() <= 1e-12 {
+                continue;
+            }
+            if let Some(spec) = quantlab_core::parse_option_symbol(sym) {
+                option_underlyings.insert(spec.underlying.clone());
+                parsed_specs.insert(sym.clone(), spec);
+            }
+        }
+
+        let mut legs = Vec::with_capacity(self.positions.len());
         for (sym, pos) in &self.positions {
             holdings_value += pos.market_value;
             unrealized_pnl += pos.unrealized_pnl;
-            let abs_notional = pos.market_value.abs();
+            let props = self.symbols.resolve(sym);
+            let spec_opt = parsed_specs.get(sym).cloned();
+            let in_option_cluster =
+                spec_opt.is_some() || option_underlyings.contains(&sym.to_uppercase());
+            if !in_option_cluster {
+                let abs_notional = pos.market_value.abs();
+                if self.account_type == AccountType::Cash {
+                    initial_margin_req += abs_notional;
+                    maintenance_margin_req += abs_notional;
+                } else {
+                    initial_margin_req += abs_notional * props.initial_margin_rate;
+                    maintenance_margin_req += abs_notional * props.maintenance_margin_rate;
+                }
+            }
+            let und_key = spec_opt
+                .as_ref()
+                .map(|s| s.underlying.as_str())
+                .unwrap_or(sym.as_str());
+            let spot_price = self
+                .spot_prices
+                .get(&und_key.to_uppercase())
+                .copied()
+                .or_else(|| {
+                    self.positions
+                        .get(&und_key.to_uppercase())
+                        .map(|p| p.market_price)
+                })
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(pos.market_price.max(1e-6));
+            let iv = self
+                .option_vols
+                .get(&sym.to_uppercase())
+                .copied()
+                .or_else(|| {
+                    spec_opt.as_ref().and_then(|s| {
+                        self.option_vols
+                            .get(&s.format_compact_symbol())
+                            .or_else(|| self.option_vols.get(&s.format_occ_symbol()))
+                            .copied()
+                    })
+                })
+                .unwrap_or(0.30);
+            legs.push(quantlab_core::ClusterLegInput {
+                symbol: sym.clone(),
+                quantity: pos.quantity,
+                mark_price: pos.market_price,
+                spot_price,
+                implied_vol: iv,
+                contract_multiplier: spec_opt
+                    .as_ref()
+                    .map(|s| s.multiplier)
+                    .unwrap_or(props.contract_multiplier),
+                fx_rate_to_base: self.fx_rate_for_ccy(&props.quote_currency),
+                option_spec: spec_opt,
+            });
+        }
+
+        let (portfolio_greeks, stress_margin_req) = if legs.is_empty() {
+            (quantlab_core::PortfolioGreeks::default(), 0.0)
+        } else {
+            quantlab_core::compute_portfolio_greeks_and_stress_margin(
+                &legs,
+                ts_ns,
+                self.risk_free_rate,
+                0.0,
+            )
+        };
+
+        if !option_underlyings.is_empty() {
             if self.account_type == AccountType::Cash {
-                initial_margin_req += abs_notional;
-                maintenance_margin_req += abs_notional;
+                for (sym, pos) in &self.positions {
+                    if parsed_specs.contains_key(sym)
+                        || option_underlyings.contains(&sym.to_uppercase())
+                    {
+                        let abs_notional = pos.market_value.abs();
+                        initial_margin_req += abs_notional;
+                        maintenance_margin_req += abs_notional;
+                    }
+                }
             } else {
-                let props = self.symbols.resolve(sym);
-                initial_margin_req += abs_notional * props.initial_margin_rate;
-                maintenance_margin_req += abs_notional * props.maintenance_margin_rate;
+                initial_margin_req += stress_margin_req;
+                maintenance_margin_req += stress_margin_req;
             }
         }
 
@@ -632,7 +766,224 @@ impl PortfolioAccountant {
             total_funding_cash: self.total_funding_cash,
             base_currency: self.base_currency.clone(),
             cash_balances: self.cash_balances.clone(),
+            portfolio_greeks,
+            stress_margin_req,
         }
+    }
+
+    /// `BeforeMarketClose(15m)` buying-power pre-check on `AccountType::Cash` accounts
+    /// holding ITM long physical-settled calls approaching expiration.
+    pub fn check_expiring_option_buying_power(
+        &self,
+        ts_ns: TimestampNs,
+        last_prices: &HashMap<String, f64>,
+        itm_threshold: f64,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.account_type != AccountType::Cash {
+            return warnings;
+        }
+        let window_ns = 15 * 60 * 1_000_000_000i64;
+        for (sym, pos) in &self.positions {
+            if pos.quantity <= 1e-9 {
+                continue;
+            }
+            let Some(spec) = quantlab_core::parse_option_symbol(sym) else {
+                continue;
+            };
+            if spec.settlement != quantlab_core::SettlementKind::Physical
+                || spec.right != quantlab_core::OptionRight::Call
+            {
+                continue;
+            }
+            let dt = spec.expiry_ts_ns - ts_ns;
+            if dt > 0 && dt <= window_ns {
+                let spot = last_prices.get(&spec.underlying).copied().unwrap_or(0.0);
+                if spot - spec.strike >= itm_threshold {
+                    let props = self.symbols.resolve(&spec.underlying);
+                    let required_ccy = pos.quantity * spec.multiplier * spec.strike;
+                    let avail_ccy = self
+                        .cash_balances
+                        .get(&props.quote_currency)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if avail_ccy + 1e-6 < required_ccy {
+                        warnings.push(format!(
+                            "[OPTION_BP_GUARD] {} expires in {:.1}m ITM (S={spot:.2} vs K={:.2}): cash account holds {:.2} {} but exercise requires {:.2} {}",
+                            sym,
+                            dt as f64 / 60_000_000_000.0,
+                            spec.strike,
+                            avail_ccy,
+                            props.quote_currency,
+                            required_ccy,
+                            props.quote_currency
+                        ));
+                    }
+                }
+            }
+        }
+        warnings
+    }
+
+    /// `OptionExpiryEngine`: settles any open option positions where `ts_ns >= expiry_ts_ns`.
+    /// - `SettlementKind::Cash` / `InverseCoin`: credits/debits intrinsic payoff directly into `cash_balances[quote_currency]`.
+    /// - `SettlementKind::Physical`: auto-exercises ITM long options (`>= itm_threshold`, default `$0.01`)
+    ///   and assigns ITM short options into `Q * multiplier` shares of the underlying symbol at strike `K`.
+    pub fn settle_expiring_options(
+        &mut self,
+        ts_ns: TimestampNs,
+        last_prices: &HashMap<String, f64>,
+        itm_threshold: f64,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        let expiring: Vec<(String, quantlab_core::OptionSpec, Position)> = self
+            .positions
+            .iter()
+            .filter_map(|(sym, pos)| {
+                if pos.quantity.abs() <= 1e-12 {
+                    return None;
+                }
+                let spec = quantlab_core::parse_option_symbol(sym)?;
+                if ts_ns >= spec.expiry_ts_ns {
+                    Some((sym.clone(), spec, pos.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (opt_sym, spec, pos) in expiring {
+            let spot = last_prices
+                .get(&spec.underlying)
+                .copied()
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(pos.market_price);
+            let intrinsic_per_share = match spec.right {
+                quantlab_core::OptionRight::Call => (spot - spec.strike).max(0.0),
+                quantlab_core::OptionRight::Put => (spec.strike - spot).max(0.0),
+            };
+            let und_props = self.symbols.resolve(&spec.underlying);
+            let opt_props = self.symbols.resolve(&opt_sym);
+            let fx = self.fx_rate_for_ccy(&opt_props.quote_currency);
+            let cost_basis_base = self.open_base_cost.remove(&opt_sym).unwrap_or(0.0);
+            let open_fee = self.open_fee_cost.remove(&opt_sym).unwrap_or(0.0);
+            self.positions.remove(&opt_sym);
+
+            match spec.settlement {
+                quantlab_core::SettlementKind::Cash
+                | quantlab_core::SettlementKind::InverseCoin => {
+                    let payoff_ccy = pos.quantity * spec.multiplier * intrinsic_per_share;
+                    if payoff_ccy.abs() > 1e-9 {
+                        self.apply_cash_delta_in_ccy(&opt_props.quote_currency, payoff_ccy);
+                    }
+                    let payoff_base = payoff_ccy * fx;
+                    let pnl = payoff_base - cost_basis_base - open_fee;
+                    self.realized_pnl += pnl;
+                    self.sync_base_cash_cache();
+                    logs.push(format!(
+                        "[OPTION_EXPIRY] Cash-settled {opt_sym} qty={} at S={spot:.2} (K={:.2}) payoff={payoff_ccy:+.2} {} (PnL={pnl:+.2})",
+                        pos.quantity, spec.strike, opt_props.quote_currency
+                    ));
+                }
+                quantlab_core::SettlementKind::Physical => {
+                    if intrinsic_per_share + 1e-12 >= itm_threshold {
+                        // Long Call -> +shares @ K (pay cash); Long Put -> -shares @ K (receive cash)
+                        // Short Call -> -shares @ K (receive cash); Short Put -> +shares @ K (pay cash)
+                        let dir = match spec.right {
+                            quantlab_core::OptionRight::Call => 1.0,
+                            quantlab_core::OptionRight::Put => -1.0,
+                        };
+                        let share_qty = pos.quantity * spec.multiplier * dir;
+                        let cash_delta_ccy = -share_qty * spec.strike;
+                        self.apply_cash_delta_in_ccy(&und_props.quote_currency, cash_delta_ccy);
+
+                        // Merge assigned/exercised shares into the underlying position at strike K.
+                        let und_fx = self.fx_rate_for_ccy(&und_props.quote_currency);
+                        let und_scale = und_props.contract_multiplier * und_fx;
+                        let entry =
+                            self.positions
+                                .entry(spec.underlying.clone())
+                                .or_insert(Position {
+                                    symbol: spec.underlying.clone(),
+                                    quantity: 0.0,
+                                    avg_cost: spec.strike,
+                                    market_price: spot,
+                                    unrealized_pnl: 0.0,
+                                    realized_pnl: 0.0,
+                                    market_value: 0.0,
+                                });
+                        let new_qty = entry.quantity + share_qty;
+                        let base_cost_entry = self
+                            .open_base_cost
+                            .entry(spec.underlying.clone())
+                            .or_insert(0.0);
+                        if entry.quantity.abs() <= 1e-12
+                            || (entry.quantity > 0.0) == (share_qty > 0.0)
+                        {
+                            let total_abs = entry.quantity.abs() + share_qty.abs();
+                            entry.avg_cost = (entry.avg_cost * entry.quantity.abs()
+                                + spec.strike * share_qty.abs())
+                                / total_abs.max(1e-12);
+                            *base_cost_entry += share_qty * spec.strike * und_scale;
+                        } else {
+                            let closed_abs = entry.quantity.abs().min(share_qty.abs());
+                            let closed_sign = if entry.quantity > 0.0 { 1.0 } else { -1.0 };
+                            let pnl_close = closed_sign
+                                * closed_abs
+                                * (spec.strike - entry.avg_cost)
+                                * und_scale;
+                            entry.realized_pnl += pnl_close;
+                            self.realized_pnl += pnl_close;
+                            *base_cost_entry = new_qty
+                                * if new_qty.abs() > entry.quantity.abs() {
+                                    spec.strike
+                                } else {
+                                    entry.avg_cost
+                                }
+                                * und_scale;
+                            if new_qty.abs() > 1e-12 && (new_qty > 0.0) != (entry.quantity > 0.0) {
+                                entry.avg_cost = spec.strike;
+                            }
+                        }
+                        entry.quantity = new_qty;
+                        entry.market_price = spot;
+                        entry.market_value = new_qty * spot * und_scale;
+                        entry.unrealized_pnl = entry.market_value - *base_cost_entry;
+                        if entry.quantity.abs() <= 1e-12 {
+                            self.positions.remove(&spec.underlying);
+                            self.open_base_cost.remove(&spec.underlying);
+                        }
+                        // Realize expired option premium basis
+                        self.realized_pnl -= cost_basis_base + open_fee;
+                        self.sync_base_cash_cache();
+                        let tag = if pos.quantity > 0.0 {
+                            "[OPTION_EXPIRY]"
+                        } else {
+                            "[OPTION_ASSIGNMENT]"
+                        };
+                        logs.push(format!(
+                            "{tag} {} {opt_sym} qty={} -> {:+.0} {} @ K={:.2} (S={spot:.2}, cash={cash_delta_ccy:+.2} {})",
+                            if pos.quantity > 0.0 { "Auto-exercised" } else { "Assigned" },
+                            pos.quantity,
+                            share_qty,
+                            spec.underlying,
+                            spec.strike,
+                            und_props.quote_currency
+                        ));
+                    } else {
+                        // Expired worthless: realize opening premium basis.
+                        let pnl = -cost_basis_base - open_fee;
+                        self.realized_pnl += pnl;
+                        self.sync_base_cash_cache();
+                        logs.push(format!(
+                            "[OPTION_EXPIRY] Expired worthless {opt_sym} qty={} at S={spot:.2} (K={:.2}, PnL={pnl:+.2})",
+                            pos.quantity, spec.strike
+                        ));
+                    }
+                }
+            }
+        }
+        logs
     }
 }
 
@@ -987,5 +1338,118 @@ mod tests {
         assert!(msg.contains("[FUNDING]") && msg.contains("exchange-reconciled"));
         assert!((acct_perp.total_funding_cash - (-12.0)).abs() < 1e-6);
         assert!((acct_perp.cash - cash_before).abs() < 1e-6);
+    }
+
+    #[test]
+    fn option_expiry_cash_settlement_physical_exercise_assignment_and_bp_guard() {
+        let exp_ts = quantlab_core::ymd_to_expiry_ts_ns(20261218, 21, 0).unwrap();
+        let mut reg = SymbolPropertiesRegistry::new("USD", Some(AssetClass::OptionContract));
+        reg.upsert(quantlab_core::SymbolProperties {
+            symbol: "SPX-20261218-5000-C".into(),
+            asset_class: AssetClass::OptionContract,
+            contract_multiplier: 100.0,
+            ..Default::default()
+        });
+        reg.upsert(quantlab_core::SymbolProperties {
+            symbol: "AAPL-20261218-100-C".into(),
+            asset_class: AssetClass::OptionContract,
+            contract_multiplier: 100.0,
+            ..Default::default()
+        });
+        reg.upsert(quantlab_core::SymbolProperties {
+            symbol: "AAPL-20261218-105-P".into(),
+            asset_class: AssetClass::OptionContract,
+            contract_multiplier: 100.0,
+            ..Default::default()
+        });
+        reg.upsert(quantlab_core::SymbolProperties {
+            symbol: "AAPL".into(),
+            asset_class: AssetClass::Equity,
+            contract_multiplier: 1.0,
+            ..Default::default()
+        });
+
+        // 1. Cash-settled index option payoff credited directly to cash_balances["USD"].
+        let mut acct_cash =
+            PortfolioAccountant::with_config(10_000.0, AccountType::Cash, reg.clone());
+        let mut buy_spx = Fill {
+            fill_id: "f1".into(),
+            order_id: "o1".into(),
+            symbol: "SPX-20261218-5000-C".into(),
+            side: OrderSide::Buy,
+            quantity: 1.0,
+            price: 10.0, // $1,000 premium
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: exp_ts - 10_000_000_000,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct_cash.apply_fill(&mut buy_spx);
+        assert!((acct_cash.cash_balances["USD"] - 9_000.0).abs() < 1e-6);
+        let logs = acct_cash.settle_expiring_options(
+            exp_ts,
+            &HashMap::from([("SPX".into(), 5025.0)]),
+            0.01,
+        );
+        assert!(logs.iter().any(|l| l.contains("[OPTION_EXPIRY]")));
+        // Payoff = (5025 - 5000) * 100 * 1 = $2,500 -> cash = 9,000 + 2,500 = 11,500
+        assert!((acct_cash.cash_balances["USD"] - 11_500.0).abs() < 1e-6);
+        assert!(acct_cash.positions.is_empty());
+
+        // 2. Physical long Call auto-exercise + Cash-account 15m BP warning + short Put assignment.
+        let mut buy_call = Fill {
+            fill_id: "f2".into(),
+            order_id: "o2".into(),
+            symbol: "AAPL-20261218-100-C".into(),
+            side: OrderSide::Buy,
+            quantity: 2.0,
+            price: 2.0, // $400 premium; exercise requires 200 * $100 = $20,000 > $11,100 cash!
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: exp_ts - 600_000_000_000,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct_cash.apply_fill(&mut buy_call);
+        let bp_warns = acct_cash.check_expiring_option_buying_power(
+            exp_ts - 10 * 60 * 1_000_000_000,
+            &HashMap::from([("AAPL".into(), 102.0)]),
+            0.01,
+        );
+        assert!(
+            bp_warns.iter().any(|w| w.contains("[OPTION_BP_GUARD]")),
+            "Expected 15m cash-account buying power warning"
+        );
+
+        let mut acct_m = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, reg);
+        let mut buy_c = buy_call;
+        buy_c.fill_id = "f3".into();
+        buy_c.quantity = 1.0;
+        let mut sell_p = Fill {
+            fill_id: "f4".into(),
+            order_id: "o4".into(),
+            symbol: "AAPL-20261218-105-P".into(),
+            side: OrderSide::Sell,
+            quantity: 1.0,
+            price: 4.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: exp_ts - 600_000_000_000,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct_m.apply_fill(&mut buy_c);
+        acct_m.apply_fill(&mut sell_p);
+        let exp_logs =
+            acct_m.settle_expiring_options(exp_ts, &HashMap::from([("AAPL".into(), 102.0)]), 0.01);
+        // 100C ITM long -> +100 AAPL @ 100; 105P ITM short -> assigned +100 AAPL @ 105 => +200 AAPL @ 102.5 avg
+        assert!(exp_logs.iter().any(|l| l.contains("[OPTION_EXPIRY]")));
+        assert!(exp_logs.iter().any(|l| l.contains("[OPTION_ASSIGNMENT]")));
+        let aapl = acct_m.positions.get("AAPL").expect("underlying shares");
+        assert!((aapl.quantity - 200.0).abs() < 1e-6);
+        assert!((aapl.avg_cost - 102.5).abs() < 1e-6);
+        // Cash: 100,000 - 200 + 400 - 10,000 - 10,500 = 79,700
+        assert!((acct_m.cash_balances["USD"] - 79_700.0).abs() < 1e-4);
     }
 }

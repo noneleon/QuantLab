@@ -94,7 +94,7 @@ export function DataCatalogPage() {
   const activeBackfillRunIdRef = useRef<string | null>(null);
 
   // 3. Synthetic Generator state
-  const [genMode, setGenMode] = useState<"bars" | "ticks">("ticks");
+  const [genMode, setGenMode] = useState<"bars" | "ticks" | "options">("ticks");
   const [genName, setGenName] = useState("synth-ethusdt-10ms");
   const [genSym, setGenSym] = useState("ETHUSDT");
   const [genCount, setGenCount] = useState(30000);
@@ -505,21 +505,36 @@ export function DataCatalogPage() {
   const handleGenerate = async () => {
     try {
       const info =
-        genMode === "ticks"
-          ? await api.generateSynthTicks({
+        genMode === "options"
+          ? await api.generateSynthOptions({
               name: genName,
-              description: `Synthetic ${genSym} ${genIntervalMs}ms high-frequency ticks`,
-              asset_class: "crypto",
               spec: {
-                symbol: genSym.toUpperCase(),
-                count: genCount,
-                interval_ms: genIntervalMs,
-                start_price: genPrice,
-                spread_bps: 1.0,
+                underlying: (genSym.split(",")[0] ?? "").trim().toUpperCase() || "SPY",
+                snapshots: Math.min(Math.max(1, genCount), 50),
+                start_spot: genPrice,
+                atm_iv: 0.22,
+                skew_slope: -0.35,
+                smile_curvature: 0.45,
+                dtes: [14, 30, 60],
+                strikes_each_side: 6,
                 seed: Date.now() % 1_000_000,
               },
             })
-          : await api.generateSynthBars({
+          : genMode === "ticks"
+            ? await api.generateSynthTicks({
+                name: genName,
+                description: `Synthetic ${genSym} ${genIntervalMs}ms high-frequency ticks`,
+                asset_class: "crypto",
+                spec: {
+                  symbol: genSym.toUpperCase(),
+                  count: genCount,
+                  interval_ms: genIntervalMs,
+                  start_price: genPrice,
+                  spread_bps: 1.0,
+                  seed: Date.now() % 1_000_000,
+                },
+              })
+            : await api.generateSynthBars({
               name: genName,
               description: `Synthetic ${genSym} OHLCV bars`,
               asset_class: "equity",
@@ -888,10 +903,11 @@ export function DataCatalogPage() {
             <span>3. HFT Synthetic Benchmark Generator</span>
             <select
               value={genMode}
-              onChange={(e) => setGenMode(e.target.value as "bars" | "ticks")}
+              onChange={(e) => setGenMode(e.target.value as "bars" | "ticks" | "options")}
             >
               <option value="ticks">Millisecond Ticks</option>
               <option value="bars">Multi-Asset Bars</option>
+              <option value="options">Option Chain (SVI Smile)</option>
             </select>
           </div>
           <div className="grid-2">

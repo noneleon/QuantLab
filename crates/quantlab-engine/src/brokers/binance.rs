@@ -122,6 +122,13 @@ pub fn build_binance_order_params(
             if let Some(px) = req.limit_price {
                 p.push(("price".to_string(), fmt_num(px)));
             }
+            if !is_futures {
+                if let Some(dq) = req.display_qty {
+                    if dq.is_finite() && dq > 0.0 && dq < req.quantity {
+                        p.push(("icebergQty".to_string(), fmt_num(dq)));
+                    }
+                }
+            }
         }
         OrderType::Stop => {
             p.push((
@@ -263,6 +270,7 @@ pub fn parse_binance_user_stream_event(raw_json: &str) -> Option<BrokerEvent> {
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: ts_ns,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: None,
                 status,
                 fee,
                 slippage: 0.0,
@@ -354,6 +362,7 @@ pub fn parse_binance_user_stream_event(raw_json: &str) -> Option<BrokerEvent> {
                 queue_ahead_qty: 0.0,
                 effective_ts_ns: ts_ns,
                 pending_cancel_ts_ns: None,
+                parent_algo_id: None,
                 status: map_binance_status(o.get("X")?.as_str()?),
                 fee,
                 slippage: 0.0,
@@ -956,6 +965,7 @@ impl BinanceRestCore {
             queue_ahead_qty: 0.0,
             effective_ts_ns: ts_ns,
             pending_cancel_ts_ns: None,
+            parent_algo_id: req.parent_algo_id.clone(),
             status,
             fee: 0.0,
             slippage: 0.0,

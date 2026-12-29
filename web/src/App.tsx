@@ -38,6 +38,9 @@ const HftLabPage = lazy(() =>
 const ResearchPage = lazy(() =>
   import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPage }))
 );
+const OptionsLabPage = lazy(() =>
+  import("./pages/OptionsLabPage").then((m) => ({ default: m.OptionsLabPage }))
+);
 const BacktestsPage = lazy(() =>
   import("./pages/BacktestsPage").then((m) => ({ default: m.BacktestsPage }))
 );
@@ -70,6 +73,7 @@ const NAV_GROUPS = [
       { to: "/dashboard", title: "Overview", icon: IconGrid },
       { to: "/", title: "Strategy IDE", icon: IconCode },
       { to: "/hft", title: "HFT Lab", icon: IconZap },
+      { to: "/options", title: "Options Lab", icon: IconSliders },
       { to: "/research", title: "QuantBook Lab", icon: IconCompass },
       { to: "/data", title: "Data Center", icon: IconDatabase },
     ],
@@ -166,13 +170,13 @@ function AppInner() {
       <div className={`app-shell ${expanded ? "nav-expanded" : ""}`}>
         <nav className="nav-rail" aria-label="Primary Navigation">
           <div className="brand-row">
-            <div className="brand-mark" title="QuantLab v2.6 · L2 Depth + Multi-Asset Contracts + IBKR Live">
+            <div className="brand-mark" title="QuantLab v3.2 · Algo Execution + Options Lab + SPAN Stress Margin + IBKR Live">
               Q
             </div>
             {expanded && (
               <div className="brand-text">
                 <span className="brand-title">QuantLab</span>
-                <span className="brand-caption">Rust HFT v2.6</span>
+                <span className="brand-caption">Rust HFT v3.2</span>
               </div>
             )}
           </div>
@@ -326,6 +330,7 @@ function AppInner() {
                 <Route path="/" element={<IdeWorkspace />} />
                 <Route path="/dashboard" element={<DashboardPage />} />
                 <Route path="/hft" element={<HftLabPage />} />
+                <Route path="/options" element={<OptionsLabPage />} />
                 <Route path="/research" element={<ResearchPage />} />
                 <Route path="/backtests" element={<BacktestsPage />} />
                 <Route path="/optimizer" element={<OptimizerPage />} />

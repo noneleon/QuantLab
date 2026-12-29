@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.1.0 headless quantitative trading CLI"
+    about = "QuantLab v3.2.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -118,6 +118,19 @@ enum DataAction {
         out: String,
         #[arg(long, default_value_t = 300)]
         period_secs: i64,
+    },
+    /// Generate a synthetic option-chain Snappy Parquet dataset with term-structure skew/smile.
+    GenerateOptions {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "SPY")]
+        underlying: String,
+        #[arg(long, default_value_t = 20)]
+        snapshots: usize,
+        #[arg(long, default_value_t = 500.0)]
+        spot: f64,
+        #[arg(long, default_value_t = 0.22)]
+        atm_iv: f64,
     },
     /// Start a background LiveFeedRecorder session via the local QuantLab server.
     Record {
@@ -260,6 +273,7 @@ fn parse_asset_class(s: &str) -> AssetClass {
         "crypto" => AssetClass::Crypto,
         "futures" => AssetClass::Futures,
         "forex" | "fx" => AssetClass::Forex,
+        "option" | "options" | "option_contract" => AssetClass::OptionContract,
         "custom" => AssetClass::Custom,
         _ => AssetClass::Equity,
     }
@@ -497,7 +511,7 @@ async fn run() -> Result<()> {
                     let emitted = match ev {
                         MarketEvent::Bar(b) => cons.update_bar(b),
                         MarketEvent::Tick(t) => cons.update_tick(t),
-                        MarketEvent::OrderBook(_) => None,
+                        MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => None,
                     };
                     if let Some(b) = emitted {
                         bars.push(b);
@@ -536,6 +550,37 @@ async fn run() -> Result<()> {
                     format!(
                         "Resampled '{}' -> '{}' ({} bars)",
                         dataset, saved.name, saved.row_count
+                    ),
+                );
+            }
+            DataAction::GenerateOptions {
+                name,
+                underlying,
+                snapshots,
+                spot,
+                atm_iv,
+            } => {
+                let catalog = DataCatalog::open(&data_dir)?;
+                let spec = quantlab_data::SyntheticOptionChainSpec {
+                    underlying,
+                    snapshots,
+                    start_spot: spot,
+                    atm_iv,
+                    skew_slope: -0.35,
+                    smile_curvature: 0.45,
+                    dtes: vec![14, 30, 60],
+                    strikes_each_side: 6,
+                    risk_free_rate: 0.045,
+                    dividend_yield: 0.012,
+                    seed: 42,
+                };
+                let saved = catalog.generate_synthetic_options_dataset(&name, &spec)?;
+                emit_output(
+                    cli.json,
+                    &json!(saved),
+                    format!(
+                        "Generated synthetic option chain '{}' ({} quotes, Synthetic Sim)",
+                        saved.name, saved.row_count
                     ),
                 );
             }

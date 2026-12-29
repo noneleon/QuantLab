@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
+import { AlgoOrdersPanel } from "../components/AlgoOrdersPanel";
+import { GreeksStrip } from "../components/GreeksStrip";
 
 import {
   api,
@@ -1714,6 +1716,22 @@ export function PaperTradingPage() {
                 </table>
               </div>
             </div>
+
+            <GreeksStrip
+              greeks={live.portfolio.portfolio_greeks}
+              stressMarginReq={live.portfolio.stress_margin_req}
+            />
+
+            <AlgoOrdersPanel
+              algos={live.algo_orders}
+              onCancel={async (parentId) => {
+                try {
+                  await api.paperCancelAlgo(live.id, parentId);
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : String(err), "err");
+                }
+              }}
+            />
 
             <div className="card">
               <div className="card-title">Live Strategy, Broker OMS &amp; Risk Event Console</div>

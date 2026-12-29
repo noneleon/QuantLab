@@ -1245,3 +1245,118 @@ fn v302_bracket_oco_exit_exempts_cancel_ratio_e2e() {
         "Automatic OCO sibling expiration must NOT increment RiskGate cancels (orders={orders_submitted}, cancels={cancels}, fills={fills})"
     );
 }
+
+#[test]
+fn v320_exec_algo_vwap_risk_gate_and_tca_e2e() {
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v320_algo_e2e_{}", uuid::Uuid::new_v4()));
+    let store = StrategyProjectStore::open_with_workspace(&repo_root(), &tmp_ws).unwrap();
+    let proj = store.get_project("vpin_vwap_execution_rhai").unwrap();
+    let pdir = store.project_dir(&proj.id).unwrap();
+
+    let t0 = 1_704_067_200_000_000_000i64;
+    let mut events = Vec::new();
+    for i in 0..16i64 {
+        let px = 100.0 + i as f64 * 0.5;
+        events.push(quantlab_core::MarketEvent::Tick(quantlab_core::Tick {
+            symbol: "BTCUSDT".into(),
+            ts_ns: t0 + i * 25_000_000_000,
+            price: px,
+            size: 5.0,
+            bid: px - 0.1,
+            ask: px + 0.1,
+            bid_size: 20.0,
+            ask_size: 20.0,
+        }));
+    }
+    let ds = quantlab_data::DatasetInfo {
+        id: "ds-vwap".into(),
+        name: "ds-vwap".into(),
+        asset_class: quantlab_core::AssetClass::Crypto,
+        schema_kind: quantlab_core::DatasetSchemaKind::Ticks,
+        resolution: quantlab_core::Resolution::Tick,
+        provenance: quantlab_core::DataProvenance::Synthetic,
+        symbols: vec!["BTCUSDT".into()],
+        row_count: events.len(),
+        is_tick: true,
+        start_ts_ns: Some(t0),
+        end_ts_ns: Some(t0 + 15 * 25_000_000_000),
+        content_hash: "vwap-hash".into(),
+        file_path: String::new(),
+        file_size_bytes: 0,
+        warnings: Vec::new(),
+        description: String::new(),
+        created_at: "2026-12-29T00:00:00Z".into(),
+        symbol_properties: std::collections::BTreeMap::new(),
+        corporate_actions: Vec::new(),
+    };
+    let mut params = std::collections::HashMap::new();
+    params.insert("symbol".into(), serde_json::json!("BTCUSDT"));
+    params.insert("target_qty".into(), serde_json::json!(1.0));
+    params.insert("duration_secs".into(), serde_json::json!(120));
+    params.insert("bucket_count".into(), serde_json::json!(4));
+    params.insert("microstructure_tilt".into(), serde_json::json!(1));
+
+    let req = BacktestRequest {
+        run_id: Some("bt-v320-vwap".into()),
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: params.clone(),
+        execution: quantlab_core::ExecutionConfig {
+            initial_cash: 100_000.0,
+            fee_bps: 1.0,
+            slippage_bps: 0.0,
+            ..Default::default()
+        },
+        risk: Some(quantlab_core::RiskConfig::default()),
+        benchmark_symbol: None,
+    };
+    let mut obj_store = std::collections::HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &pdir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut obj_store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec.algo_orders.len(), 1);
+    let ao = &rec.algo_orders[0];
+    assert!(ao.filled_qty > 0.0, "Expected VWAP slices to fill");
+    assert!(ao.arrival_mid_price > 0.0 && ao.exec_vwap > 0.0);
+    assert!(ao.implementation_shortfall_bps.is_finite());
+    assert!(ao.vwap_slippage_bps.is_finite());
+
+    let html = quantlab_engine::render_backtest_html_report(&rec);
+    assert!(html.contains("Algorithmic Execution &amp; TCA"));
+
+    // Oversized parent rejected upfront by Tier-1 RiskGate even when slices are small.
+    let mut risk_req = req;
+    risk_req.risk = Some(quantlab_core::RiskConfig {
+        max_order_notional: 60.0,
+        ..Default::default()
+    });
+    let rej_rec = run_backtest(
+        None,
+        &proj,
+        &pdir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &risk_req,
+        &mut obj_store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rej_rec.algo_orders.len(), 1);
+    assert_eq!(
+        rej_rec.algo_orders[0].status,
+        quantlab_core::ParentAlgoStatus::RiskHalted
+    );
+    assert!(rej_rec.fills.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

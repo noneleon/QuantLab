@@ -155,7 +155,7 @@ export const DEFAULT_IBKR_CONFIG: IbkrConfig = {
   auto_reconnect: true,
 };
 
-export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2";
+export type DatasetSchemaKind = "bars" | "ticks" | "order_book_l2" | "option_chain";
 export type MarketFeedSource =
   | "simulated_tick"
   | "binance_ws"
@@ -612,6 +612,77 @@ export interface BacktestRunRecord {
   rolling_metrics: RollingMetricPoint[];
   logs: LogEntry[];
   plots: PlotPoint[];
+  algo_orders?: ParentAlgoOrder[];
+}
+
+export interface ParentAlgoOrder {
+  parent_id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  total_quantity: number;
+  filled_qty: number;
+  remaining_qty: number;
+  status: "active" | "paused" | "completed" | "cancelled" | "risk_halted";
+  params: { algo: "twap" | "vwap" | "pov" | "iceberg"; [key: string]: unknown };
+  limit_price?: number | null;
+  native_routed?: boolean;
+  child_orders_submitted: number;
+  active_child_order_ids: string[];
+  arrival_mid_price: number;
+  exec_vwap: number;
+  market_interval_vwap: number;
+  implementation_shortfall_bps: number;
+  vwap_slippage_bps: number;
+  total_fees: number;
+  reject_reason?: string | null;
+  created_ts_ns: number;
+  updated_ts_ns: number;
+  tag: string;
+}
+
+export interface OptionContractQuoteDto {
+  symbol: string;
+  underlying: string;
+  expiry_ymd: number;
+  expiry_ts_ns: number;
+  strike: number;
+  right: "call" | "put";
+  multiplier: number;
+  bid: number;
+  ask: number;
+  volume: number;
+  open_interest: number;
+  mark_iv: number;
+  greeks?: {
+    delta: number;
+    gamma: number;
+    theta_per_day: number;
+    vega_per_vol_pt: number;
+    rho: number;
+    vanna: number;
+    volga: number;
+  } | null;
+}
+
+export interface SviSmileDto {
+  expiry_ymd: number;
+  t_years: number;
+  a: number;
+  b: number;
+  rho: number;
+  m: number;
+  sigma: number;
+}
+
+export interface OptionChainResponse {
+  underlying: string;
+  ts_ns: number;
+  underlying_price: number;
+  risk_free_rate: number;
+  dividend_yield: number;
+  snapshot_count: number;
+  contracts: OptionContractQuoteDto[];
+  svi_smiles: SviSmileDto[];
 }
 
 export interface BacktestSummaryItem {
@@ -882,6 +953,22 @@ export interface Position {
   market_value: number;
 }
 
+export interface UnderlyingGreeks {
+  underlying: string;
+  net_delta_dollars: number;
+  net_gamma_1pct_dollars: number;
+  net_vega_1vol_dollars: number;
+  net_theta_daily_dollars: number;
+}
+
+export interface PortfolioGreeks {
+  net_delta_dollars: number;
+  net_gamma_1pct_dollars: number;
+  net_vega_1vol_dollars: number;
+  net_theta_daily_dollars: number;
+  by_underlying: Record<string, UnderlyingGreeks>;
+}
+
 export interface PortfolioSnapshot {
   ts_ns: number;
   cash: number;
@@ -899,6 +986,8 @@ export interface PortfolioSnapshot {
   total_funding_cash?: number;
   base_currency?: string;
   cash_balances?: Record<string, number>;
+  portfolio_greeks?: PortfolioGreeks;
+  stress_margin_req?: number;
   positions: Record<string, Position>;
 }
 
@@ -1066,6 +1155,7 @@ export interface PaperSessionSnapshot {
   open_orders: Order[];
   recent_orders: Order[];
   recent_fills: Fill[];
+  algo_orders?: ParentAlgoOrder[];
   logs: LogEntry[];
   latency: LatencyReport;
   ticks_processed: number;
@@ -1466,6 +1556,29 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  generateSynthOptions: (body: {
+    name: string;
+    spec: {
+      underlying: string;
+      snapshots: number;
+      start_spot: number;
+      atm_iv: number;
+      skew_slope?: number;
+      smile_curvature?: number;
+      dtes?: number[];
+      strikes_each_side?: number;
+      seed?: number;
+    };
+  }) =>
+    req<DatasetInfo>("/api/datasets/synthetic/options", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  getDatasetOptionChain: (name: string, snapshot = -1) =>
+    req<OptionChainResponse>(
+      `/api/datasets/${encodeURIComponent(name)}/option-chain?snapshot=${encodeURIComponent(String(snapshot))}`
+    ),
 
   listRecorders: () => req<RecorderSessionSnapshot[]>("/api/recorder"),
   getRecorder: (id: string) =>
@@ -1689,6 +1802,11 @@ export const api = {
   paperCancelOrder: (id: string, orderId: string) =>
     req<{ cancelled: string }>(
       `/api/paper/${encodeURIComponent(id)}/cancel/${encodeURIComponent(orderId)}`,
+      { method: "POST" }
+    ),
+  paperCancelAlgo: (id: string, parentId: string) =>
+    req<{ cancelled_algo: string }>(
+      `/api/paper/${encodeURIComponent(id)}/algos/${encodeURIComponent(parentId)}/cancel`,
       { method: "POST" }
     ),
   paperCancelAll: (id: string) =>

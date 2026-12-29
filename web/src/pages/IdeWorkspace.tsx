@@ -2,6 +2,7 @@ import type { EditorState } from "@codemirror/state";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { CurrencyBreakdown } from "../components/CurrencyBreakdown";
+import { AlgoOrdersPanel } from "../components/AlgoOrdersPanel";
 
 import {
   api,
@@ -1976,6 +1977,11 @@ export function IdeWorkspace() {
                     dividendCash={result.metrics.total_dividend_cash}
                     fundingCash={result.metrics.total_funding_cash}
                     carryCost={result.metrics.total_carry_cost}
+                  />
+
+                  <AlgoOrdersPanel
+                    algos={result.algo_orders}
+                    title="Algorithmic Execution & TCA Summary"
                   />
 
                   <div className="card" style={{ padding: 10 }}>

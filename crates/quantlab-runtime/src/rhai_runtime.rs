@@ -826,6 +826,425 @@ impl ScriptContext {
         });
     }
 
+    fn twap_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        slice_count: i64,
+        jitter_pct: f64,
+        urgency: ImmutableString,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Twap {
+                        duration_secs: duration_secs.max(0) as u64,
+                        slice_count: slice_count.clamp(1, 500) as usize,
+                        jitter_pct: jitter_pct.clamp(0.0, 0.35),
+                        urgency: quantlab_core::ChildUrgency::parse(&urgency),
+                    },
+                    seed: None,
+                    tag: "rhai-twap".into(),
+                },
+            },
+        });
+    }
+
+    fn vwap_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        bucket_count: i64,
+        microstructure_tilt: bool,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Vwap {
+                        duration_secs: duration_secs.max(0) as u64,
+                        bucket_count: bucket_count.clamp(1, 500) as usize,
+                        profile: quantlab_core::VolumeProfileMode::HistoricalIntradayCurve,
+                        microstructure_tilt,
+                        max_lag_pct: 0.20,
+                    },
+                    seed: None,
+                    tag: "rhai-vwap".into(),
+                },
+            },
+        });
+    }
+
+    fn pov_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        participation_rate: f64,
+        min_child_qty: f64,
+        max_child_qty: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::Pov {
+                        participation_rate: participation_rate.clamp(0.001, 0.50),
+                        min_child_qty: min_child_qty.max(0.0),
+                        max_child_qty: max_child_qty.max(0.0),
+                    },
+                    seed: None,
+                    tag: "rhai-pov".into(),
+                },
+            },
+        });
+    }
+
+    fn iceberg_order(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        display_qty: f64,
+        limit_price: f64,
+        post_only: bool,
+        prefer_venue_native: bool,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: if limit_price > 0.0 {
+                        Some(limit_price)
+                    } else {
+                        None
+                    },
+                    params: quantlab_core::AlgoParams::Iceberg {
+                        display_qty: display_qty.max(0.0),
+                        display_variance_pct: 0.10,
+                        post_only,
+                        replenish_delay_ms: 0,
+                        prefer_venue_native,
+                    },
+                    seed: None,
+                    tag: "rhai-iceberg".into(),
+                },
+            },
+        });
+    }
+
+    fn cancel_algo(&mut self, parent_id: ImmutableString) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::CancelAlgoOrder {
+                parent_id: parent_id.to_string(),
+            },
+        });
+    }
+
+    fn set_option_filter(
+        &mut self,
+        min_dte: f64,
+        max_dte: f64,
+        min_abs_delta: f64,
+        max_abs_delta: f64,
+        max_strikes_around_atm: i64,
+    ) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SetOptionFilter {
+                filter: quantlab_core::OptionChainFilter {
+                    dte_range: if max_dte > 0.0 {
+                        Some((min_dte.max(0.0), max_dte))
+                    } else {
+                        None
+                    },
+                    abs_delta_range: if max_abs_delta > 0.0 {
+                        Some((min_abs_delta.max(0.0), max_abs_delta))
+                    } else {
+                        None
+                    },
+                    max_strikes_around_atm: if max_strikes_around_atm > 0 {
+                        Some(max_strikes_around_atm as usize)
+                    } else {
+                        None
+                    },
+                    min_open_interest: None,
+                    rights: None,
+                },
+            },
+        });
+    }
+
+    fn portfolio_delta(&mut self, underlying: ImmutableString) -> f64 {
+        let up = underlying.trim().to_uppercase();
+        let st = self.inner.lock();
+        let Some(p) = st.portfolio.as_ref() else {
+            return 0.0;
+        };
+        if up.is_empty() {
+            p.portfolio_greeks.net_delta_dollars
+        } else {
+            p.portfolio_greeks
+                .by_underlying
+                .get(&up)
+                .map(|g| g.net_delta_dollars)
+                .unwrap_or(0.0)
+        }
+    }
+
+    fn portfolio_gamma(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_gamma_1pct_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_vega(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_vega_1vol_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_theta(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_theta_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn submit_combo(
+        &mut self,
+        underlying: ImmutableString,
+        kind: ImmutableString,
+        legs: rhai::Array,
+        qty: f64,
+        net_limit_price: f64,
+        tag: ImmutableString,
+    ) {
+        let parsed_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "vertical" => quantlab_core::ComboStrategyKind::Vertical,
+            "straddle" => quantlab_core::ComboStrategyKind::Straddle,
+            "strangle" => quantlab_core::ComboStrategyKind::Strangle,
+            "iron_condor" => quantlab_core::ComboStrategyKind::IronCondor,
+            "calendar" => quantlab_core::ComboStrategyKind::Calendar,
+            "covered_call" => quantlab_core::ComboStrategyKind::CoveredCall,
+            _ => quantlab_core::ComboStrategyKind::Custom,
+        };
+        let mut parsed_legs = Vec::with_capacity(legs.len());
+        for item in legs {
+            if let Some(m) = item.try_cast::<rhai::Map>() {
+                let sym = m
+                    .get("symbol")
+                    .and_then(|v| v.clone().try_cast::<ImmutableString>())
+                    .map(|s| s.to_uppercase())
+                    .unwrap_or_default();
+                if sym.is_empty() {
+                    continue;
+                }
+                let side_str = m
+                    .get("side")
+                    .and_then(|v| v.clone().try_cast::<ImmutableString>())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "buy".to_string());
+                let side = if side_str == "sell" || side_str == "short" {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                };
+                let ratio = m
+                    .get("ratio")
+                    .and_then(|v| v.clone().try_cast::<i64>())
+                    .unwrap_or(1)
+                    .max(1) as u32;
+                let con_id = m
+                    .get("con_id")
+                    .and_then(|v| v.clone().try_cast::<i64>())
+                    .filter(|&id| id > 0);
+                parsed_legs.push(quantlab_core::ComboLeg {
+                    symbol: sym,
+                    side,
+                    ratio,
+                    con_id,
+                });
+            }
+        }
+        if parsed_legs.len() < 2 {
+            return;
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: parsed_kind,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs: parsed_legs,
+                    net_limit_price: if net_limit_price.is_finite() && net_limit_price.abs() > 1e-12
+                    {
+                        Some(net_limit_price)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn iron_condor(
+        &mut self,
+        underlying: ImmutableString,
+        long_put_sym: ImmutableString,
+        short_put_sym: ImmutableString,
+        short_call_sym: ImmutableString,
+        long_call_sym: ImmutableString,
+        qty: f64,
+        min_credit: f64,
+        tag: ImmutableString,
+    ) {
+        let legs = vec![
+            quantlab_core::ComboLeg {
+                symbol: long_put_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: short_put_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: short_call_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: long_call_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+        ];
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: quantlab_core::ComboStrategyKind::IronCondor,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs,
+                    net_limit_price: if min_credit.is_finite() && min_credit > 0.0 {
+                        Some(-min_credit)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
+    fn vertical_spread(
+        &mut self,
+        underlying: ImmutableString,
+        buy_sym: ImmutableString,
+        sell_sym: ImmutableString,
+        qty: f64,
+        net_limit_price: f64,
+        tag: ImmutableString,
+    ) {
+        let legs = vec![
+            quantlab_core::ComboLeg {
+                symbol: buy_sym.to_uppercase(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            quantlab_core::ComboLeg {
+                symbol: sell_sym.to_uppercase(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ];
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitCombo {
+                combo: quantlab_core::ComboOrderRequest {
+                    combo_id: None,
+                    kind: quantlab_core::ComboStrategyKind::Vertical,
+                    underlying: underlying.trim().to_uppercase(),
+                    quantity: qty.abs(),
+                    legs,
+                    net_limit_price: if net_limit_price.is_finite() && net_limit_price.abs() > 1e-12
+                    {
+                        Some(net_limit_price)
+                    } else {
+                        None
+                    },
+                    tag: tag.to_string(),
+                },
+            },
+        });
+    }
+
     fn stop_order(&mut self, symbol: ImmutableString, qty: f64, stop_price: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1148,6 +1567,19 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("fok_limit", ScriptContext::fok_limit)
         .register_fn("modify_order", ScriptContext::modify_order)
         .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
+        .register_fn("twap_order", ScriptContext::twap_order)
+        .register_fn("vwap_order", ScriptContext::vwap_order)
+        .register_fn("pov_order", ScriptContext::pov_order)
+        .register_fn("iceberg_order", ScriptContext::iceberg_order)
+        .register_fn("cancel_algo", ScriptContext::cancel_algo)
+        .register_fn("set_option_filter", ScriptContext::set_option_filter)
+        .register_fn("portfolio_delta", ScriptContext::portfolio_delta)
+        .register_fn("portfolio_gamma", ScriptContext::portfolio_gamma)
+        .register_fn("portfolio_vega", ScriptContext::portfolio_vega)
+        .register_fn("portfolio_theta", ScriptContext::portfolio_theta)
+        .register_fn("submit_combo", ScriptContext::submit_combo)
+        .register_fn("iron_condor", ScriptContext::iron_condor)
+        .register_fn("vertical_spread", ScriptContext::vertical_spread)
         .register_fn("stop_order", ScriptContext::stop_order)
         .register_fn("stop_limit_order", ScriptContext::stop_limit_order)
         .register_fn("trailing_stop", ScriptContext::trailing_stop)
@@ -1218,6 +1650,8 @@ pub struct RhaiStrategyRuntime {
     has_on_bar: bool,
     has_on_tick: bool,
     has_on_orderbook: bool,
+    has_on_option_chain: bool,
+    option_filter: Option<quantlab_core::OptionChainFilter>,
     has_on_consolidated_bar: bool,
     has_on_schedule: bool,
     has_on_universe_selection: bool,
@@ -1242,6 +1676,7 @@ impl RhaiStrategyRuntime {
         let mut has_on_bar = false;
         let mut has_on_tick = false;
         let mut has_on_orderbook = false;
+        let mut has_on_option_chain = false;
         let mut has_on_consolidated_bar = false;
         let mut has_on_schedule = false;
         let mut has_on_universe_selection = false;
@@ -1254,6 +1689,7 @@ impl RhaiStrategyRuntime {
                 ("on_bar", 2) => has_on_bar = true,
                 ("on_tick", 2) => has_on_tick = true,
                 ("on_orderbook", 2) => has_on_orderbook = true,
+                ("on_option_chain", 2) => has_on_option_chain = true,
                 ("on_consolidated_bar", 3) => has_on_consolidated_bar = true,
                 ("on_schedule", 2) => has_on_schedule = true,
                 ("on_universe_selection", 2) => has_on_universe_selection = true,
@@ -1284,6 +1720,8 @@ impl RhaiStrategyRuntime {
             has_on_bar,
             has_on_tick,
             has_on_orderbook,
+            has_on_option_chain,
+            option_filter: None,
             has_on_consolidated_bar,
             has_on_schedule,
             has_on_universe_selection,
@@ -1443,7 +1881,13 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             init_ctx.consolidators,
             init_ctx.schedules,
         );
-        Ok(self.drain_actions())
+        let acts = self.drain_actions();
+        for a in &acts {
+            if let StrategyActionKind::SetOptionFilter { filter } = &a.kind {
+                self.option_filter = Some(filter.clone());
+            }
+        }
+        Ok(acts)
     }
 
     fn on_bar(&mut self, bar: &Bar, view: &RuntimeContextView<'_>) -> Result<Vec<StrategyAction>> {
@@ -1543,6 +1987,74 @@ impl StrategyRuntime for RhaiStrategyRuntime {
             )
             .map_err(|e| anyhow!("Rhai on_orderbook() error: {e}"))?;
         Ok(self.drain_actions())
+    }
+
+    fn on_option_chain(
+        &mut self,
+        chain: &quantlab_core::OptionChainSnapshot,
+        view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        if !self.has_on_option_chain {
+            return Ok(Vec::new());
+        }
+        self.sync_view(view);
+        let enriched = match &self.option_filter {
+            Some(f) => f.enrich_and_apply(chain),
+            None => quantlab_core::enrich_option_chain(chain),
+        };
+        let mut m = Map::new();
+        m.insert("underlying".into(), Dynamic::from(enriched.underlying));
+        m.insert("ts_ns".into(), Dynamic::from(enriched.ts_ns));
+        m.insert(
+            "underlying_price".into(),
+            Dynamic::from(enriched.underlying_price),
+        );
+        let contracts: rhai::Array = enriched
+            .contracts
+            .into_iter()
+            .map(|c| {
+                let mut cm = Map::new();
+                cm.insert("symbol".into(), Dynamic::from(c.symbol));
+                cm.insert("underlying".into(), Dynamic::from(c.underlying));
+                cm.insert("expiry_ymd".into(), Dynamic::from(c.expiry_ymd as i64));
+                cm.insert("expiry_ts_ns".into(), Dynamic::from(c.expiry_ts_ns));
+                cm.insert("strike".into(), Dynamic::from(c.strike));
+                cm.insert(
+                    "right".into(),
+                    Dynamic::from(if c.right.is_call() { "call" } else { "put" }),
+                );
+                cm.insert("multiplier".into(), Dynamic::from(c.multiplier));
+                cm.insert("bid".into(), Dynamic::from(c.bid));
+                cm.insert("ask".into(), Dynamic::from(c.ask));
+                cm.insert("mark_iv".into(), Dynamic::from(c.mark_iv));
+                if let Some(g) = c.greeks {
+                    cm.insert("delta".into(), Dynamic::from(g.delta));
+                    cm.insert("gamma".into(), Dynamic::from(g.gamma));
+                    cm.insert("theta".into(), Dynamic::from(g.theta_per_day));
+                    cm.insert("vega".into(), Dynamic::from(g.vega_per_vol_pt));
+                    cm.insert("vanna".into(), Dynamic::from(g.vanna));
+                    cm.insert("volga".into(), Dynamic::from(g.volga));
+                }
+                Dynamic::from(cm)
+            })
+            .collect();
+        m.insert("contracts".into(), Dynamic::from(contracts));
+        let _ = self
+            .engine
+            .call_fn::<Dynamic>(
+                &mut self.scope,
+                &self.ast,
+                "on_option_chain",
+                (self.ctx.clone(), m),
+            )
+            .map_err(|e| anyhow!("Rhai on_option_chain() error: {e}"))?;
+        let actions = self.drain_actions();
+        for a in &actions {
+            if let StrategyActionKind::SetOptionFilter { filter } = &a.kind {
+                self.option_filter = Some(filter.clone());
+            }
+        }
+        Ok(actions)
     }
 
     fn on_consolidated_bar(

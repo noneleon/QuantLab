@@ -24,6 +24,7 @@ impl ExchangeCalendar {
             AssetClass::Futures => Self::Cme,
             AssetClass::Forex => Self::Fx24x5,
             AssetClass::Crypto | AssetClass::Custom => Self::Crypto24x7,
+            AssetClass::OptionContract => Self::Nyse,
         }
     }
 
