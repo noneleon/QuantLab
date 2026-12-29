@@ -456,6 +456,11 @@ pub fn compute_metrics(
         cash_balances: std::collections::BTreeMap::new(),
         portfolio_greeks: None,
         stress_margin_req: 0.0,
+        dividend_receivable: 0.0,
+        short_term_realized_gains: 0.0,
+        long_term_realized_gains: 0.0,
+        disallowed_wash_sale_loss: 0.0,
+        tax_lot_method: quantlab_core::TaxLotMethod::AverageCost,
         equity_attribution: None,
     }
 }

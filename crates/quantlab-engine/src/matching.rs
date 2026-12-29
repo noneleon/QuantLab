@@ -126,31 +126,69 @@ impl MatchingEngine {
         is_maker: bool,
     ) -> f64 {
         let props = self.symbols.resolve(symbol);
-        if self.config.enable_us_reg_fees && props.asset_class == quantlab_core::AssetClass::Equity
+        let eff_model = if self.config.fee_model != quantlab_core::FeeModel::Standard {
+            self.config.fee_model
+        } else if self.config.enable_us_reg_fees
+            && props.asset_class == quantlab_core::AssetClass::Equity
         {
-            let comm = if self.config.commission_per_share > 0.0 {
-                (fill_qty * self.config.commission_per_share).max(self.config.min_fee)
-            } else if self.config.fee_bps > 0.0 {
-                (notional * (self.config.fee_bps / 10_000.0)).max(self.config.min_fee)
-            } else {
-                self.config.min_fee
-            };
-            let reg_sell = if side == OrderSide::Sell {
-                let sec_raw =
-                    (notional / 1_000_000.0) * self.config.sec_fee_rate_per_million.max(0.0);
-                // SEC Section 31 fee rounds UP to the nearest cent when positive.
-                let sec_fee = if sec_raw > 0.0 {
-                    (sec_raw * 100.0).ceil() / 100.0
+            quantlab_core::FeeModel::UsEquityReg
+        } else {
+            quantlab_core::FeeModel::Standard
+        };
+        match eff_model {
+            quantlab_core::FeeModel::UsEquityReg => {
+                let comm = if self.config.commission_per_share > 0.0 {
+                    (fill_qty * self.config.commission_per_share).max(self.config.min_fee)
+                } else if self.config.fee_bps > 0.0 {
+                    (notional * (self.config.fee_bps / 10_000.0)).max(self.config.min_fee)
+                } else {
+                    self.config.min_fee
+                };
+                let reg_sell = if side == OrderSide::Sell {
+                    let sec_raw =
+                        (notional / 1_000_000.0) * self.config.sec_fee_rate_per_million.max(0.0);
+                    let sec_fee = if sec_raw > 0.0 {
+                        (sec_raw * 100.0).ceil() / 100.0
+                    } else {
+                        0.0
+                    };
+                    let taf_fee = (fill_qty * self.config.taf_fee_per_share.max(0.0))
+                        .min(self.config.taf_fee_cap_usd.max(0.0));
+                    sec_fee + taf_fee
                 } else {
                     0.0
                 };
-                let taf_fee = (fill_qty * self.config.taf_fee_per_share.max(0.0))
-                    .min(self.config.taf_fee_cap_usd.max(0.0));
-                sec_fee + taf_fee
-            } else {
-                0.0
-            };
-            return comm + reg_sell;
+                return comm + reg_sell;
+            }
+            quantlab_core::FeeModel::ChinaAShare => {
+                let fx = props.fx_rate_to_base.max(1e-12);
+                let notional_quote = notional / fx;
+                let comm_rate = (self.config.fee_bps.max(0.0)) / 10_000.0;
+                // Broker commission minimum 5.0 CNY per executed trade.
+                let min_comm_quote = self.config.min_fee.max(5.0);
+                let comm_quote = (notional_quote * comm_rate).max(min_comm_quote);
+                // CSI transfer fee 0.1 bps bilateral (0.00001).
+                let transfer_quote = notional_quote * 0.000_01;
+                // Sell-only stamp duty (default 5 bps = 0.05%).
+                let stamp_quote = if side == OrderSide::Sell {
+                    notional_quote * (self.config.china_ashare_stamp_duty_bps.max(0.0) / 10_000.0)
+                } else {
+                    0.0
+                };
+                return (comm_quote + transfer_quote + stamp_quote) * fx;
+            }
+            quantlab_core::FeeModel::HkexEquity => {
+                let fx = props.fx_rate_to_base.max(1e-12);
+                let notional_quote = notional / fx;
+                let comm_quote = (notional_quote * (self.config.fee_bps.max(0.0) / 10_000.0))
+                    .max(self.config.min_fee);
+                // Bilateral HK Stamp Duty: 0.1% rounded UP to the nearest 1 HKD.
+                let stamp_quote = (notional_quote * 0.001).ceil();
+                // SFC levy (0.0027%) + AFRC levy (0.00015%) + HKEX trading fee (0.00565%) = 0.0085%.
+                let levies_quote = notional_quote * 0.000_085;
+                return (comm_quote + stamp_quote + levies_quote) * fx;
+            }
+            quantlab_core::FeeModel::Standard => {}
         }
         let fee_bps = if is_maker {
             self.config.maker_fee_bps.unwrap_or(self.config.fee_bps)
@@ -352,7 +390,24 @@ impl MatchingEngine {
         portfolio: &mut PortfolioAccountant,
     ) -> (Order, Option<Fill>) {
         let raw_qty = raw_req.quantity;
-        let req = self.quantize_order_request(raw_req);
+        let raw_sym_upper = raw_req.symbol.trim().to_uppercase();
+        let raw_props = self.symbols.resolve(&raw_sym_upper);
+        let cur_long_qty = portfolio
+            .positions
+            .get(&raw_sym_upper)
+            .map(|p| p.quantity.max(0.0))
+            .unwrap_or(0.0);
+        // China A-Shares / HKEX permit full-position odd-lot liquidation on sell orders.
+        let is_odd_lot_full_close = raw_req.side == OrderSide::Sell
+            && raw_props.board_lot_size.is_some()
+            && cur_long_qty > 1e-9
+            && raw_qty > 1e-9
+            && raw_qty < raw_props.board_lot_size.unwrap_or(0.0)
+            && (raw_qty - cur_long_qty).abs() <= 1e-6;
+        let mut req = self.quantize_order_request(raw_req);
+        if is_odd_lot_full_close {
+            req.quantity = cur_long_qty;
+        }
         let props = self.symbols.resolve(&req.symbol);
         let snap = portfolio.snapshot(ts_ns);
         let id = Uuid::new_v4().to_string();
@@ -368,6 +423,33 @@ impl MatchingEngine {
             ts_ns.saturating_add(lat_ns.max(1))
         } else {
             ts_ns.saturating_add(lat_ns)
+        };
+
+        let price_limit_breach = if let Some(lim_pct) = props.daily_price_limit_pct {
+            if let Some(&prior_c) = self.prior_rth_close.get(&symbol) {
+                if prior_c > 0.0 && lim_pct > 0.0 {
+                    let upper = (prior_c * (1.0 + lim_pct) * 100.0).round() / 100.0;
+                    let lower = (prior_c * (1.0 - lim_pct) * 100.0).round() / 100.0;
+                    if let Some(lp) = req.limit_price {
+                        if lp > upper + 1e-6 || lp < lower - 1e-6 {
+                            Some(format!(
+                                "[PRICE_LIMIT_CAGE] {symbol} limit {lp:.2} outside daily ±{:.0}% band [{lower:.2}, {upper:.2}] (prior_close={prior_c:.2})",
+                                lim_pct * 100.0
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let decision = if raw_qty.is_finite() && raw_qty > 0.0 && req.quantity <= 0.0 {
@@ -386,6 +468,35 @@ impl MatchingEngine {
             crate::risk::RiskDecision::reject(format!(
                 "[HALT_GUARD] {} is currently halted: {}",
                 symbol, reason
+            ))
+        } else if let Some(cage_err) = price_limit_breach {
+            crate::risk::RiskDecision::reject(cage_err)
+        } else if props.board_lot_size.is_some()
+            && req.side == OrderSide::Buy
+            && props.board_lot_size.unwrap_or(0.0) > 1.0
+            && (raw_qty % props.board_lot_size.unwrap_or(1.0)).abs() > 1e-6
+            && (raw_qty % props.board_lot_size.unwrap_or(1.0) - props.board_lot_size.unwrap_or(1.0))
+                .abs()
+                > 1e-6
+        {
+            crate::risk::RiskDecision::reject(format!(
+                "[BOARD_LOT] Buy qty {:.4} for {} must be an integer multiple of board_lot_size {:.0}",
+                raw_qty,
+                symbol,
+                props.board_lot_size.unwrap_or(1.0)
+            ))
+        } else if self.exchange_calendar == quantlab_core::ExchangeCalendar::SseSzse
+            && props.asset_class == quantlab_core::AssetClass::Equity
+            && req.side == OrderSide::Sell
+            && req.quantity > portfolio.available_to_sell_qty(&symbol, ts_ns) + 1e-9
+            && cur_long_qty > 1e-9
+        {
+            crate::risk::RiskDecision::reject(format!(
+                "[A_SHARE_T1] Sell qty {:.4} for {} exceeds T+1 sellable balance {:.4} (locked same-day buys: {:.4})",
+                req.quantity,
+                symbol,
+                portfolio.available_to_sell_qty(&symbol, ts_ns),
+                portfolio.a_share_t1_locked_qty(&symbol, ts_ns)
             ))
         } else if self.config.enforce_gfv_block
             && req.side == OrderSide::Sell
@@ -575,6 +686,7 @@ impl MatchingEngine {
         // event, OR order is an Opening/Closing auction order (Opg/Cls), queue in open_orders.
         if self.config.simulated_latency_us > 0
             || defer_to_next_bar
+            || self.exchange_calendar.is_in_lunch_break(ts_ns)
             || matches!(order.time_in_force, TimeInForce::Opg | TimeInForce::Cls)
         {
             self.open_orders.push(order.clone());
@@ -1728,7 +1840,9 @@ impl MatchingEngine {
             self.last_opening_auction_date
                 .insert(evt_sym.clone(), today);
         }
+        let in_lunch = !is_daily && self.exchange_calendar.is_in_lunch_break(ts_ns);
         let bar_reaches_rth_close = matches!(event, MarketEvent::Bar(_))
+            && !in_lunch
             && session_kind == quantlab_core::TradingSessionKind::Regular
             && self
                 .active_resolution
@@ -1742,11 +1856,12 @@ impl MatchingEngine {
                     )
                 });
         let is_closing_print = is_daily
-            || ((matches!(
-                session_kind,
-                quantlab_core::TradingSessionKind::PostMarket
-                    | quantlab_core::TradingSessionKind::Closed
-            ) || bar_reaches_rth_close)
+            || (!in_lunch
+                && (matches!(
+                    session_kind,
+                    quantlab_core::TradingSessionKind::PostMarket
+                        | quantlab_core::TradingSessionKind::Closed
+                ) || bar_reaches_rth_close)
                 && self.last_closing_auction_date.get(&evt_sym) != Some(&today));
         if is_closing_print && !is_daily {
             self.last_closing_auction_date
@@ -1812,6 +1927,37 @@ impl MatchingEngine {
             });
         }
 
+        // Daily limit-up / limit-down lock detection for China A-Shares & capped markets.
+        let (limit_up_locked, limit_down_locked) =
+            if let Some(lim_pct) = sym_props.daily_price_limit_pct {
+                if let Some(&prior_c) = self.prior_rth_close.get(&evt_sym) {
+                    if prior_c > 0.0 && lim_pct > 0.0 {
+                        let upper = (prior_c * (1.0 + lim_pct) * 100.0).round() / 100.0;
+                        let lower = (prior_c * (1.0 - lim_pct) * 100.0).round() / 100.0;
+                        let mkt_px = event.last_price();
+                        let (no_ask, no_bid) = match event {
+                            MarketEvent::Tick(t) => (t.ask <= 0.0, t.bid <= 0.0),
+                            MarketEvent::OrderBook(ob) => (ob.asks.is_empty(), ob.bids.is_empty()),
+                            MarketEvent::Bar(b) => (
+                                (b.high - b.low).abs() < 1e-6 && mkt_px >= upper - 1e-6,
+                                (b.high - b.low).abs() < 1e-6 && mkt_px <= lower + 1e-6,
+                            ),
+                            _ => (false, false),
+                        };
+                        (
+                            mkt_px >= upper - 1e-6 && no_ask,
+                            mkt_px <= lower + 1e-6 && no_bid,
+                        )
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+
         for mut ord in open {
             // Complete in-flight cancels whose wire latency has elapsed before matching.
             if let Some(cancel_ts) = ord.pending_cancel_ts_ns {
@@ -1835,7 +1981,13 @@ impl MatchingEngine {
                 remaining.push(ord);
                 continue;
             }
-            if self.halted_symbols.contains_key(&ord.symbol) {
+            if self.halted_symbols.contains_key(&ord.symbol) || in_lunch {
+                remaining.push(ord);
+                continue;
+            }
+            if (ord.side == OrderSide::Buy && limit_up_locked)
+                || (ord.side == OrderSide::Sell && limit_down_locked)
+            {
                 remaining.push(ord);
                 continue;
             }
@@ -3863,5 +4015,217 @@ mod tests {
             );
             assert!(fill.is_some());
         }
+    }
+
+    #[test]
+    fn v340_china_ashare_hkex_microstructure_and_fees() {
+        use chrono::TimeZone;
+        use quantlab_core::{AccountType, AssetClass, SymbolProperties};
+        let mut syms = SymbolPropertiesRegistry::new("CNY", Some(AssetClass::Equity));
+        syms.upsert(SymbolProperties::preset_for("600519.SS"));
+        syms.set_fx_rate_to_base("CNY", 1.0);
+        syms.set_fx_rate_to_base("HKD", 1.0);
+
+        let cfg = ExecutionConfig {
+            base_currency: "CNY".into(),
+            fee_model: quantlab_core::FeeModel::ChinaAShare,
+            fee_bps: 2.5,
+            min_fee: 5.0,
+            slippage_bps: 0.0,
+            spread_bps: 0.0,
+            china_ashare_stamp_duty_bps: 5.0,
+            ..ExecutionConfig::default()
+        };
+        let mut engine = MatchingEngine::with_symbols(cfg, syms.clone());
+        engine.exchange_calendar = quantlab_core::ExchangeCalendar::SseSzse;
+        let mut pf = PortfolioAccountant::with_config(1_000_000.0, AccountType::Cash, syms.clone())
+            .with_equity_rules(
+                quantlab_core::ExchangeCalendar::SseSzse,
+                false,
+                true,
+                false,
+                false,
+            );
+        let risk = RiskGate::new(RiskConfig::default(), 1_000_000.0);
+
+        // Day 1 morning session (10:00 CST = 02:00 UTC)
+        let d1_am = chrono::Utc
+            .with_ymd_and_hms(2026, 7, 6, 2, 0, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let d1_lunch = chrono::Utc
+            .with_ymd_and_hms(2026, 7, 6, 4, 0, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let d2_am = chrono::Utc
+            .with_ymd_and_hms(2026, 7, 7, 2, 0, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+
+        // Seed Day 1 bar so Day 2 gets prior_rth_close = 100.0 (±10% band = [90.00, 110.00])
+        engine.match_resting_orders(
+            &MarketEvent::Bar(Bar {
+                symbol: "600519.SS".into(),
+                ts_ns: d1_am,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 10_000.0,
+            }),
+            &risk,
+            &mut pf,
+        );
+
+        // 1. Odd-lot BUY (150 shares) rejected by 100-share board lot rule.
+        let (odd_buy, _) = engine.submit_order(
+            OrderRequest::simple("600519.SS".into(), OrderSide::Buy, OrderType::Market, 150.0),
+            d1_am,
+            100.0,
+            Some((100.0, 100.0)),
+            false,
+            &risk,
+            &mut pf,
+        );
+        assert_eq!(odd_buy.status, OrderStatus::RiskRejected);
+        assert!(odd_buy
+            .reject_reason
+            .unwrap_or_default()
+            .contains("[BOARD_LOT]"));
+
+        // 2. Valid 200-share BUY executes on Day 1 with 5.0 CNY min comm + 0.1 bps transfer fee (no buy stamp duty).
+        let (ok_buy, buy_fill) = engine.submit_order(
+            OrderRequest::simple("600519.SS".into(), OrderSide::Buy, OrderType::Market, 200.0),
+            d1_am,
+            100.0,
+            Some((100.0, 100.0)),
+            false,
+            &risk,
+            &mut pf,
+        );
+        assert_eq!(ok_buy.status, OrderStatus::Filled);
+        let bf = buy_fill.unwrap();
+        // Notional = 20,000 CNY; comm = max(5.0, 5.0) = 5.0, transfer = 0.20, stamp = 0.0 => 5.20
+        assert!(
+            (bf.fee - 5.20).abs() < 1e-6,
+            "unexpected A-share buy fee: {}",
+            bf.fee
+        );
+
+        // 3. Same-day SELL blocked by China A-Share T+1 lock!
+        let (t1_rej, _) = engine.submit_order(
+            OrderRequest::simple(
+                "600519.SS".into(),
+                OrderSide::Sell,
+                OrderType::Market,
+                100.0,
+            ),
+            d1_am + 60_000_000_000,
+            100.0,
+            Some((100.0, 100.0)),
+            false,
+            &risk,
+            &mut pf,
+        );
+        assert_eq!(t1_rej.status, OrderStatus::RiskRejected);
+        assert!(t1_rej
+            .reject_reason
+            .unwrap_or_default()
+            .contains("[A_SHARE_T1]"));
+
+        // 4. Resting limit order placed during lunch break must NOT fill until afternoon session.
+        let mut lim_buy =
+            OrderRequest::simple("600519.SS".into(), OrderSide::Buy, OrderType::Limit, 100.0);
+        lim_buy.limit_price = Some(99.5);
+        let (_, lf) = engine.submit_order(lim_buy, d1_lunch, 99.0, None, false, &risk, &mut pf);
+        assert!(lf.is_none());
+        let lunch_fills = engine.match_resting_orders(
+            &MarketEvent::Bar(Bar {
+                symbol: "600519.SS".into(),
+                ts_ns: d1_lunch + 60_000_000_000,
+                open: 99.0,
+                high: 99.5,
+                low: 98.5,
+                close: 99.0,
+                volume: 1_000.0,
+            }),
+            &risk,
+            &mut pf,
+        );
+        assert!(
+            lunch_fills.is_empty(),
+            "No fills permitted during SSE/SZSE lunch break"
+        );
+
+        // 5. Roll to Day 2: prior_rth_close = 100.0 -> limit buy at 115.0 rejected by ±10% cage!
+        pf.settle_due_cash(d2_am);
+        engine.match_resting_orders(
+            &MarketEvent::Bar(Bar {
+                symbol: "600519.SS".into(),
+                ts_ns: d2_am,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 5_000.0,
+            }),
+            &risk,
+            &mut pf,
+        );
+        let mut cage_req =
+            OrderRequest::simple("600519.SS".into(), OrderSide::Buy, OrderType::Limit, 100.0);
+        cage_req.limit_price = Some(115.0);
+        let (cage_rej, _) =
+            engine.submit_order(cage_req, d2_am, 100.0, None, false, &risk, &mut pf);
+        assert_eq!(cage_rej.status, OrderStatus::RiskRejected);
+        assert!(cage_rej
+            .reject_reason
+            .unwrap_or_default()
+            .contains("[PRICE_LIMIT_CAGE]"));
+
+        // 6. Day 2 SELL succeeds with sell-only 5 bps stamp duty (10.0 CNY on 20,000 CNY).
+        let (ok_sell, sell_fill) = engine.submit_order(
+            OrderRequest::simple(
+                "600519.SS".into(),
+                OrderSide::Sell,
+                OrderType::Market,
+                200.0,
+            ),
+            d2_am,
+            100.0,
+            Some((100.0, 100.0)),
+            false,
+            &risk,
+            &mut pf,
+        );
+        assert_eq!(ok_sell.status, OrderStatus::Filled);
+        let sf = sell_fill.unwrap();
+        // 5.0 comm + 0.20 transfer + 10.0 stamp = 15.20
+        assert!(
+            (sf.fee - 15.20).abs() < 1e-6,
+            "unexpected A-share sell fee: {}",
+            sf.fee
+        );
+
+        // 7. HKEX Equity fee model: bilateral stamp duty 0.1% rounded UP to nearest 1 HKD + 0.0085% levies.
+        let mut hk_syms = SymbolPropertiesRegistry::new("HKD", Some(AssetClass::Equity));
+        hk_syms.upsert(SymbolProperties::preset_for("0700.HK"));
+        hk_syms.set_fx_rate_to_base("HKD", 1.0);
+        let hk_cfg = ExecutionConfig {
+            base_currency: "HKD".into(),
+            fee_model: quantlab_core::FeeModel::HkexEquity,
+            fee_bps: 0.0,
+            min_fee: 0.0,
+            slippage_bps: 0.0,
+            spread_bps: 0.0,
+            ..ExecutionConfig::default()
+        };
+        let hk_engine = MatchingEngine::with_symbols(hk_cfg, hk_syms);
+        // Notional = 30,500 HKD => stamp ceil(30.5) = 31.0 HKD, levies = 30500 * 0.000085 = 2.5925
+        let hk_fee = hk_engine.compute_fill_fee("0700.HK", OrderSide::Buy, 100.0, 30_500.0, false);
+        assert!((hk_fee - (31.0 + 30_500.0 * 0.000_085)).abs() < 1e-6);
     }
 }

@@ -722,8 +722,9 @@ impl PaperEngineManager {
             ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => Some(AssetClass::Equity),
             _ => Some(AssetClass::Crypto),
         };
-        let default_calendar =
-            ExchangeCalendar::default_for_asset_class(asset_hint.unwrap_or(AssetClass::Crypto));
+        let default_calendar = req.execution.exchange_calendar.unwrap_or_else(|| {
+            ExchangeCalendar::default_for_asset_class(asset_hint.unwrap_or(AssetClass::Crypto))
+        });
 
         let mut runtime =
             build_runtime(&project, &project_dir, &runtime_dir, merged_params.clone())?;
@@ -1043,6 +1044,12 @@ impl PaperEngineManager {
             exec_cfg.auto_fx_sweep,
             exec_cfg.fx_spread_bps,
             exec_cfg.fx_borrow_apr_bps,
+        )
+        .with_tax_and_dividend_options(
+            exec_cfg.tax_lot_method,
+            exec_cfg.enable_wash_sale_tracking,
+            exec_cfg.enable_drip,
+            exec_cfg.dividend_withholding_tax_rate,
         );
 
         let mut algo_scheduler = ExecAlgoScheduler::new();

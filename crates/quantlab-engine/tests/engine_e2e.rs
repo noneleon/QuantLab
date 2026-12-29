@@ -826,6 +826,8 @@ fn on_bar(ctx, bar) {
                 ts_ns: t0 + 3 * day,
                 kind: CorporateActionKind::Dividend {
                     cash_per_share: 0.50,
+                    pay_ts_ns: None,
+                    withholding_tax_rate: 0.0,
                 },
             },
         ],

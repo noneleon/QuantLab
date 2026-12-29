@@ -481,6 +481,50 @@ pub struct PortfolioSnapshot {
     /// True when overnight equity exposure exceeds Reg-T 2x maintenance limit at RTH close.
     #[serde(default)]
     pub reg_t_margin_call: bool,
+    /// Accrued net dividend receivable pending Pay-Date settlement (in base currency, included in `equity`).
+    #[serde(default)]
+    pub dividend_receivable: f64,
+    #[serde(default)]
+    pub short_term_realized_gains: f64,
+    #[serde(default)]
+    pub long_term_realized_gains: f64,
+    #[serde(default)]
+    pub disallowed_wash_sale_loss: f64,
+    #[serde(default)]
+    pub tax_lot_method: TaxLotMethod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeModel {
+    #[default]
+    Standard,
+    UsEquityReg,
+    ChinaAShare,
+    HkexEquity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaxLotMethod {
+    #[default]
+    AverageCost,
+    Fifo,
+    Lifo,
+    Hifo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxLot {
+    pub lot_id: u64,
+    pub open_ts_ns: TimestampNs,
+    pub holding_period_start_ts_ns: TimestampNs,
+    pub quantity: f64,
+    pub unit_cost: f64,
+    pub unit_cost_base: f64,
+    pub open_fee: f64,
+    #[serde(default)]
+    pub wash_sale_basis_adj: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +677,27 @@ pub struct ExecutionConfig {
     /// Per-trade cap for FINRA TAF sell fee (USD).
     #[serde(default = "default_taf_fee_cap")]
     pub taf_fee_cap_usd: f64,
+    /// Optional exchange fee model (`Standard`, `UsEquityReg`, `ChinaAShare`, `HkexEquity`).
+    #[serde(default)]
+    pub fee_model: FeeModel,
+    /// Optional China A-Share sell-side stamp duty rate in bps (default `5.0`).
+    #[serde(default = "default_ashare_stamp_bps")]
+    pub china_ashare_stamp_duty_bps: f64,
+    /// Optional exchange calendar override (`Nyse`, `Hkex`, `SseSzse`, `Lse`, `Tse`, etc.).
+    #[serde(default)]
+    pub exchange_calendar: Option<crate::calendar::ExchangeCalendar>,
+    /// Cost-basis accounting method (`AverageCost`, `Fifo`, `Lifo`, `Hifo`).
+    #[serde(default)]
+    pub tax_lot_method: TaxLotMethod,
+    /// Enables IRS 30-day Wash-Sale loss disallowance & basis carryforward into replacement lots.
+    #[serde(default)]
+    pub enable_wash_sale_tracking: bool,
+    /// Enables automatic Dividend Reinvestment (`DRIP`) on Pay-Date.
+    #[serde(default)]
+    pub enable_drip: bool,
+    /// Default dividend withholding tax fraction (e.g. `0.15` = 15%) when a Dividend omits one.
+    #[serde(default)]
+    pub dividend_withholding_tax_rate: f64,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -642,6 +707,10 @@ pub struct ExecutionConfig {
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+fn default_ashare_stamp_bps() -> f64 {
+    5.0
 }
 
 fn default_initial_cash() -> f64 {
@@ -719,6 +788,13 @@ impl Default for ExecutionConfig {
             sec_fee_rate_per_million: default_sec_fee_rate(),
             taf_fee_per_share: default_taf_fee_per_share(),
             taf_fee_cap_usd: default_taf_fee_cap(),
+            fee_model: FeeModel::Standard,
+            china_ashare_stamp_duty_bps: default_ashare_stamp_bps(),
+            exchange_calendar: None,
+            tax_lot_method: TaxLotMethod::AverageCost,
+            enable_wash_sale_tracking: false,
+            enable_drip: false,
+            dividend_withholding_tax_rate: 0.0,
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             start_ts_ns: None,
@@ -1033,6 +1109,16 @@ pub struct BacktestMetrics {
     pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
     #[serde(default)]
     pub stress_margin_req: f64,
+    #[serde(default)]
+    pub dividend_receivable: f64,
+    #[serde(default)]
+    pub short_term_realized_gains: f64,
+    #[serde(default)]
+    pub long_term_realized_gains: f64,
+    #[serde(default)]
+    pub disallowed_wash_sale_loss: f64,
+    #[serde(default)]
+    pub tax_lot_method: TaxLotMethod,
     #[serde(default)]
     pub equity_attribution: Option<EquityAttributionReport>,
 }

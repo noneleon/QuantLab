@@ -471,6 +471,8 @@ pub fn parse_yahoo_corporate_actions(symbol: &str, body: &[u8]) -> Result<Vec<Co
                     ts_ns: date_sec.saturating_mul(1_000_000_000),
                     kind: CorporateActionKind::Dividend {
                         cash_per_share: amount,
+                        pay_ts_ns: None,
+                        withholding_tax_rate: 0.0,
                     },
                 });
             }
@@ -1350,7 +1352,7 @@ mod tests {
         assert_eq!(yh.len(), 3);
         assert!(matches!(
             yh[0].kind,
-            CorporateActionKind::Dividend { cash_per_share } if (cash_per_share - 0.24).abs() < 1e-9
+            CorporateActionKind::Dividend { cash_per_share, .. } if (cash_per_share - 0.24).abs() < 1e-9
         ));
         assert!(matches!(
             yh[1].kind,

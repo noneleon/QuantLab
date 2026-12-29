@@ -1891,6 +1891,8 @@ mod tests {
                     ts_ns: 2_500,
                     kind: CorporateActionKind::Dividend {
                         cash_per_share: 1.50,
+                        pay_ts_ns: None,
+                        withholding_tax_rate: 0.0,
                     },
                 }],
             )

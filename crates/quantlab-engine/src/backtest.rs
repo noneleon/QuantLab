@@ -196,7 +196,9 @@ pub fn run_backtest(
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
-    let active_cal = ExchangeCalendar::default_for_asset_class(dataset_info.asset_class);
+    let active_cal = exec_cfg
+        .exchange_calendar
+        .unwrap_or_else(|| ExchangeCalendar::default_for_asset_class(dataset_info.asset_class));
     let mut primitives = SessionPrimitives::new(Some(project_dir.to_path_buf()), active_cal);
     primitives.attach_pit_metadata(
         dataset_info.fundamentals.clone(),
@@ -219,6 +221,12 @@ pub fn run_backtest(
         exec_cfg.allow_unsettled_buys,
         exec_cfg.enforce_gfv_block,
         exec_cfg.enforce_pdt,
+    )
+    .with_tax_and_dividend_options(
+        exec_cfg.tax_lot_method,
+        exec_cfg.enable_wash_sale_tracking,
+        exec_cfg.enable_drip,
+        exec_cfg.dividend_withholding_tax_rate,
     );
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
@@ -352,7 +360,7 @@ pub fn run_backtest(
                         indicators.apply_split(&ca_sym, *ratio);
                     }
                 }
-                CorporateActionKind::Dividend { cash_per_share }
+                CorporateActionKind::Dividend { cash_per_share, .. }
                     if cash_per_share.is_finite() && *cash_per_share > 0.0 =>
                 {
                     let ref_px = if sym == ca_sym && px.is_finite() && px > 0.0 {
@@ -942,6 +950,11 @@ pub fn run_backtest(
     let final_metrics_snap =
         portfolio.snapshot(active_events.last().map(|e| e.ts_ns()).unwrap_or(0));
     metrics.stress_margin_req = final_metrics_snap.stress_margin_req;
+    metrics.dividend_receivable = final_metrics_snap.dividend_receivable;
+    metrics.short_term_realized_gains = final_metrics_snap.short_term_realized_gains;
+    metrics.long_term_realized_gains = final_metrics_snap.long_term_realized_gains;
+    metrics.disallowed_wash_sale_loss = final_metrics_snap.disallowed_wash_sale_loss;
+    metrics.tax_lot_method = final_metrics_snap.tax_lot_method;
     let g = &final_metrics_snap.portfolio_greeks;
     let has_nonzero_greeks = g.net_delta_dollars.abs() > 1e-6
         || g.net_gamma_1pct_dollars.abs() > 1e-6
