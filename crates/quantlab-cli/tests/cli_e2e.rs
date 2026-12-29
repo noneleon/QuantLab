@@ -1,15 +1,46 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[test]
-fn cli_runs_data_project_backtest_ci_gate_and_optimize_headlessly() {
-    let bin = env!("CARGO_BIN_EXE_quantlab");
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+fn make_isolated_root(prefix: &str) -> PathBuf {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .to_path_buf();
+    let tmp_root = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+    let tmpl_name = "sma_crossover_rhai";
+    let src_tmpl = repo_root
+        .join("strategies")
+        .join("_templates")
+        .join(tmpl_name);
+    let dst_tmpl = tmp_root
+        .join("strategies")
+        .join("_templates")
+        .join(tmpl_name);
+    copy_dir_recursive(&src_tmpl, &dst_tmpl);
+    tmp_root
+}
+
+#[test]
+fn cli_runs_data_project_backtest_ci_gate_and_optimize_headlessly() {
+    let bin = env!("CARGO_BIN_EXE_quantlab");
+    let root = make_isolated_root("ql_cli_root");
     let tmp_data = std::env::temp_dir().join(format!("ql_cli_e2e_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&tmp_data).unwrap();
 
@@ -192,17 +223,13 @@ is_int = true
     assert!(opt_json["deflated_sharpe_ratio"].is_number());
 
     let _ = fs::remove_dir_all(&tmp_data);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn v301_cli_symbol_execution_overrides_and_paper_flags() {
     let bin = env!("CARGO_BIN_EXE_quantlab");
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let root = make_isolated_root("ql_cli_v301_root");
     let tmp_data = std::env::temp_dir().join(format!("ql_cli_v301_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&tmp_data).unwrap();
 
@@ -296,4 +323,5 @@ fn v301_cli_symbol_execution_overrides_and_paper_flags() {
     assert!(help_txt.contains("--arm-live"));
 
     let _ = fs::remove_dir_all(&tmp_data);
+    let _ = fs::remove_dir_all(&root);
 }
