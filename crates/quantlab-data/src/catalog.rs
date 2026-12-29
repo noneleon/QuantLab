@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::io::{
-    bars_to_csv, parse_bars_csv, parse_ticks_csv, read_bars_parquet, read_ticks_parquet,
-    sanitize_csv_cell, write_bars_parquet, write_ticks_parquet,
+    bars_to_csv, parse_bars_csv, parse_bars_csv_file, parse_ticks_csv, parse_ticks_csv_file,
+    read_bars_parquet, read_ticks_parquet, sanitize_csv_cell, write_bars_parquet,
+    write_ticks_parquet,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
@@ -223,6 +224,7 @@ impl DataCatalog {
         asset_class: AssetClass,
         spec: SyntheticBarSpec,
     ) -> Result<DatasetInfo> {
+        spec.validate()?;
         let raw = generate_synthetic_bars(&spec);
         self.store_bars(
             name,
@@ -241,6 +243,7 @@ impl DataCatalog {
         asset_class: AssetClass,
         spec: SyntheticTickSpec,
     ) -> Result<DatasetInfo> {
+        spec.validate()?;
         let raw = generate_synthetic_ticks(&spec);
         self.store_ticks(
             name,
@@ -251,7 +254,14 @@ impl DataCatalog {
         )
     }
 
-    pub fn import_bytes(
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Imports a CSV or Parquet dataset directly from an on-disk file path without buffering
+    /// the uploaded file payload into a duplicate in-memory byte vector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_file(
         &self,
         name: &str,
         description: &str,
@@ -261,19 +271,15 @@ impl DataCatalog {
         resolution: Resolution,
         provenance: DataProvenance,
         is_tick: bool,
-        bytes: &[u8],
+        src_path: &Path,
     ) -> Result<(DatasetInfo, ValidationReport)> {
         let lower = filename.to_ascii_lowercase();
         let is_parquet = lower.ends_with(".parquet") || lower.ends_with(".pq");
         if is_tick {
             let raw = if is_parquet {
-                let tmp = self.root_dir.join(format!("tmp_{}.parquet", uuid::Uuid::new_v4()));
-                fs::write(&tmp, bytes)?;
-                let res = read_ticks_parquet(&tmp);
-                let _ = fs::remove_file(&tmp);
-                res?
+                read_ticks_parquet(src_path)?
             } else {
-                parse_ticks_csv(bytes, default_symbol)?
+                parse_ticks_csv_file(src_path, default_symbol)?
             };
             let (cleaned, report) = validate_and_sort_ticks(raw);
             if cleaned.is_empty() {
@@ -290,14 +296,77 @@ impl DataCatalog {
             Ok((info, report))
         } else {
             let raw = if is_parquet {
-                let tmp = self.root_dir.join(format!("tmp_{}.parquet", uuid::Uuid::new_v4()));
-                fs::write(&tmp, bytes)?;
-                let res = read_bars_parquet(&tmp);
-                let _ = fs::remove_file(&tmp);
-                res?
+                read_bars_parquet(src_path)?
             } else {
-                parse_bars_csv(bytes, default_symbol)?
+                parse_bars_csv_file(src_path, default_symbol)?
             };
+            let (cleaned, report) = validate_and_sort_bars(raw);
+            if cleaned.is_empty() {
+                return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
+            }
+            let info = self.persist_bars_internal(
+                name,
+                description,
+                asset_class,
+                resolution,
+                provenance,
+                &cleaned,
+                &report,
+            )?;
+            Ok((info, report))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_bytes(
+        &self,
+        name: &str,
+        description: &str,
+        filename: &str,
+        default_symbol: &str,
+        asset_class: AssetClass,
+        resolution: Resolution,
+        provenance: DataProvenance,
+        is_tick: bool,
+        bytes: &[u8],
+    ) -> Result<(DatasetInfo, ValidationReport)> {
+        let lower = filename.to_ascii_lowercase();
+        let is_parquet = lower.ends_with(".parquet") || lower.ends_with(".pq");
+        if is_parquet {
+            let tmp_guard = TempFileGuard::new(
+                self.root_dir
+                    .join(format!("tmp_{}.parquet", uuid::Uuid::new_v4())),
+            );
+            fs::write(tmp_guard.path(), bytes)?;
+            return self.import_file(
+                name,
+                description,
+                filename,
+                default_symbol,
+                asset_class,
+                resolution,
+                provenance,
+                is_tick,
+                tmp_guard.path(),
+            );
+        }
+        if is_tick {
+            let raw = parse_ticks_csv(bytes, default_symbol)?;
+            let (cleaned, report) = validate_and_sort_ticks(raw);
+            if cleaned.is_empty() {
+                return Err(anyhow!("No valid tick rows found in uploaded file"));
+            }
+            let info = self.persist_ticks_internal(
+                name,
+                description,
+                asset_class,
+                provenance,
+                &cleaned,
+                &report,
+            )?;
+            Ok((info, report))
+        } else {
+            let raw = parse_bars_csv(bytes, default_symbol)?;
             let (cleaned, report) = validate_and_sort_bars(raw);
             if cleaned.is_empty() {
                 return Err(anyhow!("No valid OHLCV bar rows found in uploaded file"));
@@ -375,8 +444,7 @@ impl DataCatalog {
         let safe_name = sanitize_name(name);
         let file_path = self.root_dir.join("datasets").join(format!("{safe_name}.parquet"));
         write_bars_parquet(&file_path, bars)?;
-        let file_bytes = fs::read(&file_path)?;
-        let content_hash = hex::encode(Sha256::digest(&file_bytes));
+        let content_hash = sha256_file_hex(&file_path)?;
         let info = DatasetInfo {
             id,
             name: safe_name,
@@ -411,8 +479,7 @@ impl DataCatalog {
         let safe_name = sanitize_name(name);
         let file_path = self.root_dir.join("datasets").join(format!("{safe_name}.parquet"));
         write_ticks_parquet(&file_path, ticks)?;
-        let file_bytes = fs::read(&file_path)?;
-        let content_hash = hex::encode(Sha256::digest(&file_bytes));
+        let content_hash = sha256_file_hex(&file_path)?;
         let info = DatasetInfo {
             id,
             name: safe_name,
@@ -559,6 +626,49 @@ impl DataCatalog {
     }
 }
 
+/// RAII temporary file guard that removes the underlying file when dropped,
+/// preventing orphaned upload/parquet staging files on early return or panic.
+pub struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("hash open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sanitize_dataset_filename(name: &str) -> String {
+    sanitize_name(name)
+}
+
 fn sanitize_name(name: &str) -> String {
     let cleaned: String = name
         .trim()
@@ -605,6 +715,80 @@ mod tests {
         assert_eq!(rep.valid_rows, 2);
         let (_, events) = catalog.load_events("unit-test-csv").unwrap();
         assert_eq!(events.len(), 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_synthetic_bounds_and_tempfile_raii_cleanup() {
+        // 1. Overflow & row-cap protection on SyntheticBarSpec
+        let mut bad_bars = SyntheticBarSpec {
+            symbols: vec!["SPY".into()],
+            resolution: Resolution::Minute,
+            count_per_symbol: 3_000_000,
+            start_price: 100.0,
+            annual_volatility: 0.2,
+            annual_drift: 0.05,
+            seed: 1,
+        };
+        assert!(bad_bars.validate().is_err());
+
+        bad_bars.symbols = (0..51).map(|i| format!("SYM{i}")).collect();
+        bad_bars.count_per_symbol = 100;
+        assert!(bad_bars.validate().is_err());
+
+        bad_bars.symbols = vec!["SPY".into(), "QQQ".into()];
+        bad_bars.count_per_symbol = usize::MAX;
+        assert!(bad_bars.validate().is_err());
+
+        bad_bars.count_per_symbol = 100;
+        bad_bars.start_price = f64::NAN;
+        assert!(bad_bars.validate().is_err());
+
+        // 2. Tick count & finite parameter validation on SyntheticTickSpec
+        let mut bad_ticks = SyntheticTickSpec {
+            symbol: "BTCUSDT".into(),
+            count: 2_500_000,
+            interval_ms: 10,
+            start_price: 50_000.0,
+            spread_bps: 1.0,
+            seed: 1,
+        };
+        assert!(bad_ticks.validate().is_err());
+        bad_ticks.count = 100;
+        bad_ticks.start_price = -10.0;
+        assert!(bad_ticks.validate().is_err());
+
+        // 3. TempFileGuard deletes staging file automatically on drop and import_file works from disk
+        let tmp = std::env::temp_dir().join(format!("quantlab_raii_test_{}", uuid::Uuid::new_v4()));
+        let catalog = DataCatalog::open(&tmp).unwrap();
+        let stage_path = tmp.join("staged_upload.csv");
+        {
+            let guard = TempFileGuard::new(stage_path.clone());
+            fs::write(
+                guard.path(),
+                b"timestamp,symbol,open,high,low,close,volume\n2025-01-02T09:30:00Z,SPY,500,502,499,501,1000\n",
+            )
+            .unwrap();
+            assert!(stage_path.exists());
+            let (info, _) = catalog
+                .import_file(
+                    "disk-import-test",
+                    "streamed disk import",
+                    "staged_upload.csv",
+                    "SPY",
+                    AssetClass::Equity,
+                    Resolution::Minute,
+                    DataProvenance::RealHistorical,
+                    false,
+                    guard.path(),
+                )
+                .unwrap();
+            assert_eq!(info.row_count, 1);
+        }
+        assert!(
+            !stage_path.exists(),
+            "TempFileGuard must delete staged upload file on drop"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

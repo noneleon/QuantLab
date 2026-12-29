@@ -1,9 +1,14 @@
+use anyhow::{anyhow, bail, Result};
 use chrono::{TimeZone, Utc};
 use quantlab_core::{Bar, Resolution, Tick};
 use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+
+pub const MAX_SYNTHETIC_SYMBOLS: usize = 50;
+pub const MAX_SYNTHETIC_TOTAL_BARS: usize = 2_000_000;
+pub const MAX_SYNTHETIC_TICKS: usize = 2_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyntheticBarSpec {
@@ -20,6 +25,49 @@ pub struct SyntheticBarSpec {
     pub seed: u64,
 }
 
+impl SyntheticBarSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.symbols.is_empty() || self.symbols.len() > MAX_SYNTHETIC_SYMBOLS {
+            bail!(
+                "Synthetic bar symbols count ({}) must be between 1 and {}",
+                self.symbols.len(),
+                MAX_SYNTHETIC_SYMBOLS
+            );
+        }
+        for raw_sym in &self.symbols {
+            let s = raw_sym.trim();
+            if s.is_empty() || s.len() > 24 {
+                bail!("Invalid synthetic bar symbol '{s}': length must be 1..=24");
+            }
+        }
+        if self.count_per_symbol == 0 {
+            bail!("count_per_symbol must be >= 1");
+        }
+        let total = self
+            .symbols
+            .len()
+            .checked_mul(self.count_per_symbol)
+            .ok_or_else(|| anyhow!("Synthetic bar allocation count overflow"))?;
+        if total > MAX_SYNTHETIC_TOTAL_BARS {
+            bail!(
+                "Synthetic bar dataset size ({total} rows) exceeds maximum limit of {MAX_SYNTHETIC_TOTAL_BARS} rows"
+            );
+        }
+        if !self.start_price.is_finite() || self.start_price <= 0.0 || self.start_price > 1e9 {
+            bail!("start_price must be a finite number in (0, 1e9]");
+        }
+        if !self.annual_volatility.is_finite()
+            || !(0.0..=10.0).contains(&self.annual_volatility)
+        {
+            bail!("annual_volatility must be finite and within [0.0, 10.0]");
+        }
+        if !self.annual_drift.is_finite() || !(-5.0..=10.0).contains(&self.annual_drift) {
+            bail!("annual_drift must be finite and within [-5.0, 10.0]");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyntheticTickSpec {
     pub symbol: String,
@@ -32,6 +80,32 @@ pub struct SyntheticTickSpec {
     pub spread_bps: f64,
     #[serde(default = "default_seed")]
     pub seed: u64,
+}
+
+impl SyntheticTickSpec {
+    pub fn validate(&self) -> Result<()> {
+        let s = self.symbol.trim();
+        if s.is_empty() || s.len() > 24 {
+            bail!("Invalid synthetic tick symbol '{s}': length must be 1..=24");
+        }
+        if self.count == 0 || self.count > MAX_SYNTHETIC_TICKS {
+            bail!(
+                "Synthetic tick count ({}) must be between 1 and {}",
+                self.count,
+                MAX_SYNTHETIC_TICKS
+            );
+        }
+        if !(1..=86_400_000).contains(&self.interval_ms) {
+            bail!("interval_ms must be between 1 and 86,400,000");
+        }
+        if !self.start_price.is_finite() || self.start_price <= 0.0 || self.start_price > 1e9 {
+            bail!("start_price must be a finite number in (0, 1e9]");
+        }
+        if !self.spread_bps.is_finite() || !(0.0..=5_000.0).contains(&self.spread_bps) {
+            bail!("spread_bps must be finite and within [0.0, 5000.0]");
+        }
+        Ok(())
+    }
 }
 
 fn default_start_price() -> f64 {
@@ -63,6 +137,12 @@ fn box_muller(rng: &mut ChaCha8Rng) -> f64 {
 }
 
 pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
+    let sym_cap = spec.symbols.len().min(MAX_SYNTHETIC_SYMBOLS);
+    let per_sym_cap = if sym_cap > 0 {
+        spec.count_per_symbol.min(MAX_SYNTHETIC_TOTAL_BARS / sym_cap)
+    } else {
+        0
+    };
     let step_secs: i64 = match spec.resolution {
         Resolution::Daily => 86_400,
         Resolution::Hour => 3_600,
@@ -78,22 +158,22 @@ pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
         .timestamp_nanos_opt()
         .unwrap();
 
-    let mut out = Vec::with_capacity(spec.symbols.len() * spec.count_per_symbol);
+    let mut out = Vec::with_capacity(sym_cap.saturating_mul(per_sym_cap));
 
-    for (sym_idx, raw_sym) in spec.symbols.iter().enumerate() {
+    for (sym_idx, raw_sym) in spec.symbols.iter().take(sym_cap).enumerate() {
         let symbol = raw_sym.trim().to_uppercase();
         let mut rng = ChaCha8Rng::seed_from_u64(spec.seed.wrapping_add((sym_idx as u64 + 1) * 7919));
-        let mut price = spec.start_price * (1.0 + (sym_idx as f64) * 0.15);
-        let mut regime_vol = spec.annual_volatility;
+        let mut price = spec.start_price.clamp(0.01, 1e9) * (1.0 + (sym_idx as f64) * 0.15);
+        let mut regime_vol = spec.annual_volatility.clamp(0.0, 10.0);
 
-        for i in 0..spec.count_per_symbol {
+        for i in 0..per_sym_cap {
             // Subtle cyclical trend + regime volatility so crossover and mean-reversion strategies see realistic dynamics.
             let cycle = ((i as f64) / 48.0).sin() * 0.25;
             if i % 120 == 0 {
-                regime_vol = spec.annual_volatility * rng.gen_range(0.7..1.45);
+                regime_vol = spec.annual_volatility.clamp(0.0, 10.0) * rng.gen_range(0.7..1.45);
             }
             let z = box_muller(&mut rng);
-            let drift = (spec.annual_drift + cycle - 0.5 * regime_vol * regime_vol) * dt_years;
+            let drift = (spec.annual_drift.clamp(-5.0, 10.0) + cycle - 0.5 * regime_vol * regime_vol) * dt_years;
             let shock = regime_vol * dt_years.sqrt() * z;
             let open = price;
             let close = (open * (drift + shock).exp()).max(0.01);
@@ -121,6 +201,7 @@ pub fn generate_synthetic_bars(spec: &SyntheticBarSpec) -> Vec<Bar> {
 }
 
 pub fn generate_synthetic_ticks(spec: &SyntheticTickSpec) -> Vec<Tick> {
+    let count = spec.count.min(MAX_SYNTHETIC_TICKS);
     let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
     let symbol = spec.symbol.trim().to_uppercase();
     let base_ts = Utc
@@ -129,9 +210,9 @@ pub fn generate_synthetic_ticks(spec: &SyntheticTickSpec) -> Vec<Tick> {
         .unwrap()
         .timestamp_nanos_opt()
         .unwrap();
-    let base_interval_ns = spec.interval_ms.max(1) * 1_000_000;
-    let half_spread_frac = (spec.spread_bps.max(0.2) / 10_000.0) * 0.5;
-    let mut mid = spec.start_price.max(0.01);
+    let base_interval_ns = spec.interval_ms.clamp(1, 86_400_000) * 1_000_000;
+    let half_spread_frac = (spec.spread_bps.clamp(0.2, 5_000.0) / 10_000.0) * 0.5;
+    let mut mid = spec.start_price.clamp(0.01, 1e9);
     let mut cur_ts_ns = base_ts;
 
     // Latent order-flow state: queue pressure precedes short-horizon mid-price drift,
@@ -143,8 +224,8 @@ pub fn generate_synthetic_ticks(spec: &SyntheticTickSpec) -> Vec<Tick> {
     let mut base_bid_q = 8.0_f64;
     let mut base_ask_q = 8.0_f64;
 
-    let mut out = Vec::with_capacity(spec.count);
-    for i in 0..spec.count {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         // Trigger occasional informed-flow bursts (~every 850 ticks for 45-90 ticks)
         if toxic_burst_remaining == 0 && i > 80 && rng.gen_bool(0.0012) {
             toxic_burst_remaining = rng.gen_range(45..95);

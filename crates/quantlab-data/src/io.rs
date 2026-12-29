@@ -209,9 +209,21 @@ pub fn read_ticks_parquet(path: &Path) -> Result<Vec<Tick>> {
 }
 
 pub fn parse_bars_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Bar>> {
+    parse_bars_csv_reader(Cursor::new(bytes), default_symbol)
+}
+
+pub fn parse_bars_csv_file(path: &Path, default_symbol: &str) -> Result<Vec<Bar>> {
+    let file = File::open(path).with_context(|| format!("open bar CSV {}", path.display()))?;
+    parse_bars_csv_reader(std::io::BufReader::new(file), default_symbol)
+}
+
+pub fn parse_bars_csv_reader<R: std::io::Read>(
+    reader: R,
+    default_symbol: &str,
+) -> Result<Vec<Bar>> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
-        .from_reader(Cursor::new(bytes));
+        .from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()
@@ -273,9 +285,21 @@ pub fn parse_bars_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Bar>> {
 }
 
 pub fn parse_ticks_csv(bytes: &[u8], default_symbol: &str) -> Result<Vec<Tick>> {
+    parse_ticks_csv_reader(Cursor::new(bytes), default_symbol)
+}
+
+pub fn parse_ticks_csv_file(path: &Path, default_symbol: &str) -> Result<Vec<Tick>> {
+    let file = File::open(path).with_context(|| format!("open tick CSV {}", path.display()))?;
+    parse_ticks_csv_reader(std::io::BufReader::new(file), default_symbol)
+}
+
+pub fn parse_ticks_csv_reader<R: std::io::Read>(
+    reader: R,
+    default_symbol: &str,
+) -> Result<Vec<Tick>> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
-        .from_reader(Cursor::new(bytes));
+        .from_reader(reader);
     let headers: Vec<String> = rdr
         .headers()?
         .iter()

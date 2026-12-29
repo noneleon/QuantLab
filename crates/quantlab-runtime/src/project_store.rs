@@ -76,14 +76,17 @@ pub struct StrategyProjectStore {
 
 impl StrategyProjectStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
-        let strategies_root = repo_root.join("strategies");
-        let workspace_dir = strategies_root.join("workspace");
-        let templates_dir = strategies_root.join("_templates");
-        fs::create_dir_all(&workspace_dir)?;
+        let workspace_dir = repo_root.join("strategies").join("workspace");
+        Self::open_with_workspace(repo_root, &workspace_dir)
+    }
+
+    pub fn open_with_workspace(repo_root: &Path, workspace_dir: &Path) -> Result<Self> {
+        let templates_dir = repo_root.join("strategies").join("_templates");
+        fs::create_dir_all(workspace_dir)?;
         fs::create_dir_all(&templates_dir)?;
 
         let store = Self {
-            workspace_dir,
+            workspace_dir: workspace_dir.to_path_buf(),
             templates_dir,
             repo_root: repo_root.to_path_buf(),
         };
