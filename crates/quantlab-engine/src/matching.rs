@@ -826,7 +826,7 @@ impl MatchingEngine {
         }
     }
 
-    fn cancel_oco_siblings(&mut self, filled_order: &Order, ts_ns: TimestampNs, risk: &RiskGate) {
+    fn cancel_oco_siblings(&mut self, filled_order: &Order, ts_ns: TimestampNs, _risk: &RiskGate) {
         let Some(ref gid) = filled_order.oco_group else {
             return;
         };
@@ -840,8 +840,9 @@ impl MatchingEngine {
             }
         });
         for cid in cancelled_ids {
+            // Automatic exchange-side OCO sibling expiration on fill must NOT inflate
+            // the strategy's explicit cancel-to-fill ratio.
             self.cancel_recorded_by_id(&cid, ts_ns);
-            risk.record_cancel();
         }
     }
 
@@ -1188,8 +1189,9 @@ impl MatchingEngine {
                 true
             });
             for cid in oco_cancelled {
+                // Automatic exchange-side OCO sibling expiration on fill must NOT inflate
+                // the strategy's explicit cancel-to-fill ratio.
                 self.cancel_recorded_by_id(&cid, ts_ns);
-                risk.record_cancel();
             }
         }
 

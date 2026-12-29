@@ -1190,3 +1190,57 @@ fn v301_runtime_order_rate_and_cancel_ratio_throttling_allows_flatten() {
         .to_ascii_lowercase()
         .contains("cancel-to-fill"));
 }
+
+#[test]
+fn v302_bracket_oco_exit_exempts_cancel_ratio_e2e() {
+    use quantlab_core::{
+        ExecutionConfig, OrderRequest, OrderSide, OrderStatus, OrderType, RiskConfig,
+    };
+    use quantlab_engine::matching::MatchingEngine;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::risk::RiskGate;
+
+    let exec_cfg = ExecutionConfig {
+        initial_cash: 100_000.0,
+        ..ExecutionConfig::default()
+    };
+    let mut risk_cfg = RiskConfig::default();
+    risk_cfg.max_cancel_to_fill_ratio = 0.5;
+    let risk = RiskGate::new(risk_cfg, 100_000.0);
+    let mut portfolio = PortfolioAccountant::new(100_000.0);
+    let mut matcher = MatchingEngine::new(exec_cfg);
+
+    let t0 = 1_700_000_000_000_000_000i64;
+    let mut req = OrderRequest::simple("AAPL".into(), OrderSide::Buy, OrderType::Market, 10.0);
+    req.take_profit = Some(105.0);
+    req.stop_loss = Some(95.0);
+    let (entry_ord, entry_fill) =
+        matcher.submit_order(req, t0, 100.0, None, false, &risk, &mut portfolio);
+    assert_eq!(entry_ord.status, OrderStatus::Filled);
+    assert!(entry_fill.is_some());
+    assert_eq!(
+        matcher.open_orders.len(),
+        2,
+        "Expected TP and SL OCO bracket siblings to rest open"
+    );
+
+    // Move price to hit TP, filling TP and auto-expiring SL sibling.
+    let tp_evt = quantlab_core::MarketEvent::Tick(quantlab_core::Tick {
+        symbol: "AAPL".into(),
+        ts_ns: t0 + 1_000_000_000,
+        price: 106.0,
+        size: 100.0,
+        bid: 105.5,
+        ask: 106.5,
+        bid_size: 100.0,
+        ask_size: 100.0,
+    });
+    let tp_fills = matcher.match_resting_orders(&tp_evt, &risk, &mut portfolio);
+    assert_eq!(tp_fills.len(), 1);
+    assert!(matcher.open_orders.is_empty());
+    let (orders_submitted, cancels, fills) = risk.order_rate_stats();
+    assert_eq!(
+        cancels, 0,
+        "Automatic OCO sibling expiration must NOT increment RiskGate cancels (orders={orders_submitted}, cancels={cancels}, fills={fills})"
+    );
+}

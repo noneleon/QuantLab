@@ -107,6 +107,10 @@ export function DataCatalogPage() {
   const [recPrefix, setRecPrefix] = useState("");
   const [recRotateDaily, setRecRotateDaily] = useState(true);
   const [recCaptureL2, setRecCaptureL2] = useState(true);
+  const [recCredentials, setRecCredentials] = useState<
+    { id: string; label: string; provider: string }[]
+  >([]);
+  const [recCredProfile, setRecCredProfile] = useState("");
   const [recStarting, setRecStarting] = useState(false);
   const [recBusyId, setRecBusyId] = useState<string | null>(null);
 
@@ -133,11 +137,13 @@ export function DataCatalogPage() {
   const [savingMeta, setSavingMeta] = useState(false);
 
   const load = async () => {
-    const [list, recList] = await Promise.all([
+    const [list, recList, credsRes] = await Promise.all([
       api.listDatasets(),
       api.listRecorders().catch(() => [] as RecorderSessionSnapshot[]),
+      api.listCredentials().catch(() => ({ profiles: [] })),
     ]);
     setDatasets(list);
+    setRecCredentials(credsRes.profiles);
     setRecorders(recList);
     if (!selected && list[0]) {
       setSelected(await api.getDatasetSummary(list[0].name));
@@ -334,6 +340,8 @@ export function DataCatalogPage() {
         dataset_prefix: recPrefix.trim() || undefined,
         rotate_daily: recRotateDaily,
         capture_l2: recCaptureL2,
+        credential_profile:
+          recFeed === "alpaca_ws" && recCredProfile ? recCredProfile : undefined,
       });
       setRecorders(await api.listRecorders());
       notify(
@@ -959,6 +967,24 @@ export function DataCatalogPage() {
                 <option value="simulated_tick">Synthetic Sim Stream (Tagged Synthetic)</option>
               </select>
             </div>
+            {recFeed === "alpaca_ws" && (
+              <div className="form-row" style={{ width: 190 }}>
+                <label>Credential Profile</label>
+                <select
+                  value={recCredProfile}
+                  onChange={(e) => setRecCredProfile(e.target.value)}
+                >
+                  <option value="">Env fallback (APCA_API_KEY_ID)</option>
+                  {recCredentials
+                    .filter((c) => c.provider.toLowerCase().includes("alpaca"))
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label} ({c.provider})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
             <div className="form-row" style={{ width: 120 }}>
               <label>Symbol</label>
               <input

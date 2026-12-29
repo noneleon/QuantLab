@@ -80,8 +80,9 @@ impl TestServer {
             .with_alert_dispatcher(alerts.clone())
             .with_archive_data_root(data_root.clone())
             .with_loopback_overrides(allow_loopback_test_overrides);
-        let recorder =
-            LiveFeedRecorderManager::new().with_loopback_overrides(allow_loopback_test_overrides);
+        let recorder = LiveFeedRecorderManager::new()
+            .with_secret_vault(vault.clone())
+            .with_loopback_overrides(allow_loopback_test_overrides);
         let (stream_tx, _) = broadcast::channel::<EngineStreamEvent>(512);
 
         let state = Arc::new(AppState {
@@ -1812,12 +1813,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.0.1
+    // 1. Verify /api/health advertises v3.0.2
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.0.1"),
-        "expected v3.0.1 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.0.2"),
+        "expected v3.0.2 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -1946,5 +1947,127 @@ async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     );
     let _ = srv
         .json_request(Method::POST, &format!("/api/paper/{sid}/stop"), None)
+        .await;
+}
+
+#[tokio::test]
+async fn v302_recorder_loads_alpaca_credentials_from_secret_vault_e2e() {
+    use futures_util::SinkExt;
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let srv = TestServer::spawn().await;
+    let vault_key = "PK_VAULT_REC_KEY_42";
+    let vault_secret = "SK_VAULT_REC_SECRET_99";
+
+    let (st_cred, _) = srv
+        .json_request(
+            Method::POST,
+            "/api/credentials",
+            Some(json!({
+                "id": "alp-rec-prof",
+                "label": "Alpaca Recorder Vault Profile",
+                "provider": "alpaca",
+                "is_testnet": true,
+                "account_hint": "PA12345",
+                "api_key": vault_key,
+                "api_secret": vault_secret
+            })),
+        )
+        .await;
+    assert_eq!(st_cred, StatusCode::OK);
+
+    // Missing credential profile must fail cleanly without leaving a zombie running recorder.
+    let (st_bad, _) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "SPY",
+                "feed_source": "alpaca_ws",
+                "credential_profile": "does-not-exist",
+                "ws_endpoint_override": "ws://127.0.0.1:9"
+            })),
+        )
+        .await;
+    assert!(
+        st_bad.is_client_error() || st_bad.is_server_error(),
+        "expected failure for missing credential profile, got {st_bad}"
+    );
+    let (st_list_empty, recs_empty) = srv.json_request(Method::GET, "/api/recorder", None).await;
+    assert_eq!(st_list_empty, StatusCode::OK);
+    assert_eq!(
+        recs_empty.as_array().map(Vec::len).unwrap_or(0),
+        0,
+        "Failed vault lookup must not leave a zombie recorder session: {recs_empty}"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let (auth_tx, auth_rx) = oneshot::channel::<String>();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                if let Some(Ok(msg)) = ws.next().await {
+                    let _ = auth_tx.send(msg.into_text().unwrap_or_default().to_string());
+                }
+                let _ = ws.next().await; // subscribe frame
+                let _ = ws
+                    .send(WsMsg::Text(
+                        r#"[{"T":"q","S":"SPY","bp":510.1,"bs":10,"ap":510.2,"as":12,"t":"2026-12-29T12:00:00Z"}]"#
+                            .into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+    });
+
+    let (st_start, rec) = srv
+        .json_request(
+            Method::POST,
+            "/api/recorder/start",
+            Some(json!({
+                "symbol": "SPY",
+                "feed_source": "alpaca_ws",
+                "credential_profile": "alp-rec-prof",
+                "dataset_prefix": "e2e-alp-vault",
+                "rotate_daily": false,
+                "flush_every_events": 1,
+                "ws_endpoint_override": format!("ws://127.0.0.1:{ws_port}")
+            })),
+        )
+        .await;
+    assert_eq!(st_start, StatusCode::OK, "recorder start failed: {rec}");
+    let rec_id = rec["id"].as_str().unwrap().to_string();
+
+    let auth_frame = tokio::time::timeout(Duration::from_secs(3), auth_rx)
+        .await
+        .expect("timed out waiting for Alpaca WS auth frame")
+        .expect("auth sender dropped");
+    assert!(
+        auth_frame.contains(vault_key) && auth_frame.contains(vault_secret),
+        "Expected Alpaca WS auth frame to carry vaulted credentials, got: {auth_frame}"
+    );
+
+    let mut recorded = 0u64;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_, list) = srv.json_request(Method::GET, "/api/recorder", None).await;
+        if let Some(arr) = list.as_array() {
+            if let Some(item) = arr.iter().find(|x| x["id"].as_str() == Some(&rec_id)) {
+                recorded = item["events_recorded"].as_u64().unwrap_or(0);
+                if recorded > 0 {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        recorded > 0,
+        "Expected vaulted AlpacaWs recorder to capture quote packet"
+    );
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/recorder/{rec_id}/stop"), None)
         .await;
 }
