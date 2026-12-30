@@ -1060,24 +1060,86 @@ fn v350_strict_trade_queue_depletion_and_adverse_selection_penalty() {
         "Expected positive remaining queue after cancel flicker, got {q_after_flicker}"
     );
 
-    // Crossing the ask through 100.0 fills as Maker with adverse-selection price penalty (+4 bps for Buy).
-    let ob_cross = OrderBookSnapshot {
+    // Rest a second passive buy at the exact same price 100.0 so multi-order volume sharing is verified.
+    let mut req2 = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 1.5);
+    req2.limit_price = Some(100.0);
+    let (ord2, fill_ord2) =
+        engine.submit_order(req2, t0 + 3_100, 100.25, None, false, &risk, &mut pf);
+    assert!(fill_ord2.is_none());
+    assert_eq!(ord2.status, OrderStatus::Accepted);
+    // Arrive ord2 on book at 100.0 (size 0.5).
+    let ob_arrive2 = OrderBookSnapshot {
+        symbol: "BTCUSDT".into(),
+        ts_ns: t0 + 3_200,
+        bids: vec![OrderBookLevel {
+            price: 100.0,
+            size: 0.5,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 100.5,
+            size: 10.0,
+        }],
+    };
+    assert!(engine
+        .match_resting_orders(&MarketEvent::OrderBook(ob_arrive2), &risk, &mut pf)
+        .is_empty());
+
+    // Complete bid-level wipeout cancel flicker (100.0 disappears -> 99.5, ask stays 100.5, ZERO trade ticks):
+    // strict_trade_queue_depletion MUST block fabricated fills for Crypto (`BTCUSDT`).
+    let ob_wipe_flicker = OrderBookSnapshot {
+        symbol: "BTCUSDT".into(),
+        ts_ns: t0 + 3_500,
+        bids: vec![OrderBookLevel {
+            price: 99.5,
+            size: 8.0,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 100.5,
+            size: 10.0,
+        }],
+    };
+    assert!(
+        engine
+            .match_resting_orders(&MarketEvent::OrderBook(ob_wipe_flicker), &risk, &mut pf)
+            .is_empty(),
+        "Level-wipe cancel flicker without Tick prints must not fill under strict_trade_queue_depletion"
+    );
+
+    // Aggressive trade-through Tick print at 99.80 (< 100.0) on Crypto (`BTCUSDT`) followed by L2 book:
+    // Both resting orders at 100.0 must fill cleanly as Maker (with +4 bps adverse-selection penalty).
+    let agg_tick = Tick {
+        symbol: "BTCUSDT".into(),
+        ts_ns: t0 + 3_800,
+        price: 99.80,
+        size: 12.0,
+        bid: 99.50,
+        ask: 100.20,
+        bid_size: 8.0,
+        ask_size: 10.0,
+    };
+    let _ = engine.match_resting_orders(&MarketEvent::Tick(agg_tick), &risk, &mut pf);
+    let ob_after_trade = OrderBookSnapshot {
         symbol: "BTCUSDT".into(),
         ts_ns: t0 + 4_000,
         bids: vec![OrderBookLevel {
             price: 99.5,
-            size: 10.0,
+            size: 8.0,
         }],
         asks: vec![OrderBookLevel {
-            price: 100.0,
+            price: 100.2,
             size: 5.0,
         }],
     };
-    let fills = engine.match_resting_orders(&MarketEvent::OrderBook(ob_cross), &risk, &mut pf);
-    assert_eq!(fills.len(), 1, "Expected fill when ask hits resting bid");
+    let fills =
+        engine.match_resting_orders(&MarketEvent::OrderBook(ob_after_trade), &risk, &mut pf);
+    assert_eq!(
+        fills.len(),
+        2,
+        "Expected both resting BTCUSDT orders at 100.0 to fill after aggressive trade-through Tick print"
+    );
     assert!(
-        fills[0].1.price > 100.03,
-        "Expected Buy maker adverse-selection penalty above 100.0, got {}",
-        fills[0].1.price
+        fills.iter().all(|(_, f)| f.is_maker && f.price > 100.03),
+        "Expected Buy maker adverse-selection penalty above 100.0, got {:?}",
+        fills
     );
 }

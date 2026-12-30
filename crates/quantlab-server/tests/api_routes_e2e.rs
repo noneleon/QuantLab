@@ -38,6 +38,7 @@ struct TestServer {
     token: String,
     sec_cfg: Arc<SecurityConfig>,
     tmp_dir: PathBuf,
+    state: Arc<AppState>,
 }
 
 impl TestServer {
@@ -77,6 +78,7 @@ impl TestServer {
             allow_loopback_test_overrides,
         );
         let paper = PaperEngineManager::new()
+            .with_session_journal(db.clone())
             .with_secret_vault(vault.clone())
             .with_alert_dispatcher(alerts.clone())
             .with_archive_data_root(data_root.clone())
@@ -104,7 +106,7 @@ impl TestServer {
 
         let sec_for_spa = sec_cfg.clone();
         let dist_clone = dist_root.clone();
-        let app = build_api_router(state)
+        let app = build_api_router(state.clone())
             .fallback(
                 move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
                     let d = dist_clone.clone();
@@ -129,6 +131,7 @@ impl TestServer {
             token,
             sec_cfg,
             tmp_dir,
+            state,
         }
     }
 
@@ -3057,6 +3060,20 @@ async fn v350_sec_edgar_xbrl_pit_sync_polygon_databento_and_query_e2e() {
     assert_eq!(st_poly, StatusCode::OK, "polygon fetch failed: {poly_ds}");
     assert_eq!(poly_ds["row_count"], 2);
     assert_eq!(poly_ds["provenance"], "real_historical");
+    let poly_funds = poly_ds["fundamentals"]
+        .as_array()
+        .expect("polygon sync_edgar_pit should populate fundamentals");
+    assert_eq!(poly_funds.len(), 2);
+    assert!(
+        poly_funds[0]["market_cap"].as_f64().unwrap_or(0.0) > 2.5e12,
+        "expected market_cap > 2.5T from Polygon bar price, got {}",
+        poly_funds[0]
+    );
+    assert!(
+        poly_funds[0]["pe_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected positive pe_ratio from Polygon bar price, got {}",
+        poly_funds[0]
+    );
 
     // 3. Explicit sync-edgar verifies PIT filing_ts_ns == SEC filed date (2024-02-02, NOT 2023-12-31).
     let (st_ed, ed_resp) = srv
@@ -3075,6 +3092,11 @@ async fn v350_sec_edgar_xbrl_pit_sync_polygon_databento_and_query_e2e() {
     assert_eq!(ed_resp["cik"], "0000320193");
     assert_eq!(ed_resp["synced_count"], 2);
     let funds = ed_resp["dataset"]["fundamentals"].as_array().unwrap();
+    assert_eq!(
+        funds.len(),
+        2,
+        "merge_pit_fundamentals must deduplicate re-synced EDGAR records"
+    );
     let q1 = funds
         .iter()
         .find(|f| f["report_period"] == "2023-12-31")
@@ -3085,6 +3107,18 @@ async fn v350_sec_edgar_xbrl_pit_sync_polygon_databento_and_query_e2e() {
     assert!(
         q1_filing_ts > jan_20_2024_ns && q1_filing_ts < feb_05_2024_ns,
         "SEC filing_ts_ns must match filed date (2024-02-02), got {q1_filing_ts}"
+    );
+    assert!(
+        q1["market_cap"].as_f64().unwrap_or(0.0) > 2.5e12,
+        "expected market_cap > 2.5T on q1, got {q1}"
+    );
+    assert!(
+        q1["pe_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected non-null pe_ratio > 10.0 on q1, got {q1}"
+    );
+    assert!(
+        q1["pb_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected non-null pb_ratio > 10.0 on q1, got {q1}"
     );
 
     // 4. Databento remote fetch (using credential profile) & local JSONL MBP-10 import.
@@ -3215,6 +3249,7 @@ fn on_bar(ctx, bar) {
 #[tokio::test]
 async fn v350_live_ops_eod_dedup_prometheus_metrics_and_tamper_evident_audit_chain_e2e() {
     use chrono::TimeZone;
+    use quantlab_engine::LiveSessionJournal as _;
 
     let srv = TestServer::spawn().await;
 
@@ -3234,15 +3269,147 @@ async fn v350_live_ops_eod_dedup_prometheus_metrics_and_tamper_evident_audit_cha
     assert_eq!(st_sp, StatusCode::OK, "schedule PUT failed: {sp}");
     assert_eq!(sp["enabled"], true);
 
-    // 2. Prometheus /api/metrics returns valid OpenMetrics text exposition.
+    // 2. Deploy an automated Rhai paper session and verify engine-generated `order_submitted`
+    // and `order_filled` events are written into the SHA-256 audit chain + Prometheus p50/p99 metrics.
+    let (st_proj, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "audit_live_ops_e2e",
+                "language": "rhai",
+                "description": "Emits one market order on tick"
+            })),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::OK);
+    let pid = proj["id"].as_str().unwrap().to_string();
+    let live_script = r#"
+fn on_tick(ctx, tick) {
+    if ctx.state_int("fired", 0) == 0 {
+        ctx.state_set("fired", 1);
+        ctx.market_order(tick.symbol, 1.0);
+    }
+}
+"#;
+    let (st_put, _) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({ "path": "main.rhai", "content": live_script })),
+        )
+        .await;
+    assert_eq!(st_put, StatusCode::OK);
+
+    let (st_dep, deployed) = srv
+        .json_request(
+            Method::POST,
+            "/api/paper",
+            Some(json!({
+                "project_id": pid,
+                "symbol": "SPY",
+                "resolution": "tick",
+                "tick_interval_ms": 15,
+                "start_price": 500.0,
+                "execution": { "initial_cash": 100000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_dep, StatusCode::OK, "paper deploy failed: {deployed}");
+    let live_sid = deployed["id"].as_str().unwrap().to_string();
+
+    let mut filled_ok = false;
+    for _ in 0..80 {
+        let (_, snap) = srv
+            .json_request(Method::GET, &format!("/api/paper/{live_sid}"), None)
+            .await;
+        if snap["recent_fills"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+        {
+            filled_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(filled_ok, "expected automated paper session to fill order");
+
+    // Touch VenueRateLimiter so /api/metrics exposes per-venue rate-limit gauges & 429 counters.
+    quantlab_engine::http::VenueRateLimiter::global()
+        .acquire("polygon")
+        .await;
     let (st_m, _, m_bytes) = srv
         .raw_request(Method::GET, "/api/metrics", None, Vec::new(), true)
         .await;
     assert_eq!(st_m, StatusCode::OK);
     let m_text = String::from_utf8_lossy(&m_bytes);
     assert!(m_text.contains("quantlab_session_equity"));
-    assert!(m_text.contains("quantlab_oms_latency_us"));
+    assert!(m_text.contains("quantlab_session_drawdown_pct"));
+    assert!(
+        m_text.contains("quantile=\"p50\""),
+        "missing p50 in metrics: {m_text}"
+    );
+    assert!(
+        m_text.contains("quantile=\"p99\""),
+        "missing p99 in metrics: {m_text}"
+    );
+    assert!(m_text.contains("quantlab_broker_ratelimit_429_total"));
     assert!(m_text.contains("quantlab_python_pool_workers"));
+
+    // Market-close live_ops tick (Monday 2026-07-06 20:05 UTC = 16:05 EDT PostMarket) triggers ForceReconcile.
+    let close_utc = chrono::Utc.with_ymd_and_hms(2026, 7, 6, 20, 5, 0).unwrap();
+    let close_out = quantlab_server::live_ops::tick_live_ops_once(&srv.state, close_utc).await;
+    assert!(close_out.close_audit_logged);
+    assert_eq!(close_out.close_reconciled_sessions, 1);
+
+    let (st_la, live_audit) = srv
+        .json_request(
+            Method::GET,
+            &format!("/api/paper/{live_sid}/audit-export"),
+            None,
+        )
+        .await;
+    assert_eq!(st_la, StatusCode::OK);
+    assert_eq!(live_audit["chain_valid"], true);
+    let live_kinds: Vec<&str> = live_audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event_kind"].as_str())
+        .collect();
+    assert!(
+        live_kinds.contains(&"order_submitted") && live_kinds.contains(&"order_filled"),
+        "expected strategy order_submitted and order_filled in audit chain, got {live_kinds:?}"
+    );
+    assert!(
+        live_kinds.contains(&"scheduled_close_check"),
+        "expected scheduled_close_check in audit chain, got {live_kinds:?}"
+    );
+
+    // Stop the session, mark it Crashed in WAL to simulate overnight interruption, and verify
+    // pre-open live_ops tick (Tuesday 2026-07-07 13:25 UTC = 09:25 EDT, 5m before 09:30 open) auto-resumes it!
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/paper/{live_sid}/stop"), None)
+        .await;
+    srv.state
+        .db
+        .mark_session_status(&live_sid, quantlab_engine::LiveSessionStatus::Crashed)
+        .unwrap();
+    let pre_open_utc = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 13, 25, 0).unwrap();
+    let pre_open_out =
+        quantlab_server::live_ops::tick_live_ops_once(&srv.state, pre_open_utc).await;
+    assert_eq!(
+        pre_open_out.pre_open_resumed_sessions, 1,
+        "expected pre-open scheduler to auto-resume interrupted session"
+    );
+    let (_, resumed_snap) = srv
+        .json_request(Method::GET, &format!("/api/paper/{live_sid}"), None)
+        .await;
+    assert_eq!(resumed_snap["running"], true);
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/paper/{live_sid}/stop"), None)
+        .await;
 
     // 3. Tamper-evident SHA-256 oms_audit_chain verification + tamper detection.
     let sid = "audit-test-session";

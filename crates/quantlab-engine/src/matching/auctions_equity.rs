@@ -209,6 +209,18 @@ impl MatchingEngine {
         };
         let is_daily = self.active_resolution == Some(quantlab_core::Resolution::Daily);
 
+        if let MarketEvent::Tick(t) = event {
+            if self.config.strict_trade_queue_depletion && t.size > 0.0 && t.price > 0.0 {
+                let buf = self
+                    .recent_trades_since_l2
+                    .entry(evt_sym.clone())
+                    .or_default();
+                if buf.len() < 4_096 {
+                    buf.push((t.price, t.size));
+                }
+            }
+        }
+
         // Track prior RTH closing price, SEC Rule 201 (-10% intraday SSR circuit breaker),
         // and settle/expire any lingering prior-session `Cls` orders on rollover.
         let mut rollover_executed: Vec<(Order, Fill)> = Vec::new();
@@ -265,15 +277,6 @@ impl MatchingEngine {
                 MarketEvent::Tick(t) => t.price,
                 _ => event.last_price(),
             };
-            if let MarketEvent::Tick(t) = event {
-                if self.config.strict_trade_queue_depletion && t.size > 0.0 && t.price > 0.0 {
-                    let px_key = (t.price * 10_000.0).round() as i64;
-                    *self
-                        .trade_vol_at_price
-                        .entry((evt_sym.clone(), px_key))
-                        .or_insert(0.0) += t.size;
-                }
-            }
             if self.config.enforce_ssr && evt_low.is_finite() && evt_low > 0.0 {
                 if let Some(&prior_c) = self.prior_rth_close.get(&evt_sym) {
                     if prior_c > 0.0 && evt_low <= 0.90 * prior_c + 1e-12 {
@@ -336,9 +339,11 @@ impl MatchingEngine {
         if self.open_orders.is_empty() {
             match event {
                 MarketEvent::OrderBook(ob) => {
+                    self.recent_trades_since_l2.remove(&evt_sym);
                     self.last_books.insert(evt_sym, ob.clone());
                 }
                 MarketEvent::Bar(bar) => {
+                    self.recent_trades_since_l2.remove(&evt_sym);
                     self.last_books.remove(&evt_sym);
                     self.record_bar_stat(&evt_sym, bar.close, bar.volume);
                 }
@@ -520,12 +525,23 @@ impl MatchingEngine {
             } else {
                 match event {
                     MarketEvent::Bar(bar) => check_and_ratchet_bar(&mut ord, bar, rem_qty),
-                    MarketEvent::Tick(tick) => check_and_ratchet_tick(
-                        &mut ord,
-                        tick,
-                        rem_qty,
-                        self.config.queue_position_model,
-                    ),
+                    MarketEvent::Tick(tick) => {
+                        if self.last_books.contains_key(&evt_sym)
+                            && self.config.strict_trade_queue_depletion
+                            && ord.order_type == OrderType::Limit
+                            && ord.queue_ahead_qty >= 0.0
+                        {
+                            // Trade volume is buffered in `recent_trades_since_l2` and reconciled on L2 snapshots.
+                            MatchOutcome::Resting
+                        } else {
+                            check_and_ratchet_tick(
+                                &mut ord,
+                                tick,
+                                rem_qty,
+                                self.config.queue_position_model,
+                            )
+                        }
+                    }
                     MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
                     MarketEvent::OrderBook(_) => {
                         if let Some(ref mut wb) = working_book {
@@ -536,14 +552,39 @@ impl MatchingEngine {
                                 .or_else(|| wb.asks.first().map(|l| l.price))
                                 .or(ord.limit_price)
                                 .unwrap_or(0.0);
-                            let px_key = ord
-                                .limit_price
-                                .map(|lp| (lp * 10_000.0).round() as i64)
-                                .unwrap_or(0);
-                            let obs_vol = self
-                                .trade_vol_at_price
-                                .remove(&(ord.symbol.to_uppercase(), px_key))
-                                .unwrap_or(0.0);
+                            let eff_tick = sym_props.effective_tick_size(ref_px);
+                            let (obs_vol, has_trade_through) = match (
+                                ord.limit_price,
+                                self.recent_trades_since_l2.get(&ord.symbol.to_uppercase()),
+                            ) {
+                                (Some(lim), Some(prints)) => {
+                                    let tol = eff_tick.max(1e-6) * 0.49;
+                                    let mut sum = 0.0;
+                                    let mut through = false;
+                                    for &(px, sz) in prints {
+                                        match ord.side {
+                                            OrderSide::Buy => {
+                                                if px <= lim + 1e-9 {
+                                                    sum += sz;
+                                                }
+                                                if px < lim - tol {
+                                                    through = true;
+                                                }
+                                            }
+                                            OrderSide::Sell => {
+                                                if px >= lim - 1e-9 {
+                                                    sum += sz;
+                                                }
+                                                if px > lim + tol {
+                                                    through = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (sum, through)
+                                }
+                                _ => (0.0, false),
+                            };
                             check_and_ratchet_orderbook(
                                 &mut ord,
                                 wb,
@@ -553,8 +594,9 @@ impl MatchingEngine {
                                 self.config.strict_trade_queue_depletion,
                                 self.config.cancel_queue_position_ratio,
                                 obs_vol,
+                                has_trade_through,
                                 sym_props.effective_lot_size(),
-                                sym_props.effective_tick_size(ref_px),
+                                eff_tick,
                             )
                         } else {
                             MatchOutcome::Resting
@@ -649,8 +691,10 @@ impl MatchingEngine {
         }
 
         if let Some(wb) = working_book {
+            self.recent_trades_since_l2.remove(&evt_sym);
             self.last_books.insert(evt_sym, wb);
         } else if let MarketEvent::Bar(bar) = event {
+            self.recent_trades_since_l2.remove(&evt_sym);
             self.last_books.remove(&evt_sym);
             self.record_bar_stat(&evt_sym, bar.close, bar.volume);
         }

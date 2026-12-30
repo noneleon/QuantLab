@@ -66,12 +66,12 @@ pub(super) async fn list_persisted_paper_sessions(State(st): State<Arc<AppState>
     Json(json!(st.paper.list_persisted_sessions()))
 }
 
-pub(super) async fn resume_paper_session(
-    State(st): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> ApiResult<Value> {
+pub(crate) async fn resume_persisted_session_by_id(
+    st: &Arc<AppState>,
+    id: &str,
+) -> anyhow::Result<quantlab_engine::PaperSessionSnapshot> {
     let st_bg = st.clone();
-    let sid = id.clone();
+    let sid = id.to_string();
     enum ResumeTarget {
         Single(Box<quantlab_runtime::StrategyProject>, std::path::PathBuf),
         Meta(Vec<(quantlab_runtime::StrategyProject, std::path::PathBuf)>),
@@ -103,24 +103,25 @@ pub(super) async fn resume_paper_session(
         }
     })
     .await?;
-    let snap = match target {
+    match target {
         ResumeTarget::Single(project, project_dir) => {
             st.paper
-                .resume_session(
-                    &id,
-                    *project,
-                    project_dir,
-                    st.runtime_dir.clone(),
-                    store_map,
-                )
-                .await?
+                .resume_session(id, *project, project_dir, st.runtime_dir.clone(), store_map)
+                .await
         }
         ResumeTarget::Meta(components) => {
             st.paper
-                .resume_meta_portfolio_session(&id, components, st.runtime_dir.clone(), store_map)
-                .await?
+                .resume_meta_portfolio_session(id, components, st.runtime_dir.clone(), store_map)
+                .await
         }
-    };
+    }
+}
+
+pub(super) async fn resume_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = resume_persisted_session_by_id(&st, &id).await?;
     Ok(Json(json!(snap)))
 }
 
@@ -344,7 +345,7 @@ pub(super) async fn put_schedule_policy(
 
 pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let sessions = st.paper.list();
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(1280);
     out.push_str("# HELP quantlab_session_equity Live session equity in account base currency.\n");
     out.push_str("# TYPE quantlab_session_equity gauge\n");
     for s in &sessions {
@@ -353,14 +354,14 @@ pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl 
             s.id, s.symbol, s.portfolio.equity
         ));
     }
-    out.push_str("# HELP quantlab_session_drawdown_pct Live session drawdown percent.\n");
+    out.push_str(
+        "# HELP quantlab_session_drawdown_pct Live session high-water-mark drawdown percent.\n",
+    );
     out.push_str("# TYPE quantlab_session_drawdown_pct gauge\n");
     for s in &sessions {
-        let peak = s.portfolio.equity.max(s.portfolio.cash).max(1.0);
-        let dd = ((peak - s.portfolio.equity).max(0.0) / peak) * 100.0;
         out.push_str(&format!(
             "quantlab_session_drawdown_pct{{session_id=\"{}\"}} {:.4}\n",
-            s.id, dd
+            s.id, s.drawdown_pct
         ));
     }
     out.push_str("# HELP quantlab_session_var99_pct Live parametric 1-day 99% VaR percent.\n");
@@ -371,9 +372,13 @@ pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl 
             s.id, s.portfolio.var_99_pct
         ));
     }
-    out.push_str("# HELP quantlab_oms_latency_us Session OMS tick-to-decision P99 latency in microseconds.\n");
+    out.push_str("# HELP quantlab_oms_latency_us Session OMS tick-to-decision latency quantiles in microseconds.\n");
     out.push_str("# TYPE quantlab_oms_latency_us gauge\n");
     for s in &sessions {
+        out.push_str(&format!(
+            "quantlab_oms_latency_us{{session_id=\"{}\",quantile=\"p50\"}} {:.2}\n",
+            s.id, s.latency.p50_us
+        ));
         out.push_str(&format!(
             "quantlab_oms_latency_us{{session_id=\"{}\",quantile=\"p99\"}} {:.2}\n",
             s.id, s.latency.p99_us
@@ -383,13 +388,25 @@ pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl 
     out.push_str("# TYPE quantlab_ws_reconnects_total counter\n");
     for s in &sessions {
         out.push_str(&format!(
-            "quantlab_ws_reconnects_total{{session_id=\"{}\"}} 0\n",
-            s.id
+            "quantlab_ws_reconnects_total{{session_id=\"{}\"}} {}\n",
+            s.id, s.ws_reconnect_count
         ));
     }
+    let rl_snapshots = quantlab_engine::http::VenueRateLimiter::global().snapshot_metrics();
     out.push_str("# HELP quantlab_broker_ratelimit_utilization Approximate broker API rate-limit utilization ratio [0..1].\n");
     out.push_str("# TYPE quantlab_broker_ratelimit_utilization gauge\n");
-    out.push_str("quantlab_broker_ratelimit_utilization{venue=\"global\"} 0.0\n");
+    for (venue, util, used_weight, _) in &rl_snapshots {
+        out.push_str(&format!(
+            "quantlab_broker_ratelimit_utilization{{venue=\"{venue}\",used_weight_1m=\"{used_weight}\"}} {util:.4}\n"
+        ));
+    }
+    out.push_str("# HELP quantlab_broker_ratelimit_429_total Total HTTP 429/418 rate-limit responses observed per broker venue.\n");
+    out.push_str("# TYPE quantlab_broker_ratelimit_429_total counter\n");
+    for (venue, _, _, throttled_429) in &rl_snapshots {
+        out.push_str(&format!(
+            "quantlab_broker_ratelimit_429_total{{venue=\"{venue}\"}} {throttled_429}\n"
+        ));
+    }
     out.push_str(
         "# HELP quantlab_python_pool_workers Configured resident Python worker pool concurrency.\n",
     );

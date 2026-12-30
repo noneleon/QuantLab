@@ -24,7 +24,7 @@ use crate::exec_algos::ExecAlgoScheduler;
 use crate::ibkr::ExecutionVenue;
 use crate::paper::dispatcher::{
     dispatch_live_order_event, evaluate_strategy_on_option_chain, evaluate_strategy_on_tick,
-    execute_broker_action_queue, route_broker_order,
+    execute_broker_action_queue_with_journal, record_audit_event, route_broker_order_with_journal,
 };
 use crate::paper::journal::{checkpoint_session_with_dedup, LiveSessionJournal, LiveSessionStatus};
 use crate::paper::reconciler::{
@@ -637,6 +637,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     let mut primary_consolidators: HashMap<String, BarConsolidator> = HashMap::new();
     let mut primary_event_count = 0usize;
     let mut ticks_processed = 0u64;
+    let mut ws_reconnect_count = 0u64;
     let mut recent_orders: Vec<Order> = Vec::new();
     let mut open_orders: BTreeMap<String, Order> = BTreeMap::new();
     for o in input.initial_open_orders {
@@ -893,6 +894,16 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         );
     }
 
+    {
+        let init_ts = now_ns();
+        for sleeve in &meta_sleeves {
+            let hg = sleeve.primitives.shared_history.read();
+            risk.refresh_factor_context_from_history(&hg, init_ts, None);
+        }
+        let hg = primitives.shared_history.read();
+        risk.refresh_factor_context_from_history(&hg, init_ts, None);
+    }
+    let mut last_factor_refresh = Instant::now();
     let mut first_reconcile_pending = input.run_startup_reconcile;
 
     loop {
@@ -923,7 +934,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             req.extended_hours = mreq.extended_hours;
                             req.time_in_force = mreq.time_in_force;
                             req.tag = "manual".into();
-                            if let Some(approved) = route_broker_order(
+                            if let Some(approved) = route_broker_order_with_journal(
                                 &session_id,
                                 req.clone(),
                                 rpx,
@@ -934,11 +945,25 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &exec_cfg,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             ) {
                                 match adapter.submit_order(&approved, rpx).await {
                                     Ok(ord) => {
                                         if let Some(ref reason) = ord.reject_reason {
                                             emit_throttle_alert(alerts.as_ref(), &session_id, reason);
+                                        }
+                                        if ord.status == OrderStatus::RiskRejected {
+                                            record_audit_event(
+                                                journal.as_deref(),
+                                                &session_id,
+                                                ts,
+                                                "risk_rejected",
+                                                serde_json::json!({
+                                                    "order_id": ord.id,
+                                                    "symbol": ord.symbol,
+                                                    "reason": ord.reject_reason,
+                                                }),
+                                            );
                                         }
                                         logs.push(LogEntry {
                                             ts_ns: ts,
@@ -1085,6 +1110,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 message: "Updated live pre-trade risk limits.".into(),
                             });
                         }
+                        SessionCommand::ForceReconcile => {
+                            do_reconcile = true;
+                        }
                         SessionCommand::Stop => {
                             stop_now = true;
                         }
@@ -1110,6 +1138,13 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         for cid in a_cancels {
                             if adapter.cancel_order(&cid).await.is_ok() {
                                 risk.record_cancel();
+                                record_audit_event(
+                                    journal.as_deref(),
+                                    &session_id,
+                                    ts_ns,
+                                    "order_cancelled",
+                                    serde_json::json!({ "order_id": cid, "algo_timer": true }),
+                                );
                             }
                             open_orders.remove(&cid);
                             force_checkpoint = true;
@@ -1119,7 +1154,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 .get(&child_req.symbol.to_uppercase())
                                 .copied()
                                 .unwrap_or(start_price);
-                            if let Some(approved) = route_broker_order(
+                            if let Some(approved) = route_broker_order_with_journal(
                                 &session_id,
                                 child_req,
                                 rpx,
@@ -1130,8 +1165,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &exec_cfg,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             ) {
                                 if let Ok(ord) = adapter.submit_order(&approved, rpx).await {
+                                    record_audit_event(
+                                        journal.as_deref(),
+                                        &session_id,
+                                        ts_ns,
+                                        "order_submitted",
+                                        serde_json::json!({
+                                            "order_id": ord.id,
+                                            "parent_algo_id": pid,
+                                            "symbol": ord.symbol,
+                                            "side": ord.side,
+                                            "quantity": ord.quantity,
+                                        }),
+                                    );
                                     algo_scheduler.register_child_order(&pid, &ord.id);
                                     algo_scheduler.on_child_order_update(&ord, ts_ns);
                                     push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
@@ -1173,7 +1222,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &mut logs,
                     );
                     if !acts.is_empty() {
-                        execute_broker_action_queue(
+                        execute_broker_action_queue_with_journal(
                             &session_id,
                             acts,
                             ref_px,
@@ -1197,6 +1246,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &mut recent_orders,
                             &mut logs,
                             alerts.as_ref(),
+                            journal.as_deref(),
                         )
                         .await;
                         force_broadcast = true;
@@ -1223,7 +1273,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &last_prices,
                         );
                         if !acts.is_empty() {
-                            execute_broker_action_queue(
+                            execute_broker_action_queue_with_journal(
                                 &session_id,
                                 acts,
                                 ref_px,
@@ -1247,6 +1297,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &mut recent_orders,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             )
                             .await;
                             force_broadcast = true;
@@ -1348,11 +1399,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 for cid in a_cancels {
                     if adapter.cancel_order(&cid).await.is_ok() {
                         risk.record_cancel();
+                        record_audit_event(
+                            journal.as_deref(),
+                            &session_id,
+                            tick.ts_ns,
+                            "order_cancelled",
+                            serde_json::json!({ "order_id": cid, "algo_market_event": true }),
+                        );
                     }
                     open_orders.remove(&cid);
                 }
                 for (pid, child_req) in a_children {
-                    if let Some(approved) = route_broker_order(
+                    if let Some(approved) = route_broker_order_with_journal(
                         &session_id,
                         child_req,
                         tick.price,
@@ -1363,8 +1421,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &exec_cfg,
                         &mut logs,
                         alerts.as_ref(),
+                        journal.as_deref(),
                     ) {
                         if let Ok(ord) = adapter.submit_order(&approved, tick.price).await {
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                tick.ts_ns,
+                                "order_submitted",
+                                serde_json::json!({
+                                    "order_id": ord.id,
+                                    "parent_algo_id": pid,
+                                    "symbol": ord.symbol,
+                                    "side": ord.side,
+                                    "quantity": ord.quantity,
+                                }),
+                            );
                             algo_scheduler.register_child_order(&pid, &ord.id);
                             algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
                             push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
@@ -1373,6 +1445,16 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         }
                     }
                 }
+            }
+
+            if last_factor_refresh.elapsed() >= Duration::from_secs(5) {
+                last_factor_refresh = Instant::now();
+                for sleeve in &meta_sleeves {
+                    let hg = sleeve.primitives.shared_history.read();
+                    risk.refresh_factor_context_from_history(&hg, tick.ts_ns, None);
+                }
+                let hg = primitives.shared_history.read();
+                risk.refresh_factor_context_from_history(&hg, tick.ts_ns, None);
             }
 
             if auto_hedger.is_enabled() {
@@ -1409,7 +1491,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     ) {
                         match h_act {
                             crate::auto_hedger::AutoHedgeAction::MarketOrder(h_req) => {
-                                if let Some(approved) = route_broker_order(
+                                if let Some(approved) = route_broker_order_with_journal(
                                     &session_id,
                                     h_req,
                                     h_px,
@@ -1420,8 +1502,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     &exec_cfg,
                                     &mut logs,
                                     alerts.as_ref(),
+                                    journal.as_deref(),
                                 ) {
                                     if let Ok(ord) = adapter.submit_order(&approved, h_px).await {
+                                        record_audit_event(
+                                            journal.as_deref(),
+                                            &session_id,
+                                            tick.ts_ns,
+                                            "order_submitted",
+                                            serde_json::json!({
+                                                "order_id": ord.id,
+                                                "symbol": ord.symbol,
+                                                "side": ord.side,
+                                                "quantity": ord.quantity,
+                                                "auto_hedge": true,
+                                            }),
+                                        );
                                         push_broker_order_ring(
                                             ord,
                                             &mut open_orders,
@@ -1455,7 +1551,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     });
                                 }
                                 for child_req in init_children {
-                                    if let Some(approved) = route_broker_order(
+                                    if let Some(approved) = route_broker_order_with_journal(
                                         &session_id,
                                         child_req,
                                         h_px,
@@ -1466,9 +1562,24 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                         &exec_cfg,
                                         &mut logs,
                                         alerts.as_ref(),
+                                        journal.as_deref(),
                                     ) {
                                         if let Ok(ord) = adapter.submit_order(&approved, h_px).await
                                         {
+                                            record_audit_event(
+                                                journal.as_deref(),
+                                                &session_id,
+                                                tick.ts_ns,
+                                                "order_submitted",
+                                                serde_json::json!({
+                                                    "order_id": ord.id,
+                                                    "parent_algo_id": parent.parent_id,
+                                                    "symbol": ord.symbol,
+                                                    "side": ord.side,
+                                                    "quantity": ord.quantity,
+                                                    "auto_hedge": true,
+                                                }),
+                                            );
                                             algo_scheduler
                                                 .register_child_order(&parent.parent_id, &ord.id);
                                             algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
@@ -1540,6 +1651,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             risk.update_equity_at(snap.equity, tick.ts_ns);
             if !risk.daily_loss_triggered {
                 if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                    record_audit_event(
+                        journal.as_deref(),
+                        &session_id,
+                        tick.ts_ns,
+                        "kill_switch_triggered",
+                        serde_json::json!({
+                            "trigger": "daily_loss_limit",
+                            "reason": reason,
+                            "equity": snap.equity,
+                            "auto_flatten": risk.config.auto_flatten_on_daily_loss,
+                        }),
+                    );
                     logs.push(LogEntry {
                         ts_ns: tick.ts_ns,
                         level: "RISK".into(),
@@ -1615,7 +1738,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     &mut logs,
                 ));
                 if !actions.is_empty() {
-                    execute_broker_action_queue(
+                    execute_broker_action_queue_with_journal(
                         &session_id,
                         actions,
                         tick.price,
@@ -1639,6 +1762,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &mut recent_orders,
                         &mut logs,
                         alerts.as_ref(),
+                        journal.as_deref(),
                     )
                     .await;
                     if is_local_sim {
@@ -1701,7 +1825,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &last_prices,
                     );
                     if !actions.is_empty() {
-                        execute_broker_action_queue(
+                        execute_broker_action_queue_with_journal(
                             &session_id,
                             actions,
                             tick.price,
@@ -1725,6 +1849,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &mut recent_orders,
                             &mut logs,
                             alerts.as_ref(),
+                            journal.as_deref(),
                         )
                         .await;
                         if is_local_sim {
@@ -1755,6 +1880,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     risk.update_equity_at(snap.equity, tick.ts_ns);
                     if !risk.daily_loss_triggered {
                         if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                tick.ts_ns,
+                                "kill_switch_triggered",
+                                serde_json::json!({
+                                    "trigger": "daily_loss_limit",
+                                    "reason": reason,
+                                    "equity": snap.equity,
+                                    "auto_flatten": risk.config.auto_flatten_on_daily_loss,
+                                }),
+                            );
                             logs.push(LogEntry {
                                 ts_ns: tick.ts_ns,
                                 level: "RISK".into(),
@@ -1789,7 +1926,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &mut logs,
                         );
                         if !acts.is_empty() {
-                            execute_broker_action_queue(
+                            execute_broker_action_queue_with_journal(
                                 &session_id,
                                 acts,
                                 tick.price,
@@ -1813,6 +1950,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &mut recent_orders,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             )
                             .await;
                         }
@@ -1851,7 +1989,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &last_prices,
                             );
                             if !acts.is_empty() {
-                                execute_broker_action_queue(
+                                execute_broker_action_queue_with_journal(
                                     &session_id,
                                     acts,
                                     tick.price,
@@ -1875,6 +2013,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     &mut recent_orders,
                                     &mut logs,
                                     alerts.as_ref(),
+                                    journal.as_deref(),
                                 )
                                 .await;
                             }
@@ -1905,7 +2044,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &mut logs,
                         );
                         if !acts.is_empty() {
-                            execute_broker_action_queue(
+                            execute_broker_action_queue_with_journal(
                                 &session_id,
                                 acts,
                                 chain.underlying_price.max(start_price),
@@ -1929,6 +2068,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &mut recent_orders,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             )
                             .await;
                         }
@@ -1953,7 +2093,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &last_prices,
                             );
                             if !acts.is_empty() {
-                                execute_broker_action_queue(
+                                execute_broker_action_queue_with_journal(
                                     &session_id,
                                     acts,
                                     chain.underlying_price.max(start_price),
@@ -1977,6 +2117,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     &mut recent_orders,
                                     &mut logs,
                                     alerts.as_ref(),
+                                    journal.as_deref(),
                                 )
                                 .await;
                             }
@@ -2042,6 +2183,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         } else {
                             portfolio.apply_fill(&mut fill);
                         }
+                        let fill_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
+                        record_audit_event(
+                            journal.as_deref(),
+                            &session_id,
+                            fill_ts,
+                            "order_filled",
+                            serde_json::json!({
+                                "fill_id": fill.fill_id,
+                                "order_id": fill.order_id,
+                                "symbol": fill.symbol,
+                                "side": fill.side,
+                                "quantity": fill.quantity,
+                                "price": fill.price,
+                                "fee": fill.fee,
+                            }),
+                        );
                         let ord_snap = synthesize_or_update_order_from_fill(
                             &fill,
                             &mut open_orders,
@@ -2095,6 +2252,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     None
                 }
                 BrokerEvent::Warning(msg) => {
+                    if msg.to_ascii_lowercase().contains("reconnect") {
+                        ws_reconnect_count = ws_reconnect_count.saturating_add(1);
+                    }
                     logs.push(LogEntry {
                         ts_ns: now_ns(),
                         level: "WARN".into(),
@@ -2103,6 +2263,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     None
                 }
                 BrokerEvent::Disconnected(msg) => {
+                    ws_reconnect_count = ws_reconnect_count.saturating_add(1);
                     let full_msg = format!("{} disconnected: {msg}", adapter.venue().label());
                     logs.push(LogEntry {
                         ts_ns: now_ns(),
@@ -2150,7 +2311,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &mut logs,
                     );
                     runtime.flush_dynamic_indicators(&mut indicators);
-                    execute_broker_action_queue(
+                    execute_broker_action_queue_with_journal(
                         &session_id,
                         follow_acts,
                         default_px,
@@ -2174,6 +2335,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &mut recent_orders,
                         &mut logs,
                         alerts.as_ref(),
+                        journal.as_deref(),
                     )
                     .await;
                     if is_local_sim {
@@ -2217,7 +2379,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &portfolio,
                             &last_prices,
                         );
-                        execute_broker_action_queue(
+                        execute_broker_action_queue_with_journal(
                             &session_id,
                             follow_acts,
                             default_px,
@@ -2241,6 +2403,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             &mut recent_orders,
                             &mut logs,
                             alerts.as_ref(),
+                            journal.as_deref(),
                         )
                         .await;
                         if is_local_sim {
@@ -2293,6 +2456,23 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &mut logs,
                                 alerts.as_ref(),
                             );
+                            let cb_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                cb_ts,
+                                "order_filled",
+                                serde_json::json!({
+                                    "fill_id": fill.fill_id,
+                                    "order_id": fill.order_id,
+                                    "symbol": fill.symbol,
+                                    "side": fill.side,
+                                    "quantity": fill.quantity,
+                                    "price": fill.price,
+                                    "fee": fill.fee,
+                                    "reconciled": true,
+                                }),
+                            );
                             let ord_snap = synthesize_or_update_order_from_fill(
                                 &fill,
                                 &mut open_orders,
@@ -2307,7 +2487,6 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 fill.ts_ns,
                             );
                             algo_scheduler.on_child_order_update(&ord_snap, fill.ts_ns);
-                            let cb_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
                             let cb_snap = portfolio.snapshot(cb_ts);
                             recent_fills.push(fill);
                             if recent_fills.len() > 200 {
@@ -2328,7 +2507,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     &mut logs,
                                 );
                                 runtime.flush_dynamic_indicators(&mut indicators);
-                                execute_broker_action_queue(
+                                execute_broker_action_queue_with_journal(
                                     &session_id,
                                     follow_acts,
                                     arrival_px,
@@ -2352,6 +2531,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                     &mut recent_orders,
                                     &mut logs,
                                     alerts.as_ref(),
+                                    journal.as_deref(),
                                 )
                                 .await;
                             } else {
@@ -2393,7 +2573,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                         &portfolio,
                                         &last_prices,
                                     );
-                                    execute_broker_action_queue(
+                                    execute_broker_action_queue_with_journal(
                                         &session_id,
                                         follow_acts,
                                         arrival_px,
@@ -2417,6 +2597,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                         &mut recent_orders,
                                         &mut logs,
                                         alerts.as_ref(),
+                                        journal.as_deref(),
                                     )
                                     .await;
                                 }
@@ -2501,6 +2682,8 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             snap_end.var_99_pct = v99;
             snap_end.cvar_99_pct = cv99;
             snap_end.portfolio_beta = pb;
+            w.drawdown_pct = risk.current_drawdown_pct(snap_end.equity);
+            w.ws_reconnect_count = ws_reconnect_count;
             w.portfolio = snap_end;
             w.logs = logs.clone();
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
@@ -2518,6 +2701,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             snap_now.var_99_pct = v99;
             snap_now.cvar_99_pct = cv99;
             snap_now.portfolio_beta = pb;
+            let dd_pct = risk.current_drawdown_pct(snap_now.equity);
             let mut w = shared_snap.write();
             w.portfolio = snap_now;
             w.last_tick = last_tick.clone();
@@ -2532,6 +2716,8 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             w.kill_switch_active = risk.config.kill_switch_active;
             w.broker_connected = adapter.is_connected();
             w.latency = tracker.report();
+            w.drawdown_pct = dd_pct;
+            w.ws_reconnect_count = ws_reconnect_count;
             w.ticks_processed = ticks_processed;
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
                 snapshot: w.clone(),

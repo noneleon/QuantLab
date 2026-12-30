@@ -55,8 +55,8 @@ pub struct MatchingEngine {
     pub delisted_symbols: std::collections::HashSet<String>,
     /// Trailing `(close, volume)` history per symbol for `SlippageModel::SquareRootAdv`.
     pub(super) bar_stats: HashMap<String, std::collections::VecDeque<(f64, f64)>>,
-    /// Cumulative unconsumed Tick trade volume per `(SYMBOL, price_ticks)` since the previous L2 update.
-    pub(super) trade_vol_at_price: HashMap<(String, i64), f64>,
+    /// Buffered `(trade_price, trade_size)` Tick prints per uppercase symbol since the last L2 book snapshot.
+    pub(super) recent_trades_since_l2: HashMap<String, Vec<(f64, f64)>>,
 }
 
 impl MatchingEngine {
@@ -90,7 +90,7 @@ impl MatchingEngine {
             last_closing_auction_date: HashMap::new(),
             delisted_symbols: std::collections::HashSet::new(),
             bar_stats: HashMap::new(),
-            trade_vol_at_price: HashMap::new(),
+            recent_trades_since_l2: HashMap::new(),
         }
     }
 

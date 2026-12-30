@@ -222,6 +222,10 @@ pub struct PaperSessionSnapshot {
     pub algo_orders: Vec<quantlab_core::ParentAlgoOrder>,
     pub logs: Vec<LogEntry>,
     pub latency: LatencyReport,
+    #[serde(default)]
+    pub drawdown_pct: f64,
+    #[serde(default)]
+    pub ws_reconnect_count: u64,
     pub ticks_processed: u64,
     pub created_at: String,
 }
@@ -273,6 +277,7 @@ pub enum SessionCommand {
     CancelAll,
     SetKillSwitch(bool),
     UpdateRisk(RiskConfig),
+    ForceReconcile,
     Stop,
 }
 
@@ -499,6 +504,8 @@ impl PaperEngineManager {
                             ),
                         }],
                         latency: LatencyReport::default(),
+                        drawdown_pct: 0.0,
+                        ws_reconnect_count: 0,
                         ticks_processed: 0,
                         created_at: rec.started_at.clone(),
                     };
@@ -1375,6 +1382,8 @@ impl PaperEngineManager {
             algo_orders: algo_scheduler.snapshot(),
             logs: logs.clone(),
             latency: LatencyReport::default(),
+            drawdown_pct: 0.0,
+            ws_reconnect_count: 0,
             ticks_processed: 0,
             created_at: started_at.clone(),
         };
@@ -1828,6 +1837,8 @@ impl PaperEngineManager {
             algo_orders: algo_scheduler.snapshot(),
             logs: logs.clone(),
             latency: LatencyReport::default(),
+            drawdown_pct: 0.0,
+            ws_reconnect_count: 0,
             ticks_processed: 0,
             created_at: started_at.clone(),
         };
@@ -1993,6 +2004,35 @@ impl PaperEngineManager {
         tx.send(SessionCommand::CancelAll)
             .await
             .map_err(|_| anyhow!("Execution session is no longer active"))
+    }
+
+    pub async fn force_reconcile(&self, id: &str) -> Result<()> {
+        let tx = self
+            .sessions
+            .get(id)
+            .map(|e| e.value().cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+        tx.send(SessionCommand::ForceReconcile)
+            .await
+            .map_err(|_| anyhow!("Execution session is no longer active"))
+    }
+
+    pub async fn force_reconcile_all_running(&self) -> usize {
+        let senders: Vec<mpsc::Sender<SessionCommand>> = self
+            .sessions
+            .iter()
+            .filter_map(|e| {
+                let running = e.value().snapshot.read().running;
+                running.then(|| e.value().cmd_tx.clone())
+            })
+            .collect();
+        let mut count = 0usize;
+        for tx in senders {
+            if tx.send(SessionCommand::ForceReconcile).await.is_ok() {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {

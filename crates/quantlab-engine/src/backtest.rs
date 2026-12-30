@@ -634,7 +634,7 @@ where
                 !scratch_cons.is_empty() && !scratch_cons.on_event(event_cow.as_ref()).is_empty();
             let first_sched_fires = schedules
                 .iter()
-                .any(|(period, _)| *period > 0 && idx.is_multiple_of(*period));
+                .any(|(period, _)| *period > 0 && (idx + 1).is_multiple_of(*period));
             let first_order_triggers = matcher
                 .open_orders
                 .iter()
@@ -679,7 +679,7 @@ where
                         && !scratch_cons.on_event(cand.as_ref()).is_empty();
                     let c_sched_fires = schedules
                         .iter()
-                        .any(|(period, _)| *period > 0 && c_idx.is_multiple_of(*period));
+                        .any(|(period, _)| *period > 0 && (c_idx + 1).is_multiple_of(*period));
                     let c_order_triggers = matcher
                         .open_orders
                         .iter()
@@ -1022,6 +1022,18 @@ where
         primitives.evaluate_onnx_bindings(&sym, px, &microstructure, &mut indicators);
 
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
+        let factor_refresh_due = idx == 0
+            || prev_rth_date != Some(active_cal.session_date(ts_ns))
+            || (is_bar_event && idx.is_multiple_of(20))
+            || (!is_bar_event && idx.is_multiple_of(500));
+        if factor_refresh_due {
+            let hist_guard = primitives.shared_history.read();
+            risk.refresh_factor_context_from_history(
+                &hist_guard,
+                ts_ns,
+                req.benchmark_symbol.as_deref(),
+            );
+        }
         let cur_session_date = active_cal.session_date(ts_ns);
         let cur_session_kind = active_cal.classify_session(ts_ns);
         if exec_cfg.enforce_reg_t_eod {

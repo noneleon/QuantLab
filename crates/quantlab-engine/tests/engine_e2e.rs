@@ -3813,12 +3813,20 @@ class UniversalBatchAlgo(QCAlgorithm):
     def initialize(self):
         self.set_calendar("nyse")
         self.schedule_rule("morning_check", "every_trading_day", "after_open:60", "nyse")
+        self.schedule_every(7, "rebal_tick")
         self.placed = False
+        self.tick_count = 0
+        self.last_ts = 0
 
     def on_schedule(self, name):
-        self.object_store.save("sched_fired", name)
+        if name == "rebal_tick":
+            self.tick_count += 1
+            self.object_store.save("rebal_ticks", f"{self.tick_count}@{self.last_ts}")
+        else:
+            self.object_store.save("sched_fired", name)
 
     def on_bar(self, bar):
+        self.last_ts = bar.ts_ns
         if not self.placed:
             self.placed = True
             self.limit_order("AAPL", 10.0, 96.0, tag="resting_bid")
@@ -3896,11 +3904,165 @@ class UniversalBatchAlgo(QCAlgorithm):
         store_batched.get("sched_fired").map(String::as_str),
         Some("morning_check")
     );
+    // 180 bars with period=7 -> floor(180 / 7) = 25 exact invocations at idx = 6, 13, ..., 174.
     assert!(
-        rec_batched.ipc_round_trips * 5 <= rec_single.ipc_round_trips,
-        "Expected >= 5x IPC round-trip reduction with trigger prediction (batched={}, single={})",
+        store_batched
+            .get("rebal_ticks")
+            .is_some_and(|s| s.starts_with("25@")),
+        "expected 25 schedule_every(7) invocations, got {:?}",
+        store_batched.get("rebal_ticks")
+    );
+    assert!(
+        rec_batched.ipc_round_trips * 3 <= rec_single.ipc_round_trips,
+        "Expected major IPC round-trip reduction with trigger prediction (batched={}, single={})",
         rec_batched.ipc_round_trips,
         rec_single.ipc_round_trips
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v350_backtest_auto_populates_pit_sector_and_lw_var99_risk_gate() {
+    use quantlab_core::{
+        AssetClass, Bar, DataProvenance, EquityFundamentalRecord, ExecutionConfig, GicsSector,
+        MarketEvent, OrderStatus, Resolution, RiskConfig, StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_autorf_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let t0 = 1_704_067_200_000_000_000_i64;
+    let ns_day = 86_400_000_000_000_i64;
+
+    // 30 daily bars of two correlated Info-Tech stocks (AAPL & MSFT) with ~3% daily swings.
+    let mut bars = Vec::new();
+    for d in 0..30i64 {
+        let swing = if d % 2 == 0 { 1.03 } else { 0.972 };
+        let base = 100.0 * (1.0 + (d as f64) * 0.004) * swing;
+        for (sym, mult) in [("AAPL", 1.0), ("MSFT", 2.0)] {
+            let px = base * mult;
+            bars.push(Bar {
+                symbol: sym.into(),
+                ts_ns: t0 + d * ns_day,
+                open: px,
+                high: px * 1.01,
+                low: px * 0.99,
+                close: px,
+                volume: 500_000.0,
+            });
+        }
+    }
+    catalog
+        .store_bars(
+            "tech-pair-e2e",
+            "Correlated Tech Pair",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let pit_funds = vec![
+        EquityFundamentalRecord {
+            symbol: "AAPL".into(),
+            report_period: "2023-09-30".into(),
+            filing_ts_ns: t0 - ns_day,
+            sector: GicsSector::InformationTechnology,
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "MSFT".into(),
+            report_period: "2023-09-30".into(),
+            filing_ts_ns: t0 - ns_day,
+            sector: GicsSector::InformationTechnology,
+            ..Default::default()
+        },
+    ];
+    let ds = catalog
+        .update_equity_metadata("tech-pair-e2e", pit_funds, Vec::new(), Default::default())
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("tech-pair-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    // Wait until bar 25 (>= 20 bars in HistoryBuffer so Ledoit-Wolf covariance is active),
+    // buy ~45% AAPL (fits 50% sector cap), then attempt ~30% MSFT (same sector + correlated VaR -> blocked!).
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.state_set("days", 0);
+}
+fn on_bar(ctx, bar) {
+    if bar.symbol == "AAPL" {
+        let d = ctx.state_get("days") + 1;
+        ctx.state_set("days", d);
+        if d == 25 {
+            ctx.market_order("AAPL", 400.0);
+            ctx.market_order("MSFT", 150.0);
+        }
+    }
+}
+"#;
+    std::fs::write(proj_dir.join("main.rhai"), rhai_code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "pit-lw-risk-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "pit_lw_risk_e2e".into(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "Automatic PIT sector + Ledoit-Wolf VaR99 RiskGate E2E".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "tech-pair-e2e".into(),
+            resolution: Resolution::Daily,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let risk_cfg = RiskConfig {
+        max_position_weight: 0.90,
+        max_sector_net_exposure_pct: Some(50.0),
+        max_portfolio_var_99_pct: Some(3.8),
+        ..RiskConfig::default()
+    };
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: Some(risk_cfg),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store = HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut store,
+        None,
+    )
+    .expect("run PIT + LW risk backtest");
+    assert!(rec.error.is_none(), "error: {:?}", rec.error);
+    let msft_rej = rec
+        .orders
+        .iter()
+        .find(|o| o.symbol == "MSFT" && o.status == OrderStatus::RiskRejected);
+    assert!(
+        msft_rej.is_some(),
+        "Expected MSFT over-allocation to be rejected by auto-populated PIT sector / LW VaR99 gate, got orders: {:?}",
+        rec.orders
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -778,6 +778,17 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
         )?;
         Ok(())
     }
+
+    fn append_audit_event(
+        &self,
+        session_id: &str,
+        ts_ns: i64,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        let _ = PlatformDb::append_audit_event(self, session_id, ts_ns, event_kind, payload_json)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

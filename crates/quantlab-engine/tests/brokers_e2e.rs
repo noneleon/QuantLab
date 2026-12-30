@@ -910,11 +910,13 @@ async fn v301_bybit_okx_and_alpaca_public_ws_market_feeds_stream_real_ticks() {
     use tokio::sync::{mpsc, watch};
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-    // Bybit public WS
+    // Bybit public WS (snapshot u=1 -> contiguous delta u=2 -> gap delta u=5 dropped until resync)
     let b_port = spawn_mock_ws_server(|mut ws| async move {
         let _sub = ws.next().await;
         let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1700000000000,"data":{"s":"BTCUSDT","b":[["68000.0","1.5"]],"a":[["68001.0","2.0"]],"u":1}}"#.into())).await;
-        let _ = ws.send(WsMsg::Text(r#"{"topic":"tickers.BTCUSDT","ts":1700000000050,"data":{"symbol":"BTCUSDT","lastPrice":"68000.5","bid1Price":"68000.0","bid1Size":"1.5","ask1Price":"68001.0","ask1Size":"2.0"}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1700000000020,"data":{"s":"BTCUSDT","b":[["68000.5","2.25"]],"a":[],"u":2}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1700000000030,"data":{"s":"BTCUSDT","b":[["68009.0","9.0"]],"a":[],"u":5}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"tickers.BTCUSDT","ts":1700000000050,"data":{"symbol":"BTCUSDT","lastPrice":"68000.5","bid1Price":"68000.5","bid1Size":"2.25","ask1Price":"68001.0","ask1Size":"2.0"}}"#.into())).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }).await;
     let (btx, mut brx) = mpsc::channel::<LiveMarketPacket>(16);
@@ -923,12 +925,28 @@ async fn v301_bybit_okx_and_alpaca_public_ws_market_feeds_stream_real_ticks() {
     let bh = tokio::spawn(async move {
         let _ = stream_bybit_public_ws_url("BTCUSDT".into(), &b_url, true, btx, bstop_rx).await;
     });
-    let bpkt = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+    let bpkt1 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(bpkt.tick.symbol, "BTCUSDT");
-    assert!(bpkt.orderbook.is_some());
+    assert_eq!(bpkt1.tick.symbol, "BTCUSDT");
+    assert_eq!(bpkt1.book_update_id, Some(1));
+    let bpkt2 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bpkt2.book_update_id, Some(2));
+    assert_eq!(
+        bpkt2.orderbook.as_ref().unwrap().bids[0].price,
+        68000.5,
+        "Expected L2DiffDepthSynchronizer to merge contiguous delta u=2"
+    );
+    // Next packet must be the ticker frame (gap delta u=5 was dropped by L2DiffDepthSynchronizer).
+    let bpkt3 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bpkt3.book_update_id, None);
     let _ = bstop_tx.send(true);
     let _ = bh.await;
 

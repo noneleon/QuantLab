@@ -162,6 +162,16 @@ pub trait LiveSessionJournal: Send + Sync {
     fn upsert_algo_snapshot(&self, entry: &AlgoParentSnapshotEntry) -> Result<()>;
     fn list_algo_snapshots(&self, session_id: &str) -> Result<Vec<AlgoParentSnapshotEntry>>;
     fn delete_algo_snapshots(&self, session_id: &str) -> Result<()>;
+
+    fn append_audit_event(
+        &self,
+        _session_id: &str,
+        _ts_ns: i64,
+        _event_kind: &str,
+        _payload_json: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Thread-safe in-memory journal used by unit/E2E tests to simulate server crash & restart.
@@ -170,11 +180,21 @@ pub struct InMemorySessionJournal {
     sessions: Mutex<BTreeMap<String, LiveSessionRecord>>,
     orders: Mutex<BTreeMap<(String, String), OmsOrderJournalEntry>>,
     algos: Mutex<BTreeMap<(String, String), AlgoParentSnapshotEntry>>,
+    audit_events: Mutex<Vec<(String, i64, String, String)>>,
 }
 
 impl InMemorySessionJournal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn list_audit_events(&self, session_id: &str) -> Vec<(i64, String, String)> {
+        self.audit_events
+            .lock()
+            .iter()
+            .filter(|(sid, _, _, _)| sid == session_id)
+            .map(|(_, ts, k, p)| (*ts, k.clone(), p.clone()))
+            .collect()
     }
 }
 
@@ -248,6 +268,22 @@ impl LiveSessionJournal for InMemorySessionJournal {
 
     fn delete_algo_snapshots(&self, session_id: &str) -> Result<()> {
         self.algos.lock().retain(|(sid, _), _| sid != session_id);
+        Ok(())
+    }
+
+    fn append_audit_event(
+        &self,
+        session_id: &str,
+        ts_ns: i64,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        self.audit_events.lock().push((
+            session_id.to_string(),
+            ts_ns,
+            event_kind.to_string(),
+            payload_json.to_string(),
+        ));
         Ok(())
     }
 }

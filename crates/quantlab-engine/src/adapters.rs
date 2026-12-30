@@ -620,7 +620,6 @@ pub async fn stream_bybit_public_ws_url(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     use futures_util::SinkExt;
-    use std::collections::BTreeMap;
     use tokio_tungstenite::tungstenite::Message;
 
     let (ws_stream, _) = connect_async(url).await?;
@@ -633,8 +632,7 @@ pub async fn stream_bybit_public_ws_url(
     let sub = serde_json::json!({ "op": "subscribe", "args": args });
     write.send(Message::Text(sub.to_string().into())).await?;
 
-    let mut bid_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
-    let mut ask_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut book_sync = L2DiffDepthSynchronizer::new(&sym_upper);
     let mut best_bid = 0.0_f64;
     let mut best_ask = 0.0_f64;
     let mut best_bid_sz = 1.0_f64;
@@ -670,86 +668,95 @@ pub async fn stream_bybit_public_ws_url(
 
                 if topic.starts_with("orderbook.") {
                     let is_snapshot = root.get("type").and_then(|v| v.as_str()) == Some("snapshot");
-                    if is_snapshot {
-                        bid_map.clear();
-                        ask_map.clear();
-                    }
-                    if let Some(arr) = data.get("b").and_then(|x| x.as_array()) {
-                        for lvl in arr {
-                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
-                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                            if let Ok(px) = px_s.parse::<f64>() {
-                                if sz <= 0.0 {
-                                    bid_map.remove(px_s);
-                                } else {
-                                    bid_map.insert(px_s.to_string(), (px, sz));
+                    let parse_side = |key: &str| -> Vec<(f64, f64)> {
+                        let mut levels = Vec::new();
+                        if let Some(arr) = data.get(key).and_then(|x| x.as_array()) {
+                            for lvl in arr {
+                                let px_opt = lvl
+                                    .get(0)
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|s| s.parse::<f64>().ok());
+                                let sz_opt = lvl
+                                    .get(1)
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|s| s.parse::<f64>().ok());
+                                if let (Some(px), Some(sz)) = (px_opt, sz_opt) {
+                                    levels.push((px, sz.max(0.0)));
                                 }
                             }
                         }
-                    }
-                    if let Some(arr) = data.get("a").and_then(|x| x.as_array()) {
-                        for lvl in arr {
-                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
-                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                            if let Ok(px) = px_s.parse::<f64>() {
-                                if sz <= 0.0 {
-                                    ask_map.remove(px_s);
-                                } else {
-                                    ask_map.insert(px_s.to_string(), (px, sz));
-                                }
-                            }
+                        levels
+                    };
+                    let bid_updates = parse_side("b");
+                    let ask_updates = parse_side("a");
+                    let seq_id = data.get("seq").and_then(|v| v.as_i64());
+                    let update_id = data.get("u").and_then(|v| v.as_i64());
+
+                    // Bybit V5 uses `"type":"snapshot"` (or `"u":1` on engine restart) for full L2 state,
+                    // and `"type":"delta"` with monotonic `"u"` (+1 per book update) for incremental diffs.
+                    let ob_opt = if is_snapshot || update_id == Some(1) {
+                        let snap_u = update_id.or(seq_id).unwrap_or(1);
+                        Some(book_sync.apply_snapshot(snap_u, ts_ns, &bid_updates, &ask_updates, 5))
+                    } else {
+                        let final_u = update_id
+                            .or(seq_id)
+                            .unwrap_or_else(|| book_sync.last_update_id.unwrap_or(0) + 1);
+                        let first_u = data
+                            .get("U")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(final_u);
+                        let out = book_sync.apply_diff(
+                            L2DiffDepthEvent {
+                                first_update_id: first_u,
+                                final_update_id: final_u,
+                                ts_ns,
+                                bids: bid_updates,
+                                asks: ask_updates,
+                            },
+                            5,
+                        );
+                        if book_sync.needs_resync {
+                            let resub = serde_json::json!({
+                                "op": "subscribe",
+                                "args": [format!("orderbook.50.{sym_upper}")]
+                            });
+                            let _ = write.send(Message::Text(resub.to_string().into())).await;
                         }
-                    }
-                    let mut bids: Vec<OrderBookLevel> = bid_map
-                        .values()
-                        .map(|&(price, size)| OrderBookLevel { price, size })
-                        .collect();
-                    bids.sort_by(|a, b| b.price.partial_cmp(&a.price).unwrap_or(std::cmp::Ordering::Equal));
-                    bids.truncate(5);
-                    let mut asks: Vec<OrderBookLevel> = ask_map
-                        .values()
-                        .map(|&(price, size)| OrderBookLevel { price, size })
-                        .collect();
-                    asks.sort_by(|a, b| a.price.partial_cmp(&b.price).unwrap_or(std::cmp::Ordering::Equal));
-                    asks.truncate(5);
-                    if let (Some(b0), Some(a0)) = (bids.first(), asks.first()) {
-                        best_bid = b0.price;
-                        best_bid_sz = b0.size.max(1e-8);
-                        best_ask = a0.price;
-                        best_ask_sz = a0.size.max(1e-8);
-                        let ob = OrderBookSnapshot {
-                            symbol: sym_upper.clone(),
-                            ts_ns,
-                            bids,
-                            asks,
-                        };
-                        latest_book = Some(ob.clone());
-                        let tick = Tick {
-                            symbol: sym_upper.clone(),
-                            ts_ns,
-                            price: (best_bid + best_ask) * 0.5,
-                            size: 0.0,
-                            bid: best_bid,
-                            ask: best_ask,
-                            bid_size: best_bid_sz,
-                            ask_size: best_ask_sz,
-                        };
-                        let seq_id = data.get("seq").and_then(|v| v.as_i64());
-                        let update_id = data.get("u").and_then(|v| v.as_i64());
-                        if tx
-                            .send(LiveMarketPacket {
-                                tick,
-                                orderbook: Some(ob),
-                                seq_id,
-                                book_update_id: update_id,
-                                funding_rate_bps: None,
-                                next_funding_ts_ns: None,
-                                option_chain: None,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
+                        out
+                    };
+
+                    if let Some(ob) = ob_opt {
+                        if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
+                            best_bid = b0.price;
+                            best_bid_sz = b0.size.max(1e-8);
+                            best_ask = a0.price;
+                            best_ask_sz = a0.size.max(1e-8);
+                            latest_book = Some(ob.clone());
+                            let tick = Tick {
+                                symbol: sym_upper.clone(),
+                                ts_ns,
+                                price: (best_bid + best_ask) * 0.5,
+                                size: 0.0,
+                                bid: best_bid,
+                                ask: best_ask,
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: Some(ob),
+                                    seq_id,
+                                    book_update_id: update_id,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
+                                    option_chain: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 } else if topic.starts_with("tickers.") {

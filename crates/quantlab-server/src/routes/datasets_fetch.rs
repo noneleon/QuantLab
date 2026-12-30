@@ -69,81 +69,15 @@ pub(super) async fn fetch_public_dataset(
 
     match req.provider.to_ascii_lowercase().as_str() {
         prov @ ("bybit_options" | "okx_options" | "deribit_options" | "alpaca_options") => {
-            let alpaca_creds: Option<(String, String)> = if prov == "alpaca_options" {
-                if let Some(pid) = req
-                    .credential_profile
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let c = st.vault.load_broker_credentials(pid)?;
-                    Some((c.api_key, c.api_secret))
-                } else {
-                    let k = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
-                    let s = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
-                    if !k.is_empty() && !s.is_empty() {
-                        Some((k, s))
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let creds_ref = alpaca_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
-            let snapshot = crate::http_client::fetch_option_chain_snapshot(
+            fetch_option_chain_public_dataset(
+                &st,
                 prov,
                 &raw_sym,
-                creds_ref,
+                &req,
                 loopback_base.as_deref(),
+                append_to_existing,
             )
-            .await?;
-            let ds_name = req
-                .dataset_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    format!(
-                        "{}-{}-options",
-                        prov.trim_end_matches("_options"),
-                        raw_sym.to_lowercase().replace(['/', '-'], "_")
-                    )
-                });
-            let cat = st.catalog.clone();
-            let desc = format!(
-                "Real option chain snapshot fetched from {prov} for {} ({} contracts)",
-                snapshot.underlying,
-                snapshot.contracts.len()
-            );
-            let mut chains = vec![snapshot];
-            if append_to_existing {
-                let ds_lookup = ds_name.clone();
-                if let Ok(existing) = tokio::task::spawn_blocking({
-                    let c = cat.clone();
-                    move || c.get(&ds_lookup)
-                })
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                {
-                    if let Ok(mut prev) = quantlab_data::io::read_option_chains_parquet(
-                        std::path::Path::new(&existing.file_path),
-                    ) {
-                        prev.extend(chains);
-                        chains = prev;
-                    }
-                }
-            }
-            let info = tokio::task::spawn_blocking(move || {
-                cat.save_option_chains_dataset(
-                    &ds_name,
-                    &desc,
-                    quantlab_core::DataProvenance::RealHistorical,
-                    chains,
-                )
-            })
             .await
-            .map_err(|e| anyhow::anyhow!("option chain save failed: {e}"))??;
-            Ok(Json(serde_json::json!({ "dataset": info })))
         }
         "binance" | "binance_vision" | "binance_futures" => {
             let is_futures = req.provider.eq_ignore_ascii_case("binance_futures");
@@ -819,11 +753,22 @@ pub(super) async fn fetch_public_dataset(
                 }
             }
             if req.sync_edgar_pit {
+                let cat_b = st.catalog.clone();
+                let ds_b = ds_name_for_ca.clone();
+                let sym_b = yh_sym.clone();
+                let edgar_bars = run_blocking(move || {
+                    Ok(cat_b
+                        .load_bars(&ds_b, None)
+                        .map(|b| crate::edgar::extract_bar_close_series(&b, &sym_b))
+                        .unwrap_or_default())
+                })
+                .await?;
                 match crate::edgar::fetch_sec_edgar_fundamentals(
                     &yh_sym,
                     quantlab_core::GicsSector::Unknown,
                     None,
                     10,
+                    &edgar_bars,
                     loopback_base.as_deref(),
                     allow_loopback,
                 )
@@ -834,8 +779,8 @@ pub(super) async fn fetch_public_dataset(
                         let ds_eq = ds_name_for_ca.clone();
                         info = run_blocking(move || {
                             let cur = cat_eq.get(&ds_eq)?;
-                            let mut merged_f = cur.fundamentals;
-                            merged_f.extend(recs);
+                            let merged_f =
+                                crate::edgar::merge_pit_fundamentals(cur.fundamentals, recs);
                             cat_eq.update_equity_metadata(
                                 &ds_eq,
                                 merged_f,
@@ -1113,292 +1058,32 @@ pub(super) async fn fetch_public_dataset(
             Ok(Json(json!(info)))
         }
         "polygon" | "polygon_io" => {
-            let api_key = if let Some(pid) = req
-                .credential_profile
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                st.vault.load_broker_credentials(pid)?.api_key
-            } else {
-                std::env::var("POLYGON_API_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Polygon.io requires credential_profile or POLYGON_API_KEY environment variable"
-                        )
-                    })?
-            };
-            let (multiplier, timespan, resolution) = match req.interval.as_str() {
-                "1m" => (1, "minute", Resolution::Minute),
-                "5m" => (5, "minute", Resolution::Minute),
-                "15m" => (15, "minute", Resolution::Minute),
-                "30m" => (30, "minute", Resolution::Minute),
-                "1h" => (1, "hour", Resolution::Hour),
-                "4h" => (4, "hour", Resolution::Hour),
-                _ => (1, "day", Resolution::Daily),
-            };
-            let from_ymd = start_ns
-                .and_then(|ns| {
-                    chrono::DateTime::from_timestamp_nanos(ns)
-                        .format("%Y-%m-%d")
-                        .to_string()
-                        .into()
-                })
-                .unwrap_or_else(|| {
-                    (chrono::Utc::now() - chrono::Duration::days(365))
-                        .format("%Y-%m-%d")
-                        .to_string()
-                });
-            let to_ymd = end_ns
-                .and_then(|ns| {
-                    chrono::DateTime::from_timestamp_nanos(ns)
-                        .format("%Y-%m-%d")
-                        .to_string()
-                        .into()
-                })
-                .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
-            let base = loopback_base
-                .clone()
-                .unwrap_or_else(|| "https://api.polygon.io".to_string());
-            let sym_enc = percent_encode_component(&raw_sym);
-            let limit = req.limit.clamp(1, 50_000);
-            let url = format!(
-                "{base}/v2/aggs/ticker/{sym_enc}/range/{multiplier}/{timespan}/{from_ymd}/{to_ymd}?adjusted=true&sort=asc&limit={limit}"
-            );
-            let auth_hdr = format!("Bearer {api_key}");
-            let body = crate::http_client::http_get_public_bytes_with_headers(
-                &url,
-                &[("Authorization", auth_hdr.as_str())],
+            fetch_polygon_public_dataset(
+                &st,
+                &raw_sym,
+                &req,
+                start_ns,
+                end_ns,
+                loopback_base,
                 allow_loopback,
+                append_to_existing,
+                progress_run_id,
             )
-            .await?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|e| anyhow::anyhow!("Invalid Polygon.io JSON: {e}"))?;
-            let mut bars = Vec::new();
-            if let Some(results) = val.get("results").and_then(Value::as_array) {
-                for r in results {
-                    let ts_ms = r.get("t").and_then(Value::as_i64).unwrap_or(0);
-                    let open = r.get("o").and_then(Value::as_f64).unwrap_or(0.0);
-                    let high = r.get("h").and_then(Value::as_f64).unwrap_or(open);
-                    let low = r.get("l").and_then(Value::as_f64).unwrap_or(open);
-                    let close = r.get("c").and_then(Value::as_f64).unwrap_or(open);
-                    let volume = r.get("v").and_then(Value::as_f64).unwrap_or(0.0);
-                    if ts_ms > 0 && close > 0.0 {
-                        bars.push(Bar {
-                            symbol: raw_sym.clone(),
-                            ts_ns: ts_ms.saturating_mul(1_000_000),
-                            open,
-                            high,
-                            low,
-                            close,
-                            volume: volume.max(0.0),
-                        });
-                    }
-                }
-            }
-            bars.sort_by_key(|b| b.ts_ns);
-            if bars.is_empty() {
-                return Err(anyhow::anyhow!("Polygon.io returned no bars for {raw_sym}").into());
-            }
-            let ds_name = req
-                .dataset_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("polygon-{}-{}", raw_sym.to_lowercase(), req.interval));
-            let ds_name_for_edgar = ds_name.clone();
-            let desc = format!(
-                "Polygon.io historical aggregates ({raw_sym} {})",
-                req.interval
-            );
-            let stream_tx = st.stream_tx.clone();
-            let cat_store = st.catalog.clone();
-            let mut info = run_blocking(move || {
-                cat_store.store_or_append_bars(
-                    &ds_name,
-                    &desc,
-                    AssetClass::Equity,
-                    resolution,
-                    DataProvenance::RealHistorical,
-                    bars,
-                    append_to_existing,
-                )
-            })
-            .await?;
-            if req.sync_edgar_pit {
-                match crate::edgar::fetch_sec_edgar_fundamentals(
-                    &raw_sym,
-                    quantlab_core::GicsSector::Unknown,
-                    None,
-                    10,
-                    loopback_base.as_deref(),
-                    allow_loopback,
-                )
-                .await
-                {
-                    Ok((_cik, recs)) if !recs.is_empty() => {
-                        let cat_eq = st.catalog.clone();
-                        let ds_eq = ds_name_for_edgar.clone();
-                        info = run_blocking(move || {
-                            let cur = cat_eq.get(&ds_eq)?;
-                            let mut merged_f = cur.fundamentals;
-                            merged_f.extend(recs);
-                            cat_eq.update_equity_metadata(
-                                &ds_eq,
-                                merged_f,
-                                cur.earnings_events,
-                                cur.constituent_windows,
-                            )
-                        })
-                        .await?;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        let cat_w = st.catalog.clone();
-                        let ds_w = ds_name_for_edgar.clone();
-                        let warn_msg = format!("SEC EDGAR PIT sync skipped for {raw_sym}: {e}");
-                        if let Ok(updated) =
-                            run_blocking(move || cat_w.append_warning(&ds_w, warn_msg)).await
-                        {
-                            info = updated;
-                        }
-                    }
-                }
-            }
-            let _ = stream_tx.send(EngineStreamEvent::Completed {
-                run_id: progress_run_id,
-                status: BacktestStatus::Completed,
-                error: None,
-            });
-            Ok(Json(json!(info)))
+            .await
         }
         "databento" => {
-            let api_key = if let Some(pid) = req
-                .credential_profile
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                st.vault.load_broker_credentials(pid)?.api_key
-            } else {
-                std::env::var("DATABENTO_API_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Databento requires credential_profile or DATABENTO_API_KEY environment variable"
-                        )
-                    })?
-            };
-            let schema = req
-                .schema
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(match req.interval.as_str() {
-                    "1m" | "5m" => "ohlcv-1m",
-                    "1h" | "4h" => "ohlcv-1h",
-                    _ => "ohlcv-1d",
-                })
-                .to_ascii_lowercase();
-            let base = loopback_base
-                .clone()
-                .unwrap_or_else(|| "https://hist.databento.com".to_string());
-            let start_str = start_ns
-                .map(|ns| {
-                    chrono::DateTime::from_timestamp_nanos(ns)
-                        .format("%Y-%m-%d")
-                        .to_string()
-                })
-                .unwrap_or_else(|| {
-                    (chrono::Utc::now() - chrono::Duration::days(30))
-                        .format("%Y-%m-%d")
-                        .to_string()
-                });
-            let end_str = end_ns
-                .map(|ns| {
-                    chrono::DateTime::from_timestamp_nanos(ns)
-                        .format("%Y-%m-%d")
-                        .to_string()
-                })
-                .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
-            let sym_enc = percent_encode_component(&raw_sym);
-            let url = format!(
-                "{base}/v0/timeseries.get_range?dataset=XNAS.ITCH&symbols={sym_enc}&schema={schema}&start={start_str}&end={end_str}&encoding=json&limit={}",
-                req.limit.clamp(1, 50_000)
-            );
-            let basic = crate::security::base64_encode(format!("{api_key}:").as_bytes());
-            let auth_hdr = format!("Basic {basic}");
-            let body = crate::http_client::http_get_public_bytes_with_headers(
-                &url,
-                &[("Authorization", auth_hdr.as_str())],
+            fetch_databento_public_dataset(
+                &st,
+                &raw_sym,
+                &req,
+                start_ns,
+                end_ns,
+                loopback_base,
                 allow_loopback,
+                append_to_existing,
+                progress_run_id,
             )
-            .await?;
-            let ds_name = req
-                .dataset_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    format!(
-                        "databento-{}-{}",
-                        raw_sym.to_lowercase(),
-                        schema.replace('-', "_")
-                    )
-                });
-            let desc = format!("Databento historical {schema} ({raw_sym})");
-            let sym_c = raw_sym.clone();
-            let cat_store = st.catalog.clone();
-            let resolution = match schema.as_str() {
-                "ohlcv-1m" => Resolution::Minute,
-                "ohlcv-1h" => Resolution::Hour,
-                _ => Resolution::Daily,
-            };
-            let info = run_blocking(move || match schema.as_str() {
-                "mbp-10" => {
-                    let obs = parse_databento_orderbooks(&sym_c, &body)?;
-                    cat_store.store_orderbooks(
-                        &ds_name,
-                        &desc,
-                        AssetClass::Equity,
-                        DataProvenance::RealHistorical,
-                        obs,
-                        Vec::new(),
-                    )
-                }
-                "trades" | "mbp-1" => {
-                    let ticks = parse_databento_ticks(&sym_c, &body)?;
-                    cat_store.store_ticks(
-                        &ds_name,
-                        &desc,
-                        AssetClass::Equity,
-                        DataProvenance::RealHistorical,
-                        ticks,
-                    )
-                }
-                _ => {
-                    let bars = parse_databento_bars(&sym_c, &body)?;
-                    cat_store.store_or_append_bars(
-                        &ds_name,
-                        &desc,
-                        AssetClass::Equity,
-                        resolution,
-                        DataProvenance::RealHistorical,
-                        bars,
-                        append_to_existing,
-                    )
-                }
-            })
-            .await?;
-            let _ = st.stream_tx.send(EngineStreamEvent::Completed {
-                run_id: progress_run_id,
-                status: BacktestStatus::Completed,
-                error: None,
-            });
-            Ok(Json(json!(info)))
+            .await
         }
         other => Err(anyhow::anyhow!("Unsupported public data provider: {other}").into()),
     }

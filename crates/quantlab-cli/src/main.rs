@@ -532,12 +532,39 @@ async fn run() -> Result<()> {
                 max_years,
                 user_agent,
             } => {
+                let local_bars: Vec<(i64, f64)> = DataCatalog::open(&data_dir)
+                    .and_then(|cat| cat.load_bars(dataset.trim(), None))
+                    .map(|bars| {
+                        let target = symbol.trim().to_ascii_uppercase();
+                        let mut pairs: Vec<(i64, f64)> = bars
+                            .iter()
+                            .filter(|b| {
+                                b.close.is_finite()
+                                    && b.close > 0.0
+                                    && (b.symbol.trim().eq_ignore_ascii_case(&target)
+                                        || quantlab_core::parse_qualified_symbol(&b.symbol).0
+                                            == target)
+                            })
+                            .map(|b| (b.ts_ns, b.close))
+                            .collect();
+                        if pairs.is_empty() {
+                            pairs = bars
+                                .iter()
+                                .filter(|b| b.close.is_finite() && b.close > 0.0)
+                                .map(|b| (b.ts_ns, b.close))
+                                .collect();
+                        }
+                        pairs.sort_by_key(|&(ts, _)| ts);
+                        pairs
+                    })
+                    .unwrap_or_default();
                 let path = format!("/api/datasets/{}/fundamentals/sync-edgar", dataset.trim());
                 let payload = json!({
                     "ticker": symbol,
                     "sector": sector,
                     "max_years": max_years,
                     "user_agent": user_agent,
+                    "historical_bars": local_bars,
                 });
                 let resp = daemon_request(
                     &cli.server_url,

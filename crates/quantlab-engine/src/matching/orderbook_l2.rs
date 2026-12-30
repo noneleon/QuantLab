@@ -304,6 +304,7 @@ pub(crate) fn check_and_ratchet_orderbook(
     strict_trade_depletion: bool,
     cancel_ratio: f64,
     observed_trade_vol: f64,
+    has_trade_through: bool,
     lot_size: f64,
     tick_size: f64,
 ) -> MatchOutcome {
@@ -409,11 +410,11 @@ pub(crate) fn check_and_ratchet_orderbook(
                 return MatchOutcome::Resting;
             }
 
-            // 1. Price Trade-Through (opposing best quote crossed strictly past our passive limit)
+            // 1. Price Trade-Through (opposing best quote or aggressive Tick print crossed strictly past our passive limit)
             let trade_through = match ord.side {
                 OrderSide::Buy => best_ask > 0.0 && best_ask <= lim - 1e-12,
                 OrderSide::Sell => best_bid > 0.0 && best_bid >= lim + 1e-12,
-            };
+            } || (strict_trade_depletion && has_trade_through);
             if trade_through {
                 ord.queue_ahead_qty = 0.0;
                 return MatchOutcome::Fill {
@@ -443,7 +444,7 @@ pub(crate) fn check_and_ratchet_orderbook(
                     OrderSide::Sell => best_bid > 0.0 && best_bid >= lim - 1e-12,
                 };
                 if level_wiped {
-                    if opposite_crossed || !strict_trade_depletion || observed_trade_vol > 1e-12 {
+                    if opposite_crossed || !strict_trade_depletion {
                         ord.queue_ahead_qty = 0.0;
                         return MatchOutcome::Fill {
                             price: lim,
@@ -452,37 +453,13 @@ pub(crate) fn check_and_ratchet_orderbook(
                             l2_impact_per_unit: Some(0.0),
                         };
                     }
-                    // Pure quote-cancellation flicker: do not fabricate a fill without trade prints or crossing touch.
-                    return MatchOutcome::Resting;
-                }
-
-                // Queue shrinkage at our active top-of-book level
-                let at_active_touch = match ord.side {
-                    OrderSide::Buy => best_bid > 0.0 && (best_bid - lim).abs() <= px_tol,
-                    OrderSide::Sell => best_ask > 0.0 && (best_ask - lim).abs() <= px_tol,
-                };
-                if at_active_touch && queue_model {
-                    if let (Some(prev_sz), Some(cur_sz)) = (
-                        find_l2_level_size(prev, ord.side, lim, px_tol),
-                        find_l2_level_size(book, ord.side, lim, px_tol),
-                    ) {
-                        if prev_sz > cur_sz + 1e-12 {
-                            let raw_drop = prev_sz - cur_sz;
-                            let depleted = if strict_trade_depletion {
-                                let traded = observed_trade_vol.max(0.0).min(raw_drop);
-                                let untraded_cancel = (raw_drop - traded).max(0.0);
-                                traded + untraded_cancel * cancel_ratio.clamp(0.0, 1.0)
+                    if observed_trade_vol > 1e-12 {
+                        if !queue_model || observed_trade_vol > ord.queue_ahead_qty {
+                            let avail = if queue_model {
+                                observed_trade_vol - ord.queue_ahead_qty
                             } else {
-                                raw_drop
+                                rem_qty
                             };
-                            if depleted <= 1e-12 {
-                                return MatchOutcome::Resting;
-                            }
-                            if depleted <= ord.queue_ahead_qty {
-                                ord.queue_ahead_qty -= depleted;
-                                return MatchOutcome::Resting;
-                            }
-                            let avail = depleted - ord.queue_ahead_qty;
                             ord.queue_ahead_qty = 0.0;
                             let raw_fill = avail.min(rem_qty);
                             let fill_q = if raw_fill + 1e-9 >= rem_qty {
@@ -490,14 +467,6 @@ pub(crate) fn check_and_ratchet_orderbook(
                             } else {
                                 quantize_lot_floor(raw_fill, lot_size)
                             };
-                            if matches!(ord.time_in_force, TimeInForce::Fok)
-                                && fill_q + 1e-9 < rem_qty
-                            {
-                                return MatchOutcome::ExpireOrReject {
-                                    status: OrderStatus::Expired,
-                                    reason: Some("FOK insufficient liquidity".into()),
-                                };
-                            }
                             if fill_q > 1e-12 {
                                 return MatchOutcome::Fill {
                                     price: lim,
@@ -506,7 +475,88 @@ pub(crate) fn check_and_ratchet_orderbook(
                                     l2_impact_per_unit: Some(0.0),
                                 };
                             }
+                        } else {
+                            ord.queue_ahead_qty -= observed_trade_vol;
                         }
+                    }
+                    // Pure quote-cancellation flicker: do not fabricate a fill without trade prints or crossing touch.
+                    return MatchOutcome::Resting;
+                }
+
+                // Queue shrinkage / trade-print depletion at our active top-of-book level (or inside/flickered level)
+                let at_active_touch = match ord.side {
+                    OrderSide::Buy => best_bid > 0.0 && (best_bid - lim).abs() <= px_tol,
+                    OrderSide::Sell => best_ask > 0.0 && (best_ask - lim).abs() <= px_tol,
+                };
+                if at_active_touch && queue_model {
+                    let prev_sz = find_l2_level_size(prev, ord.side, lim, px_tol).unwrap_or(0.0);
+                    let cur_sz = find_l2_level_size(book, ord.side, lim, px_tol).unwrap_or(0.0);
+                    if prev_sz > cur_sz + 1e-12
+                        || (strict_trade_depletion && observed_trade_vol > 1e-12)
+                    {
+                        let raw_drop = (prev_sz - cur_sz).max(0.0);
+                        let depleted = if strict_trade_depletion {
+                            let traded = observed_trade_vol.max(0.0);
+                            let untraded_cancel = (raw_drop - traded).max(0.0);
+                            traded + untraded_cancel * cancel_ratio.clamp(0.0, 1.0)
+                        } else {
+                            raw_drop
+                        };
+                        if depleted <= 1e-12 {
+                            return MatchOutcome::Resting;
+                        }
+                        if depleted <= ord.queue_ahead_qty {
+                            ord.queue_ahead_qty -= depleted;
+                            return MatchOutcome::Resting;
+                        }
+                        let avail = depleted - ord.queue_ahead_qty;
+                        ord.queue_ahead_qty = 0.0;
+                        let raw_fill = avail.min(rem_qty);
+                        let fill_q = if raw_fill + 1e-9 >= rem_qty {
+                            rem_qty
+                        } else {
+                            quantize_lot_floor(raw_fill, lot_size)
+                        };
+                        if matches!(ord.time_in_force, TimeInForce::Fok) && fill_q + 1e-9 < rem_qty
+                        {
+                            return MatchOutcome::ExpireOrReject {
+                                status: OrderStatus::Expired,
+                                reason: Some("FOK insufficient liquidity".into()),
+                            };
+                        }
+                        if fill_q > 1e-12 {
+                            return MatchOutcome::Fill {
+                                price: lim,
+                                qty: fill_q,
+                                is_maker: true,
+                                l2_impact_per_unit: Some(0.0),
+                            };
+                        }
+                    }
+                } else if strict_trade_depletion && observed_trade_vol > 1e-12 {
+                    if !queue_model || observed_trade_vol > ord.queue_ahead_qty {
+                        let avail = if queue_model {
+                            observed_trade_vol - ord.queue_ahead_qty
+                        } else {
+                            rem_qty
+                        };
+                        ord.queue_ahead_qty = 0.0;
+                        let raw_fill = avail.min(rem_qty);
+                        let fill_q = if raw_fill + 1e-9 >= rem_qty {
+                            rem_qty
+                        } else {
+                            quantize_lot_floor(raw_fill, lot_size)
+                        };
+                        if fill_q > 1e-12 {
+                            return MatchOutcome::Fill {
+                                price: lim,
+                                qty: fill_q,
+                                is_maker: true,
+                                l2_impact_per_unit: Some(0.0),
+                            };
+                        }
+                    } else {
+                        ord.queue_ahead_qty -= observed_trade_vol;
                     }
                 }
             }
