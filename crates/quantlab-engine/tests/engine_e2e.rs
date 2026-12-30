@@ -3619,3 +3619,130 @@ class BatchParityAlgo(QCAlgorithm):
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn v350_auto_hedger_beta_neutral_backtest_keeps_beta_in_deadband() {
+    use quantlab_core::{
+        AssetClass, AutoHedgeConfig, AutoHedgeExecutionStyle, AutoHedgeMode, Bar, DataProvenance,
+        ExecutionConfig, MarketEvent, Resolution, RiskConfig, StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_hedge_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let t0 = 1_704_067_200_000_000_000_i64;
+    let ns_day = 86_400_000_000_000_i64;
+    let mut bars = Vec::new();
+    for d in 0..10 {
+        let px = 100.0 + (d as f64) * 1.0;
+        bars.push(Bar {
+            symbol: "SPY".into(),
+            ts_ns: t0 + d * ns_day,
+            open: px,
+            high: px + 0.5,
+            low: px - 0.5,
+            close: px,
+            volume: 100_000.0,
+        });
+    }
+    let ds = catalog
+        .store_bars(
+            "spy-hedge-e2e",
+            "SPY AutoHedge E2E",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("spy-hedge-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let code = r#"
+fn initialize(ctx) {
+    ctx.state_set("bought", false);
+}
+fn on_bar(ctx, bar) {
+    if !ctx.state_get("bought") {
+        ctx.state_set("bought", true);
+        ctx.market_order("SPY", 800.0);
+    }
+}
+"#;
+    std::fs::write(proj_dir.join("main.rhai"), code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "auto-hedge-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "auto_hedge_e2e".into(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "AutoHedger Beta neutral test".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "spy-hedge-e2e".into(),
+            resolution: Resolution::Daily,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let exec = ExecutionConfig {
+        initial_cash: 100_000.0,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+        auto_hedge: AutoHedgeConfig {
+            mode: AutoHedgeMode::BetaNeutral,
+            hedge_symbol: "SPY".into(),
+            delta_tolerance: 1_000.0,
+            beta_tolerance: 0.15,
+            min_hedge_interval_secs: 0,
+            execution_style: AutoHedgeExecutionStyle::Market,
+        },
+        ..ExecutionConfig::default()
+    };
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: exec,
+        risk: Some(RiskConfig::default()),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store = HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut store,
+        None,
+    )
+    .expect("run auto-hedge backtest");
+    assert!(rec.error.is_none(), "error: {:?}", rec.error);
+    assert!(
+        rec.orders.iter().any(|o| o.tag == "[AUTO_HEDGE]"),
+        "Expected [AUTO_HEDGE] order emitted, got orders: {:?}",
+        rec.orders
+    );
+    assert!(
+        rec.metrics.portfolio_beta.abs() <= 0.15 + 0.05,
+        "Expected AutoHedger to keep final portfolio beta inside deadband, got {} (final_equity={}, orders={:?}, fills={:?})",
+        rec.metrics.portfolio_beta,
+        rec.metrics.final_equity,
+        rec.orders.iter().map(|o| (&o.symbol, &o.side, o.quantity, &o.status, &o.tag, &o.reject_reason)).collect::<Vec<_>>(),
+        rec.fills.iter().map(|f| (&f.symbol, &f.side, f.quantity, f.price)).collect::<Vec<_>>(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

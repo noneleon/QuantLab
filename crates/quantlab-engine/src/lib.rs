@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod alerting;
 pub mod analytics;
+pub mod auto_hedger;
 pub mod backtest;
 pub mod brokers;
 pub mod exec_algos;

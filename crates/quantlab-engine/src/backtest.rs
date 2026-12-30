@@ -431,6 +431,7 @@ where
     matcher.exchange_calendar = active_cal;
     matcher.active_resolution = Some(dataset_info.resolution);
     let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
+    let mut auto_hedger = crate::auto_hedger::AutoHedger::new(exec_cfg.auto_hedge.clone());
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
@@ -542,6 +543,7 @@ where
             && !exec_cfg.disable_ipc_batching
             && matcher.open_orders.is_empty()
             && !algo_scheduler.has_active()
+            && !auto_hedger.is_enabled()
             && schedules.is_empty()
             && primitives.schedule_rules.is_empty()
             && consolidators.is_empty()
@@ -1056,6 +1058,79 @@ where
             }
         }
 
+        if auto_hedger.is_enabled() && !is_warming_up {
+            let h_sym = auto_hedger.config.hedge_symbol.trim().to_uppercase();
+            if let Some(&h_px) = last_prices.get(&h_sym) {
+                let h_props = portfolio.symbols.resolve(&h_sym);
+                let h_beta = risk.asset_beta(&h_sym);
+                let (_, _, _, p_beta) =
+                    risk.estimate_portfolio_tail_risk(&snap, &portfolio.symbols);
+                let pending_hedge_qty: f64 = matcher
+                    .open_orders
+                    .iter()
+                    .filter(|o| o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG)
+                    .map(|o| {
+                        let rem = (o.quantity - o.filled_qty).max(0.0);
+                        match o.side {
+                            quantlab_core::OrderSide::Buy => rem,
+                            quantlab_core::OrderSide::Sell => -rem,
+                        }
+                    })
+                    .sum();
+                if let Some(h_act) = auto_hedger.evaluate(
+                    ts_ns,
+                    &snap,
+                    h_px,
+                    h_props.contract_multiplier,
+                    h_beta,
+                    p_beta,
+                    h_props.lot_size,
+                    h_props.min_order_qty,
+                    pending_hedge_qty,
+                ) {
+                    let action_vec = match h_act {
+                        crate::auto_hedger::AutoHedgeAction::MarketOrder(req) => {
+                            vec![StrategyAction {
+                                kind: StrategyActionKind::SubmitOrder { request: req },
+                            }]
+                        }
+                        crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
+                            vec![StrategyAction {
+                                kind: StrategyActionKind::SubmitAlgoOrder { spec },
+                            }]
+                        }
+                    };
+                    let _ = process_actions(
+                        action_vec,
+                        false,
+                        is_bar_event,
+                        0,
+                        ts_ns,
+                        &h_sym,
+                        h_px,
+                        bid_ask,
+                        runtime,
+                        &indicators,
+                        &microstructure,
+                        &mut consolidators,
+                        &mut schedules,
+                        &risk,
+                        &mut matcher,
+                        &mut algo_scheduler,
+                        &mut portfolio,
+                        &last_prices,
+                        object_store,
+                        &primitives.shared_history,
+                        &mut dirty_store_keys,
+                        &mut logs,
+                        &mut plots,
+                        stream_tx,
+                        &id,
+                    );
+                }
+            }
+        }
+
         let hist_arc = primitives.shared_history.clone();
         let mut actions = Vec::new();
         if from_batch {
@@ -1382,6 +1457,12 @@ where
         &symbol_sectors,
         &symbol_returns,
     ));
+
+    {
+        let (_, _, _, p_beta) =
+            risk.estimate_portfolio_tail_risk(&final_metrics_snap, &portfolio.symbols);
+        metrics.portfolio_beta = p_beta;
+    }
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)

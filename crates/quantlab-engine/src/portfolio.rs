@@ -1694,6 +1694,10 @@ impl PortfolioAccountant {
             long_term_realized_gains: self.long_term_realized_gains,
             disallowed_wash_sale_loss: self.disallowed_wash_sale_loss,
             tax_lot_method: self.tax_lot_method,
+            var_95_pct: 0.0,
+            var_99_pct: 0.0,
+            cvar_99_pct: 0.0,
+            portfolio_beta: 0.0,
         }
     }
 

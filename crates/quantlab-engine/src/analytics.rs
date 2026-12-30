@@ -188,6 +188,8 @@ pub fn compute_metrics(
         kurtosis,
         var_95_pct,
         cvar_95_pct,
+        var_99_pct,
+        cvar_99_pct,
         tail_ratio,
     ) = if returns.len() >= 4 {
         let n = returns.len() as f64;
@@ -208,7 +210,6 @@ pub fn compute_metrics(
             0.0
         };
         let ann_vol = std * scale * 100.0;
-
         let (skew, kurt) = if std > 1e-12 {
             let m3 = returns
                 .iter()
@@ -229,14 +230,22 @@ pub fn compute_metrics(
         let mut sorted_r = returns.clone();
         sorted_r.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let idx5 = ((sorted_r.len() as f64 - 1.0) * 0.05).round() as usize;
+        let idx1 = ((sorted_r.len() as f64 - 1.0) * 0.01).round() as usize;
         let idx95 = ((sorted_r.len() as f64 - 1.0) * 0.95).round() as usize;
         let p5 = sorted_r[idx5.min(sorted_r.len() - 1)];
+        let p1 = sorted_r[idx1.min(sorted_r.len() - 1)];
         let p95 = sorted_r[idx95.min(sorted_r.len() - 1)];
         let tail_slice = &sorted_r[..=idx5.min(sorted_r.len() - 1)];
         let cvar = if !tail_slice.is_empty() {
             tail_slice.iter().sum::<f64>() / tail_slice.len() as f64
         } else {
             p5
+        };
+        let tail_slice_99 = &sorted_r[..=idx1.min(sorted_r.len() - 1)];
+        let cvar99 = if !tail_slice_99.is_empty() {
+            tail_slice_99.iter().sum::<f64>() / tail_slice_99.len() as f64
+        } else {
+            p1
         };
         let tr = if p5.abs() > 1e-12 {
             clamp_finite(p95.abs() / p5.abs())
@@ -251,10 +260,12 @@ pub fn compute_metrics(
             kurt,
             clamp_finite(p5 * 100.0),
             clamp_finite(cvar * 100.0),
+            clamp_finite(p1 * 100.0),
+            clamp_finite(cvar99 * 100.0),
             tr,
         )
     } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
 
     // Alpha, Beta, Information Ratio vs Benchmark (lockstep paired observations)
@@ -441,6 +452,9 @@ pub fn compute_metrics(
         information_ratio,
         var_95_pct,
         cvar_95_pct,
+        var_99_pct,
+        cvar_99_pct,
+        portfolio_beta: beta,
         ulcer_index: clamp_finite(ulcer_index),
         skewness,
         kurtosis,

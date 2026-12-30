@@ -59,10 +59,64 @@ pub(super) async fn execute_factor_tearsheet(
     Ok(Json(json!(rep)))
 }
 
+#[derive(Deserialize)]
+pub(super) struct EquityOptimizeHttpReq {
+    #[serde(default)]
+    pub dataset: Option<String>,
+    #[serde(flatten)]
+    pub opt: quantlab_core::EquityBasketOptimizeRequest,
+}
+
 pub(super) async fn execute_equity_optimize(
-    Json(req): Json<quantlab_core::EquityBasketOptimizeRequest>,
+    State(st): State<Arc<AppState>>,
+    Json(mut wrapper): Json<EquityOptimizeHttpReq>,
 ) -> ApiResult<Value> {
-    let res = quantlab_core::optimize_equity_basket(&req).map_err(|e| anyhow::anyhow!(e))?;
+    if wrapper.opt.covariance.is_none() && wrapper.opt.returns.is_none() {
+        if let Some(ds_name) = wrapper
+            .dataset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ds_c = ds_name.to_string();
+            let cat = st.catalog.clone();
+            let syms: Vec<String> = wrapper
+                .opt
+                .assets
+                .iter()
+                .map(|a| a.symbol.to_uppercase())
+                .collect();
+            let ret_map = run_blocking(move || {
+                let bars = cat.load_bars(&ds_c, None)?;
+                let mut by_sym: std::collections::HashMap<String, Vec<f64>> =
+                    std::collections::HashMap::new();
+                for b in bars {
+                    by_sym
+                        .entry(b.symbol.to_uppercase())
+                        .or_default()
+                        .push(b.close);
+                }
+                let close_vecs: Vec<Vec<f64>> = syms
+                    .iter()
+                    .map(|s| by_sym.get(s).cloned().unwrap_or_default())
+                    .collect();
+                let aligned = quantlab_core::compute_aligned_returns_from_closes(&close_vecs, 60);
+                let mut out: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+                for (s, r) in syms.into_iter().zip(aligned) {
+                    if !r.is_empty() {
+                        out.insert(s, r);
+                    }
+                }
+                Ok::<_, anyhow::Error>(out)
+            })
+            .await?;
+            if !ret_map.is_empty() {
+                wrapper.opt.returns = Some(ret_map);
+            }
+        }
+    }
+    let res =
+        quantlab_core::optimize_equity_basket(&wrapper.opt).map_err(|e| anyhow::anyhow!(e))?;
     Ok(Json(json!(res)))
 }
 

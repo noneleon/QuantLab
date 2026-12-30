@@ -492,6 +492,14 @@ pub struct PortfolioSnapshot {
     pub disallowed_wash_sale_loss: f64,
     #[serde(default)]
     pub tax_lot_method: TaxLotMethod,
+    #[serde(default)]
+    pub var_95_pct: f64,
+    #[serde(default)]
+    pub var_99_pct: f64,
+    #[serde(default)]
+    pub cvar_99_pct: f64,
+    #[serde(default)]
+    pub portfolio_beta: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -720,9 +728,61 @@ pub struct ExecutionConfig {
     /// Per-run corporate action & carry events layered with dataset corporate actions.
     #[serde(default)]
     pub corporate_actions: Vec<crate::contracts::CorporateAction>,
+    /// Autonomous engine-level Delta/Beta auto-hedger configuration.
+    #[serde(default)]
+    pub auto_hedge: AutoHedgeConfig,
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHedgeMode {
+    #[default]
+    Disabled,
+    DeltaNeutral,
+    BetaNeutral,
+    DeltaAndBeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutoHedgeExecutionStyle {
+    #[default]
+    Market,
+    TwapSlice {
+        duration_secs: u64,
+        slice_count: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoHedgeConfig {
+    pub mode: AutoHedgeMode,
+    /// Instrument used to offset residual portfolio Delta or Beta (e.g. `SPY`, `ES1!`, `BTCUSDT`).
+    pub hedge_symbol: String,
+    /// Deadband threshold in net dollar Delta (`|net_delta_dollars| <= delta_tolerance` does not hedge).
+    pub delta_tolerance: f64,
+    /// Deadband threshold in net portfolio equity Beta (`|portfolio_beta| <= beta_tolerance` does not hedge).
+    pub beta_tolerance: f64,
+    /// Minimum cooldown interval between consecutive automated hedge submissions.
+    pub min_hedge_interval_secs: u64,
+    pub execution_style: AutoHedgeExecutionStyle,
+}
+
+impl Default for AutoHedgeConfig {
+    fn default() -> Self {
+        Self {
+            mode: AutoHedgeMode::Disabled,
+            hedge_symbol: String::new(),
+            delta_tolerance: 5_000.0,
+            beta_tolerance: 0.15,
+            min_hedge_interval_secs: 60,
+            execution_style: AutoHedgeExecutionStyle::Market,
+        }
+    }
 }
 
 fn default_streaming_threshold_rows() -> usize {
@@ -826,6 +886,7 @@ impl Default for ExecutionConfig {
             disable_ipc_batching: false,
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
+            auto_hedge: AutoHedgeConfig::default(),
             start_ts_ns: None,
             end_ts_ns: None,
             max_events: None,
@@ -955,6 +1016,18 @@ pub struct RiskConfig {
     pub max_abs_gamma_dollars: f64,
     /// Maximum absolute portfolio 1-vol-point Vega dollar exposure (0 = disabled).
     pub max_abs_vega_dollars: f64,
+    /// Maximum 1-day 99% portfolio VaR as a percentage of equity (None = disabled).
+    #[serde(default)]
+    pub max_portfolio_var_99_pct: Option<f64>,
+    /// Maximum 1-day 99% portfolio Expected Shortfall / CVaR as a percentage of equity (None = disabled).
+    #[serde(default)]
+    pub max_portfolio_cvar_99_pct: Option<f64>,
+    /// Maximum absolute portfolio equity beta (None = disabled).
+    #[serde(default)]
+    pub max_portfolio_abs_beta: Option<f64>,
+    /// Maximum absolute net GICS sector exposure as a percentage of equity (None = disabled).
+    #[serde(default)]
+    pub max_sector_net_exposure_pct: Option<f64>,
 }
 
 fn default_max_order_qty() -> f64 {
@@ -993,6 +1066,10 @@ impl Default for RiskConfig {
             max_abs_delta_dollars: 0.0,
             max_abs_gamma_dollars: 0.0,
             max_abs_vega_dollars: 0.0,
+            max_portfolio_var_99_pct: None,
+            max_portfolio_cvar_99_pct: None,
+            max_portfolio_abs_beta: None,
+            max_sector_net_exposure_pct: None,
         }
     }
 }
@@ -1116,6 +1193,12 @@ pub struct BacktestMetrics {
     pub var_95_pct: f64,
     #[serde(default)]
     pub cvar_95_pct: f64,
+    #[serde(default)]
+    pub var_99_pct: f64,
+    #[serde(default)]
+    pub cvar_99_pct: f64,
+    #[serde(default)]
+    pub portfolio_beta: f64,
     #[serde(default)]
     pub ulcer_index: f64,
     #[serde(default)]

@@ -621,6 +621,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     let stop_rx = input.stop_rx;
     let mut cmd_rx = input.cmd_rx;
     let mut algo_scheduler = input.algo_scheduler;
+    let mut auto_hedger = crate::auto_hedger::AutoHedger::new(exec_cfg.auto_hedge.clone());
 
     let mut risk = RiskGate::new(input.risk_cfg, portfolio.initial_cash);
     if let Some(ref rst) = input.initial_risk_state {
@@ -1369,6 +1370,119 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
                             force_broadcast = true;
                             force_checkpoint = true;
+                        }
+                    }
+                }
+            }
+
+            if auto_hedger.is_enabled() {
+                let h_sym = auto_hedger.config.hedge_symbol.trim().to_uppercase();
+                if let Some(&h_px) = last_prices.get(&h_sym) {
+                    let pf_snap_h = portfolio.snapshot(tick.ts_ns);
+                    let h_props = portfolio.symbols.resolve(&h_sym);
+                    let h_beta = risk.asset_beta(&h_sym);
+                    let (_, _, _, p_beta) =
+                        risk.estimate_portfolio_tail_risk(&pf_snap_h, &portfolio.symbols);
+                    let pending_hedge_qty: f64 = open_orders
+                        .values()
+                        .filter(|o| {
+                            o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG
+                        })
+                        .map(|o| {
+                            let rem = (o.quantity - o.filled_qty).max(0.0);
+                            match o.side {
+                                quantlab_core::OrderSide::Buy => rem,
+                                quantlab_core::OrderSide::Sell => -rem,
+                            }
+                        })
+                        .sum();
+                    if let Some(h_act) = auto_hedger.evaluate(
+                        tick.ts_ns,
+                        &pf_snap_h,
+                        h_px,
+                        h_props.contract_multiplier,
+                        h_beta,
+                        p_beta,
+                        h_props.lot_size,
+                        h_props.min_order_qty,
+                        pending_hedge_qty,
+                    ) {
+                        match h_act {
+                            crate::auto_hedger::AutoHedgeAction::MarketOrder(h_req) => {
+                                if let Some(approved) = route_broker_order(
+                                    &session_id,
+                                    h_req,
+                                    h_px,
+                                    tick.ts_ns,
+                                    &risk,
+                                    &portfolio,
+                                    &open_orders,
+                                    &exec_cfg,
+                                    &mut logs,
+                                    alerts.as_ref(),
+                                ) {
+                                    if let Ok(ord) = adapter.submit_order(&approved, h_px).await {
+                                        push_broker_order_ring(
+                                            ord,
+                                            &mut open_orders,
+                                            &mut recent_orders,
+                                        );
+                                        force_broadcast = true;
+                                        force_checkpoint = true;
+                                    }
+                                }
+                            }
+                            crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
+                                let open_vec: Vec<Order> = open_orders.values().cloned().collect();
+                                let (parent, init_children, warn_opt) = algo_scheduler.submit(
+                                    spec,
+                                    tick.ts_ns,
+                                    h_px,
+                                    bid_asks.get(&h_sym).copied(),
+                                    &pf_snap_h,
+                                    &risk,
+                                    &exec_cfg,
+                                    &portfolio.symbols,
+                                    adapter.venue(),
+                                    None,
+                                    &open_vec,
+                                );
+                                if let Some(w) = warn_opt {
+                                    logs.push(LogEntry {
+                                        ts_ns: tick.ts_ns,
+                                        level: "WARN".into(),
+                                        message: w,
+                                    });
+                                }
+                                for child_req in init_children {
+                                    if let Some(approved) = route_broker_order(
+                                        &session_id,
+                                        child_req,
+                                        h_px,
+                                        tick.ts_ns,
+                                        &risk,
+                                        &portfolio,
+                                        &open_orders,
+                                        &exec_cfg,
+                                        &mut logs,
+                                        alerts.as_ref(),
+                                    ) {
+                                        if let Ok(ord) = adapter.submit_order(&approved, h_px).await
+                                        {
+                                            algo_scheduler
+                                                .register_child_order(&parent.parent_id, &ord.id);
+                                            algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
+                                            push_broker_order_ring(
+                                                ord,
+                                                &mut open_orders,
+                                                &mut recent_orders,
+                                            );
+                                        }
+                                    }
+                                }
+                                force_broadcast = true;
+                                force_checkpoint = true;
+                            }
                         }
                     }
                 }
@@ -2380,7 +2494,14 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             w.recent_orders = recent_orders.clone();
             w.recent_fills = recent_fills.clone();
             w.algo_orders = algo_scheduler.snapshot();
-            w.portfolio = portfolio.snapshot(now_ns());
+            let mut snap_end = portfolio.snapshot(now_ns());
+            let (v95, v99, cv99, pb) =
+                risk.estimate_portfolio_tail_risk(&snap_end, &portfolio.symbols);
+            snap_end.var_95_pct = v95;
+            snap_end.var_99_pct = v99;
+            snap_end.cvar_99_pct = cv99;
+            snap_end.portfolio_beta = pb;
+            w.portfolio = snap_end;
             w.logs = logs.clone();
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
                 snapshot: w.clone(),
@@ -2390,7 +2511,13 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
 
         if force_broadcast || last_broadcast.elapsed() >= Duration::from_millis(200) {
             last_broadcast = Instant::now();
-            let snap_now = portfolio.snapshot(now_ns());
+            let mut snap_now = portfolio.snapshot(now_ns());
+            let (v95, v99, cv99, pb) =
+                risk.estimate_portfolio_tail_risk(&snap_now, &portfolio.symbols);
+            snap_now.var_95_pct = v95;
+            snap_now.var_99_pct = v99;
+            snap_now.cvar_99_pct = cv99;
+            snap_now.portfolio_beta = pb;
             let mut w = shared_snap.write();
             w.portfolio = snap_now;
             w.last_tick = last_tick.clone();

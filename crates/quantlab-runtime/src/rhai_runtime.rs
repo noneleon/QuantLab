@@ -944,9 +944,40 @@ impl ScriptContext {
                 -max_weight
             },
         );
+        let mut returns_map: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        if let Some(ref hist_arc) = hist_opt {
+            let h = hist_arc.read();
+            let mut close_vecs: Vec<Vec<f64>> = Vec::with_capacity(assets.len());
+            for a in &assets {
+                let bars = h.window(&a.symbol, 61, None);
+                close_vecs.push(bars.into_iter().map(|b| b.close).collect());
+            }
+            let aligned = quantlab_core::compute_aligned_returns_from_closes(&close_vecs, 60);
+            let min_t = aligned.iter().map(Vec::len).min().unwrap_or(0);
+            if min_t >= 20 {
+                for (a, r) in assets.iter().zip(aligned) {
+                    returns_map.insert(a.symbol.clone(), r);
+                }
+            }
+        }
+        let cov_model = opts
+            .get("covariance_model")
+            .and_then(|v| v.clone().into_immutable_string().ok())
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "barra" | "barra_factor" => quantlab_core::CovarianceModel::BarraFactor,
+                "diagonal" | "diag" => quantlab_core::CovarianceModel::Diagonal,
+                _ => quantlab_core::CovarianceModel::LedoitWolf,
+            })
+            .unwrap_or(quantlab_core::CovarianceModel::LedoitWolf);
         let req = quantlab_core::EquityBasketOptimizeRequest {
             mandate,
             assets,
+            returns: if returns_map.is_empty() {
+                None
+            } else {
+                Some(returns_map)
+            },
+            covariance_model: cov_model,
             capital_usd: equity,
             gross_leverage: if gross_leverage > 0.0 {
                 gross_leverage
