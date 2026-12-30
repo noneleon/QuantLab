@@ -152,6 +152,52 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
     } else {
         String::new()
     };
+    let equity_attr_section = if let Some(ref ea) = m.equity_attribution {
+        let mut srows = String::new();
+        for br in &ea.brinson_sectors {
+            srows.push_str(&format!(
+                "<tr><td>{}</td><td>{:.2}%</td><td>{:.2}%</td><td>{:+.2}%</td><td>{:+.2}%</td><td>{:+.2}%</td><td>{:+.2}%</td><td>{:+.2}%</td><td>{:+.2}%</td></tr>",
+                html_escape(&br.sector),
+                br.portfolio_weight_pct,
+                br.benchmark_weight_pct,
+                br.portfolio_return_pct,
+                br.benchmark_return_pct,
+                br.allocation_effect_pct,
+                br.selection_effect_pct,
+                br.interaction_effect_pct,
+                br.total_active_effect_pct,
+            ));
+        }
+        let sec_tbl = if srows.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"card\"><table><thead><tr><th>GICS Sector</th><th>Port Wt</th><th>Bench Wt</th><th>Port Ret</th><th>Bench Ret</th><th>Allocation</th><th>Selection</th><th>Interaction</th><th>Total Active</th></tr></thead><tbody>{srows}</tbody></table></div>"
+            )
+        };
+        let te_str = ea
+            .tracking_error_pct
+            .map(|v| format!("{v:.2}%"))
+            .unwrap_or_else(|| "—".into());
+        let ash_str = ea
+            .active_share_pct
+            .map(|v| format!("{v:.2}%"))
+            .unwrap_or_else(|| "—".into());
+        format!(
+            "<h2>Long/Short &amp; Brinson-Fachler Attribution</h2><div class=\"grid\"><div class=\"kpi\"><div class=\"lbl\">Long PnL ({} trades)</div><div class=\"val {}\">${:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">Short PnL ({} trades)</div><div class=\"val {}\">${:+.2}</div></div><div class=\"kpi\"><div class=\"lbl\">Avg Gross / Net</div><div class=\"val\">{:.1}% / {:+.1}%</div></div><div class=\"kpi\"><div class=\"lbl\">Ann. Turnover</div><div class=\"val\">{:.1}%</div></div><div class=\"kpi\"><div class=\"lbl\">TE / Active Share</div><div class=\"val\">{te_str} / {ash_str}</div></div></div>{sec_tbl}",
+            ea.long_trades,
+            if ea.long_realized_pnl >= 0.0 { "pos" } else { "neg" },
+            ea.long_realized_pnl,
+            ea.short_trades,
+            if ea.short_realized_pnl >= 0.0 { "pos" } else { "neg" },
+            ea.short_realized_pnl,
+            ea.avg_gross_exposure_pct,
+            ea.avg_net_exposure_pct,
+            ea.annualized_turnover_pct,
+        )
+    } else {
+        String::new()
+    };
     let short_sha: String = rec.strategy_hash.chars().take(10).collect();
 
     format!(
@@ -249,11 +295,13 @@ pub fn render_backtest_html_report(rec: &BacktestRunRecord) -> String {
   </div>
   {algo_section}
   {greeks_section}
+  {equity_attr_section}
 </div>
 </body>
 </html>"#,
         algo_section = algo_section,
         greeks_section = greeks_section,
+        equity_attr_section = equity_attr_section,
         inline_script = REPORT_INLINE_SCRIPT,
         title = html_escape(&rec.project_name),
         id = html_escape(&rec.id),

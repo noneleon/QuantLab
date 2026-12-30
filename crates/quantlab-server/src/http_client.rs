@@ -18,7 +18,7 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.2.1";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.3.0";
 
 /// Rejects private, link-local, multicast, unspecified, documentation, and (unless explicitly
 /// opted in for validated loopback tests) loopback IP addresses to block outbound SSRF.
@@ -468,6 +468,148 @@ pub fn parse_yahoo_corporate_actions(symbol: &str, body: &[u8]) -> Result<Vec<Co
     Ok(out)
 }
 
+/// Parses point-in-time equity fundamentals and earnings events from a Yahoo Finance
+/// `quoteSummary` JSON payload (supporting `assetProfile`, `defaultKeyStatistics`,
+/// `financialData`, `summaryDetail`, and `earningsHistory` / `calendarEvents`).
+pub fn parse_yahoo_fundamentals_and_earnings(
+    symbol: &str,
+    filing_ts_ns: i64,
+    body: &[u8],
+) -> Result<(
+    Vec<quantlab_core::EquityFundamentalRecord>,
+    Vec<quantlab_core::EarningsEvent>,
+)> {
+    let val: Value = serde_json::from_slice(body)
+        .context("Non-JSON response while parsing Yahoo Finance quoteSummary")?;
+    let Some(res) = val.pointer("/quoteSummary/result/0") else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let sym = symbol.trim().to_uppercase();
+    let raw_num = |path: &str| -> Option<f64> {
+        res.pointer(path)
+            .and_then(|v| v.get("raw").and_then(json_f64).or_else(|| json_f64(v)))
+    };
+    let sector_str = res
+        .pointer("/assetProfile/sector")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let industry_str = res
+        .pointer("/assetProfile/industry")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let report_period = res
+        .pointer("/defaultKeyStatistics/mostRecentQuarter/fmt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let market_cap = raw_num("/summaryDetail/marketCap").or_else(|| raw_num("/price/marketCap"));
+    let shares_outstanding = raw_num("/defaultKeyStatistics/sharesOutstanding");
+    let pe_ratio =
+        raw_num("/summaryDetail/trailingPE").or_else(|| raw_num("/defaultKeyStatistics/forwardPE"));
+    let pb_ratio = raw_num("/defaultKeyStatistics/priceToBook");
+    let ps_ratio = raw_num("/summaryDetail/priceToSalesTrailing12Months");
+    let ev_ebitda = raw_num("/defaultKeyStatistics/enterpriseToEbitda");
+    let roe = raw_num("/financialData/returnOnEquity");
+    let roa = raw_num("/financialData/returnOnAssets");
+    let gross_margin = raw_num("/financialData/grossMargins");
+    let operating_margin = raw_num("/financialData/operatingMargins");
+    let debt_to_equity = raw_num("/financialData/debtToEquity").map(|d| d / 100.0);
+    let fcf_yield = match (raw_num("/financialData/freeCashflow"), market_cap) {
+        (Some(fcf), Some(mc)) if mc > 0.0 => Some(fcf / mc),
+        _ => None,
+    };
+    let revenue_growth_yoy = raw_num("/financialData/revenueGrowth");
+    let eps_growth_yoy = raw_num("/financialData/earningsGrowth");
+    let dividend_yield = raw_num("/summaryDetail/dividendYield");
+
+    let mut fundamentals = Vec::new();
+    if market_cap.is_some()
+        || pe_ratio.is_some()
+        || pb_ratio.is_some()
+        || roe.is_some()
+        || !sector_str.is_empty()
+    {
+        fundamentals.push(quantlab_core::EquityFundamentalRecord {
+            symbol: sym.clone(),
+            report_period,
+            filing_ts_ns,
+            market_cap,
+            shares_outstanding,
+            sector: quantlab_core::GicsSector::parse(sector_str),
+            industry: industry_str,
+            pe_ratio,
+            pb_ratio,
+            ps_ratio,
+            ev_ebitda,
+            roe,
+            roa,
+            gross_margin,
+            operating_margin,
+            debt_to_equity,
+            fcf_yield,
+            revenue_growth_yoy,
+            eps_growth_yoy,
+            dividend_yield,
+        });
+    }
+
+    let mut earnings = Vec::new();
+    if let Some(hist) = res
+        .pointer("/earningsHistory/history")
+        .and_then(|v| v.as_array())
+    {
+        for row in hist {
+            let Some(q_sec) = row.pointer("/quarter/raw").and_then(json_i64) else {
+                continue;
+            };
+            let eps_est = row.pointer("/epsEstimate/raw").and_then(json_f64);
+            let eps_act = row.pointer("/epsActual/raw").and_then(json_f64);
+            let surprise_pct = row
+                .pointer("/surprisePercent/raw")
+                .and_then(json_f64)
+                .map(|r| r * 100.0)
+                .or_else(|| match (eps_act, eps_est) {
+                    (Some(a), Some(e)) if e.abs() > 1e-9 => Some(((a - e) / e.abs()) * 100.0),
+                    _ => None,
+                });
+            if q_sec > 0 {
+                earnings.push(quantlab_core::EarningsEvent {
+                    symbol: sym.clone(),
+                    announce_ts_ns: q_sec.saturating_mul(1_000_000_000),
+                    session: quantlab_core::EarningsSession::AfterMarketClose,
+                    eps_estimate: eps_est,
+                    eps_actual: eps_act,
+                    surprise_pct,
+                    revenue_surprise_pct: None,
+                });
+            }
+        }
+    }
+    if let Some(dates) = res
+        .pointer("/calendarEvents/earnings/earningsDate")
+        .and_then(|v| v.as_array())
+    {
+        if let Some(next_sec) = dates.first().and_then(|d| d.get("raw")).and_then(json_i64) {
+            if next_sec > 0 {
+                earnings.push(quantlab_core::EarningsEvent {
+                    symbol: sym,
+                    announce_ts_ns: next_sec.saturating_mul(1_000_000_000),
+                    session: quantlab_core::EarningsSession::AfterMarketClose,
+                    eps_estimate: res
+                        .pointer("/calendarEvents/earnings/earningsAverage/raw")
+                        .and_then(json_f64),
+                    eps_actual: None,
+                    surprise_pct: None,
+                    revenue_surprise_pct: None,
+                });
+            }
+        }
+    }
+    earnings.sort_by_key(|e| e.announce_ts_ns);
+    Ok((fundamentals, earnings))
+}
+
 /// Parses Binance USD-M Futures `GET /fapi/v1/fundingRate` JSON array into `FundingRate` actions.
 pub fn parse_binance_funding_rates(symbol: &str, body: &[u8]) -> Result<Vec<CorporateAction>> {
     let val: Value = serde_json::from_slice(body)
@@ -841,6 +983,60 @@ mod tests {
             ox[1].kind,
             CorporateActionKind::FundingRate { rate_bps } if (rate_bps - 1.8).abs() < 1e-9
         ));
+    }
+
+    #[test]
+    fn parses_yahoo_fundamentals_and_earnings_payload() {
+        let sample = br#"{
+          "quoteSummary": {
+            "result": [{
+              "assetProfile": {"sector": "Technology", "industry": "Semiconductors"},
+              "summaryDetail": {
+                "marketCap": {"raw": 2500000000000},
+                "trailingPE": {"raw": 32.5},
+                "dividendYield": {"raw": 0.002}
+              },
+              "defaultKeyStatistics": {
+                "mostRecentQuarter": {"fmt": "2026-09-30"},
+                "sharesOutstanding": {"raw": 24000000000},
+                "priceToBook": {"raw": 40.0}
+              },
+              "financialData": {
+                "returnOnEquity": {"raw": 0.92},
+                "freeCashflow": {"raw": 50000000000},
+                "debtToEquity": {"raw": 45.0}
+              },
+              "earningsHistory": {
+                "history": [{
+                  "quarter": {"raw": 1759190400},
+                  "epsEstimate": {"raw": 1.00},
+                  "epsActual": {"raw": 1.15},
+                  "surprisePercent": {"raw": 0.15}
+                }]
+              },
+              "calendarEvents": {
+                "earnings": {
+                  "earningsDate": [{"raw": 1767225600}],
+                  "earningsAverage": {"raw": 1.25}
+                }
+              }
+            }]
+          }
+        }"#;
+        let (funds, earns) =
+            parse_yahoo_fundamentals_and_earnings("NVDA", 1_760_000_000_000_000_000, sample)
+                .unwrap();
+        assert_eq!(funds.len(), 1);
+        assert_eq!(
+            funds[0].sector,
+            quantlab_core::GicsSector::InformationTechnology
+        );
+        assert!((funds[0].pe_ratio.unwrap() - 32.5).abs() < 1e-9);
+        assert!((funds[0].debt_to_equity.unwrap() - 0.45).abs() < 1e-9);
+        assert!((funds[0].fcf_yield.unwrap() - 0.02).abs() < 1e-9);
+        assert_eq!(earns.len(), 2);
+        assert!((earns[0].surprise_pct.unwrap() - 15.0).abs() < 1e-9);
+        assert!(earns[1].eps_actual.is_none());
     }
 
     #[tokio::test]

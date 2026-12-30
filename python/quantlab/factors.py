@@ -226,3 +226,179 @@ def analyze_factor(
         factor_autocorr_lag1=_mean(autocorrs),
         by_period=by_period,
     )
+
+
+def _median(xs: Sequence[float]) -> float:
+    if not xs:
+        return 0.0
+    s = sorted(xs)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 == 1 else 0.5 * (s[m - 1] + s[m])
+
+
+def winsorize_cross_section(
+    values: Sequence[float],
+    mode: str = "mad",
+    k: float = 3.5,
+    lo: float = 0.025,
+    hi: float = 0.975,
+) -> list[float]:
+    """Clips cross-sectional outliers via MAD or empirical quantiles."""
+    valid = [float(v) for v in values if math.isfinite(float(v))]
+    if len(valid) < 3 or mode == "none":
+        return [float(v) for v in values]
+    if mode == "mad":
+        med = _median(valid)
+        mad = _median([abs(v - med) for v in valid]) * 1.4826
+        if mad <= 1e-12:
+            return [float(v) for v in values]
+        lb, ub = med - k * mad, med + k * mad
+    else:
+        s = sorted(valid)
+        n = len(s)
+        lb = s[min(n - 1, max(0, int(round(lo * (n - 1)))))]
+        ub = s[min(n - 1, max(0, int(round(hi * (n - 1)))))]
+    return [min(ub, max(lb, float(v))) if math.isfinite(float(v)) else float("nan") for v in values]
+
+
+def _solve_linear(a: list[list[float]], b: list[float]) -> list[float] | None:
+    """Gaussian elimination with partial pivoting for small ridge normal equations."""
+    p = len(b)
+    mat = [list(a[i]) + [b[i]] for i in range(p)]
+    for col in range(p):
+        piv = max(range(col, p), key=lambda r: abs(mat[r][col]))
+        if abs(mat[piv][col]) < 1e-12:
+            return None
+        mat[col], mat[piv] = mat[piv], mat[col]
+        d = mat[col][col]
+        for j in range(col, p + 1):
+            mat[col][j] /= d
+        for r in range(p):
+            if r == col:
+                continue
+            f = mat[r][col]
+            for j in range(col, p + 1):
+                mat[r][j] -= f * mat[col][j]
+    return [mat[i][p] for i in range(p)]
+
+
+def neutralize_factor_cross_section(
+    f_vals: Sequence[float],
+    design_rows: Sequence[Sequence[float]],
+    ridge_lambda: float = 1e-4,
+) -> list[float]:
+    """Residualizes factor exposures via ridge OLS: f_perp = f - X (X^T X + lambda I)^-1 X^T f."""
+    n = len(f_vals)
+    if n < 3 or len(design_rows) != n or not design_rows[0]:
+        return [float(v) for v in f_vals]
+    p = len(design_rows[0])
+    if n <= p:
+        return [float(v) for v in f_vals]
+    xtx = [[0.0] * p for _ in range(p)]
+    xty = [0.0] * p
+    for i in range(n):
+        row = design_rows[i]
+        yi = float(f_vals[i])
+        for j in range(p):
+            xty[j] += row[j] * yi
+            for k in range(p):
+                xtx[j][k] += row[j] * row[k]
+    for j in range(p):
+        xtx[j][j] += max(ridge_lambda, 1e-8)
+    beta = _solve_linear(xtx, xty)
+    if beta is None:
+        return [float(v) for v in f_vals]
+    return [
+        float(f_vals[i]) - sum(design_rows[i][j] * beta[j] for j in range(p))
+        for i in range(n)
+    ]
+
+
+def combine_factors(
+    factor_panels: Mapping[str, Mapping[str, Sequence[float]]],
+    weights: Mapping[str, float] | None = None,
+    rank_average: bool = False,
+) -> dict[str, list[float]]:
+    """Combines multiple cross-sectionally standardized factor panels into a composite alpha."""
+    names = sorted(factor_panels.keys())
+    if not names:
+        return {}
+    syms = sorted(set.intersection(*(set(factor_panels[n].keys()) for n in names)))
+    if not syms:
+        return {}
+    t_len = min(len(factor_panels[n][s]) for n in names for s in syms)
+    ws = {n: (float(weights[n]) if weights and n in weights else 1.0 / len(names)) for n in names}
+    out: dict[str, list[float]] = {s: [] for s in syms}
+    for t in range(t_len):
+        per_name_vals: dict[str, list[float]] = {}
+        for n in names:
+            col = [float(factor_panels[n][s][t]) for s in syms]
+            if rank_average:
+                per_name_vals[n] = _ranks([v if math.isfinite(v) else 0.0 for v in col])
+            else:
+                valid = [v for v in col if math.isfinite(v)]
+                m, sd = _mean(valid), _std(valid)
+                per_name_vals[n] = [
+                    ((v - m) / sd) if (math.isfinite(v) and sd > 1e-12) else float("nan")
+                    for v in col
+                ]
+        for si, s in enumerate(syms):
+            acc = 0.0
+            wsum = 0.0
+            for n in names:
+                v = per_name_vals[n][si]
+                if math.isfinite(v):
+                    acc += ws[n] * v
+                    wsum += abs(ws[n])
+            out[s].append(acc / wsum if wsum > 1e-12 else float("nan"))
+    return out
+
+
+def fama_macbeth_premium(
+    factor_panel: Mapping[str, Sequence[float]],
+    price_panel: Mapping[str, Sequence[float]],
+    horizon: int = 1,
+    lags: int = 4,
+) -> dict[str, float]:
+    """Computes Fama-MacBeth cross-sectional risk-premium mean, OLS t-stat, and Newey-West t-stat."""
+    syms = sorted(set(factor_panel.keys()) & set(price_panel.keys()))
+    h = max(1, int(horizon))
+    t_len = min(min(len(factor_panel[s]), len(price_panel[s])) for s in syms) if syms else 0
+    slopes: list[float] = []
+    for t in range(0, max(0, t_len - h)):
+        fs, rs = [], []
+        for s in syms:
+            fv = float(factor_panel[s][t])
+            p0 = float(price_panel[s][t])
+            p1 = float(price_panel[s][t + h])
+            if math.isfinite(fv) and math.isfinite(p0) and math.isfinite(p1) and p0 > 0.0:
+                fs.append(fv)
+                rs.append((p1 - p0) / p0)
+        if len(fs) < 3:
+            continue
+        mf, mr = _mean(fs), _mean(rs)
+        vf = sum((x - mf) ** 2 for x in fs)
+        if vf > 1e-12:
+            cov = sum((f - mf) * (r - mr) for f, r in zip(fs, rs))
+            slopes.append(cov / vf)
+    n = len(slopes)
+    if n < 2:
+        return {"mean_premium": _mean(slopes), "t_stat": 0.0, "newey_west_t_stat": 0.0, "periods": float(n)}
+    mean_g = _mean(slopes)
+    sd_g = _std(slopes)
+    t_stat = mean_g / (sd_g / math.sqrt(n)) if sd_g > 1e-12 else 0.0
+    max_lag = min(max(0, int(lags)), n - 1)
+    lrv = sum((g - mean_g) ** 2 for g in slopes) / n
+    for l in range(1, max_lag + 1):
+        gl = sum((slopes[t] - mean_g) * (slopes[t - l] - mean_g) for t in range(l, n)) / n
+        w = 1.0 - l / (max_lag + 1.0)
+        lrv += 2.0 * w * gl
+    nw_se = math.sqrt(max(0.0, lrv) / n)
+    nw_t = mean_g / nw_se if nw_se > 1e-12 else t_stat
+    return {
+        "mean_premium": mean_g,
+        "t_stat": t_stat,
+        "newey_west_t_stat": nw_t,
+        "periods": float(n),
+    }
+

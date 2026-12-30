@@ -1,10 +1,10 @@
-# QuantLab v3.2.1
+# QuantLab v3.3.0
 
 **Local-First Rust Sub-Millisecond Quantitative Research, Algorithmic Execution, Options & Volatility Surface, HFT Microstructure, ONNX ML Inference & Multi-Broker Execution Workstation**
 
-[![Version](https://img.shields.io/badge/version-3.2.1-0284c7)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-3.3.0-0284c7)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f97316)](Cargo.toml)
-[![Python SDK](https://img.shields.io/badge/python_sdk-3.2.1-3b82f6)](python/pyproject.toml)
+[![Python SDK](https://img.shields.io/badge/python_sdk-3.3.0-3b82f6)](python/pyproject.toml)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-10b981)](LICENSE)
 
 QuantLab is a self-hosted, local-first quantitative trading platform engineered in **Rust** (`Axum` + `Tokio` + `Rayon` + Apache `Parquet` + `SQLite WAL` + `ort` ONNX Runtime) paired with a **13-page React 19 + TypeScript + CodeMirror 6 + Lightweight Charts v5 Web Workstation** (featuring the **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
@@ -13,7 +13,7 @@ It combines **QuantConnect LEAN (`QCAlgorithm`) developer ergonomics** with **mi
 
 ---
 
-## Key Capabilities (v3.2.1)
+## Key Capabilities (v3.3.0)
 
 ### 1. Dual Low-Latency Strategy Runtimes & In-Process ONNX Inference
 - **Embedded Rhai AST Runtime (`~5–35 μs` P50/event)**: Zero-IPC in-process Rust scripting sandboxed with `max_operations` loop protection, multi-file helper module assembly, and direct zero-copy access to indicators, microstructure signals, and history buffers.
@@ -60,7 +60,7 @@ QuantLab/
 │   ├── quantlab-server/    # Axum REST + WebSocket daemon, SQLite WAL persistence, 4-layer localhost security gate
 │   └── quantlab-cli/       # Headless `quantlab` CLI for datasets, projects, CI backtest gates, optimization & paper
 ├── python/
-│   ├── quantlab/           # `quantlab-sdk` v3.2.1: QuantBook Arrow loader, Alphalens-style factor IC/quantiles, Purged CV
+│   ├── quantlab/           # `quantlab-sdk` v3.3.0: QuantBook Arrow loader, Alphalens-style factor IC/quantiles, Purged CV
 │   └── tests/              # Python SDK unit test suite
 ├── runtime/
 │   └── python_worker.py    # Persistent resident QCAlgorithm Python execution bridge
@@ -198,9 +198,9 @@ Because QuantLab executes user code and connects to live brokerage sockets and e
 
 ## Subsystem Completeness & Future Roadmap
 
-QuantLab `v3.2.1` completes the single-machine institutional quantitative research, algorithmic execution, options pricing & volatility surface analytics, atomic multi-leg Combo OMS, SPAN stress margining, multi-currency accounting, HFT L2 simulation, ONNX inference, and 13-venue + IBKR Meta-Portfolio execution stack:
+QuantLab `v3.3.0` completes the single-machine institutional quantitative research, algorithmic execution, options pricing & volatility surface analytics, atomic multi-leg Combo OMS, SPAN stress margining, multi-currency accounting, HFT L2 simulation, ONNX inference, and 13-venue + IBKR Meta-Portfolio execution stack:
 
-| Subsystem | Maturity | Current Scope (`v3.2.1`) & Future Extensions |
+| Subsystem | Maturity | Current Scope (`v3.3.0`) & Future Extensions |
 | :--- | :---: | :--- |
 | **Core Event Engine, Primitives & ONNX** | **100%** | 22 $O(1)$ indicators, microstructure, `history()`, `ExchangeCalendar`, `ScheduledRule`, consolidators, universe selection, in-process `ort` ONNX. |
 | **Algorithmic Execution Layer & TCA** | **100%** | Shared `ExecAlgoScheduler` (`TWAP`, `VWAP` + VPIN/OFI tilt, self-volume-excluded `POV`, hybrid native/synthetic `Iceberg`), two-tier `RiskGate`, atomic kill-switch `abort_all()`, TCA Implementation Shortfall metrics & cancel UI. |

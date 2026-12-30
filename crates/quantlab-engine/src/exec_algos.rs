@@ -193,6 +193,7 @@ impl ExecAlgoScheduler {
             td_mode: None,
             display_qty: None,
             parent_algo_id: Some(parent_id.clone()),
+            extended_hours: false,
             tag: spec.tag.clone(),
         };
         let decision = risk.check_order_with_specs(
@@ -1260,6 +1261,7 @@ mod tests {
                 effective_ts_ns: 0,
                 pending_cancel_ts_ns: None,
                 parent_algo_id: Some("ice-syn".into()),
+                extended_hours: false,
                 status: OrderStatus::Filled,
                 fee: 0.1,
                 slippage: 0.0,

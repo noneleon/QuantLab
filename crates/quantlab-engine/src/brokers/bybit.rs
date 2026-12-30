@@ -175,6 +175,7 @@ fn parse_bybit_order_item(item: &Value) -> Option<Order> {
         effective_ts_ns: ts_ns,
         pending_cancel_ts_ns: None,
         parent_algo_id: None,
+        extended_hours: false,
         status: map_bybit_status(
             item.get("orderStatus")
                 .and_then(|x| x.as_str())
@@ -685,6 +686,7 @@ impl BrokerAdapter for BybitAdapter {
             effective_ts_ns: ts,
             pending_cancel_ts_ns: None,
             parent_algo_id: req.parent_algo_id.clone(),
+            extended_hours: req.extended_hours,
             status: OrderStatus::Accepted,
             fee: 0.0,
             slippage: 0.0,
@@ -802,6 +804,7 @@ impl BrokerAdapter for BybitAdapter {
                             effective_ts_ns: ts,
                             pending_cancel_ts_ns: None,
                             parent_algo_id: None,
+                            extended_hours: false,
                             status: OrderStatus::Accepted,
                             fee: 0.0,
                             slippage: 0.0,

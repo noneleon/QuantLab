@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.2.1 headless quantitative trading CLI"
+    about = "QuantLab v3.3.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -511,7 +511,9 @@ async fn run() -> Result<()> {
                     let emitted = match ev {
                         MarketEvent::Bar(b) => cons.update_bar(b),
                         MarketEvent::Tick(t) => cons.update_tick(t),
-                        MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => None,
+                        MarketEvent::OrderBook(_)
+                        | MarketEvent::OptionChain(_)
+                        | MarketEvent::TradingHalt { .. } => None,
                     };
                     if let Some(b) = emitted {
                         bars.push(b);

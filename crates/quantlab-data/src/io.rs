@@ -305,7 +305,7 @@ pub fn write_l2_events_parquet(
                 ask_px_list.append(true);
                 ask_sz_list.append(true);
             }
-            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {
+            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => {
                 return Err(anyhow!(
                     "Bar events cannot be written to L2 OrderBook Parquet"
                 ));

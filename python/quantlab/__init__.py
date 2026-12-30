@@ -1,7 +1,17 @@
-"""QuantLab v3.0 Programmable Quantitative Research SDK."""
+"""QuantLab v3.3.0 Programmable Quantitative Research SDK."""
 
 from .cv import CombinatorialPurgedCV, PurgedKFold
-from .factors import FactorTearsheet, PeriodICStats, analyze_factor, pearson_corr, spearman_rank_corr
+from .factors import (
+    FactorTearsheet,
+    PeriodICStats,
+    analyze_factor,
+    combine_factors,
+    fama_macbeth_premium,
+    neutralize_factor_cross_section,
+    pearson_corr,
+    spearman_rank_corr,
+    winsorize_cross_section,
+)
 from .indicators import batch_ema, batch_rsi, batch_sma, batch_zscore
 from .quantbook import QuantBook
 
@@ -10,6 +20,10 @@ __all__ = [
     "FactorTearsheet",
     "PeriodICStats",
     "analyze_factor",
+    "combine_factors",
+    "fama_macbeth_premium",
+    "neutralize_factor_cross_section",
+    "winsorize_cross_section",
     "pearson_corr",
     "spearman_rank_corr",
     "PurgedKFold",
@@ -20,4 +34,4 @@ __all__ = [
     "batch_zscore",
 ]
 
-__version__ = "3.2.1"
+__version__ = "3.3.0"

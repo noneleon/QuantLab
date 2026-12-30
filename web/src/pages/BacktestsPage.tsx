@@ -419,6 +419,102 @@ export function BacktestsPage() {
                 </div>
               </div>
 
+              {selected.metrics.equity_attribution && (
+                <div className="card" data-testid="equity-attribution-card">
+                  <div className="card-title">
+                    Long/Short Leg &amp; Brinson-Fachler Sector Attribution
+                  </div>
+                  <div className="grid-4" style={{ marginBottom: 10 }}>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Long PnL</div>
+                      <div
+                        className={`kpi-val mono ${selected.metrics.equity_attribution.long_realized_pnl >= 0 ? "text-pos" : "text-neg"}`}
+                      >
+                        ${selected.metrics.equity_attribution.long_realized_pnl.toFixed(2)}
+                      </div>
+                      <div className="kpi-sub">
+                        {selected.metrics.equity_attribution.long_trades} trades · WR{" "}
+                        {selected.metrics.equity_attribution.long_win_rate_pct.toFixed(1)}%
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Short PnL</div>
+                      <div
+                        className={`kpi-val mono ${selected.metrics.equity_attribution.short_realized_pnl >= 0 ? "text-pos" : "text-neg"}`}
+                      >
+                        ${selected.metrics.equity_attribution.short_realized_pnl.toFixed(2)}
+                      </div>
+                      <div className="kpi-sub">
+                        {selected.metrics.equity_attribution.short_trades} trades · WR{" "}
+                        {selected.metrics.equity_attribution.short_win_rate_pct.toFixed(1)}%
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Avg Gross / Net</div>
+                      <div className="kpi-val mono">
+                        {selected.metrics.equity_attribution.avg_gross_exposure_pct.toFixed(1)}% /{" "}
+                        {selected.metrics.equity_attribution.avg_net_exposure_pct.toFixed(1)}%
+                      </div>
+                      <div className="kpi-sub">
+                        Max Gross {selected.metrics.equity_attribution.max_gross_exposure_pct.toFixed(1)}%
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Turnover / TE / Active</div>
+                      <div className="kpi-val mono">
+                        {selected.metrics.equity_attribution.annualized_turnover_pct.toFixed(0)}%
+                      </div>
+                      <div className="kpi-sub">
+                        TE{" "}
+                        {selected.metrics.equity_attribution.tracking_error_pct != null
+                          ? `${selected.metrics.equity_attribution.tracking_error_pct.toFixed(2)}%`
+                          : "—"}{" "}
+                        · AS{" "}
+                        {selected.metrics.equity_attribution.active_share_pct != null
+                          ? `${selected.metrics.equity_attribution.active_share_pct.toFixed(1)}%`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+                  {selected.metrics.equity_attribution.brinson_sectors.length > 0 && (
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>GICS Sector</th>
+                          <th>Port Wt</th>
+                          <th>Bench Wt</th>
+                          <th>Port Ret</th>
+                          <th>Bench Ret</th>
+                          <th>Allocation</th>
+                          <th>Selection</th>
+                          <th>Interaction</th>
+                          <th>Total Active</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selected.metrics.equity_attribution.brinson_sectors.map((row) => (
+                          <tr key={row.sector}>
+                            <td>{row.sector}</td>
+                            <td className="mono">{row.portfolio_weight_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.benchmark_weight_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.portfolio_return_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.benchmark_return_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.allocation_effect_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.selection_effect_pct.toFixed(2)}%</td>
+                            <td className="mono">{row.interaction_effect_pct.toFixed(2)}%</td>
+                            <td
+                              className={`mono ${row.total_active_effect_pct >= 0 ? "text-pos" : "text-neg"}`}
+                            >
+                              {row.total_active_effect_pct.toFixed(2)}%
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
               {mc && <MonteCarloFanChart mc={mc} />}
 
               <div className="card">

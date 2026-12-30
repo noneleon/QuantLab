@@ -161,6 +161,9 @@ pub fn reconcile_live_session_against_backtest(
         warnings: Vec::new(),
         symbol_properties: BTreeMap::new(),
         corporate_actions: Vec::new(),
+        fundamentals: Vec::new(),
+        earnings_events: Vec::new(),
+        constituent_windows: BTreeMap::new(),
     };
 
     let mut params = archive.parameters.clone();

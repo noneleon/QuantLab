@@ -62,6 +62,8 @@ fn parse_alpaca_order(val: &Value) -> Option<Order> {
         "ioc" => TimeInForce::Ioc,
         "fok" => TimeInForce::Fok,
         "day" => TimeInForce::Day,
+        "opg" => TimeInForce::Opg,
+        "cls" => TimeInForce::Cls,
         _ => TimeInForce::Gtc,
     };
     let ts_ns = val
@@ -117,6 +119,7 @@ fn parse_alpaca_order(val: &Value) -> Option<Order> {
         effective_ts_ns: ts_ns,
         pending_cancel_ts_ns: None,
         parent_algo_id: None,
+        extended_hours: false,
         status: map_alpaca_status(val.get("status").and_then(|x| x.as_str()).unwrap_or("new")),
         fee: 0.0,
         slippage: 0.0,
@@ -585,6 +588,8 @@ impl BrokerAdapter for AlpacaAdapter {
             TimeInForce::Ioc => "ioc",
             TimeInForce::Fok => "fok",
             TimeInForce::Day => "day",
+            TimeInForce::Opg => "opg",
+            TimeInForce::Cls => "cls",
         };
         let mut payload = json!({
             "symbol": req.symbol.to_uppercase(),
@@ -593,6 +598,9 @@ impl BrokerAdapter for AlpacaAdapter {
             "type": otype,
             "time_in_force": tif,
         });
+        if req.extended_hours {
+            payload["extended_hours"] = json!(true);
+        }
         if let Some(px) = req.limit_price {
             payload["limit_price"] = json!(px.to_string());
         }
@@ -645,6 +653,7 @@ impl BrokerAdapter for AlpacaAdapter {
             effective_ts_ns: ts,
             pending_cancel_ts_ns: None,
             parent_algo_id: req.parent_algo_id.clone(),
+            extended_hours: req.extended_hours,
             status,
             fee: 0.0,
             slippage: 0.0,

@@ -177,6 +177,13 @@ pub enum MarketEvent {
     Tick(Tick),
     OrderBook(OrderBookSnapshot),
     OptionChain(std::sync::Arc<crate::options::OptionChainSnapshot>),
+    TradingHalt {
+        symbol: String,
+        ts_ns: TimestampNs,
+        halted: bool,
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 impl MarketEvent {
@@ -186,6 +193,7 @@ impl MarketEvent {
             MarketEvent::Tick(t) => &t.symbol,
             MarketEvent::OrderBook(ob) => &ob.symbol,
             MarketEvent::OptionChain(ch) => &ch.underlying,
+            MarketEvent::TradingHalt { symbol, .. } => symbol,
         }
     }
 
@@ -195,6 +203,7 @@ impl MarketEvent {
             MarketEvent::Tick(t) => t.ts_ns,
             MarketEvent::OrderBook(ob) => ob.ts_ns,
             MarketEvent::OptionChain(ch) => ch.ts_ns,
+            MarketEvent::TradingHalt { ts_ns, .. } => *ts_ns,
         }
     }
 
@@ -212,6 +221,7 @@ impl MarketEvent {
                 }
             }
             MarketEvent::OptionChain(ch) => ch.underlying_price,
+            MarketEvent::TradingHalt { .. } => 0.0,
         }
     }
 }
@@ -242,6 +252,10 @@ pub enum TimeInForce {
     Ioc,
     Fok,
     Day,
+    /// At-the-Opening auction (`Market + Opg => MOO`, `Limit + Opg => LOO`).
+    Opg,
+    /// At-the-Close auction (`Market + Cls => MOC`, `Limit + Cls => LOC`).
+    Cls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -302,6 +316,8 @@ pub struct OrderRequest {
     #[serde(default)]
     pub parent_algo_id: Option<String>,
     #[serde(default)]
+    pub extended_hours: bool,
+    #[serde(default)]
     pub tag: String,
 }
 
@@ -325,6 +341,7 @@ impl OrderRequest {
             td_mode: None,
             display_qty: None,
             parent_algo_id: None,
+            extended_hours: false,
             tag: String::new(),
         }
     }
@@ -363,6 +380,8 @@ pub struct Order {
     pub pending_cancel_ts_ns: Option<TimestampNs>,
     #[serde(default)]
     pub parent_algo_id: Option<String>,
+    #[serde(default)]
+    pub extended_hours: bool,
     pub status: OrderStatus,
     pub fee: f64,
     pub slippage: f64,
@@ -432,6 +451,18 @@ pub struct PortfolioSnapshot {
     pub portfolio_greeks: crate::options::PortfolioGreeks,
     #[serde(default)]
     pub stress_margin_req: f64,
+    /// Pending T+1 unsettled equity sale proceeds included in `cash` (in base currency).
+    #[serde(default)]
+    pub unsettled_cash: f64,
+    /// Rolling 5-business-day US equity/option day trades executed in `AccountType::Margin`.
+    #[serde(default)]
+    pub day_trades_5d: u32,
+    /// True when a margin account under $25,000 has triggered FINRA PDT restrictions.
+    #[serde(default)]
+    pub pdt_flagged: bool,
+    /// True when overnight equity exposure exceeds Reg-T 2x maintenance limit at RTH close.
+    #[serde(default)]
+    pub reg_t_margin_call: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +476,7 @@ pub enum BrokeragePreset {
     BinanceFutures,
     ZeroCommission,
     HftMakerRebate,
+    UsEquityZeroCommReg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +500,42 @@ pub enum BarFillMode {
     SameBarClose,
 }
 
+/// Historical price & lookback adjustment mode across corporate actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DataNormalizationMode {
+    #[default]
+    Raw,
+    SplitAdjusted,
+    Adjusted,
+    TotalReturn,
+}
+
+/// Order execution market-impact / slippage model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SlippageModel {
+    #[default]
+    FixedBps,
+    /// Almgren-Chriss inspired temporary market impact: `eta * sigma_bar * sqrt(Q / ADV)`,
+    /// with optional per-bar volume participation cap for partial fills.
+    SquareRootAdv {
+        #[serde(default = "default_impact_coeff")]
+        impact_coeff: f64,
+        #[serde(default = "default_adv_lookback")]
+        adv_lookback_bars: usize,
+        #[serde(default)]
+        max_bar_participation_pct: Option<f64>,
+    },
+}
+
+fn default_impact_coeff() -> f64 {
+    0.5
+}
+fn default_adv_lookback() -> usize {
+    20
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionConfig {
@@ -485,6 +553,10 @@ pub struct ExecutionConfig {
     pub brokerage_preset: BrokeragePreset,
     pub account_type: AccountType,
     pub bar_fill_mode: BarFillMode,
+    #[serde(default)]
+    pub data_normalization: DataNormalizationMode,
+    #[serde(default)]
+    pub slippage_model: SlippageModel,
     pub warmup_bars: usize,
     /// Simulated gateway/exchange round-trip order-entry & cancel latency in microseconds.
     pub simulated_latency_us: u64,
@@ -507,6 +579,42 @@ pub struct ExecutionConfig {
     /// currency debit balances in `AccountType::Margin` (default `0.0`).
     #[serde(default)]
     pub fx_borrow_apr_bps: f64,
+    /// Enables US equity Pre-Market (`04:00-09:30 ET`) and Post-Market (`16:00-20:00 ET`) limit execution.
+    #[serde(default)]
+    pub allow_extended_hours: bool,
+    /// Enables US equity T+1 settlement queue on `AccountType::Cash`.
+    #[serde(default)]
+    pub enforce_t1_settlement: bool,
+    /// Allows buying equities with unsettled T+1 proceeds in cash accounts (subject to GFV guard).
+    #[serde(default = "default_true")]
+    pub allow_unsettled_buys: bool,
+    /// Blocks same-day liquidation of lots purchased with unsettled T+1 proceeds (`[GFV_GUARD]`).
+    #[serde(default)]
+    pub enforce_gfv_block: bool,
+    /// Enforces FINRA Pattern Day Trader (`PDT`) limits for margin accounts under `$25,000`.
+    #[serde(default)]
+    pub enforce_pdt: bool,
+    /// Enforces Reg-T 2x overnight maintenance checks at RTH close (allowing up to 4x intraday DTBP).
+    #[serde(default)]
+    pub enforce_reg_t_eod: bool,
+    /// Enforces SEC Rule 201 Short-Sale Restriction (SSR) uptick rule after a -10% intraday drop.
+    #[serde(default)]
+    pub enforce_ssr: bool,
+    /// Enables US equity sell-side SEC Section 31 + FINRA TAF regulatory fees and optional per-share commission.
+    #[serde(default)]
+    pub enable_us_reg_fees: bool,
+    /// Optional per-share equity commission (USD/share) when `enable_us_reg_fees` is active.
+    #[serde(default)]
+    pub commission_per_share: f64,
+    /// SEC Section 31 fee rate per $1,000,000 of sell principal (rounded up to the nearest cent).
+    #[serde(default = "default_sec_fee_rate")]
+    pub sec_fee_rate_per_million: f64,
+    /// FINRA Trading Activity Fee (TAF) per share sold (USD/share).
+    #[serde(default = "default_taf_fee_per_share")]
+    pub taf_fee_per_share: f64,
+    /// Per-trade cap for FINRA TAF sell fee (USD).
+    #[serde(default = "default_taf_fee_cap")]
+    pub taf_fee_cap_usd: f64,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -539,6 +647,15 @@ fn default_spread_bps() -> f64 {
 fn default_fx_spread_bps() -> f64 {
     2.0
 }
+fn default_sec_fee_rate() -> f64 {
+    27.80
+}
+fn default_taf_fee_per_share() -> f64 {
+    0.000166
+}
+fn default_taf_fee_cap() -> f64 {
+    8.30
+}
 fn default_true() -> bool {
     true
 }
@@ -562,6 +679,8 @@ impl Default for ExecutionConfig {
             brokerage_preset: BrokeragePreset::Custom,
             account_type: AccountType::Margin,
             bar_fill_mode: BarFillMode::NextBarOpen,
+            data_normalization: DataNormalizationMode::Raw,
+            slippage_model: SlippageModel::FixedBps,
             warmup_bars: 0,
             simulated_latency_us: 0,
             queue_position_model: false,
@@ -570,6 +689,18 @@ impl Default for ExecutionConfig {
             auto_fx_sweep: false,
             fx_spread_bps: default_fx_spread_bps(),
             fx_borrow_apr_bps: 0.0,
+            allow_extended_hours: false,
+            enforce_t1_settlement: false,
+            allow_unsettled_buys: true,
+            enforce_gfv_block: false,
+            enforce_pdt: false,
+            enforce_reg_t_eod: false,
+            enforce_ssr: false,
+            enable_us_reg_fees: false,
+            commission_per_share: 0.0,
+            sec_fee_rate_per_million: default_sec_fee_rate(),
+            taf_fee_per_share: default_taf_fee_per_share(),
+            taf_fee_cap_usd: default_taf_fee_cap(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             start_ts_ns: None,
@@ -632,6 +763,19 @@ impl ExecutionConfig {
                 if cfg.simulated_latency_us == 0 {
                     cfg.simulated_latency_us = 100;
                 }
+            }
+            BrokeragePreset::UsEquityZeroCommReg => {
+                cfg.fee_bps = 0.0;
+                cfg.min_fee = 0.0;
+                cfg.commission_per_share = 0.0;
+                cfg.enable_us_reg_fees = true;
+                cfg.slippage_bps = 1.0;
+                cfg.spread_bps = 1.0;
+                cfg.max_leverage = if cfg.account_type == AccountType::Cash {
+                    1.0
+                } else {
+                    4.0
+                };
             }
         }
         if !cfg.fx_spread_bps.is_finite() || cfg.fx_spread_bps < 0.0 {
@@ -871,6 +1015,56 @@ pub struct BacktestMetrics {
     pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
     #[serde(default)]
     pub stress_margin_req: f64,
+    #[serde(default)]
+    pub equity_attribution: Option<EquityAttributionReport>,
+}
+
+/// Per-GICS-sector Brinson-Fachler active return attribution decomposition.
+/// Invariant: sum over sectors of `total_active_effect_pct` equals total portfolio active return.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrinsonSectorAttributionRow {
+    pub sector: String,
+    pub portfolio_weight_pct: f64,
+    pub benchmark_weight_pct: f64,
+    pub portfolio_return_pct: f64,
+    pub benchmark_return_pct: f64,
+    pub allocation_effect_pct: f64,
+    pub selection_effect_pct: f64,
+    pub interaction_effect_pct: f64,
+    pub total_active_effect_pct: f64,
+}
+
+/// Institutional Long/Short leg decomposition and Brinson-Fachler sector attribution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EquityAttributionReport {
+    pub long_realized_pnl: f64,
+    pub short_realized_pnl: f64,
+    #[serde(default)]
+    pub long_unrealized_pnl: f64,
+    #[serde(default)]
+    pub short_unrealized_pnl: f64,
+    #[serde(default)]
+    pub long_total_pnl: f64,
+    #[serde(default)]
+    pub short_total_pnl: f64,
+    #[serde(default)]
+    pub open_long_positions: usize,
+    #[serde(default)]
+    pub open_short_positions: usize,
+    pub long_trades: usize,
+    pub short_trades: usize,
+    pub long_win_rate_pct: f64,
+    pub short_win_rate_pct: f64,
+    pub avg_gross_exposure_pct: f64,
+    pub avg_net_exposure_pct: f64,
+    pub max_gross_exposure_pct: f64,
+    pub annualized_turnover_pct: f64,
+    pub tracking_error_pct: Option<f64>,
+    pub active_share_pct: Option<f64>,
+    pub total_active_return_pct: Option<f64>,
+    pub brinson_sectors: Vec<BrinsonSectorAttributionRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -956,6 +1150,14 @@ pub enum StrategyActionKind {
         min_dollar_volume: Option<f64>,
         #[serde(default)]
         max_volatility_pct: Option<f64>,
+        #[serde(default)]
+        min_market_cap: Option<f64>,
+        #[serde(default)]
+        sectors: Vec<String>,
+        #[serde(default)]
+        max_pe: Option<f64>,
+        #[serde(default)]
+        exclude_upcoming_earnings_days: Option<i32>,
     },
     OnnxBind {
         alias: String,

@@ -11,6 +11,10 @@ pub const DEFAULT_HISTORY_CAPACITY: usize = 2_048;
 pub struct HistoryBuffer {
     capacity: usize,
     bars: BTreeMap<String, VecDeque<Bar>>,
+    pit_fundamentals: std::sync::Arc<Vec<crate::contracts::EquityFundamentalRecord>>,
+    pit_earnings: std::sync::Arc<Vec<crate::contracts::EarningsEvent>>,
+    pit_revision: u64,
+    history_epoch: u64,
 }
 
 impl Default for HistoryBuffer {
@@ -24,7 +28,54 @@ impl HistoryBuffer {
         Self {
             capacity: capacity.clamp(16, 20_000),
             bars: BTreeMap::new(),
+            pit_fundamentals: std::sync::Arc::new(Vec::new()),
+            pit_earnings: std::sync::Arc::new(Vec::new()),
+            pit_revision: 0,
+            history_epoch: 0,
         }
+    }
+
+    pub fn set_pit_metadata(
+        &mut self,
+        fundamentals: Vec<crate::contracts::EquityFundamentalRecord>,
+        earnings: Vec<crate::contracts::EarningsEvent>,
+    ) {
+        self.pit_fundamentals = std::sync::Arc::new(fundamentals);
+        self.pit_earnings = std::sync::Arc::new(earnings);
+        self.pit_revision = self.pit_revision.wrapping_add(1);
+    }
+
+    pub fn pit_revision(&self) -> u64 {
+        self.pit_revision
+    }
+
+    pub fn history_epoch(&self) -> u64 {
+        self.history_epoch
+    }
+
+    pub fn pit_fundamentals(&self) -> &[crate::contracts::EquityFundamentalRecord] {
+        &self.pit_fundamentals
+    }
+
+    pub fn pit_earnings(&self) -> &[crate::contracts::EarningsEvent] {
+        &self.pit_earnings
+    }
+
+    pub fn pit_fundamental_record(
+        &self,
+        symbol: &str,
+        ts_ns: TimestampNs,
+    ) -> Option<&crate::contracts::EquityFundamentalRecord> {
+        crate::contracts::latest_pit_fundamental(&self.pit_fundamentals, symbol, ts_ns)
+    }
+
+    pub fn pit_days_to_earnings(&self, symbol: &str, ts_ns: TimestampNs) -> Option<i32> {
+        let sym = symbol.trim().to_uppercase();
+        self.pit_earnings
+            .iter()
+            .filter(|e| e.announce_ts_ns >= ts_ns && e.symbol.trim().eq_ignore_ascii_case(&sym))
+            .map(|e| ((e.announce_ts_ns - ts_ns) as f64 / 86_400_000_000_000.0).ceil() as i32)
+            .min()
     }
 
     pub fn push_event(&mut self, event: &MarketEvent) {
@@ -56,7 +107,9 @@ impl HistoryBuffer {
                     dq.pop_front();
                 }
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
 
@@ -141,17 +194,99 @@ impl HistoryBuffer {
         out.split_off(out.len() - take)
     }
 
+    /// Rescales trailing OHLC bars (`1/ratio`) and volumes (`*ratio`) for `symbol` across a split.
+    pub fn apply_split(&mut self, symbol: &str, ratio: f64) {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return;
+        }
+        let sym = symbol.trim().to_uppercase();
+        if let Some(dq) = self.bars.get_mut(&sym) {
+            for b in dq.iter_mut() {
+                b.open /= ratio;
+                b.high /= ratio;
+                b.low /= ratio;
+                b.close /= ratio;
+                b.volume *= ratio;
+            }
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Rescales trailing OHLC bars by `factor` (e.g. `(price - div) / price`) on dividend ex-dates.
+    pub fn apply_dividend_adjustment(&mut self, symbol: &str, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let sym = symbol.trim().to_uppercase();
+        if let Some(dq) = self.bars.get_mut(&sym) {
+            for b in dq.iter_mut() {
+                b.open *= factor;
+                b.high *= factor;
+                b.low *= factor;
+                b.close *= factor;
+            }
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Atomically migrates lookback history bars from `old_symbol` to `new_symbol` (`SymbolRename`).
+    pub fn rename_symbol(&mut self, old_symbol: &str, new_symbol: &str) {
+        let old_k = old_symbol.trim().to_uppercase();
+        let new_k = new_symbol.trim().to_uppercase();
+        if old_k.is_empty() || new_k.is_empty() || old_k == new_k {
+            return;
+        }
+        if let Some(mut dq) = self.bars.remove(&old_k) {
+            for b in dq.iter_mut() {
+                b.symbol = new_k.clone();
+            }
+            self.bars.insert(new_k, dq);
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Evicts lookback history for a delisted symbol.
+    pub fn remove_symbol(&mut self, symbol: &str) {
+        if self.bars.remove(&symbol.trim().to_uppercase()).is_some() {
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+        }
+    }
+
     /// Computes daily Coarse/Fine universe selection candidates over the trailing `lookback_bars`.
     pub fn build_universe_candidates(
         &self,
         ts_ns: TimestampNs,
         lookback_bars: usize,
     ) -> Vec<UniverseCandidate> {
+        self.build_universe_candidates_with_pit(ts_ns, lookback_bars, &[], &[], None)
+    }
+
+    /// Computes daily Coarse/Fine universe candidates filtered by `constituent_windows` and
+    /// enriched strictly with point-in-time (`filing_ts_ns <= ts_ns`) fundamentals & earnings.
+    pub fn build_universe_candidates_with_pit(
+        &self,
+        ts_ns: TimestampNs,
+        lookback_bars: usize,
+        fundamentals: &[crate::contracts::EquityFundamentalRecord],
+        earnings: &[crate::contracts::EarningsEvent],
+        constituent_windows: Option<&BTreeMap<String, crate::contracts::ConstituentWindow>>,
+    ) -> Vec<UniverseCandidate> {
         let lb = lookback_bars.max(2);
         let mut out = Vec::with_capacity(self.bars.len());
         for (sym, dq) in &self.bars {
             if dq.is_empty() {
                 continue;
+            }
+            if let Some(cw_map) = constituent_windows {
+                if !cw_map.is_empty() {
+                    let active = cw_map
+                        .get(sym)
+                        .map(|w| w.is_active_at(ts_ns))
+                        .unwrap_or(false);
+                    if !active {
+                        continue;
+                    }
+                }
             }
             let take = lb.min(dq.len());
             let slice: Vec<&Bar> = dq.iter().skip(dq.len() - take).collect();
@@ -177,6 +312,8 @@ impl HistoryBuffer {
             } else {
                 0.0
             };
+            let pit_summary =
+                crate::contracts::build_pit_fundamental_summary(fundamentals, earnings, sym, ts_ns);
             out.push(UniverseCandidate {
                 symbol: sym.clone(),
                 ts_ns,
@@ -187,6 +324,7 @@ impl HistoryBuffer {
                 volatility_pct: vol_pct,
                 momentum_pct,
                 bar_count: slice.len(),
+                fundamentals: pit_summary,
             });
         }
         out.sort_by(|a, b| {
@@ -223,6 +361,8 @@ pub struct UniverseCandidate {
     pub volatility_pct: f64,
     pub momentum_pct: f64,
     pub bar_count: usize,
+    #[serde(default)]
+    pub fundamentals: Option<crate::contracts::EquityFundamentalSummary>,
 }
 
 #[cfg(test)]

@@ -1565,15 +1565,21 @@ pub fn build_ibkr_wire_orders(
         TimeInForce::Ioc => "IOC",
         TimeInForce::Fok => "FOK",
         TimeInForce::Day => "DAY",
+        TimeInForce::Opg => "OPG",
+        TimeInForce::Cls => "DAY",
     }
     .to_string();
 
-    let (ib_ord_type, lmt, aux, trail_pct) = match order_type {
-        OrderType::Market => ("MKT".to_string(), None, None, None),
-        OrderType::Limit => ("LMT".to_string(), limit_price, None, None),
-        OrderType::Stop => ("STP".to_string(), None, stop_price, None),
-        OrderType::StopLimit => ("STP LMT".to_string(), limit_price, stop_price, None),
-        OrderType::TrailingStop => {
+    let (ib_ord_type, lmt, aux, trail_pct) = match (tif, order_type) {
+        (TimeInForce::Opg, OrderType::Market) => ("MOO".to_string(), None, None, None),
+        (TimeInForce::Opg, OrderType::Limit) => ("LOO".to_string(), limit_price, None, None),
+        (TimeInForce::Cls, OrderType::Market) => ("MOC".to_string(), None, None, None),
+        (TimeInForce::Cls, OrderType::Limit) => ("LOC".to_string(), limit_price, None, None),
+        (_, OrderType::Market) => ("MKT".to_string(), None, None, None),
+        (_, OrderType::Limit) => ("LMT".to_string(), limit_price, None, None),
+        (_, OrderType::Stop) => ("STP".to_string(), None, stop_price, None),
+        (_, OrderType::StopLimit) => ("STP LMT".to_string(), limit_price, stop_price, None),
+        (_, OrderType::TrailingStop) => {
             if let Some(pct) = trailing_pct.filter(|p| *p > 0.0) {
                 ("TRAIL".to_string(), None, None, Some(pct))
             } else {

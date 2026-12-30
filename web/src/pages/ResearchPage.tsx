@@ -20,11 +20,20 @@ import { useToast } from "../components/Toast";
 
 const FACTOR_PRESET_OPTIONS: { value: FactorPreset; label: string }[] = [
   { value: "momentum_roc", label: "Momentum ROC" },
+  { value: "momentum_12m_1m", label: "Momentum 12M-1M" },
+  { value: "short_term_reversal", label: "Short-Term Reversal" },
   { value: "mean_reversion_zscore", label: "Mean Reversion (-Z-Score)" },
   { value: "rsi", label: "Wilder RSI" },
   { value: "realized_volatility", label: "Realized Volatility" },
+  { value: "low_beta", label: "Low Beta (-Beta)" },
+  { value: "idiosyncratic_volatility", label: "Low Idiosyncratic Vol" },
   { value: "volume_shock", label: "Volume Shock" },
   { value: "vwap_deviation", label: "VWAP Deviation" },
+  { value: "value_earnings_yield", label: "Value: Earnings Yield (1/PE)" },
+  { value: "value_book_to_market", label: "Value: Book/Market (1/PB)" },
+  { value: "quality_roe", label: "Quality: ROE" },
+  { value: "free_cash_flow_yield", label: "Quality: FCF Yield" },
+  { value: "earnings_surprise_pead", label: "PEAD: Earnings Surprise" },
 ];
 
 function downloadBlob(filename: string, content: string, mime: string) {
@@ -106,6 +115,19 @@ export function ResearchPage() {
   const [factorMode, setFactorMode] = useState<"single" | "basket">("single");
   const [factorDataset, setFactorDataset] = useState("synth-us-daily");
   const [factorBasket, setFactorBasket] = useState<string[]>([]);
+  const [factorWinsorize, setFactorWinsorize] = useState<"none" | "mad" | "percentile">("none");
+  const [neutralizeSector, setNeutralizeSector] = useState(false);
+  const [neutralizeLogMcap, setNeutralizeLogMcap] = useState(false);
+  const [neutralizeBeta, setNeutralizeBeta] = useState(false);
+  const [compositeEnabled, setCompositeEnabled] = useState(false);
+  const [compositeWeightMode, setCompositeWeightMode] = useState<
+    "equal_weight" | "rank_average" | "ic_weighted" | "ic_ir_weighted"
+  >("equal_weight");
+  const [compositeFactors, setCompositeFactors] = useState<FactorPreset[]>([
+    "momentum_12m_1m",
+    "value_earnings_yield",
+    "quality_roe",
+  ]);
   const [factorReport, setFactorReport] = useState<FactorTearsheetReport | null>(null);
   const [factorLoading, setFactorLoading] = useState(false);
   const [selectedHorizon, setSelectedHorizon] = useState<number>(1);
@@ -171,6 +193,19 @@ export function ResearchPage() {
         zscore_normalize: factorZscore,
         periods,
         quantiles: Math.max(3, Math.min(10, Math.round(factorQuantiles))),
+        winsorize:
+          factorWinsorize === "mad"
+            ? { mode: "mad", k: 3.5 }
+            : factorWinsorize === "percentile"
+              ? { mode: "percentile", lo: 0.025, hi: 0.975 }
+              : { mode: "none" },
+        neutralize_sector: neutralizeSector,
+        neutralize_log_mcap: neutralizeLogMcap,
+        neutralize_beta: neutralizeBeta,
+        composite:
+          compositeEnabled && compositeFactors.length > 0
+            ? { factors: compositeFactors, weight_mode: compositeWeightMode }
+            : undefined,
       });
       setFactorReport(rep);
       const firstKey = Object.keys(rep.by_period)[0];
@@ -187,6 +222,9 @@ export function ResearchPage() {
       setFactorLoading(false);
     }
   }, [
+    compositeEnabled,
+    compositeFactors,
+    compositeWeightMode,
     factorBasket,
     factorDataset,
     factorDirection,
@@ -195,7 +233,11 @@ export function ResearchPage() {
     factorPeriodsText,
     factorPreset,
     factorQuantiles,
+    factorWinsorize,
     factorZscore,
+    neutralizeBeta,
+    neutralizeLogMcap,
+    neutralizeSector,
     notify,
   ]);
 
@@ -501,6 +543,103 @@ ${plotLines}
               )}
             </div>
 
+            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 12 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                Winsorize
+                <select
+                  aria-label="Winsorize mode"
+                  value={factorWinsorize}
+                  onChange={(e) =>
+                    setFactorWinsorize(e.target.value as "none" | "mad" | "percentile")
+                  }
+                >
+                  <option value="none">None</option>
+                  <option value="mad">MAD (3.5σ)</option>
+                  <option value="percentile">Percentile (2.5–97.5%)</option>
+                </select>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={neutralizeSector}
+                  onChange={(e) => setNeutralizeSector(e.target.checked)}
+                />
+                Sector Neutral
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={neutralizeLogMcap}
+                  onChange={(e) => setNeutralizeLogMcap(e.target.checked)}
+                />
+                ln(MCap) Neutral
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={neutralizeBeta}
+                  onChange={(e) => setNeutralizeBeta(e.target.checked)}
+                />
+                Beta Neutral
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={compositeEnabled}
+                  onChange={(e) => setCompositeEnabled(e.target.checked)}
+                />
+                Multi-Factor Composite
+              </label>
+              {compositeEnabled && (
+                <>
+                  <select
+                    aria-label="Composite weighting mode"
+                    value={compositeWeightMode}
+                    onChange={(e) =>
+                      setCompositeWeightMode(
+                        e.target.value as
+                          | "equal_weight"
+                          | "rank_average"
+                          | "ic_weighted"
+                          | "ic_ir_weighted"
+                      )
+                    }
+                  >
+                    <option value="equal_weight">Equal Weight</option>
+                    <option value="rank_average">Rank Average</option>
+                    <option value="ic_weighted">IC Weighted</option>
+                    <option value="ic_ir_weighted">IC-IR Weighted</option>
+                  </select>
+                  <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                    {(
+                      [
+                        "momentum_12m_1m",
+                        "value_earnings_yield",
+                        "quality_roe",
+                        "earnings_surprise_pead",
+                      ] as FactorPreset[]
+                    ).map((fp) => {
+                      const active = compositeFactors.includes(fp);
+                      return (
+                        <button
+                          key={fp}
+                          type="button"
+                          className={`btn-sm ${active ? "btn-accent" : ""}`}
+                          onClick={() =>
+                            setCompositeFactors((prev) =>
+                              prev.includes(fp) ? prev.filter((x) => x !== fp) : [...prev, fp]
+                            )
+                          }
+                        >
+                          {fp}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+
             <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
               <div className="segmented">
                 <button
@@ -597,6 +736,7 @@ ${plotLines}
                       <th>Hit Rate</th>
                       <th>L/S Mean Ret</th>
                       <th>Mean Turnover</th>
+                      <th>FM Prem (t / NW)</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -634,6 +774,11 @@ ${plotLines}
                             {fmtPct(row.long_short_mean_return * 100)}
                           </td>
                           <td className="mono">{row.mean_turnover_pct.toFixed(1)}%</td>
+                          <td className="mono">
+                            {((row.fama_macbeth_mean_premium ?? 0) * 100).toFixed(3)}% (
+                            {(row.fama_macbeth_t_stat ?? 0).toFixed(2)} /{" "}
+                            {(row.fama_macbeth_newey_west_t_stat ?? 0).toFixed(2)})
+                          </td>
                         </tr>
                       );
                     })}

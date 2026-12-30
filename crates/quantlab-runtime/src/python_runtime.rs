@@ -79,6 +79,12 @@ struct EventRequest<'a, P: Serialize> {
     object_store_removed: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_delta: Option<&'a [Bar]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    history_reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pit_fundamentals: Option<&'a [quantlab_core::EquityFundamentalRecord]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pit_earnings: Option<&'a [quantlab_core::EarningsEvent]>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +227,8 @@ pub struct PythonStrategyRuntime {
     full_sync_done: bool,
     /// Tracks latest bar timestamp already sent per symbol so Python maintains a bounded history ring buffer via deltas.
     synced_history_ts: HashMap<String, i64>,
+    synced_history_epoch: u64,
+    synced_pit_revision: u64,
     /// Dynamic indicators registered during runtime callbacks (flushed into engine registry).
     pending_dynamic_indicators: Vec<IndicatorRegistration>,
     /// Optional Rust-side option chain filter applied before NDJSON IPC serialization.
@@ -337,6 +345,8 @@ impl PythonStrategyRuntime {
             synced_last_prices: HashMap::new(),
             full_sync_done: false,
             synced_history_ts: HashMap::new(),
+            synced_history_epoch: 0,
+            synced_pit_revision: 0,
             pending_dynamic_indicators: Vec::new(),
             option_filter: None,
         })
@@ -544,7 +554,8 @@ impl PythonStrategyRuntime {
 
         let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
         let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
-        let hist_delta = self.compute_history_delta(view.history, focus_symbol);
+        let (hist_delta, history_reset) = self.compute_history_delta(view.history, focus_symbol);
+        let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
         self.full_sync_done = true;
 
         let req = EventRequest {
@@ -563,9 +574,15 @@ impl PythonStrategyRuntime {
             } else {
                 Some(&hist_delta)
             },
+            history_reset,
+            pit_fundamentals: pit_funds.as_deref(),
+            pit_earnings: pit_earns.as_deref(),
         };
 
         let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
+        if let Some(rev) = new_pit_rev {
+            self.synced_pit_revision = rev;
+        }
         if !resp.indicators.is_empty() {
             self.pending_dynamic_indicators.extend(resp.indicators);
         }
@@ -584,15 +601,53 @@ impl PythonStrategyRuntime {
         Ok(resp.actions)
     }
 
+    fn compute_pit_delta(
+        &self,
+        history: Option<&crate::traits::SharedHistory>,
+    ) -> (
+        Option<Vec<quantlab_core::EquityFundamentalRecord>>,
+        Option<Vec<quantlab_core::EarningsEvent>>,
+        Option<u64>,
+    ) {
+        let Some(hist_arc) = history else {
+            return (None, None, None);
+        };
+        let hist = hist_arc.read();
+        let rev = hist.pit_revision();
+        if rev == self.synced_pit_revision {
+            return (None, None, None);
+        }
+        (
+            Some(hist.pit_fundamentals().to_vec()),
+            Some(hist.pit_earnings().to_vec()),
+            Some(rev),
+        )
+    }
+
     fn compute_history_delta(
         &mut self,
         history: Option<&crate::traits::SharedHistory>,
         focus_symbol: Option<&str>,
-    ) -> Vec<Bar> {
+    ) -> (Vec<Bar>, bool) {
         let Some(hist_arc) = history else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let hist = hist_arc.read();
+        let epoch = hist.history_epoch();
+        let reset = epoch != self.synced_history_epoch;
+        if reset {
+            self.synced_history_epoch = epoch;
+            self.synced_history_ts.clear();
+            let mut out = Vec::new();
+            for sym in hist.symbols() {
+                let bars = hist.window(&sym, 2048, None);
+                if let Some(last) = bars.last() {
+                    self.synced_history_ts.insert(sym, last.ts_ns);
+                }
+                out.extend(bars);
+            }
+            return (out, true);
+        }
         let symbols: Vec<String> = match focus_symbol {
             Some(s) if self.full_sync_done => vec![s.trim().to_uppercase()],
             _ => hist.symbols(),
@@ -611,7 +666,7 @@ impl PythonStrategyRuntime {
                 }
             }
         }
-        out
+        (out, false)
     }
 
     fn apply_indicators(reg: &mut IndicatorRegistry, items: Vec<IndicatorRegistration>) {
@@ -818,7 +873,8 @@ impl StrategyRuntime for PythonStrategyRuntime {
         candidates: &[UniverseCandidate],
         view: &RuntimeContextView<'_>,
     ) -> Result<Option<Vec<String>>> {
-        let hist_delta = self.compute_history_delta(view.history, None);
+        let (hist_delta, history_reset) = self.compute_history_delta(view.history, None);
+        let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
         let req = EventRequest {
             op: "on_universe_selection",
             ts_ns: view.ts_ns,
@@ -835,8 +891,14 @@ impl StrategyRuntime for PythonStrategyRuntime {
             } else {
                 Some(&hist_delta)
             },
+            history_reset,
+            pit_fundamentals: pit_funds.as_deref(),
+            pit_earnings: pit_earns.as_deref(),
         };
         let resp = self.rpc_with_timeout(&req, self.step_timeout)?;
+        if let Some(rev) = new_pit_rev {
+            self.synced_pit_revision = rev;
+        }
         Ok(resp.selected_symbols)
     }
 

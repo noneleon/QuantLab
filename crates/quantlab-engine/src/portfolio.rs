@@ -1,6 +1,7 @@
+use chrono::NaiveDate;
 use quantlab_core::{
-    AccountType, AssetClass, CorporateAction, CorporateActionKind, Fill, OrderSide,
-    PortfolioSnapshot, Position, SymbolPropertiesRegistry, TimestampNs,
+    AccountType, AssetClass, CorporateAction, CorporateActionKind, ExchangeCalendar, Fill,
+    OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TimestampNs,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -38,6 +39,25 @@ pub struct PortfolioAccountant {
     pub spot_prices: HashMap<String, f64>,
     /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
     pub risk_free_rate: f64,
+    /// Exchange calendar used for US equity T+1 settlement, PDT 5-business-day windows, and Reg-T EOD checks.
+    pub exchange_calendar: ExchangeCalendar,
+    pub enforce_t1_settlement: bool,
+    pub allow_unsettled_buys: bool,
+    pub enforce_gfv_block: bool,
+    pub enforce_pdt: bool,
+    /// Pending T+1 unsettled equity sale proceeds: `(settlement_date, amount_in_base)`.
+    pub unsettled_cash_queue: Vec<(NaiveDate, f64)>,
+    /// Equity lots funded by unsettled T+1 proceeds: `symbol -> Vec<(settlement_date, qty)>`.
+    unsettled_bought_lots: HashMap<String, Vec<(NaiveDate, f64)>>,
+    /// Intraday equity openings tracked per symbol for FINRA PDT round-trip detection.
+    intraday_opened_today: HashMap<String, (NaiveDate, f64)>,
+    /// Dates of US equity/option day trades executed within the rolling 5-business-day window.
+    pub day_trade_dates: Vec<NaiveDate>,
+    pub prior_close_equity: f64,
+    last_marked_equity: f64,
+    last_equity_date: Option<NaiveDate>,
+    pub pdt_flagged: bool,
+    pub reg_t_margin_call: bool,
 }
 
 impl PortfolioAccountant {
@@ -84,7 +104,37 @@ impl PortfolioAccountant {
             option_vols: HashMap::new(),
             spot_prices: HashMap::new(),
             risk_free_rate: 0.045,
+            exchange_calendar: ExchangeCalendar::Nyse,
+            enforce_t1_settlement: false,
+            allow_unsettled_buys: true,
+            enforce_gfv_block: false,
+            enforce_pdt: false,
+            unsettled_cash_queue: Vec::new(),
+            unsettled_bought_lots: HashMap::new(),
+            intraday_opened_today: HashMap::new(),
+            day_trade_dates: Vec::new(),
+            prior_close_equity: initial_cash,
+            last_marked_equity: initial_cash,
+            last_equity_date: None,
+            pdt_flagged: false,
+            reg_t_margin_call: false,
         }
+    }
+
+    pub fn with_equity_rules(
+        mut self,
+        calendar: ExchangeCalendar,
+        enforce_t1_settlement: bool,
+        allow_unsettled_buys: bool,
+        enforce_gfv_block: bool,
+        enforce_pdt: bool,
+    ) -> Self {
+        self.exchange_calendar = calendar;
+        self.enforce_t1_settlement = enforce_t1_settlement;
+        self.allow_unsettled_buys = allow_unsettled_buys;
+        self.enforce_gfv_block = enforce_gfv_block;
+        self.enforce_pdt = enforce_pdt;
+        self
     }
 
     pub fn with_fx_options(
@@ -105,6 +155,117 @@ impl PortfolioAccountant {
             0.0
         };
         self
+    }
+
+    pub fn unsettled_cash_total(&self) -> f64 {
+        self.unsettled_cash_queue.iter().map(|(_, amt)| *amt).sum()
+    }
+
+    /// Rolls the NYSE trade date forward, settles matured T+1 cash proceeds, clears expired
+    /// unsettled-funded lots, and prunes the rolling 5-business-day PDT window.
+    pub fn settle_due_cash(&mut self, ts_ns: TimestampNs) {
+        if ts_ns <= 0 {
+            return;
+        }
+        let today = self.exchange_calendar.session_date(ts_ns);
+        if let Some(prev) = self.last_equity_date {
+            if today > prev {
+                self.prior_close_equity = self.last_marked_equity;
+                self.intraday_opened_today.clear();
+            }
+        }
+        self.last_equity_date = Some(today);
+        if !self.unsettled_cash_queue.is_empty() {
+            self.unsettled_cash_queue
+                .retain(|(settle_dt, amt)| *settle_dt > today && *amt > 1e-9);
+        }
+        if !self.unsettled_bought_lots.is_empty() {
+            self.unsettled_bought_lots.retain(|_, lots| {
+                lots.retain(|(settle_dt, q)| *settle_dt > today && *q > 1e-9);
+                !lots.is_empty()
+            });
+        }
+        if !self.day_trade_dates.is_empty() {
+            let mut cutoff = today;
+            for _ in 0..4 {
+                cutoff = self.exchange_calendar.prev_trading_day(cutoff);
+            }
+            self.day_trade_dates.retain(|&d| d >= cutoff);
+        }
+    }
+
+    /// Returns `true` if selling `sell_qty` of `symbol` at `ts_ns` would liquidate shares
+    /// purchased with unsettled T+1 proceeds before cash settlement (Good-Faith Violation).
+    pub fn would_cause_gfv(&self, symbol: &str, sell_qty: f64, ts_ns: TimestampNs) -> bool {
+        if !self.enforce_t1_settlement || self.account_type != AccountType::Cash {
+            return false;
+        }
+        let sym = symbol.trim().to_uppercase();
+        let today = self.exchange_calendar.session_date(ts_ns);
+        let Some(lots) = self.unsettled_bought_lots.get(&sym) else {
+            return false;
+        };
+        let unsettled_qty: f64 = lots
+            .iter()
+            .filter(|(d, _)| *d > today)
+            .map(|(_, q)| *q)
+            .sum();
+        if unsettled_qty <= 1e-9 {
+            return false;
+        }
+        let cur_qty = self
+            .positions
+            .get(&sym)
+            .map(|p| p.quantity.max(0.0))
+            .unwrap_or(0.0);
+        let settled_qty = (cur_qty - unsettled_qty).max(0.0);
+        sell_qty > settled_qty + 1e-9
+    }
+
+    pub fn day_trades_in_5d(&self, ts_ns: TimestampNs) -> u32 {
+        if self.day_trade_dates.is_empty() {
+            return 0;
+        }
+        let today = self.exchange_calendar.session_date(ts_ns);
+        let mut cutoff = today;
+        for _ in 0..4 {
+            cutoff = self.exchange_calendar.prev_trading_day(cutoff);
+        }
+        self.day_trade_dates
+            .iter()
+            .filter(|&&d| d >= cutoff && d <= today)
+            .count() as u32
+    }
+
+    /// Checks Reg-T 2x overnight maintenance requirement across equities/options at RTH close.
+    pub fn check_reg_t_eod(&mut self, _ts_ns: TimestampNs) -> Option<String> {
+        if self.account_type != AccountType::Margin {
+            self.reg_t_margin_call = false;
+            return None;
+        }
+        let mut gross_equity_notional = 0.0;
+        let mut holdings_val = 0.0;
+        for (sym, pos) in &self.positions {
+            holdings_val += pos.market_value;
+            let props = self.symbols.resolve(sym);
+            if matches!(
+                props.asset_class,
+                AssetClass::Equity | AssetClass::OptionContract
+            ) {
+                gross_equity_notional += pos.market_value.abs();
+            }
+        }
+        let equity = self.total_cash_in_base() + holdings_val;
+        if equity > 0.0 && gross_equity_notional > 2.0 * equity + 1e-6 {
+            self.reg_t_margin_call = true;
+            Some(format!(
+                "[REG_T_CALL] Overnight equity exposure ${gross_equity_notional:.2} exceeds 2x Reg-T limit (${:.2})",
+                2.0 * equity
+            ))
+        } else {
+            self.reg_t_margin_call = false;
+            None
+        }
     }
 
     pub fn fx_rate_for_ccy(&self, currency: &str) -> f64 {
@@ -204,6 +365,9 @@ impl PortfolioAccountant {
     }
 
     pub fn apply_fill(&mut self, fill: &mut Fill) {
+        self.settle_due_cash(fill.ts_ns);
+        let cash_before = self.total_cash_in_base();
+        let unsettled_before = self.unsettled_cash_total();
         let sym = fill.symbol.to_uppercase();
         self.symbols.update_fx_from_market_price(&sym, fill.price);
         let props = self.symbols.resolve(&sym);
@@ -226,6 +390,46 @@ impl PortfolioAccountant {
 
         // Settle notional and fee directly in the instrument's quote currency.
         self.apply_cash_delta_in_ccy(&quote_ccy, -(signed_fill_quote + fee_quote));
+
+        if self.enforce_t1_settlement
+            && self.account_type == AccountType::Cash
+            && props.asset_class == AssetClass::Equity
+            && fill.ts_ns > 0
+        {
+            let trade_date = self.exchange_calendar.session_date(fill.ts_ns);
+            match fill.side {
+                OrderSide::Sell => {
+                    let settle_date = self.exchange_calendar.next_trading_day(trade_date);
+                    let net_proceeds = (notional - fill.fee).max(0.0);
+                    if net_proceeds > 1e-9 {
+                        self.unsettled_cash_queue.push((settle_date, net_proceeds));
+                    }
+                }
+                OrderSide::Buy if self.allow_unsettled_buys => {
+                    let settled_before = (cash_before - unsettled_before).max(0.0);
+                    let buy_cost = notional + fill.fee;
+                    if buy_cost > settled_before + 1e-6 && unsettled_before > 1e-9 {
+                        let earliest = self
+                            .unsettled_cash_queue
+                            .iter()
+                            .filter(|(d, _)| *d > trade_date)
+                            .map(|(d, _)| *d)
+                            .min()
+                            .unwrap_or_else(|| self.exchange_calendar.next_trading_day(trade_date));
+                        let unfunded_ratio =
+                            ((buy_cost - settled_before) / buy_cost.max(1e-9)).clamp(0.0, 1.0);
+                        let u_qty = (fill.quantity * unfunded_ratio).max(0.0);
+                        if u_qty > 1e-9 {
+                            self.unsettled_bought_lots
+                                .entry(sym.clone())
+                                .or_default()
+                                .push((earliest, u_qty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let pos = self
             .positions
@@ -311,6 +515,42 @@ impl PortfolioAccountant {
             }
         }
 
+        // Track same-day equity/option round-trip day trades for FINRA PDT rule (Margin accounts).
+        let mut check_pdt_after = false;
+        if self.account_type == AccountType::Margin
+            && matches!(
+                props.asset_class,
+                AssetClass::Equity | AssetClass::OptionContract
+            )
+            && fill.ts_ns > 0
+        {
+            let today = self.exchange_calendar.session_date(fill.ts_ns);
+            if old_qty.abs() < 1e-12 || old_qty.signum() == signed_qty.signum() {
+                let entry = self
+                    .intraday_opened_today
+                    .entry(sym.clone())
+                    .or_insert((today, 0.0));
+                if entry.0 != today {
+                    *entry = (today, fill.quantity);
+                } else {
+                    entry.1 += fill.quantity;
+                }
+            } else {
+                let closed = old_qty.abs().min(fill.quantity);
+                if let Some((open_dt, open_q)) = self.intraday_opened_today.get_mut(&sym) {
+                    if *open_dt == today && *open_q > 1e-9 && closed > 1e-9 {
+                        *open_q = (*open_q - closed).max(0.0);
+                        self.day_trade_dates.push(today);
+                        check_pdt_after = true;
+                    }
+                }
+                if new_qty.abs() > 1e-12 && new_qty.signum() != old_qty.signum() {
+                    self.intraday_opened_today
+                        .insert(sym.clone(), (today, new_qty.abs()));
+                }
+            }
+        }
+
         fill.realized_pnl = trade_realized;
         pos.market_price = fill.price;
         pos.market_value = pos.quantity * fill.price * unit_scale;
@@ -326,6 +566,13 @@ impl PortfolioAccountant {
             self.open_fee_cost.remove(&sym);
             self.open_base_cost.remove(&sym);
         }
+        if check_pdt_after
+            && self.enforce_pdt
+            && self.prior_close_equity < 25_000.0
+            && self.day_trades_in_5d(fill.ts_ns) >= 4
+        {
+            self.pdt_flagged = true;
+        }
     }
 
     pub fn mark_to_market(&mut self, prices: &HashMap<String, f64>) {
@@ -333,6 +580,7 @@ impl PortfolioAccountant {
             self.symbols.update_fx_from_market_price(sym, px);
         }
         self.sync_base_cash_cache();
+        let mut holdings_val = 0.0;
         for (sym, pos) in self.positions.iter_mut() {
             if let Some(&px) = prices.get(sym) {
                 pos.market_price = px;
@@ -345,7 +593,64 @@ impl PortfolioAccountant {
                 .copied()
                 .unwrap_or(pos.quantity * pos.avg_cost * unit_scale);
             pos.unrealized_pnl = pos.market_value - cur_base_cost;
+            holdings_val += pos.market_value;
         }
+        self.last_marked_equity = self.cash + holdings_val;
+    }
+
+    /// Reinvests cash dividend credited for `symbol` into additional shares at `ref_price`
+    /// when `DataNormalizationMode::TotalReturn` is active, preserving total portfolio equity
+    /// and realized/unrealized PnL separation while eliminating idle cash drag.
+    pub fn reinvest_dividend_shares(
+        &mut self,
+        symbol: &str,
+        cash_per_share: f64,
+        ref_price: f64,
+    ) -> Option<String> {
+        if !cash_per_share.is_finite()
+            || cash_per_share <= 0.0
+            || !ref_price.is_finite()
+            || ref_price <= 0.0
+        {
+            return None;
+        }
+        let sym = symbol.trim().to_uppercase();
+        let props = self.symbols.resolve(&sym);
+        let quote_ccy = props.quote_currency.clone();
+        let mult = props.contract_multiplier;
+        let fx = self.fx_rate_for_ccy(&quote_ccy).max(1e-12);
+        let qty = self.positions.get(&sym)?.quantity;
+        if qty.abs() <= 1e-12 {
+            return None;
+        }
+        let div_quote = qty * cash_per_share * mult;
+        let div_base = div_quote * fx;
+        let add_shares = (div_quote / (ref_price * mult)).max(0.0);
+        if qty > 0.0 && add_shares > 1e-12 {
+            self.apply_cash_delta_in_ccy(&quote_ccy, -div_quote);
+            let new_base_cost = {
+                let entry = self.open_base_cost.entry(sym.clone()).or_insert_with(|| {
+                    self.positions
+                        .get(&sym)
+                        .map(|p| p.quantity * p.avg_cost * mult * fx)
+                        .unwrap_or(0.0)
+                });
+                *entry += div_base;
+                *entry
+            };
+            if let Some(pos) = self.positions.get_mut(&sym) {
+                let prev_cost_notional = pos.quantity * pos.avg_cost;
+                pos.quantity += add_shares;
+                pos.avg_cost = (prev_cost_notional + add_shares * ref_price) / pos.quantity;
+                pos.market_price = ref_price;
+                pos.market_value = pos.quantity * ref_price * mult * fx;
+                pos.unrealized_pnl = pos.market_value - new_base_cost;
+            }
+            return Some(format!(
+                "[TOTAL_RETURN_DRIP] Reinvested {div_quote:.2} {quote_ccy} dividend into +{add_shares:.6} {sym} @ {ref_price:.4}"
+            ));
+        }
+        None
     }
 
     /// Applies a chronological `CorporateAction` (`Split`, `Dividend`, `FundingRate`, `FuturesRoll`)
@@ -447,6 +752,57 @@ impl PortfolioAccountant {
                     price_offset
                 ))
             }
+            CorporateActionKind::Delisting {
+                settlement_price,
+                reason,
+            } => {
+                let settle_px = settlement_price
+                    .filter(|p| p.is_finite() && *p >= 0.0)
+                    .unwrap_or(mkt_px);
+                let _ = self.positions.remove(&sym)?;
+                let prev_base_cost = self
+                    .open_base_cost
+                    .remove(&sym)
+                    .unwrap_or(qty * avg_cost * unit_scale);
+                let prev_open_fee = self.open_fee_cost.remove(&sym).unwrap_or(0.0);
+                let proceeds_quote = qty * settle_px * mult;
+                let proceeds_base = proceeds_quote * fx;
+                self.apply_cash_delta_in_ccy(&quote_ccy, proceeds_quote);
+                let trade_realized = (proceeds_base - prev_base_cost) - prev_open_fee;
+                self.realized_pnl += trade_realized;
+                Some(format!(
+                    "[DELISTING] {sym} settled qty={qty:+.4} @ {settle_px:.4} realized={trade_realized:+.2} {} ({})",
+                    self.base_currency,
+                    if reason.is_empty() { "delisted" } else { reason }
+                ))
+            }
+            CorporateActionKind::SymbolRename { new_symbol } => {
+                let new_sym = new_symbol.trim().to_uppercase();
+                if new_sym.is_empty() || new_sym == sym {
+                    return None;
+                }
+                if let Some(mut pos) = self.positions.remove(&sym) {
+                    pos.symbol = new_sym.clone();
+                    if let Some(existing) = self.positions.get_mut(&new_sym) {
+                        let total_qty = existing.quantity + pos.quantity;
+                        existing.quantity = total_qty;
+                        existing.market_value += pos.market_value;
+                        existing.realized_pnl += pos.realized_pnl;
+                        existing.unrealized_pnl += pos.unrealized_pnl;
+                    } else {
+                        self.positions.insert(new_sym.clone(), pos);
+                    }
+                }
+                if let Some(bc) = self.open_base_cost.remove(&sym) {
+                    *self.open_base_cost.entry(new_sym.clone()).or_insert(0.0) += bc;
+                }
+                if let Some(fc) = self.open_fee_cost.remove(&sym) {
+                    *self.open_fee_cost.entry(new_sym.clone()).or_insert(0.0) += fc;
+                }
+                Some(format!(
+                    "[SYMBOL_RENAME] Migrated position and cost basis from {sym} -> {new_sym}"
+                ))
+            }
         }
     }
 
@@ -546,7 +902,7 @@ impl PortfolioAccountant {
         // 2. Reconstruct true settled cash (excluding unfunded futures contract offsets and
         //    segregating short-sale proceeds so short credits do not mask a long margin loan).
         let mut free_settled_cash = self.cash;
-        let mut short_spot_notional = 0.0;
+        let mut borrow_fee = 0.0;
 
         for (sym, pos) in &self.positions {
             if pos.quantity.abs() <= 1e-12 {
@@ -558,7 +914,13 @@ impl PortfolioAccountant {
                 free_settled_cash += base_cost + pos.unrealized_pnl;
             } else if pos.quantity < 0.0 {
                 free_settled_cash -= base_cost.abs();
-                short_spot_notional += pos.market_value.abs();
+                let sym_rate = props
+                    .short_borrow_apr
+                    .filter(|r| r.is_finite() && *r >= 0.0)
+                    .unwrap_or(annual_short_borrow_rate);
+                if sym_rate.is_finite() && sym_rate > 0.0 {
+                    borrow_fee += pos.market_value.abs() * (sym_rate / 365.0) * days;
+                }
             }
         }
 
@@ -576,11 +938,6 @@ impl PortfolioAccountant {
         };
         let margin_interest = if annual_margin_rate.is_finite() && annual_margin_rate > 0.0 {
             borrowed_margin_loan * (annual_margin_rate / 365.0) * days
-        } else {
-            0.0
-        };
-        let borrow_fee = if annual_short_borrow_rate.is_finite() && annual_short_borrow_rate > 0.0 {
-            short_spot_notional * (annual_short_borrow_rate / 365.0) * days
         } else {
             0.0
         };
@@ -768,6 +1125,10 @@ impl PortfolioAccountant {
             cash_balances: self.cash_balances.clone(),
             portfolio_greeks,
             stress_margin_req,
+            unsettled_cash: self.unsettled_cash_total(),
+            day_trades_5d: self.day_trades_in_5d(ts_ns),
+            pdt_flagged: self.pdt_flagged,
+            reg_t_margin_call: self.reg_t_margin_call,
         }
     }
 

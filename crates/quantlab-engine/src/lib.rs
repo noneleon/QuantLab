@@ -21,6 +21,9 @@ pub mod research;
 pub mod risk;
 
 pub use adapters::{AdapterDescriptor, MarketFeedSource};
+pub use analytics::{
+    compute_brinson_fachler, compute_equity_attribution, compute_equity_attribution_with_open,
+};
 pub use backtest::{
     run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
 };
@@ -52,6 +55,9 @@ pub use portfolio_lab::{
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};
 pub use research::{
-    run_factor_tearsheet, run_quantbook_research, FactorPreset, FactorTearsheetReport,
+    compute_fama_macbeth, neutralize_cross_section_ols, run_factor_tearsheet,
+    run_factor_tearsheet_with_pit, run_quantbook_research, winsorize_cross_section,
+    CompositeFactorSpec, CompositeWeightMode, FactorPreset, FactorTearsheetReport,
     FactorTearsheetRequest, PeriodICStats, ResearchIndicatorReq, ResearchReport, ResearchRequest,
+    WinsorizeMode,
 };

@@ -20,8 +20,8 @@ use quantlab_data::{
 use quantlab_engine::{
     adapters::list_available_adapters, analyze_hft_microstructure, check_ibkr_connection,
     combine_backtest_portfolios, fetch_ibkr_historical_bars_paginated, render_backtest_html_report,
-    run_backtest, run_factor_tearsheet, run_hft_latency_sweep, run_monte_carlo, run_optimization,
-    run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
+    run_backtest, run_factor_tearsheet_with_pit, run_hft_latency_sweep, run_monte_carlo,
+    run_optimization, run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
     FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
     IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
     OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
@@ -175,6 +175,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             get(get_dataset_option_chain),
         )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
+        .route(
+            "/api/datasets/{name}/fundamentals",
+            get(get_dataset_fundamentals).post(post_dataset_fundamentals),
+        )
         .route("/api/datasets/{name}/export", get(export_dataset_csv))
         .route(
             "/api/datasets/{name}/export.jsonl",
@@ -209,6 +213,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route("/api/hft/analyze", post(execute_hft_analyze))
         .route("/api/hft/latency-sweep", post(execute_hft_latency_sweep))
         .route("/api/portfolio/combine", post(execute_portfolio_combine))
+        .route(
+            "/api/portfolio/equity-optimize",
+            post(execute_equity_optimize),
+        )
         .route(
             "/api/portfolio/meta",
             get(list_meta_portfolios).post(create_meta_portfolio),
@@ -278,7 +286,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.2.1 (ExecAlgos TWAP/VWAP/POV/Iceberg + OptionChain/BSM/BAW/SVI + Atomic Multi-Leg Combos + SPAN Stress Margin)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.3.0 (Institutional US Equity Auctions/T+1/PDT/SSR + PIT Fundamentals + Barra Multi-Factor + L/S & 130/30 Optimizer + Brinson Attribution)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
@@ -794,6 +802,46 @@ async fn put_dataset_metadata(
     Ok(Json(json!(info)))
 }
 
+#[derive(Deserialize)]
+struct PostDatasetFundamentalsReq {
+    #[serde(default)]
+    pub fundamentals: Vec<quantlab_core::EquityFundamentalRecord>,
+    #[serde(default)]
+    pub earnings_events: Vec<quantlab_core::EarningsEvent>,
+    #[serde(default)]
+    pub constituent_windows: BTreeMap<String, quantlab_core::ConstituentWindow>,
+}
+
+async fn get_dataset_fundamentals(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> ApiResult<Value> {
+    let info = run_blocking(move || st.catalog.get(&name)).await?;
+    Ok(Json(json!({
+        "dataset": info.name,
+        "fundamentals": info.fundamentals,
+        "earnings_events": info.earnings_events,
+        "constituent_windows": info.constituent_windows,
+    })))
+}
+
+async fn post_dataset_fundamentals(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<PostDatasetFundamentalsReq>,
+) -> ApiResult<Value> {
+    let info = run_blocking(move || {
+        st.catalog.update_equity_metadata(
+            &name,
+            req.fundamentals,
+            req.earnings_events,
+            req.constituent_windows,
+        )
+    })
+    .await?;
+    Ok(Json(json!(info)))
+}
+
 // --- Background Live Market Data Recorder (`LiveRecorded` L1 / L2 Snappy Parquet) ---
 
 async fn list_recorders(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -884,7 +932,7 @@ async fn resample_dataset(
                         out_bars.push(done);
                     }
                 }
-                MarketEvent::OptionChain(_) => continue,
+                MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
                 MarketEvent::OrderBook(ob) => {
                     if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
                         let mid = (b0.price + a0.price) * 0.5;
@@ -1801,10 +1849,86 @@ async fn fetch_public_dataset(
             .await?;
             if include_actions && !extracted_actions.is_empty() {
                 let cat_ca = st.catalog.clone();
-                info = run_blocking(move || {
-                    cat_ca.merge_corporate_actions(&ds_name_for_ca, extracted_actions)
-                })
-                .await?;
+                let ds_ca = ds_name_for_ca.clone();
+                info =
+                    run_blocking(move || cat_ca.merge_corporate_actions(&ds_ca, extracted_actions))
+                        .await?;
+            }
+            if include_actions {
+                let qs_modules = "assetProfile,summaryDetail,defaultKeyStatistics,financialData,earningsHistory,calendarEvents";
+                let qs_res = if let Some(ref base) = loopback_base {
+                    let url =
+                        format!("{base}/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}");
+                    http_get_public_bytes(&url, allow_loopback).await
+                } else {
+                    let url1 = format!(
+                        "https://query1.finance.yahoo.com/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}"
+                    );
+                    match http_get_public_bytes(&url1, allow_loopback).await {
+                        Ok(b) => Ok(b),
+                        Err(_) => {
+                            let url2 = format!(
+                                "https://query2.finance.yahoo.com/v10/finance/quoteSummary/{yh_enc}?modules={qs_modules}"
+                            );
+                            http_get_public_bytes(&url2, allow_loopback).await
+                        }
+                    }
+                };
+                match qs_res {
+                    Ok(qs_bytes) => {
+                        let filing_ts_ns = quantlab_core::now_ns();
+                        match crate::http_client::parse_yahoo_fundamentals_and_earnings(
+                            &yh_sym,
+                            filing_ts_ns,
+                            &qs_bytes,
+                        ) {
+                            Ok((funds, earnings)) => {
+                                if !funds.is_empty() || !earnings.is_empty() {
+                                    let cat_eq = st.catalog.clone();
+                                    let ds_eq = ds_name_for_ca.clone();
+                                    info = run_blocking(move || {
+                                        let cur = cat_eq.get(&ds_eq)?;
+                                        let mut merged_f = cur.fundamentals;
+                                        merged_f.extend(funds);
+                                        let mut merged_e = cur.earnings_events;
+                                        merged_e.extend(earnings);
+                                        cat_eq.update_equity_metadata(
+                                            &ds_eq,
+                                            merged_f,
+                                            merged_e,
+                                            cur.constituent_windows,
+                                        )
+                                    })
+                                    .await?;
+                                }
+                            }
+                            Err(e) => {
+                                let cat_w = st.catalog.clone();
+                                let ds_w = ds_name_for_ca.clone();
+                                let warn_msg =
+                                    format!("Yahoo quoteSummary parse skipped for {yh_sym}: {e}");
+                                if let Ok(updated) =
+                                    run_blocking(move || cat_w.append_warning(&ds_w, warn_msg))
+                                        .await
+                                {
+                                    info = updated;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let cat_w = st.catalog.clone();
+                        let ds_w = ds_name_for_ca.clone();
+                        let warn_msg = format!(
+                            "Yahoo quoteSummary unavailable for {yh_sym} (OHLCV saved): {e}"
+                        );
+                        if let Ok(updated) =
+                            run_blocking(move || cat_w.append_warning(&ds_w, warn_msg)).await
+                        {
+                            info = updated;
+                        }
+                    }
+                }
             }
             let _ = stream_tx.send(EngineStreamEvent::Completed {
                 run_id: progress_run_id,
@@ -2643,16 +2767,33 @@ async fn execute_factor_tearsheet(
             ));
         }
         let mut combined_events: Vec<MarketEvent> = Vec::new();
+        let mut combined_funds: Vec<quantlab_core::EquityFundamentalRecord> = Vec::new();
+        let mut combined_earns: Vec<quantlab_core::EarningsEvent> = Vec::new();
         let mut resolved_names: Vec<String> = Vec::with_capacity(names.len());
         for name in &names {
             let (info, mut events) = st.catalog.load_events(name)?;
             resolved_names.push(info.name);
             combined_events.append(&mut events);
+            combined_funds.extend(info.fundamentals);
+            combined_earns.extend(info.earnings_events);
         }
-        run_factor_tearsheet(resolved_names, &combined_events, &req)
+        run_factor_tearsheet_with_pit(
+            resolved_names,
+            &combined_events,
+            &combined_funds,
+            &combined_earns,
+            &req,
+        )
     })
     .await?;
     Ok(Json(json!(rep)))
+}
+
+async fn execute_equity_optimize(
+    Json(req): Json<quantlab_core::EquityBasketOptimizeRequest>,
+) -> ApiResult<Value> {
+    let res = quantlab_core::optimize_equity_basket(&req).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(json!(res)))
 }
 
 async fn execute_portfolio_combine(

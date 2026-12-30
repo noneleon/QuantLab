@@ -261,7 +261,7 @@ pub fn validate_and_sort_l2_events(raw: Vec<MarketEvent>) -> (Vec<MarketEvent>, 
                 }
                 cleaned.push(MarketEvent::Tick(t));
             }
-            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {
+            MarketEvent::Bar(_) | MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => {
                 dropped += 1;
             }
         }

@@ -53,6 +53,12 @@ pub struct DatasetInfo {
     pub symbol_properties: BTreeMap<String, SymbolProperties>,
     #[serde(default)]
     pub corporate_actions: Vec<CorporateAction>,
+    #[serde(default)]
+    pub fundamentals: Vec<quantlab_core::EquityFundamentalRecord>,
+    #[serde(default)]
+    pub earnings_events: Vec<quantlab_core::EarningsEvent>,
+    #[serde(default)]
+    pub constituent_windows: BTreeMap<String, quantlab_core::ConstituentWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,10 +107,13 @@ impl DataCatalog {
                 warnings_json TEXT NOT NULL,
                 schema_kind TEXT NOT NULL DEFAULT '',
                 symbol_props_json TEXT NOT NULL DEFAULT '{}',
-                corporate_actions_json TEXT NOT NULL DEFAULT '[]'
+                corporate_actions_json TEXT NOT NULL DEFAULT '[]',
+                fundamentals_json TEXT NOT NULL DEFAULT '[]',
+                earnings_json TEXT NOT NULL DEFAULT '[]',
+                constituent_windows_json TEXT NOT NULL DEFAULT '{}'
              );",
         )?;
-        // Seamless in-place schema migration for pre-v2.6 catalog.sqlite files
+        // Seamless in-place schema migration for pre-v2.6 and pre-v3.3 catalog.sqlite files
         let _ = conn.execute(
             "ALTER TABLE datasets ADD COLUMN schema_kind TEXT NOT NULL DEFAULT ''",
             [],
@@ -115,6 +124,18 @@ impl DataCatalog {
         );
         let _ = conn.execute(
             "ALTER TABLE datasets ADD COLUMN corporate_actions_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN fundamentals_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN earnings_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE datasets ADD COLUMN constituent_windows_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
 
@@ -217,7 +238,8 @@ impl DataCatalog {
             "SELECT id, name, description, asset_class, resolution, provenance, is_tick,
                     symbols_json, row_count, start_ts_ns, end_ts_ns, content_hash,
                     file_path, created_at, warnings_json, schema_kind,
-                    symbol_props_json, corporate_actions_json
+                    symbol_props_json, corporate_actions_json,
+                    fundamentals_json, earnings_json, constituent_windows_json
              FROM datasets ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -231,6 +253,9 @@ impl DataCatalog {
             let schema_s: String = r.get::<_, String>(15).unwrap_or_default();
             let props_s: String = r.get::<_, String>(16).unwrap_or_default();
             let ca_s: String = r.get::<_, String>(17).unwrap_or_default();
+            let fund_s: String = r.get::<_, String>(18).unwrap_or_default();
+            let earn_s: String = r.get::<_, String>(19).unwrap_or_default();
+            let cw_s: String = r.get::<_, String>(20).unwrap_or_default();
 
             let schema_kind = if schema_s.trim().is_empty() {
                 if is_tick {
@@ -270,6 +295,9 @@ impl DataCatalog {
                 warnings: serde_json::from_str(&warns_s).unwrap_or_default(),
                 symbol_properties: serde_json::from_str(&props_s).unwrap_or_default(),
                 corporate_actions: serde_json::from_str(&ca_s).unwrap_or_default(),
+                fundamentals: serde_json::from_str(&fund_s).unwrap_or_default(),
+                earnings_events: serde_json::from_str(&earn_s).unwrap_or_default(),
+                constituent_windows: serde_json::from_str(&cw_s).unwrap_or_default(),
             })
         })?;
         let mut out = Vec::new();
@@ -342,6 +370,66 @@ impl DataCatalog {
         quantlab_core::dedup_sort_corporate_actions(&mut merged);
         info.corporate_actions = merged;
         self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
+    /// Updates per-dataset point-in-time fundamentals, earnings calendar events,
+    /// and index constituent membership windows (normalized and sorted chronologically).
+    pub fn update_equity_metadata(
+        &self,
+        id_or_name: &str,
+        mut fundamentals: Vec<quantlab_core::EquityFundamentalRecord>,
+        mut earnings_events: Vec<quantlab_core::EarningsEvent>,
+        constituent_windows: BTreeMap<String, quantlab_core::ConstituentWindow>,
+    ) -> Result<DatasetInfo> {
+        let mut info = self.get(id_or_name)?;
+        for rec in &mut fundamentals {
+            rec.symbol = rec.symbol.trim().to_uppercase();
+        }
+        fundamentals.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then(a.filing_ts_ns.cmp(&b.filing_ts_ns))
+        });
+        fundamentals.dedup_by(|a, b| {
+            a.symbol == b.symbol
+                && a.report_period == b.report_period
+                && a.filing_ts_ns == b.filing_ts_ns
+        });
+
+        for ev in &mut earnings_events {
+            ev.symbol = ev.symbol.trim().to_uppercase();
+        }
+        earnings_events.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then(a.announce_ts_ns.cmp(&b.announce_ts_ns))
+        });
+        earnings_events
+            .dedup_by(|a, b| a.symbol == b.symbol && a.announce_ts_ns == b.announce_ts_ns);
+
+        let mut norm_windows = BTreeMap::new();
+        for (sym, cw) in constituent_windows {
+            let up = sym.trim().to_uppercase();
+            if !up.is_empty() {
+                norm_windows.insert(up, cw);
+            }
+        }
+
+        info.fundamentals = fundamentals;
+        info.earnings_events = earnings_events;
+        info.constituent_windows = norm_windows;
+        self.upsert_metadata(&info)?;
+        Ok(info)
+    }
+
+    /// Appends a non-fatal warning message to an existing dataset's persisted metadata.
+    pub fn append_warning(&self, id_or_name: &str, warning: String) -> Result<DatasetInfo> {
+        let mut info = self.get(id_or_name)?;
+        if !warning.trim().is_empty() && !info.warnings.contains(&warning) {
+            info.warnings.push(warning);
+            self.upsert_metadata(&info)?;
+        }
         Ok(info)
     }
 
@@ -894,6 +982,9 @@ impl DataCatalog {
             warnings: report.warnings,
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -1055,6 +1146,9 @@ impl DataCatalog {
             warnings: report.warnings.clone(),
             symbol_properties: symbol_properties.unwrap_or_default(),
             corporate_actions: corporate_actions.unwrap_or_default(),
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -1104,6 +1198,9 @@ impl DataCatalog {
             warnings: report.warnings.clone(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -1155,6 +1252,9 @@ impl DataCatalog {
             warnings: report.warnings.clone(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -1178,13 +1278,17 @@ impl DataCatalog {
         let warns_json = serde_json::to_string(&info.warnings)?;
         let props_json = serde_json::to_string(&info.symbol_properties)?;
         let ca_json = serde_json::to_string(&info.corporate_actions)?;
+        let fund_json = serde_json::to_string(&info.fundamentals)?;
+        let earn_json = serde_json::to_string(&info.earnings_events)?;
+        let cw_json = serde_json::to_string(&info.constituent_windows)?;
         conn.execute(
             "INSERT INTO datasets (
                 id, name, description, asset_class, resolution, provenance, is_tick,
                 symbols_json, row_count, start_ts_ns, end_ts_ns, content_hash,
                 file_path, created_at, warnings_json, schema_kind,
-                symbol_props_json, corporate_actions_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                symbol_props_json, corporate_actions_json,
+                fundamentals_json, earnings_json, constituent_windows_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(name) DO UPDATE SET
                 description=excluded.description,
                 asset_class=excluded.asset_class,
@@ -1201,7 +1305,10 @@ impl DataCatalog {
                 warnings_json=excluded.warnings_json,
                 schema_kind=excluded.schema_kind,
                 symbol_props_json=excluded.symbol_props_json,
-                corporate_actions_json=excluded.corporate_actions_json",
+                corporate_actions_json=excluded.corporate_actions_json,
+                fundamentals_json=excluded.fundamentals_json,
+                earnings_json=excluded.earnings_json,
+                constituent_windows_json=excluded.constituent_windows_json",
             params![
                 info.id,
                 info.name,
@@ -1221,6 +1328,9 @@ impl DataCatalog {
                 schema_s,
                 props_json,
                 ca_json,
+                fund_json,
+                earn_json,
+                cw_json,
             ],
         )?;
         Ok(())
@@ -1293,6 +1403,9 @@ impl DataCatalog {
             warnings: report.warnings.clone(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
+            fundamentals: Vec::new(),
+            earnings_events: Vec::new(),
+            constituent_windows: BTreeMap::new(),
         };
         self.upsert_metadata(&info)?;
         Ok(info)
@@ -1364,7 +1477,9 @@ impl DataCatalog {
                                 preview_ticks.push(t);
                             }
                         }
-                        MarketEvent::Bar(_) | MarketEvent::OptionChain(_) => {}
+                        MarketEvent::Bar(_)
+                        | MarketEvent::OptionChain(_)
+                        | MarketEvent::TradingHalt { .. } => {}
                     }
                     if preview_orderbooks.len() >= preview_limit
                         && preview_ticks.len() >= preview_limit

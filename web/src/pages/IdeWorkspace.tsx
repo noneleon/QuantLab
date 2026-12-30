@@ -1286,6 +1286,7 @@ export function IdeWorkspace() {
                   <option value="binance_spot">Binance Spot</option>
                   <option value="binance_futures">Binance Futures</option>
                   <option value="zero_commission">Zero Commission</option>
+                  <option value="us_equity_zero_comm_reg">US Equity Zero-Comm + SEC/TAF</option>
                 </select>
               </label>
               <label style={{ fontSize: 11 }}>
@@ -1423,6 +1424,118 @@ export function IdeWorkspace() {
                   }
                   style={{ width: 58, marginLeft: 5 }}
                 />
+              </label>
+              <label
+                style={{ fontSize: 11 }}
+                title="Historical bar price normalization mode across splits and dividends"
+              >
+                Norm
+                <select
+                  aria-label="Data normalization mode"
+                  value={execCfg.data_normalization ?? "raw"}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      data_normalization: e.target.value as
+                        | "raw"
+                        | "split_adjusted"
+                        | "adjusted"
+                        | "total_return",
+                    })
+                  }
+                  style={{ marginLeft: 4 }}
+                >
+                  <option value="raw">Raw</option>
+                  <option value="split_adjusted">Split Adjusted</option>
+                  <option value="adjusted">Adjusted</option>
+                  <option value="total_return">Total Return</option>
+                </select>
+              </label>
+              <label
+                style={{ fontSize: 11 }}
+                title="Market impact model: fixed bps or Almgren-Chriss square-root ADV"
+              >
+                Impact
+                <select
+                  aria-label="Slippage model"
+                  value={execCfg.slippage_model?.mode ?? "fixed_bps"}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      slippage_model:
+                        e.target.value === "square_root_adv"
+                          ? {
+                              mode: "square_root_adv",
+                              impact_coeff: 0.5,
+                              adv_lookback_bars: 20,
+                              max_bar_participation_pct: 0.1,
+                            }
+                          : { mode: "fixed_bps" },
+                    })
+                  }
+                  style={{ marginLeft: 4 }}
+                >
+                  <option value="fixed_bps">Fixed Bps</option>
+                  <option value="square_root_adv">Sqrt(Q/ADV)</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.allow_extended_hours)}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, allow_extended_hours: e.target.checked })
+                  }
+                />
+                ETH
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enforce_t1_settlement)}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      enforce_t1_settlement: e.target.checked,
+                      enforce_gfv_block: e.target.checked,
+                    })
+                  }
+                />
+                T+1/GFV
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enforce_pdt)}
+                  onChange={(e) => setExecCfg({ ...execCfg, enforce_pdt: e.target.checked })}
+                />
+                PDT
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enforce_reg_t_eod)}
+                  onChange={(e) => setExecCfg({ ...execCfg, enforce_reg_t_eod: e.target.checked })}
+                />
+                Reg-T
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enforce_ssr)}
+                  onChange={(e) => setExecCfg({ ...execCfg, enforce_ssr: e.target.checked })}
+                />
+                SSR
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enable_us_reg_fees)}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, enable_us_reg_fees: e.target.checked })
+                  }
+                />
+                SEC/TAF
               </label>
               <label style={{ fontSize: 11 }}>
                 Benchmark

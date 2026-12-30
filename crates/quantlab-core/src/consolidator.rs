@@ -213,7 +213,9 @@ impl ConsolidatorRegistry {
             let emitted = match event {
                 MarketEvent::Bar(b) => c.update_bar(b),
                 MarketEvent::Tick(t) => c.update_tick(t),
-                MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => None,
+                MarketEvent::OrderBook(_)
+                | MarketEvent::OptionChain(_)
+                | MarketEvent::TradingHalt { .. } => None,
             };
             if let Some(bar) = emitted {
                 out.push(ConsolidatedBarEvent {

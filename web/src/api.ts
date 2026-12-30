@@ -8,7 +8,17 @@ export type BrokeragePreset =
   | "binance_spot"
   | "binance_futures"
   | "hft_maker_rebate"
-  | "zero_commission";
+  | "zero_commission"
+  | "us_equity_zero_comm_reg";
+export type DataNormalizationMode = "raw" | "split_adjusted" | "adjusted" | "total_return";
+export type SlippageModel =
+  | { mode: "fixed_bps" }
+  | {
+      mode: "square_root_adv";
+      impact_coeff?: number;
+      adv_lookback_bars?: number;
+      max_bar_participation_pct?: number | null;
+    };
 export type AccountType = "margin" | "cash";
 export type BarFillMode = "next_bar_open" | "same_bar_close";
 export type ExecutionVenue =
@@ -289,6 +299,9 @@ export interface DatasetInfo {
   warnings: string[];
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
+  fundamentals?: Record<string, unknown>[];
+  earnings_events?: Record<string, unknown>[];
+  constituent_windows?: Record<string, { start_ts_ns: number; end_ts_ns?: number | null }>;
 }
 
 export interface Bar {
@@ -346,6 +359,17 @@ export interface ExecutionConfig {
   auto_fx_sweep?: boolean;
   fx_spread_bps?: number;
   fx_borrow_apr_bps?: number;
+  data_normalization?: DataNormalizationMode;
+  slippage_model?: SlippageModel;
+  allow_extended_hours?: boolean;
+  enforce_t1_settlement?: boolean;
+  allow_unsettled_buys?: boolean;
+  enforce_gfv_block?: boolean;
+  enforce_pdt?: boolean;
+  enforce_reg_t_eod?: boolean;
+  enforce_ssr?: boolean;
+  enable_us_reg_fees?: boolean;
+  commission_per_share?: number;
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
@@ -503,6 +527,36 @@ export interface BacktestMetrics {
   cash_balances?: Record<string, number>;
   portfolio_greeks?: PortfolioGreeks | null;
   stress_margin_req?: number;
+  equity_attribution?: EquityAttributionReport | null;
+}
+
+export interface BrinsonSectorAttributionRow {
+  sector: string;
+  portfolio_weight_pct: number;
+  benchmark_weight_pct: number;
+  portfolio_return_pct: number;
+  benchmark_return_pct: number;
+  allocation_effect_pct: number;
+  selection_effect_pct: number;
+  interaction_effect_pct: number;
+  total_active_effect_pct: number;
+}
+
+export interface EquityAttributionReport {
+  long_realized_pnl: number;
+  short_realized_pnl: number;
+  long_trades: number;
+  short_trades: number;
+  long_win_rate_pct: number;
+  short_win_rate_pct: number;
+  avg_gross_exposure_pct: number;
+  avg_net_exposure_pct: number;
+  max_gross_exposure_pct: number;
+  annualized_turnover_pct: number;
+  tracking_error_pct?: number | null;
+  active_share_pct?: number | null;
+  total_active_return_pct?: number | null;
+  brinson_sectors: BrinsonSectorAttributionRow[];
 }
 
 export interface EquityPoint {
@@ -886,7 +940,34 @@ export type FactorPreset =
   | "rsi"
   | "realized_volatility"
   | "volume_shock"
-  | "vwap_deviation";
+  | "vwap_deviation"
+  | "momentum_12m_1m"
+  | "short_term_reversal"
+  | "low_beta"
+  | "idiosyncratic_volatility"
+  | "value_earnings_yield"
+  | "value_book_to_market"
+  | "quality_roe"
+  | "free_cash_flow_yield"
+  | "earnings_surprise_pead";
+
+export type WinsorizeMode =
+  | { mode: "none" }
+  | { mode: "mad"; k?: number }
+  | { mode: "percentile"; lo?: number; hi?: number };
+
+export type CompositeWeightMode =
+  | "equal_weight"
+  | "rank_average"
+  | "ic_weighted"
+  | "ic_ir_weighted"
+  | "custom";
+
+export interface CompositeFactorSpec {
+  factors: FactorPreset[];
+  weight_mode: CompositeWeightMode;
+  custom_weights?: number[];
+}
 
 export interface PeriodICStats {
   period: number;
@@ -904,6 +985,9 @@ export interface PeriodICStats {
   long_short_cumulative: [number, number][];
   mean_turnover: number;
   mean_turnover_pct: number;
+  fama_macbeth_mean_premium?: number;
+  fama_macbeth_t_stat?: number;
+  fama_macbeth_newey_west_t_stat?: number;
 }
 
 export interface FactorTearsheetReport {
@@ -917,7 +1001,60 @@ export interface FactorTearsheetReport {
   quantiles: number;
   observations: number;
   factor_autocorr_lag1: number;
+  neutralized?: boolean;
+  factor_weights?: Record<string, number>;
   by_period: Record<string, PeriodICStats>;
+}
+
+export type EquityMandateMode =
+  | "long_only"
+  | "dollar_neutral_long_short"
+  | "active_extension_13030"
+  | "benchmark_relative";
+
+export interface EquityBasketAssetInput {
+  symbol: string;
+  alpha: number;
+  beta?: number;
+  sector?: string;
+  adv_usd?: number | null;
+  prev_weight?: number;
+  benchmark_weight?: number;
+  volatility?: number;
+}
+
+export interface EquityBasketOptimizeRequest {
+  mandate: EquityMandateMode;
+  assets: EquityBasketAssetInput[];
+  risk_aversion?: number;
+  capital_usd?: number;
+  gross_leverage?: number;
+  min_weight?: number;
+  max_weight?: number;
+  max_sector_net_weight?: number;
+  max_sector_gross_weight?: number;
+  min_portfolio_beta?: number | null;
+  max_portfolio_beta?: number | null;
+  turnover_penalty?: number;
+  max_adv_pct?: number | null;
+}
+
+export interface EquityBasketOptimizeResult {
+  mandate: EquityMandateMode;
+  weights: Record<string, number>;
+  sector_net_exposures: Record<string, number>;
+  sector_gross_exposures: Record<string, number>;
+  gross_exposure: number;
+  net_exposure: number;
+  long_exposure: number;
+  short_exposure: number;
+  portfolio_beta: number;
+  expected_alpha: number;
+  estimated_turnover: number;
+  estimated_tracking_error: number;
+  iterations: number;
+  converged: boolean;
+  warnings: string[];
 }
 
 export type OptimizationJobStatus =
@@ -1456,6 +1593,26 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  getDatasetFundamentals: (name: string) =>
+    req<{
+      dataset: string;
+      fundamentals: Record<string, unknown>[];
+      earnings_events: Record<string, unknown>[];
+      constituent_windows: Record<string, { start_ts_ns: number; end_ts_ns?: number | null }>;
+    }>(`/api/datasets/${encodeURIComponent(name)}/fundamentals`),
+  updateDatasetFundamentals: (
+    name: string,
+    body: {
+      fundamentals: Record<string, unknown>[];
+      earnings_events: Record<string, unknown>[];
+      constituent_windows?: Record<string, { start_ts_ns: number; end_ts_ns?: number | null }>;
+    }
+  ) =>
+    req<DatasetInfo>(`/api/datasets/${encodeURIComponent(name)}/fundamentals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   downloadDatasetCsv: async (name: string): Promise<string> => {
     return downloadAuthenticatedFile(
       `/api/datasets/${encodeURIComponent(name)}/export`,
@@ -1645,6 +1802,12 @@ export const api = {
     zscore_normalize?: boolean;
     periods: number[];
     quantiles: number;
+    composite?: CompositeFactorSpec;
+    winsorize?: WinsorizeMode;
+    neutralize_sector?: boolean;
+    neutralize_log_mcap?: boolean;
+    neutralize_beta?: boolean;
+    neutralize_ridge_lambda?: number;
   }) =>
     req<FactorTearsheetReport>("/api/research/factor-tearsheet", {
       method: "POST",
@@ -1685,6 +1848,13 @@ export const api = {
     risk_free_rate_ann?: number;
   }) =>
     req<PortfolioCombineResult>("/api/portfolio/combine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  optimizeEquityBasket: (body: EquityBasketOptimizeRequest) =>
+    req<EquityBasketOptimizeResult>("/api/portfolio/equity-optimize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

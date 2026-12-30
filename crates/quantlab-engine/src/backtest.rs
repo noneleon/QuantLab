@@ -193,9 +193,12 @@ pub fn run_backtest(
     let mut microstructure = MicrostructureRegistry::new();
     let mut consolidators = ConsolidatorRegistry::new();
     let mut schedules: Vec<(usize, String)> = Vec::new();
-    let mut primitives = SessionPrimitives::new(
-        Some(project_dir.to_path_buf()),
-        ExchangeCalendar::default_for_asset_class(dataset_info.asset_class),
+    let active_cal = ExchangeCalendar::default_for_asset_class(dataset_info.asset_class);
+    let mut primitives = SessionPrimitives::new(Some(project_dir.to_path_buf()), active_cal);
+    primitives.attach_pit_metadata(
+        dataset_info.fundamentals.clone(),
+        dataset_info.earnings_events.clone(),
+        dataset_info.constituent_windows.clone(),
     );
     let mut portfolio = PortfolioAccountant::with_config(
         exec_cfg.initial_cash,
@@ -206,10 +209,19 @@ pub fn run_backtest(
         exec_cfg.auto_fx_sweep,
         exec_cfg.fx_spread_bps,
         exec_cfg.fx_borrow_apr_bps,
+    )
+    .with_equity_rules(
+        active_cal,
+        exec_cfg.enforce_t1_settlement,
+        exec_cfg.allow_unsettled_buys,
+        exec_cfg.enforce_gfv_block,
+        exec_cfg.enforce_pdt,
     );
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
+    matcher.exchange_calendar = active_cal;
+    matcher.active_resolution = Some(dataset_info.resolution);
     let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
@@ -273,6 +285,13 @@ pub fn run_backtest(
     let warmup_bars = exec_cfg.warmup_bars;
     let progress_stride = (total_events / 25).max(1);
     let mut invested_events = 0usize;
+    let mut sum_gross_exp_pct = 0.0_f64;
+    let mut sum_net_exp_pct = 0.0_f64;
+    let mut max_gross_exp_pct = 0.0_f64;
+    let mut symbol_abs_mv_sum: HashMap<String, f64> = HashMap::new();
+    let mut prev_rth_date: Option<chrono::NaiveDate> = None;
+    let mut last_reg_t_date: Option<chrono::NaiveDate> = None;
+    let mut first_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(100_000);
     tracker.reset_clock();
 
@@ -282,6 +301,7 @@ pub fn run_backtest(
         let sym = event.symbol().to_uppercase();
         let px = event.last_price();
         let is_warming_up = idx < warmup_bars;
+        portfolio.settle_due_cash(ts_ns);
 
         // 1. Accrue daily margin-loan & short-borrow financing carry across UTC day boundaries
         let cur_utc_day = ts_ns.div_euclid(86_400_000_000_000);
@@ -316,6 +336,54 @@ pub fn run_backtest(
                             *b0 /= *ratio;
                         }
                     }
+                    if matches!(
+                        exec_cfg.data_normalization,
+                        quantlab_core::DataNormalizationMode::SplitAdjusted
+                            | quantlab_core::DataNormalizationMode::Adjusted
+                            | quantlab_core::DataNormalizationMode::TotalReturn
+                    ) {
+                        primitives
+                            .shared_history
+                            .write()
+                            .apply_split(&ca_sym, *ratio);
+                        indicators.apply_split(&ca_sym, *ratio);
+                    }
+                }
+                CorporateActionKind::Dividend { cash_per_share }
+                    if cash_per_share.is_finite() && *cash_per_share > 0.0 =>
+                {
+                    let ref_px = if sym == ca_sym && px.is_finite() && px > 0.0 {
+                        Some(px)
+                    } else {
+                        last_prices.get(&ca_sym).copied()
+                    };
+                    if matches!(
+                        exec_cfg.data_normalization,
+                        quantlab_core::DataNormalizationMode::Adjusted
+                            | quantlab_core::DataNormalizationMode::TotalReturn
+                    ) {
+                        if let Some(&lp) = last_prices.get(&ca_sym) {
+                            if lp > *cash_per_share {
+                                let factor = ((lp - *cash_per_share) / lp).clamp(0.01, 1.0);
+                                primitives
+                                    .shared_history
+                                    .write()
+                                    .apply_dividend_adjustment(&ca_sym, factor);
+                                indicators.apply_price_factor(&ca_sym, factor);
+                            }
+                        }
+                    }
+                    if exec_cfg.data_normalization
+                        == quantlab_core::DataNormalizationMode::TotalReturn
+                    {
+                        if let Some(rp) = ref_px {
+                            if let Some(msg) =
+                                portfolio.reinvest_dividend_shares(&ca_sym, *cash_per_share, rp)
+                            {
+                                push_log(&mut logs, ca.ts_ns, "INFO", msg, stream_tx, &id);
+                            }
+                        }
+                    }
                 }
                 CorporateActionKind::FuturesRoll { price_offset, .. }
                     if price_offset.is_finite() =>
@@ -329,8 +397,47 @@ pub fn run_backtest(
                         }
                     }
                 }
+                CorporateActionKind::Delisting { .. } => {
+                    indicators.remove_symbol(&ca_sym);
+                    primitives.active_universe.remove(&ca_sym);
+                    primitives.shared_history.write().remove_symbol(&ca_sym);
+                    last_prices.remove(&ca_sym);
+                }
+                CorporateActionKind::SymbolRename { new_symbol } => {
+                    let target = new_symbol.trim().to_uppercase();
+                    if !target.is_empty() && target != ca_sym {
+                        indicators.rename_symbol(&ca_sym, &target);
+                        primitives
+                            .shared_history
+                            .write()
+                            .rename_symbol(&ca_sym, &target);
+                        if let Some(lp) = last_prices.remove(&ca_sym) {
+                            last_prices.insert(target.clone(), lp);
+                        }
+                        if primitives.active_universe.remove(&ca_sym) {
+                            primitives.active_universe.insert(target);
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+
+        if let MarketEvent::TradingHalt {
+            symbol,
+            halted,
+            reason,
+            ..
+        } = event
+        {
+            let _ = matcher.match_resting_orders(event, &risk, &mut portfolio);
+            let msg = if *halted {
+                format!("[TRADING_HALT] {symbol} halted: {reason}")
+            } else {
+                format!("[TRADING_RESUME] {symbol} resumed")
+            };
+            push_log(&mut logs, ts_ns, "WARN", msg, stream_tx, &id);
+            continue;
         }
 
         last_prices.insert(sym.clone(), px);
@@ -409,14 +516,39 @@ pub fn run_backtest(
                 last_prices.insert(ch.underlying.to_uppercase(), ch.underlying_price);
                 None
             }
+            MarketEvent::TradingHalt { .. } => None,
         };
 
         // Evaluate declarative Rust-side ONNX feature bindings natively without IPC overhead
         primitives.evaluate_onnx_bindings(&sym, px, &microstructure, &mut indicators);
 
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
+        let cur_session_date = active_cal.session_date(ts_ns);
+        let cur_session_kind = active_cal.classify_session(ts_ns);
+        if exec_cfg.enforce_reg_t_eod {
+            if let Some(prev_dt) = prev_rth_date {
+                if cur_session_date > prev_dt && last_reg_t_date != Some(prev_dt) {
+                    if let Some(call_msg) = portfolio.check_reg_t_eod(ts_ns) {
+                        push_log(&mut logs, ts_ns, "RISK", call_msg, stream_tx, &id);
+                    }
+                    last_reg_t_date = Some(prev_dt);
+                }
+            }
+        }
         let resting_fills = matcher.match_resting_orders(event, &risk, &mut portfolio);
         portfolio.mark_to_market(&last_prices);
+        if exec_cfg.enforce_reg_t_eod
+            && matcher.is_session_close_bar(ts_ns)
+            && last_reg_t_date != Some(cur_session_date)
+        {
+            if let Some(call_msg) = portfolio.check_reg_t_eod(ts_ns) {
+                push_log(&mut logs, ts_ns, "RISK", call_msg, stream_tx, &id);
+            }
+            last_reg_t_date = Some(cur_session_date);
+        }
+        if cur_session_kind == quantlab_core::TradingSessionKind::Regular {
+            prev_rth_date = Some(cur_session_date);
+        }
 
         for (ord, fill) in resting_fills {
             algo_scheduler.on_child_fill(
@@ -481,7 +613,9 @@ pub fn run_backtest(
             let mkt_vol = match event {
                 MarketEvent::Bar(b) => b.volume,
                 MarketEvent::Tick(t) => t.size,
-                MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => 0.0,
+                MarketEvent::OrderBook(_)
+                | MarketEvent::OptionChain(_)
+                | MarketEvent::TradingHalt { .. } => 0.0,
             };
             let (algo_children, algo_cancels) = algo_scheduler.on_market_event(
                 ts_ns,
@@ -551,6 +685,7 @@ pub fn run_backtest(
                     MarketEvent::OptionChain(ch) => {
                         actions.extend(runtime.on_option_chain(ch, &view)?)
                     }
+                    MarketEvent::TradingHalt { .. } => {}
                 }
             }
 
@@ -614,11 +749,31 @@ pub fn run_backtest(
             &id,
         )?;
 
+        if px.is_finite() && px > 0.0 {
+            first_prices.entry(sym.clone()).or_insert(px);
+        }
         portfolio.mark_to_market(&last_prices);
         let end_snap = portfolio.snapshot(ts_ns);
         risk.update_equity(end_snap.equity);
         if !end_snap.positions.is_empty() {
             invested_events += 1;
+        }
+        if end_snap.equity > 1e-6 {
+            let mut gross_mv = 0.0_f64;
+            let mut net_mv = 0.0_f64;
+            for (sym_k, p) in &end_snap.positions {
+                let abs_mv = p.market_value.abs();
+                gross_mv += abs_mv;
+                net_mv += p.market_value;
+                *symbol_abs_mv_sum.entry(sym_k.clone()).or_insert(0.0) += abs_mv;
+            }
+            let g_pct = (gross_mv / end_snap.equity) * 100.0;
+            let n_pct = (net_mv / end_snap.equity) * 100.0;
+            sum_gross_exp_pct += g_pct;
+            sum_net_exp_pct += n_pct;
+            if g_pct > max_gross_exp_pct {
+                max_gross_exp_pct = g_pct;
+            }
         }
 
         let bench_val = last_prices.get(&primary_symbol).copied().map(|p| {
@@ -795,6 +950,38 @@ pub fn run_backtest(
     } else {
         None
     };
+    let denom_events = total_events.max(1) as f64;
+    let mut symbol_sectors: HashMap<String, String> = HashMap::new();
+    for rec in &dataset_info.fundamentals {
+        symbol_sectors
+            .entry(rec.symbol.trim().to_uppercase())
+            .or_insert_with(|| rec.sector.as_str().to_string());
+    }
+    let mut symbol_returns: HashMap<String, f64> = HashMap::new();
+    for (sym_k, &p0) in &first_prices {
+        if let Some(&p1) = last_prices.get(sym_k) {
+            if p0 > 1e-12 && p1.is_finite() {
+                symbol_returns.insert(sym_k.clone(), (p1 - p0) / p0);
+            }
+        }
+    }
+    let symbol_avg_abs_mv: HashMap<String, f64> = symbol_abs_mv_sum
+        .into_iter()
+        .map(|(k, v)| (k, v / denom_events))
+        .collect();
+    metrics.equity_attribution = Some(crate::analytics::compute_equity_attribution_with_open(
+        &round_trips,
+        &final_metrics_snap.positions,
+        &symbol_avg_abs_mv,
+        &raw_equity,
+        exec_cfg.initial_cash,
+        metrics.turnover,
+        sum_gross_exp_pct / denom_events,
+        sum_net_exp_pct / denom_events,
+        max_gross_exp_pct,
+        &symbol_sectors,
+        &symbol_returns,
+    ));
 
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)

@@ -107,7 +107,9 @@ pub fn run_quantbook_research(
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
 
@@ -398,6 +400,16 @@ pub enum FactorPreset {
     RealizedVolatility,
     VolumeShock,
     VwapDeviation,
+    #[serde(rename = "momentum_12m_1m")]
+    Momentum12m1m,
+    ShortTermReversal,
+    LowBeta,
+    IdiosyncraticVolatility,
+    ValueEarningsYield,
+    ValueBookToMarket,
+    QualityRoe,
+    FreeCashFlowYield,
+    EarningsSurprisePead,
 }
 
 impl FactorPreset {
@@ -409,8 +421,63 @@ impl FactorPreset {
             Self::RealizedVolatility => "realized_volatility",
             Self::VolumeShock => "volume_shock",
             Self::VwapDeviation => "vwap_deviation",
+            Self::Momentum12m1m => "momentum_12m_1m",
+            Self::ShortTermReversal => "short_term_reversal",
+            Self::LowBeta => "low_beta",
+            Self::IdiosyncraticVolatility => "idiosyncratic_volatility",
+            Self::ValueEarningsYield => "value_earnings_yield",
+            Self::ValueBookToMarket => "value_book_to_market",
+            Self::QualityRoe => "quality_roe",
+            Self::FreeCashFlowYield => "free_cash_flow_yield",
+            Self::EarningsSurprisePead => "earnings_surprise_pead",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WinsorizeMode {
+    #[default]
+    None,
+    Mad {
+        #[serde(default = "default_mad_k")]
+        k: f64,
+    },
+    Percentile {
+        #[serde(default = "default_pct_lo")]
+        lo: f64,
+        #[serde(default = "default_pct_hi")]
+        hi: f64,
+    },
+}
+
+fn default_mad_k() -> f64 {
+    3.5
+}
+fn default_pct_lo() -> f64 {
+    0.025
+}
+fn default_pct_hi() -> f64 {
+    0.975
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositeWeightMode {
+    #[default]
+    EqualWeight,
+    RankAverage,
+    IcWeighted,
+    IcIrWeighted,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CompositeFactorSpec {
+    pub factors: Vec<FactorPreset>,
+    pub weight_mode: CompositeWeightMode,
+    pub custom_weights: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +501,22 @@ pub struct FactorTearsheetRequest {
     pub periods: Vec<usize>,
     #[serde(default = "default_factor_quantiles")]
     pub quantiles: usize,
+    #[serde(default)]
+    pub composite: Option<CompositeFactorSpec>,
+    #[serde(default)]
+    pub winsorize: WinsorizeMode,
+    #[serde(default)]
+    pub neutralize_sector: bool,
+    #[serde(default)]
+    pub neutralize_log_mcap: bool,
+    #[serde(default)]
+    pub neutralize_beta: bool,
+    #[serde(default = "default_ridge_lambda")]
+    pub neutralize_ridge_lambda: f64,
+}
+
+fn default_ridge_lambda() -> f64 {
+    1e-4
 }
 
 fn default_factor_lookback() -> usize {
@@ -466,6 +549,12 @@ pub struct PeriodICStats {
     pub long_short_cumulative: Vec<(i64, f64)>,
     pub mean_turnover: f64,
     pub mean_turnover_pct: f64,
+    #[serde(default)]
+    pub fama_macbeth_mean_premium: f64,
+    #[serde(default)]
+    pub fama_macbeth_t_stat: f64,
+    #[serde(default)]
+    pub fama_macbeth_newey_west_t_stat: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +569,10 @@ pub struct FactorTearsheetReport {
     pub quantiles: usize,
     pub observations: usize,
     pub factor_autocorr_lag1: f64,
+    #[serde(default)]
+    pub neutralized: bool,
+    #[serde(default)]
+    pub factor_weights: BTreeMap<String, f64>,
     pub by_period: BTreeMap<usize, PeriodICStats>,
 }
 
@@ -552,7 +645,9 @@ fn extract_bars_by_symbol(events: &[MarketEvent]) -> BTreeMap<String, Vec<Bar>> 
                     .or_default()
                     .push(t);
             }
-            MarketEvent::OrderBook(_) | MarketEvent::OptionChain(_) => {}
+            MarketEvent::OrderBook(_)
+            | MarketEvent::OptionChain(_)
+            | MarketEvent::TradingHalt { .. } => {}
         }
     }
     for (sym, ticks) in ticks_by_sym {
@@ -586,7 +681,15 @@ fn extract_bars_by_symbol(events: &[MarketEvent]) -> BTreeMap<String, Vec<Bar>> 
     bars_by_sym
 }
 
-fn compute_factor_series(bars: &[Bar], factor: FactorPreset, lookback: usize) -> Vec<f64> {
+fn compute_factor_series(
+    symbol: &str,
+    bars: &[Bar],
+    factor: FactorPreset,
+    lookback: usize,
+    mkt_ret_by_ts: &HashMap<i64, f64>,
+    fundamentals: &[quantlab_core::EquityFundamentalRecord],
+    earnings: &[quantlab_core::EarningsEvent],
+) -> Vec<f64> {
     let n = bars.len();
     let lb = lookback.max(2);
     let mut out = vec![f64::NAN; n];
@@ -598,6 +701,149 @@ fn compute_factor_series(bars: &[Bar], factor: FactorPreset, lookback: usize) ->
                 let cur = bars[i].close;
                 if prev > 1e-12 && cur.is_finite() {
                     out[i] = (cur - prev) / prev;
+                }
+            }
+        }
+        FactorPreset::Momentum12m1m => {
+            let skip = (lb / 12).max(1).min(lb.saturating_sub(1));
+            for i in lb..n {
+                let prev = bars[i - lb].close;
+                let recent = bars[i - skip].close;
+                if prev > 1e-12 && recent.is_finite() {
+                    out[i] = (recent - prev) / prev;
+                }
+            }
+        }
+        FactorPreset::ShortTermReversal => {
+            for i in lb..n {
+                let prev = bars[i - lb].close;
+                let cur = bars[i].close;
+                if prev > 1e-12 && cur.is_finite() {
+                    out[i] = -((cur - prev) / prev);
+                }
+            }
+        }
+        FactorPreset::LowBeta | FactorPreset::IdiosyncraticVolatility => {
+            let mut rets = vec![f64::NAN; n];
+            for i in 1..n {
+                let p0 = bars[i - 1].close;
+                let p1 = bars[i].close;
+                if p0 > 1e-12 && p1.is_finite() {
+                    rets[i] = (p1 - p0) / p0;
+                }
+            }
+            for (i, slot) in out.iter_mut().enumerate().take(n).skip(lb) {
+                let mut asset_r = Vec::with_capacity(lb);
+                let mut mkt_r = Vec::with_capacity(lb);
+                for j in (i + 1 - lb)..=i {
+                    if let (true, Some(&mr)) =
+                        (rets[j].is_finite(), mkt_ret_by_ts.get(&bars[j].ts_ns))
+                    {
+                        if mr.is_finite() {
+                            asset_r.push(rets[j]);
+                            mkt_r.push(mr);
+                        }
+                    }
+                }
+                if asset_r.len() >= 3 {
+                    let ma = sample_mean(&asset_r);
+                    let mm = sample_mean(&mkt_r);
+                    let var_m: f64 = mkt_r.iter().map(|x| (x - mm).powi(2)).sum();
+                    let cov_am: f64 = asset_r
+                        .iter()
+                        .zip(&mkt_r)
+                        .map(|(a, m)| (a - ma) * (m - mm))
+                        .sum();
+                    let beta = if var_m > 1e-15 { cov_am / var_m } else { 1.0 };
+                    if factor == FactorPreset::LowBeta {
+                        *slot = -beta;
+                    } else {
+                        let intercept = ma - beta * mm;
+                        let resid: Vec<f64> = asset_r
+                            .iter()
+                            .zip(&mkt_r)
+                            .map(|(a, m)| a - (intercept + beta * m))
+                            .collect();
+                        *slot = -sample_std_n1(&resid);
+                    }
+                }
+            }
+        }
+        FactorPreset::ValueEarningsYield => {
+            for (i, b) in bars.iter().enumerate() {
+                if let Some(rec) =
+                    quantlab_core::latest_pit_fundamental(fundamentals, symbol, b.ts_ns)
+                {
+                    if let Some(pe) = rec.pe_ratio {
+                        if pe.is_finite() && pe.abs() > 1e-6 {
+                            out[i] = 1.0 / pe;
+                        }
+                    }
+                }
+            }
+        }
+        FactorPreset::ValueBookToMarket => {
+            for (i, b) in bars.iter().enumerate() {
+                if let Some(rec) =
+                    quantlab_core::latest_pit_fundamental(fundamentals, symbol, b.ts_ns)
+                {
+                    if let Some(pb) = rec.pb_ratio {
+                        if pb.is_finite() && pb.abs() > 1e-6 {
+                            out[i] = 1.0 / pb;
+                        }
+                    }
+                }
+            }
+        }
+        FactorPreset::QualityRoe => {
+            for (i, b) in bars.iter().enumerate() {
+                if let Some(rec) =
+                    quantlab_core::latest_pit_fundamental(fundamentals, symbol, b.ts_ns)
+                {
+                    if let Some(roe) = rec.roe {
+                        if roe.is_finite() {
+                            out[i] = roe;
+                        }
+                    }
+                }
+            }
+        }
+        FactorPreset::FreeCashFlowYield => {
+            for (i, b) in bars.iter().enumerate() {
+                if let Some(rec) =
+                    quantlab_core::latest_pit_fundamental(fundamentals, symbol, b.ts_ns)
+                {
+                    if let Some(fcf) = rec.fcf_yield {
+                        if fcf.is_finite() {
+                            out[i] = fcf;
+                        }
+                    }
+                }
+            }
+        }
+        FactorPreset::EarningsSurprisePead => {
+            let sym = symbol.trim().to_uppercase();
+            for (i, b) in bars.iter().enumerate() {
+                if let Some(ev) = earnings
+                    .iter()
+                    .filter(|e| {
+                        e.announce_ts_ns <= b.ts_ns && e.symbol.trim().eq_ignore_ascii_case(&sym)
+                    })
+                    .max_by_key(|e| e.announce_ts_ns)
+                {
+                    let sp = ev
+                        .surprise_pct
+                        .or_else(|| match (ev.eps_actual, ev.eps_estimate) {
+                            (Some(a), Some(est)) if est.abs() > 1e-9 => {
+                                Some(((a - est) / est.abs()) * 100.0)
+                            }
+                            _ => None,
+                        });
+                    if let Some(val) = sp {
+                        if val.is_finite() {
+                            out[i] = val;
+                        }
+                    }
                 }
             }
         }
@@ -675,11 +921,248 @@ fn compute_factor_series(bars: &[Bar], factor: FactorPreset, lookback: usize) ->
     out
 }
 
-/// Computes an Alphalens-style cross-sectional factor tearsheet over one multi-symbol dataset
-/// or a basket of datasets.
+fn median_of(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let mut s = xs.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let m = s.len() / 2;
+    if s.len() % 2 == 1 {
+        s[m]
+    } else {
+        0.5 * (s[m - 1] + s[m])
+    }
+}
+
+/// Clips cross-sectional outliers via MAD (`median +/- k * 1.4826 * MAD`) or empirical quantiles.
+pub fn winsorize_cross_section(vals: &mut [f64], mode: WinsorizeMode) {
+    let valid: Vec<f64> = vals.iter().copied().filter(|x| x.is_finite()).collect();
+    if valid.len() < 3 {
+        return;
+    }
+    match mode {
+        WinsorizeMode::None => {}
+        WinsorizeMode::Mad { k } => {
+            let k_eff = k.max(0.5);
+            let med = median_of(&valid);
+            let abs_devs: Vec<f64> = valid.iter().map(|v| (v - med).abs()).collect();
+            let mad = median_of(&abs_devs) * 1.4826;
+            if mad > 1e-12 {
+                let lo = med - k_eff * mad;
+                let hi = med + k_eff * mad;
+                for v in vals.iter_mut() {
+                    if v.is_finite() {
+                        *v = v.clamp(lo, hi);
+                    }
+                }
+            }
+        }
+        WinsorizeMode::Percentile { lo, hi } => {
+            let mut s = valid;
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = s.len();
+            let lo_idx = ((lo.clamp(0.0, 0.49) * (n - 1) as f64).round() as usize).min(n - 1);
+            let hi_idx = ((hi.clamp(0.51, 1.0) * (n - 1) as f64).round() as usize).min(n - 1);
+            let lo_v = s[lo_idx];
+            let hi_v = s[hi_idx];
+            for v in vals.iter_mut() {
+                if v.is_finite() {
+                    *v = v.clamp(lo_v, hi_v);
+                }
+            }
+        }
+    }
+}
+
+/// Solves cross-sectional ridge/OLS residualization: `f_perp = f - X (X^T X + lambda I)^-1 X^T f`.
+pub fn neutralize_cross_section_ols(
+    f_vals: &[f64],
+    design_rows: &[Vec<f64>],
+    ridge_lambda: f64,
+) -> Vec<f64> {
+    let n = f_vals.len();
+    if n < 3 || design_rows.len() != n {
+        return f_vals.to_vec();
+    }
+    let p = design_rows[0].len();
+    if p == 0 || n <= p {
+        return f_vals.to_vec();
+    }
+    let mut x = nalgebra::DMatrix::<f64>::zeros(n, p);
+    let mut y = nalgebra::DVector::<f64>::zeros(n);
+    for i in 0..n {
+        y[i] = f_vals[i];
+        for j in 0..p {
+            x[(i, j)] = design_rows[i][j];
+        }
+    }
+    let xt = x.transpose();
+    let mut xtx = &xt * &x;
+    let lam = ridge_lambda.max(1e-8);
+    for j in 0..p {
+        xtx[(j, j)] += lam;
+    }
+    let xty = &xt * &y;
+    let Some(beta) = xtx.lu().solve(&xty) else {
+        return f_vals.to_vec();
+    };
+    let resid = y - x * beta;
+    resid.iter().copied().collect()
+}
+
+/// Computes Fama-MacBeth cross-sectional risk-premium mean, OLS t-stat, and Newey-West HAC t-stat.
+pub fn compute_fama_macbeth(slopes: &[f64], lags: usize) -> (f64, f64, f64) {
+    let n = slopes.len();
+    if n < 2 {
+        return (sample_mean(slopes), 0.0, 0.0);
+    }
+    let mean = sample_mean(slopes);
+    let sd = sample_std_n1(slopes);
+    let t_stat = if sd > 1e-12 {
+        mean / (sd / (n as f64).sqrt())
+    } else {
+        0.0
+    };
+    let max_lag = lags.min(n.saturating_sub(1));
+    let gamma0: f64 = slopes.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / n as f64;
+    let mut lrv = gamma0;
+    for l in 1..=max_lag {
+        let mut g_l = 0.0;
+        for t in l..n {
+            g_l += (slopes[t] - mean) * (slopes[t - l] - mean);
+        }
+        g_l /= n as f64;
+        let w = 1.0 - (l as f64 / (max_lag as f64 + 1.0));
+        lrv += 2.0 * w * g_l;
+    }
+    let nw_se = (lrv.max(0.0) / n as f64).sqrt();
+    let nw_t = if nw_se > 1e-12 { mean / nw_se } else { t_stat };
+    (mean, t_stat, nw_t)
+}
+
+fn compute_market_returns_by_ts(bars_by_sym: &BTreeMap<String, Vec<Bar>>) -> HashMap<i64, f64> {
+    let mut sums: HashMap<i64, (f64, usize)> = HashMap::new();
+    for bars in bars_by_sym.values() {
+        for w in bars.windows(2) {
+            if w[0].close > 1e-12 && w[1].close.is_finite() {
+                let r = (w[1].close - w[0].close) / w[0].close;
+                let entry = sums.entry(w[1].ts_ns).or_insert((0.0, 0));
+                entry.0 += r;
+                entry.1 += 1;
+            }
+        }
+    }
+    sums.into_iter()
+        .map(|(ts, (s, c))| (ts, s / c.max(1) as f64))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_factor_panel_for_preset(
+    symbols: &[String],
+    bars_by_sym: &BTreeMap<String, Vec<Bar>>,
+    aligned_ts: &[i64],
+    preset: FactorPreset,
+    lookback: usize,
+    mkt_ret_by_ts: &HashMap<i64, f64>,
+    fundamentals: &[quantlab_core::EquityFundamentalRecord],
+    earnings: &[quantlab_core::EarningsEvent],
+) -> BTreeMap<String, Vec<f64>> {
+    let t_len = aligned_ts.len();
+    let mut panel: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for sym in symbols {
+        let bars = &bars_by_sym[sym];
+        let raw_f = compute_factor_series(
+            sym,
+            bars,
+            preset,
+            lookback,
+            mkt_ret_by_ts,
+            fundamentals,
+            earnings,
+        );
+        let fmap: HashMap<i64, f64> = bars
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.ts_ns, raw_f[i]))
+            .collect();
+        let fv: Vec<f64> = aligned_ts
+            .iter()
+            .map(|&ts| fmap.get(&ts).copied().unwrap_or(f64::NAN))
+            .collect();
+        panel.insert(sym.clone(), fv);
+    }
+    // Cross-sectional z-score per factor before composite blending
+    for t in 0..t_len {
+        let valid: Vec<f64> = symbols
+            .iter()
+            .map(|s| panel[s][t])
+            .filter(|x| x.is_finite())
+            .collect();
+        if valid.len() >= 2 {
+            let m = sample_mean(&valid);
+            let sd = sample_std_n1(&valid);
+            if sd > 1e-12 {
+                for s in symbols {
+                    let v = &mut panel.get_mut(s).unwrap()[t];
+                    if v.is_finite() {
+                        *v = (*v - m) / sd;
+                    }
+                }
+            }
+        }
+    }
+    panel
+}
+
+fn quick_mean_rank_ic(
+    symbols: &[String],
+    panel: &BTreeMap<String, Vec<f64>>,
+    price_panel: &BTreeMap<String, Vec<f64>>,
+    t_len: usize,
+    horizon: usize,
+) -> (f64, f64) {
+    let mut ics = Vec::new();
+    for t in 0..t_len.saturating_sub(horizon) {
+        let mut fv = Vec::new();
+        let mut rv = Vec::new();
+        for s in symbols {
+            let f = panel[s][t];
+            let p0 = price_panel[s][t];
+            let p1 = price_panel[s][t + horizon];
+            if f.is_finite() && p0.is_finite() && p1.is_finite() && p0 > 0.0 {
+                fv.push(f);
+                rv.push((p1 - p0) / p0);
+            }
+        }
+        if fv.len() >= 3 {
+            ics.push(spearman_rank_corr(&fv, &rv));
+        }
+    }
+    let m = sample_mean(&ics);
+    let sd = sample_std_n1(&ics);
+    let ir = if sd > 1e-12 { m / sd } else { 0.0 };
+    (m, ir)
+}
+
+/// Computes an Alphalens / Barra-style cross-sectional factor tearsheet over one multi-symbol
+/// dataset or a basket of datasets (without PIT fundamentals).
 pub fn run_factor_tearsheet(
     dataset_names: Vec<String>,
     events: &[MarketEvent],
+    req: &FactorTearsheetRequest,
+) -> Result<FactorTearsheetReport> {
+    run_factor_tearsheet_with_pit(dataset_names, events, &[], &[], req)
+}
+
+/// Computes a Barra-style neutralized multi-factor cross-sectional tearsheet with PIT
+/// fundamentals/earnings, MAD/percentile winsorization, ridge/OLS neutralization, and Fama-MacBeth.
+pub fn run_factor_tearsheet_with_pit(
+    dataset_names: Vec<String>,
+    events: &[MarketEvent],
+    fundamentals: &[quantlab_core::EquityFundamentalRecord],
+    earnings: &[quantlab_core::EarningsEvent],
     req: &FactorTearsheetRequest,
 ) -> Result<FactorTearsheetReport> {
     if events.is_empty() {
@@ -703,24 +1186,17 @@ pub fn run_factor_tearsheet(
             symbols.len()
         ));
     }
+    let mkt_ret_by_ts = compute_market_returns_by_ts(&bars_by_sym);
 
-    // Build per-symbol factor and close maps indexed by timestamp, then align on common timestamps.
     let mut ts_counts: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut factor_maps: BTreeMap<String, HashMap<i64, f64>> = BTreeMap::new();
     let mut price_maps: BTreeMap<String, HashMap<i64, f64>> = BTreeMap::new();
-
     for sym in &symbols {
         let bars = &bars_by_sym[sym];
-        let raw_f = compute_factor_series(bars, req.factor, lookback);
-        let mut fmap = HashMap::with_capacity(bars.len());
         let mut pmap = HashMap::with_capacity(bars.len());
-        for (i, b) in bars.iter().enumerate() {
+        for b in bars {
             *ts_counts.entry(b.ts_ns).or_insert(0) += 1;
-            let fv = raw_f[i] * direction;
-            fmap.insert(b.ts_ns, fv);
             pmap.insert(b.ts_ns, b.close);
         }
-        factor_maps.insert(sym.clone(), fmap);
         price_maps.insert(sym.clone(), pmap);
     }
 
@@ -737,19 +1213,256 @@ pub fn run_factor_tearsheet(
     }
 
     let t_len = aligned_ts.len();
-    let mut factor_panel: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut price_panel: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for sym in &symbols {
-        let fm = &factor_maps[sym];
         let pm = &price_maps[sym];
-        let mut fv = Vec::with_capacity(t_len);
-        let mut pv = Vec::with_capacity(t_len);
-        for &ts in &aligned_ts {
-            fv.push(fm.get(&ts).copied().unwrap_or(f64::NAN));
-            pv.push(pm.get(&ts).copied().unwrap_or(f64::NAN));
+        price_panel.insert(
+            sym.clone(),
+            aligned_ts
+                .iter()
+                .map(|&ts| pm.get(&ts).copied().unwrap_or(f64::NAN))
+                .collect(),
+        );
+    }
+
+    let mut factor_weights: BTreeMap<String, f64> = BTreeMap::new();
+    let (factor_label, mut factor_panel) = if let Some(ref comp) = req.composite {
+        if comp.factors.is_empty() {
+            return Err(anyhow!("Composite factor spec requires at least 1 factor"));
         }
-        factor_panel.insert(sym.clone(), fv);
-        price_panel.insert(sym.clone(), pv);
+        let mut panels = Vec::with_capacity(comp.factors.len());
+        for &fp in &comp.factors {
+            panels.push((
+                fp,
+                build_factor_panel_for_preset(
+                    &symbols,
+                    &bars_by_sym,
+                    &aligned_ts,
+                    fp,
+                    lookback,
+                    &mkt_ret_by_ts,
+                    fundamentals,
+                    earnings,
+                ),
+            ));
+        }
+        let k = panels.len();
+        let h_ref = periods[0].min(t_len.saturating_sub(1)).max(1);
+        let raw_weights: Vec<f64> = match comp.weight_mode {
+            CompositeWeightMode::EqualWeight | CompositeWeightMode::RankAverage => {
+                vec![1.0 / k as f64; k]
+            }
+            CompositeWeightMode::Custom => {
+                let mut ws: Vec<f64> = (0..k)
+                    .map(|i| comp.custom_weights.get(i).copied().unwrap_or(1.0))
+                    .collect();
+                let s: f64 = ws.iter().map(|w| w.abs()).sum();
+                if s > 1e-12 {
+                    for w in &mut ws {
+                        *w /= s;
+                    }
+                }
+                ws
+            }
+            CompositeWeightMode::IcWeighted => {
+                let ics: Vec<f64> = panels
+                    .iter()
+                    .map(|(_, p)| quick_mean_rank_ic(&symbols, p, &price_panel, t_len, h_ref).0)
+                    .collect();
+                let s: f64 = ics.iter().map(|v| v.abs()).sum();
+                if s > 1e-12 {
+                    ics.into_iter().map(|v| v / s).collect()
+                } else {
+                    vec![1.0 / k as f64; k]
+                }
+            }
+            CompositeWeightMode::IcIrWeighted => {
+                let irs: Vec<f64> = panels
+                    .iter()
+                    .map(|(_, p)| quick_mean_rank_ic(&symbols, p, &price_panel, t_len, h_ref).1)
+                    .collect();
+                let s: f64 = irs.iter().map(|v| v.abs()).sum();
+                if s > 1e-12 {
+                    irs.into_iter().map(|v| v / s).collect()
+                } else {
+                    vec![1.0 / k as f64; k]
+                }
+            }
+        };
+        for (i, (fp, _)) in panels.iter().enumerate() {
+            factor_weights.insert(fp.as_str().to_string(), raw_weights[i]);
+        }
+
+        let mut blended: BTreeMap<String, Vec<f64>> = symbols
+            .iter()
+            .map(|s| (s.clone(), vec![f64::NAN; t_len]))
+            .collect();
+        for t in 0..t_len {
+            let mut per_sym_ranks: Vec<Vec<f64>> = Vec::with_capacity(k);
+            if comp.weight_mode == CompositeWeightMode::RankAverage {
+                for (_, p) in &panels {
+                    let col: Vec<f64> = symbols
+                        .iter()
+                        .map(|s| if p[s][t].is_finite() { p[s][t] } else { 0.0 })
+                        .collect();
+                    per_sym_ranks.push(average_ranks(&col));
+                }
+            }
+            for (si, sym) in symbols.iter().enumerate() {
+                let mut acc = 0.0;
+                let mut w_sum = 0.0;
+                for (fi, (_, p)) in panels.iter().enumerate() {
+                    let val = if comp.weight_mode == CompositeWeightMode::RankAverage {
+                        per_sym_ranks[fi][si]
+                    } else {
+                        p[sym][t]
+                    };
+                    if val.is_finite() {
+                        acc += raw_weights[fi] * val;
+                        w_sum += raw_weights[fi].abs();
+                    }
+                }
+                if w_sum > 1e-12 {
+                    blended.get_mut(sym).unwrap()[t] = (acc / w_sum) * direction;
+                }
+            }
+        }
+        let label = format!(
+            "composite({})",
+            comp.factors
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        );
+        (label, blended)
+    } else {
+        factor_weights.insert(req.factor.as_str().to_string(), direction);
+        let mut single_panel: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for sym in &symbols {
+            let bars = &bars_by_sym[sym];
+            let raw_f = compute_factor_series(
+                sym,
+                bars,
+                req.factor,
+                lookback,
+                &mkt_ret_by_ts,
+                fundamentals,
+                earnings,
+            );
+            let fmap: HashMap<i64, f64> = bars
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.ts_ns, raw_f[i] * direction))
+                .collect();
+            single_panel.insert(
+                sym.clone(),
+                aligned_ts
+                    .iter()
+                    .map(|&ts| fmap.get(&ts).copied().unwrap_or(f64::NAN))
+                    .collect(),
+            );
+        }
+        (req.factor.as_str().to_string(), single_panel)
+    };
+
+    // Winsorize cross-sectionally
+    if req.winsorize != WinsorizeMode::None {
+        for t in 0..t_len {
+            let mut col: Vec<f64> = symbols.iter().map(|s| factor_panel[s][t]).collect();
+            winsorize_cross_section(&mut col, req.winsorize);
+            for (i, s) in symbols.iter().enumerate() {
+                factor_panel.get_mut(s).unwrap()[t] = col[i];
+            }
+        }
+    }
+
+    // Optional rolling beta panel for neutralization
+    let beta_panel: Option<BTreeMap<String, Vec<f64>>> = if req.neutralize_beta {
+        let mut bp = BTreeMap::new();
+        for sym in &symbols {
+            let bars = &bars_by_sym[sym];
+            let lb_s = compute_factor_series(
+                sym,
+                bars,
+                FactorPreset::LowBeta,
+                lookback,
+                &mkt_ret_by_ts,
+                fundamentals,
+                earnings,
+            );
+            let bmap: HashMap<i64, f64> = bars
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.ts_ns, -lb_s[i]))
+                .collect();
+            bp.insert(
+                sym.clone(),
+                aligned_ts
+                    .iter()
+                    .map(|&ts| bmap.get(&ts).copied().unwrap_or(1.0))
+                    .collect(),
+            );
+        }
+        Some(bp)
+    } else {
+        None
+    };
+
+    // Cross-sectional OLS/ridge neutralization against GICS sector dummies, ln(market_cap), and beta
+    let neutralized = req.neutralize_sector || req.neutralize_log_mcap || req.neutralize_beta;
+    if neutralized {
+        for t in 0..t_len {
+            let ts = aligned_ts[t];
+            let active_syms: Vec<&String> = symbols
+                .iter()
+                .filter(|s| factor_panel[*s][t].is_finite())
+                .collect();
+            if active_syms.len() < 4 {
+                continue;
+            }
+            let mut sector_list: Vec<String> = Vec::new();
+            if req.neutralize_sector {
+                let mut set = std::collections::BTreeSet::new();
+                for s in &active_syms {
+                    let sec = quantlab_core::latest_pit_fundamental(fundamentals, s, ts)
+                        .map(|r| r.sector.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".into());
+                    set.insert(sec);
+                }
+                sector_list = set.into_iter().collect();
+            }
+            let mut design: Vec<Vec<f64>> = Vec::with_capacity(active_syms.len());
+            let f_vals: Vec<f64> = active_syms.iter().map(|s| factor_panel[*s][t]).collect();
+            for s in &active_syms {
+                let mut row = Vec::new();
+                row.push(1.0); // intercept
+                if req.neutralize_sector && sector_list.len() > 1 {
+                    let sec = quantlab_core::latest_pit_fundamental(fundamentals, s, ts)
+                        .map(|r| r.sector.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".into());
+                    for label in sector_list.iter().skip(1) {
+                        row.push(if &sec == label { 1.0 } else { 0.0 });
+                    }
+                }
+                if req.neutralize_log_mcap {
+                    let mc = quantlab_core::latest_pit_fundamental(fundamentals, s, ts)
+                        .and_then(|r| r.market_cap)
+                        .filter(|&m| m > 0.0)
+                        .unwrap_or(1.0);
+                    row.push(mc.ln());
+                }
+                if let Some(ref bp) = beta_panel {
+                    let bv = bp[*s][t];
+                    row.push(if bv.is_finite() { bv } else { 1.0 });
+                }
+                design.push(row);
+            }
+            let resid = neutralize_cross_section_ols(&f_vals, &design, req.neutralize_ridge_lambda);
+            for (i, s) in active_syms.iter().enumerate() {
+                factor_panel.get_mut(*s).unwrap()[t] = resid[i];
+            }
+        }
     }
 
     if req.zscore_normalize {
@@ -801,6 +1514,7 @@ pub fn run_factor_tearsheet(
         let mut pearson_ics = Vec::new();
         let mut rank_ics = Vec::new();
         let mut rank_ic_pts = Vec::new();
+        let mut fm_slopes = Vec::new();
         let mut q_ret_buckets: Vec<Vec<f64>> = vec![Vec::new(); quantiles];
         let mut q_cum_state = vec![1.0_f64; quantiles];
         let mut q_cum_curves: Vec<Vec<(i64, f64)>> = vec![Vec::new(); quantiles];
@@ -833,6 +1547,19 @@ pub fn run_factor_tearsheet(
             let ric = spearman_rank_corr(&f_vals, &r_vals);
             rank_ics.push(ric);
             rank_ic_pts.push((ts, ric));
+
+            // Fama-MacBeth slope: OLS beta of forward return r_{t+h} on factor exposure f_t
+            let mf = sample_mean(&f_vals);
+            let mr = sample_mean(&r_vals);
+            let vf: f64 = f_vals.iter().map(|x| (x - mf).powi(2)).sum();
+            if vf > 1e-12 {
+                let cov_fr: f64 = f_vals
+                    .iter()
+                    .zip(&r_vals)
+                    .map(|(f, r)| (f - mf) * (r - mr))
+                    .sum();
+                fm_slopes.push(cov_fr / vf);
+            }
 
             let mut order: Vec<usize> = (0..f_vals.len()).collect();
             order.sort_by(|&a, &b| {
@@ -902,6 +1629,7 @@ pub fn run_factor_tearsheet(
             100.0 * (rank_ics.iter().filter(|&&x| x > 0.0).count() as f64) / (rank_ics.len() as f64)
         };
         let mean_to = sample_mean(&turnovers);
+        let (fm_mean, fm_t, fm_nw_t) = compute_fama_macbeth(&fm_slopes, h_val.clamp(1, 10));
 
         let roll_win = (rank_ic_pts.len() / 8).clamp(5, 20);
         let mut rolling_rank_ic = Vec::with_capacity(rank_ic_pts.len());
@@ -936,6 +1664,9 @@ pub fn run_factor_tearsheet(
                 long_short_cumulative: downsample_slice(&ls_cum, 400),
                 mean_turnover: mean_to,
                 mean_turnover_pct: mean_to * 100.0,
+                fama_macbeth_mean_premium: fm_mean,
+                fama_macbeth_t_stat: fm_t,
+                fama_macbeth_newey_west_t_stat: fm_nw_t,
             },
         );
     }
@@ -947,7 +1678,7 @@ pub fn run_factor_tearsheet(
     }
 
     Ok(FactorTearsheetReport {
-        factor: req.factor.as_str().to_string(),
+        factor: factor_label,
         lookback,
         direction,
         zscore_normalize: req.zscore_normalize,
@@ -957,6 +1688,8 @@ pub fn run_factor_tearsheet(
         quantiles,
         observations: t_len,
         factor_autocorr_lag1: sample_mean(&autocorrs),
+        neutralized,
+        factor_weights,
         by_period,
     })
 }
@@ -1013,6 +1746,12 @@ mod tests {
                 zscore_normalize: true,
                 periods: vec![1, 5],
                 quantiles: 3,
+                composite: None,
+                winsorize: WinsorizeMode::None,
+                neutralize_sector: false,
+                neutralize_log_mcap: false,
+                neutralize_beta: false,
+                neutralize_ridge_lambda: 1e-4,
             },
         )
         .unwrap();
@@ -1027,5 +1766,121 @@ mod tests {
         assert!(p1.long_short_mean_return > 0.0);
         assert!(p1.quantile_mean_returns[2] > p1.quantile_mean_returns[0]);
         assert!(p1.hit_rate_pct > 99.0);
+        assert!(p1.fama_macbeth_mean_premium > 0.0);
+    }
+
+    #[test]
+    fn barra_winsorize_ols_neutralization_and_composite_work_accurately() {
+        let mut vals = vec![1.0, 2.0, 2.5, 3.0, 100.0];
+        winsorize_cross_section(&mut vals, WinsorizeMode::Mad { k: 3.0 });
+        assert!(
+            vals[4] < 20.0,
+            "MAD winsorization must clip extreme outlier"
+        );
+
+        let (fm_m, fm_t, fm_nw) =
+            compute_fama_macbeth(&[0.01, 0.012, 0.009, 0.011, 0.013, 0.008], 2);
+        assert!(fm_m > 0.009);
+        assert!(fm_t > 5.0);
+        assert!(fm_nw > 5.0);
+
+        // Residual must be orthogonal to intercept and sector/size exposure
+        let f = vec![2.0, 4.0, 6.0, 8.0, 10.0, 12.0];
+        let x: Vec<Vec<f64>> = vec![
+            vec![1.0, 0.0, 1.0],
+            vec![1.0, 0.0, 2.0],
+            vec![1.0, 0.0, 3.0],
+            vec![1.0, 1.0, 1.0],
+            vec![1.0, 1.0, 2.0],
+            vec![1.0, 1.0, 3.0],
+        ];
+        let resid = neutralize_cross_section_ols(&f, &x, 1e-8);
+        let dot_intercept: f64 = resid.iter().sum();
+        assert!(dot_intercept.abs() < 1e-5);
+        let dot_sector: f64 = resid.iter().zip(&x).map(|(r, row)| r * row[1]).sum();
+        assert!(dot_sector.abs() < 1e-5);
+        let dot_size: f64 = resid.iter().zip(&x).map(|(r, row)| r * row[2]).sum();
+        assert!(dot_size.abs() < 1e-5);
+
+        // Composite factor with PEAD & ValueEarningsYield PIT records (interleaved across sectors)
+        let mut events = Vec::new();
+        let mut funds = Vec::new();
+        let mut earns = Vec::new();
+        let syms = [
+            ("A", 10.0, 15.0),
+            ("B", 20.0, 8.0),
+            ("C", 30.0, -5.0),
+            ("D", 40.0, -12.0),
+            ("E", 50.0, -20.0),
+            ("F", 60.0, -30.0),
+        ];
+        for (idx, &(s, pe, surp)) in syms.iter().enumerate() {
+            funds.push(quantlab_core::EquityFundamentalRecord {
+                symbol: s.into(),
+                report_period: "2026Q1".into(),
+                filing_ts_ns: 0,
+                market_cap: Some(1e10 * (idx as f64 + 1.0)),
+                sector: if idx % 2 == 0 {
+                    quantlab_core::GicsSector::InformationTechnology
+                } else {
+                    quantlab_core::GicsSector::Financials
+                },
+                pe_ratio: Some(pe),
+                ..Default::default()
+            });
+            earns.push(quantlab_core::EarningsEvent {
+                symbol: s.into(),
+                announce_ts_ns: 0,
+                surprise_pct: Some(surp),
+                ..Default::default()
+            });
+            let drift = 0.008 - idx as f64 * 0.003;
+            for t in 0..30i64 {
+                let px = 100.0 * (1.0 + drift).powi(t as i32);
+                events.push(MarketEvent::Bar(Bar {
+                    symbol: s.into(),
+                    ts_ns: (t + 1) * 86_400_000_000_000,
+                    open: px,
+                    high: px * 1.01,
+                    low: px * 0.99,
+                    close: px,
+                    volume: 1000.0,
+                }));
+            }
+        }
+        let rep = run_factor_tearsheet_with_pit(
+            vec!["pit-panel".into()],
+            &events,
+            &funds,
+            &earns,
+            &FactorTearsheetRequest {
+                dataset: Some("pit-panel".into()),
+                datasets: Vec::new(),
+                factor: FactorPreset::ValueEarningsYield,
+                lookback: 5,
+                direction: 1.0,
+                zscore_normalize: true,
+                periods: vec![1],
+                quantiles: 3,
+                composite: Some(CompositeFactorSpec {
+                    factors: vec![
+                        FactorPreset::ValueEarningsYield,
+                        FactorPreset::EarningsSurprisePead,
+                    ],
+                    weight_mode: CompositeWeightMode::EqualWeight,
+                    custom_weights: Vec::new(),
+                }),
+                winsorize: WinsorizeMode::Percentile { lo: 0.05, hi: 0.95 },
+                neutralize_sector: true,
+                neutralize_log_mcap: false,
+                neutralize_beta: false,
+                neutralize_ridge_lambda: 1e-4,
+            },
+        )
+        .unwrap();
+        assert!(rep.neutralized);
+        assert!(rep.factor.starts_with("composite("));
+        assert_eq!(rep.factor_weights.len(), 2);
+        assert!(rep.by_period[&1].mean_rank_ic > 0.5);
     }
 }
