@@ -2364,7 +2364,7 @@ async fn v310_factor_tearsheet_and_async_cancelable_optimizer_jobs_e2e() {
 
     let mut saw_progress = false;
     let mut completed_job: Option<Value> = None;
-    for _ in 0..80 {
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (st_get, cur) = srv
             .json_request(

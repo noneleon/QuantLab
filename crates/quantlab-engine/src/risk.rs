@@ -280,6 +280,22 @@ impl RiskGate {
         (var_95_pct, var_99_pct, cvar_99_pct, port_beta)
     }
 
+    /// Returns `true` when any factor, sector, or parametric VaR/CVaR limit is active on `RiskConfig`.
+    pub fn has_factor_or_tail_limits(&self) -> bool {
+        self.config
+            .max_portfolio_var_99_pct
+            .is_some_and(|v| v > 0.0)
+            || self
+                .config
+                .max_portfolio_cvar_99_pct
+                .is_some_and(|v| v > 0.0)
+            || self.config.max_portfolio_abs_beta.is_some_and(|v| v > 0.0)
+            || self
+                .config
+                .max_sector_net_exposure_pct
+                .is_some_and(|v| v > 0.0)
+    }
+
     /// Rebuilds rolling asset betas, GICS sectors (PIT-gated at `ts_ns`), annualized realized
     /// volatilities, and Ledoit-Wolf shrunk covariance from `HistoryBuffer` (`>= 20` bars).
     pub fn refresh_factor_context_from_history(
