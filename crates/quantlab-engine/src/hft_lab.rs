@@ -46,6 +46,15 @@ pub struct HftSeriesPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MakerMarkoutPoint {
+    pub horizon_secs: f64,
+    pub avg_bid_markout_bps: f64,
+    pub avg_ask_markout_bps: f64,
+    pub avg_combined_markout_bps: f64,
+    pub sample_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HftMicrostructureReport {
     pub dataset: String,
     pub symbol: String,
@@ -61,6 +70,14 @@ pub struct HftMicrostructureReport {
     pub peak_tick_rate_hz: f64,
     pub avg_realized_vol_bps: f64,
     pub avg_kyle_lambda: f64,
+    #[serde(default)]
+    pub maker_markout_1s_bps: f64,
+    #[serde(default)]
+    pub maker_markout_5s_bps: f64,
+    #[serde(default)]
+    pub maker_markout_30s_bps: f64,
+    #[serde(default)]
+    pub maker_markout_curve: Vec<MakerMarkoutPoint>,
     pub elapsed_ms: u64,
     pub signal_alpha: Vec<HftSignalAlphaRow>,
     pub series: Vec<HftSeriesPoint>,
@@ -191,6 +208,7 @@ pub fn analyze_hft_microstructure(
     let mut reg = MicrostructureRegistry::new();
 
     let mut mids = Vec::with_capacity(n);
+    let mut mid_ts = Vec::with_capacity(n);
     let mut sig_micro_div = Vec::with_capacity(n);
     let mut sig_obi = Vec::with_capacity(n);
     let mut sig_ofi_z = Vec::with_capacity(n);
@@ -219,6 +237,7 @@ pub fn analyze_hft_microstructure(
             MarketEvent::Bar(_) => continue,
         };
         mids.push(snap.mid_price);
+        mid_ts.push(snap.ts_ns);
         sig_micro_div.push(snap.microprice_div_bps);
         sig_obi.push(snap.obi_l1);
         sig_ofi_z.push(snap.ofi_zscore);
@@ -271,6 +290,57 @@ pub fn analyze_hft_microstructure(
         evaluate_signal_alpha("Lee-Ready Trade Flow Imbalance (TFI)", &sig_tfi, &mids),
     ];
 
+    let markout_horizons = [1.0_f64, 5.0, 30.0];
+    let mut maker_markout_curve = Vec::with_capacity(markout_horizons.len());
+    for h_secs in markout_horizons {
+        let h_ns = (h_secs * 1_000_000_000.0) as i64;
+        let mut bid_sum = 0.0_f64;
+        let mut ask_sum = 0.0_f64;
+        let mut count = 0usize;
+        for (i, &t0_ns) in mid_ts.iter().enumerate() {
+            let m0 = mids[i];
+            if m0 <= 0.0 {
+                continue;
+            }
+            let target_t = t0_ns.saturating_add(h_ns);
+            let j = mid_ts.partition_point(|&t| t < target_t);
+            if j >= mids.len() {
+                continue;
+            }
+            let m1 = mids[j];
+            let half_sp_bps = spreads.get(i).copied().unwrap_or(0.0) * 0.5;
+            // Maker buys at (m0 - half_spread) and sells at (m0 + half_spread); markout vs m1:
+            let ret_bps = ((m1 - m0) / m0) * 10_000.0;
+            bid_sum += half_sp_bps + ret_bps;
+            ask_sum += half_sp_bps - ret_bps;
+            count += 1;
+        }
+        let (avg_bid, avg_ask) = if count > 0 {
+            (bid_sum / count as f64, ask_sum / count as f64)
+        } else {
+            (0.0, 0.0)
+        };
+        maker_markout_curve.push(MakerMarkoutPoint {
+            horizon_secs: h_secs,
+            avg_bid_markout_bps: avg_bid,
+            avg_ask_markout_bps: avg_ask,
+            avg_combined_markout_bps: (avg_bid + avg_ask) * 0.5,
+            sample_count: count,
+        });
+    }
+    let maker_markout_1s_bps = maker_markout_curve
+        .first()
+        .map(|p| p.avg_combined_markout_bps)
+        .unwrap_or(0.0);
+    let maker_markout_5s_bps = maker_markout_curve
+        .get(1)
+        .map(|p| p.avg_combined_markout_bps)
+        .unwrap_or(0.0);
+    let maker_markout_30s_bps = maker_markout_curve
+        .get(2)
+        .map(|p| p.avg_combined_markout_bps)
+        .unwrap_or(0.0);
+
     let nf = n as f64;
     Ok(HftMicrostructureReport {
         dataset: req.dataset.clone(),
@@ -287,6 +357,10 @@ pub fn analyze_hft_microstructure(
         peak_tick_rate_hz: peak_hz,
         avg_realized_vol_bps: sum_vol / nf,
         avg_kyle_lambda: sum_lambda / nf,
+        maker_markout_1s_bps,
+        maker_markout_5s_bps,
+        maker_markout_30s_bps,
+        maker_markout_curve,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         signal_alpha,
         series,

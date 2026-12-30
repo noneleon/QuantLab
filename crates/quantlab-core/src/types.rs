@@ -624,6 +624,16 @@ pub struct ExecutionConfig {
     pub simulated_latency_us: u64,
     /// When true, passive limit orders track FIFO queue volume ahead at best bid/ask on touch.
     pub queue_position_model: bool,
+    /// When true, cross-validates L2 book size drops against co-replayed Tick trade volume so
+    /// pure quote-cancellation flicker does not falsely drain queue_ahead_qty.
+    #[serde(default)]
+    pub strict_trade_queue_depletion: bool,
+    /// Fraction [0.0..1.0] of un-traded L2 cancellations assumed to occur ahead of our resting order.
+    #[serde(default = "default_cancel_queue_ratio")]
+    pub cancel_queue_position_ratio: f64,
+    /// Additional adverse-selection price penalty (in bps) applied to simulated passive maker fills.
+    #[serde(default)]
+    pub maker_adverse_selection_bps: f64,
     /// Annualized debit interest rate accrued daily on borrowed margin cash (e.g., `0.06` = 6%/yr).
     #[serde(default)]
     pub annual_margin_rate: f64,
@@ -756,6 +766,10 @@ fn default_taf_fee_cap() -> f64 {
 fn default_true() -> bool {
     true
 }
+fn default_cancel_queue_ratio() -> f64 {
+    0.5
+}
+
 fn default_max_leverage() -> f64 {
     2.0
 }
@@ -781,6 +795,9 @@ impl Default for ExecutionConfig {
             warmup_bars: 0,
             simulated_latency_us: 0,
             queue_position_model: false,
+            strict_trade_queue_depletion: false,
+            cancel_queue_position_ratio: default_cancel_queue_ratio(),
+            maker_adverse_selection_bps: 0.0,
             annual_margin_rate: 0.0,
             annual_short_borrow_rate: 0.0,
             auto_fx_sweep: false,
@@ -889,6 +906,14 @@ impl ExecutionConfig {
         }
         if !cfg.fx_borrow_apr_bps.is_finite() || cfg.fx_borrow_apr_bps < 0.0 {
             cfg.fx_borrow_apr_bps = 0.0;
+        }
+        if !cfg.cancel_queue_position_ratio.is_finite() {
+            cfg.cancel_queue_position_ratio = 0.5;
+        } else {
+            cfg.cancel_queue_position_ratio = cfg.cancel_queue_position_ratio.clamp(0.0, 1.0);
+        }
+        if !cfg.maker_adverse_selection_bps.is_finite() || cfg.maker_adverse_selection_bps < 0.0 {
+            cfg.maker_adverse_selection_bps = 0.0;
         }
         if cfg.account_type == AccountType::Cash {
             cfg.allow_short = false;

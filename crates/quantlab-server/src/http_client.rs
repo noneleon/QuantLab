@@ -155,11 +155,17 @@ pub async fn http_get_public_bytes_with_headers(
             format!("{host}:{port}")
         };
 
+        let has_custom_ua = extra_headers
+            .iter()
+            .any(|(hk, _)| hk.eq_ignore_ascii_case("user-agent"));
         let mut builder = Request::builder()
             .method("GET")
             .uri(path_and_query)
-            .header("Host", &host_header)
-            .header("User-Agent", USER_AGENT)
+            .header("Host", &host_header);
+        if !has_custom_ua {
+            builder = builder.header("User-Agent", USER_AGENT);
+        }
+        builder = builder
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
             .header("Connection", "close");

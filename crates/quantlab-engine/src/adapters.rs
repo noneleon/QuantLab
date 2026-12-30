@@ -34,6 +34,149 @@ pub struct LiveMarketPacket {
     pub option_chain: Option<std::sync::Arc<quantlab_core::OptionChainSnapshot>>,
 }
 
+/// Incremental L2 diff-depth update carrying exchange `firstUpdateId` (`U`) / `finalUpdateId` (`u`).
+#[derive(Debug, Clone)]
+pub struct L2DiffDepthEvent {
+    pub first_update_id: i64,
+    pub final_update_id: i64,
+    pub ts_ns: i64,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+}
+
+/// Sequence-checked L2 diff-depth synchronizer enforcing `U <= last_update_id + 1 <= u`
+/// continuity across snapshots and flagging `needs_resync` on sequence gaps.
+#[derive(Debug, Clone, Default)]
+pub struct L2DiffDepthSynchronizer {
+    pub symbol: String,
+    pub last_update_id: Option<i64>,
+    pub gap_count: u64,
+    pub needs_resync: bool,
+    buffered_deltas: Vec<L2DiffDepthEvent>,
+    bids: std::collections::BTreeMap<i64, f64>,
+    asks: std::collections::BTreeMap<i64, f64>,
+    price_scale: f64,
+}
+
+impl L2DiffDepthSynchronizer {
+    pub fn new(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into().trim().to_uppercase(),
+            last_update_id: None,
+            gap_count: 0,
+            needs_resync: true,
+            buffered_deltas: Vec::new(),
+            bids: std::collections::BTreeMap::new(),
+            asks: std::collections::BTreeMap::new(),
+            price_scale: 1e6,
+        }
+    }
+
+    fn key(&self, px: f64) -> i64 {
+        (px * self.price_scale).round() as i64
+    }
+
+    fn apply_levels(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
+        for &(px, sz) in bids {
+            if px <= 0.0 {
+                continue;
+            }
+            let k = self.key(px);
+            if sz <= 1e-12 {
+                self.bids.remove(&k);
+            } else {
+                self.bids.insert(k, sz);
+            }
+        }
+        for &(px, sz) in asks {
+            if px <= 0.0 {
+                continue;
+            }
+            let k = self.key(px);
+            if sz <= 1e-12 {
+                self.asks.remove(&k);
+            } else {
+                self.asks.insert(k, sz);
+            }
+        }
+    }
+
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot_update_id: i64,
+        ts_ns: i64,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+        depth: usize,
+    ) -> OrderBookSnapshot {
+        self.bids.clear();
+        self.asks.clear();
+        self.apply_levels(bids, asks);
+        self.last_update_id = Some(snapshot_update_id);
+        self.needs_resync = false;
+        let pending = std::mem::take(&mut self.buffered_deltas);
+        for d in pending {
+            if d.final_update_id <= snapshot_update_id {
+                continue;
+            }
+            let _ = self.apply_diff(d, depth);
+        }
+        self.to_snapshot(ts_ns, depth)
+    }
+
+    pub fn apply_diff(&mut self, ev: L2DiffDepthEvent, depth: usize) -> Option<OrderBookSnapshot> {
+        let Some(last_id) = self.last_update_id else {
+            if self.buffered_deltas.len() < 1_024 {
+                self.buffered_deltas.push(ev);
+            }
+            return None;
+        };
+        if ev.final_update_id <= last_id {
+            return None;
+        }
+        if ev.first_update_id > last_id + 1 {
+            self.gap_count = self.gap_count.saturating_add(1);
+            self.needs_resync = true;
+            self.last_update_id = None;
+            self.buffered_deltas.clear();
+            self.buffered_deltas.push(ev);
+            return None;
+        }
+        self.apply_levels(&ev.bids, &ev.asks);
+        self.last_update_id = Some(ev.final_update_id);
+        Some(self.to_snapshot(ev.ts_ns, depth))
+    }
+
+    pub fn to_snapshot(&self, ts_ns: i64, depth: usize) -> OrderBookSnapshot {
+        let max_d = depth.max(1);
+        let bids = self
+            .bids
+            .iter()
+            .rev()
+            .take(max_d)
+            .map(|(k, sz)| OrderBookLevel {
+                price: (*k as f64) / self.price_scale,
+                size: *sz,
+            })
+            .collect();
+        let asks = self
+            .asks
+            .iter()
+            .take(max_d)
+            .map(|(k, sz)| OrderBookLevel {
+                price: (*k as f64) / self.price_scale,
+                size: *sz,
+            })
+            .collect();
+        OrderBookSnapshot {
+            symbol: self.symbol.clone(),
+            ts_ns,
+            bids,
+            asks,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDescriptor {
     pub id: String,

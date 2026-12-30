@@ -110,6 +110,19 @@ enum DataAction {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         include_actions: bool,
     },
+    /// Sync 10-year point-in-time SEC EDGAR XBRL fundamentals into an existing equity dataset.
+    SyncEdgar {
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        sector: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        max_years: usize,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
     /// Resample an existing bar/tick dataset into a higher bar resolution.
     Resample {
         #[arg(long)]
@@ -511,6 +524,34 @@ async fn run() -> Result<()> {
                 )
                 .await?;
                 emit_output(cli.json, &resp, format!("Fetched dataset for {symbol}"));
+            }
+            DataAction::SyncEdgar {
+                dataset,
+                symbol,
+                sector,
+                max_years,
+                user_agent,
+            } => {
+                let path = format!("/api/datasets/{}/fundamentals/sync-edgar", dataset.trim());
+                let payload = json!({
+                    "ticker": symbol,
+                    "sector": sector,
+                    "max_years": max_years,
+                    "user_agent": user_agent,
+                });
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    &path,
+                    Some(payload),
+                )
+                .await?;
+                emit_output(
+                    cli.json,
+                    &resp,
+                    format!("Synced SEC EDGAR PIT fundamentals for {symbol} into {dataset}"),
+                );
             }
             DataAction::Resample {
                 dataset,

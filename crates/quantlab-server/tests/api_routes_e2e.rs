@@ -2915,3 +2915,299 @@ async fn v340_continuous_futures_and_auxiliary_datasets_backtest_e2e() {
         "expected fill on ESM26@BINANCE_USDM_FUTURES, got fills: {fills:?}, logs: {logs}"
     );
 }
+
+#[tokio::test]
+async fn v350_sec_edgar_xbrl_pit_sync_polygon_databento_and_query_e2e() {
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
+    use tokio::net::TcpListener;
+
+    let t_q1_ts_ms = 1_705_276_800_000_i64; // 2024-01-15
+    let t_q2_ts_ms = 1_707_955_200_000_i64; // 2024-02-15
+    let mock_app = AxumRouter::new()
+        .route(
+            "/files/company_tickers.json",
+            get(|| async {
+                AxumJson(json!({
+                    "0": { "cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc." }
+                }))
+            }),
+        )
+        .route(
+            "/api/xbrl/companyfacts/CIK0000320193.json",
+            get(|| async {
+                AxumJson(json!({
+                    "facts": {
+                        "us-gaap": {
+                            "Revenues": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 119000000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 90000000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "NetIncomeLoss": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 33900000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 23600000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "StockholdersEquity": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 74000000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 74200000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "CommonStockSharesOutstanding": {
+                                "units": {
+                                    "shares": [
+                                        { "end": "2023-12-31", "val": 15500000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 15400000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v2/aggs/ticker/AAPL/range/1/day/{from}/{to}",
+            get(move || async move {
+                AxumJson(json!({
+                    "results": [
+                        { "t": t_q1_ts_ms, "o": 185.0, "h": 187.0, "l": 184.0, "c": 186.0, "v": 1000000.0 },
+                        { "t": t_q2_ts_ms, "o": 188.0, "h": 190.0, "l": 187.0, "c": 189.0, "v": 1200000.0 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v0/timeseries.get_range",
+            get(|| async {
+                let row1 = json!({
+                    "hd": { "ts_event": "1705276800000000000" },
+                    "symbol": "AAPL",
+                    "open": 185_000_000_000_i64,
+                    "high": 187_000_000_000_i64,
+                    "low": 184_000_000_000_i64,
+                    "close": 186_000_000_000_i64,
+                    "volume": 5000
+                });
+                let row2 = json!({
+                    "hd": { "ts_event": "1705363200000000000" },
+                    "symbol": "AAPL",
+                    "open": 186_000_000_000_i64,
+                    "high": 189_000_000_000_i64,
+                    "low": 185_500_000_000_i64,
+                    "close": 188_000_000_000_i64,
+                    "volume": 6500
+                });
+                format!("{row1}\n{row2}\n")
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+
+    // 1. Seed a Polygon credential profile via SecretVault.
+    let (st_c, cred) = srv
+        .json_request(
+            Method::POST,
+            "/api/credentials",
+            Some(json!({
+                "id": "poly-e2e-prof",
+                "label": "Polygon Test",
+                "provider": "alpaca",
+                "is_testnet": true,
+                "api_key": "poly-test-key",
+                "api_secret": "dbn-test-secret"
+            })),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::OK, "credential create failed: {cred}");
+    let profile_id = "poly-e2e-prof".to_string();
+
+    // 2. Fetch Polygon aggregates + sync_edgar_pit.
+    let (st_poly, poly_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "polygon",
+                "symbol": "AAPL",
+                "interval": "1d",
+                "dataset_name": "poly-aapl-e2e",
+                "credential_profile": profile_id,
+                "sync_edgar_pit": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_poly, StatusCode::OK, "polygon fetch failed: {poly_ds}");
+    assert_eq!(poly_ds["row_count"], 2);
+    assert_eq!(poly_ds["provenance"], "real_historical");
+
+    // 3. Explicit sync-edgar verifies PIT filing_ts_ns == SEC filed date (2024-02-02, NOT 2023-12-31).
+    let (st_ed, ed_resp) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/poly-aapl-e2e/fundamentals/sync-edgar",
+            Some(json!({
+                "ticker": "AAPL",
+                "sector": "information_technology",
+                "max_years": 10,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_ed, StatusCode::OK, "edgar sync failed: {ed_resp}");
+    assert_eq!(ed_resp["cik"], "0000320193");
+    assert_eq!(ed_resp["synced_count"], 2);
+    let funds = ed_resp["dataset"]["fundamentals"].as_array().unwrap();
+    let q1 = funds
+        .iter()
+        .find(|f| f["report_period"] == "2023-12-31")
+        .expect("missing Q4/2023-12-31 filing");
+    let q1_filing_ts = q1["filing_ts_ns"].as_i64().unwrap();
+    let jan_20_2024_ns = 1_705_708_800_000_000_000_i64;
+    let feb_05_2024_ns = 1_707_091_200_000_000_000_i64;
+    assert!(
+        q1_filing_ts > jan_20_2024_ns && q1_filing_ts < feb_05_2024_ns,
+        "SEC filing_ts_ns must match filed date (2024-02-02), got {q1_filing_ts}"
+    );
+
+    // 4. Databento remote fetch (using credential profile) & local JSONL MBP-10 import.
+    let (st_dbn, dbn_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "databento",
+                "symbol": "AAPL",
+                "schema": "ohlcv-1d",
+                "dataset_name": "dbn-aapl-e2e",
+                "credential_profile": profile_id,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_dbn, StatusCode::OK, "databento fetch failed: {dbn_ds}");
+    assert_eq!(dbn_ds["row_count"], 2);
+
+    let l2_jsonl = format!(
+        "{}\n",
+        json!({
+            "hd": { "ts_event": "1705276800000000000" },
+            "symbol": "AAPL",
+            "levels": [
+                { "bid_px": 185_000_000_000_i64, "bid_sz": 100, "ask_px": 185_100_000_000_i64, "ask_sz": 120 }
+            ]
+        })
+    );
+    let (st_imp, imp_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/import/databento",
+            Some(json!({
+                "name": "dbn-aapl-l2-e2e",
+                "symbol": "AAPL",
+                "schema_kind": "mbp-10",
+                "content": l2_jsonl
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_imp,
+        StatusCode::OK,
+        "databento L2 import failed: {imp_ds}"
+    );
+    assert_eq!(imp_ds["dataset"]["schema_kind"], "order_book_l2");
+
+    // 5. Bounded streaming Parquet query API.
+    let (st_q, q_res) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/dbn-aapl-e2e/query",
+            Some(json!({
+                "symbol": "AAPL",
+                "min_volume": 6000.0,
+                "limit": 10
+            })),
+        )
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "dataset query failed: {q_res}");
+    assert_eq!(q_res["scanned_rows"], 2);
+    assert_eq!(q_res["matched_rows"], 1);
+    assert_eq!(q_res["rows"].as_array().unwrap().len(), 1);
+    assert!((q_res["summary"]["min_price"].as_f64().unwrap() - 188.0).abs() < 1e-6);
+
+    // 6. Verify zero-lookahead PIT visibility via Rhai backtest before vs after 2024-02-02 filing date.
+    let (st_p, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "pit_edgar_guard_e2e",
+                "language": "rhai",
+                "description": "Checks strict SEC filed date visibility"
+            })),
+        )
+        .await;
+    assert_eq!(st_p, StatusCode::OK, "project create failed: {proj}");
+    let pid = proj["id"].as_str().unwrap().to_string();
+    let script = r#"
+fn on_bar(ctx, bar) {
+    let roe = ctx.fundamental(bar.symbol, "roe");
+    if roe != () && roe > 0.0 {
+        ctx.log("PIT_VISIBLE:" + bar.ts_ns.to_string());
+    }
+    return [];
+}
+"#;
+    let (st_w, _) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({ "path": "main.rhai", "content": script })),
+        )
+        .await;
+    assert_eq!(st_w, StatusCode::OK);
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "poly-aapl-e2e",
+                "execution": { "initial_cash": 100000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "PIT backtest failed: {bt}");
+    let logs = bt["logs"].as_array().unwrap();
+    let visible_ts: Vec<String> = logs
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .filter(|s| s.contains("PIT_VISIBLE:"))
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        visible_ts.iter().all(|s| !s.contains("1705276800000000000")),
+        "Lookahead leak! 2023-12-31 report must NOT be visible on 2024-01-15 before 2024-02-02 filed date: {visible_ts:?}"
+    );
+    assert!(
+        visible_ts.iter().any(|s| s.contains("1707955200000000000")),
+        "Expected 2023-12-31 filing to become visible on 2024-02-15 after 2024-02-02 filed date: {visible_ts:?}"
+    );
+}
