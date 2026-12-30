@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
-    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.4.0 starting...");
+    tracing::info!("QuantLab Rust Sub-Millisecond & HFT Engine v3.5.0 starting...");
     tracing::info!("  Repo root  : {}", repo_root.display());
     tracing::info!("  Data root  : {}", data_root.display());
     tracing::info!("  Web dist   : {}", web_dist.display());
@@ -129,36 +129,8 @@ async fn main() -> Result<()> {
         data_root,
     });
 
-    // Lightweight periodic EOD PnL summary alert scheduler (checked every 5 minutes).
-    {
-        let weak_st = Arc::downgrade(&state);
-        tokio::spawn(async move {
-            let mut last_sent_day: Option<chrono::NaiveDate> = None;
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let Some(st) = weak_st.upgrade() else { break };
-                let today = chrono::Utc::now().date_naive();
-                if st.alerts.is_eod_due(last_sent_day == Some(today)) {
-                    let active = st.paper.list();
-                    if !active.is_empty() {
-                        let total_eq: f64 = active.iter().map(|s| s.portfolio.equity).sum();
-                        st.alerts.emit(quantlab_engine::alerting::AlertEvent::new(
-                            format!("eod:{today}"),
-                            "eod_summary",
-                            quantlab_engine::alerting::AlertSeverity::Info,
-                            "End-of-Day PnL Summary",
-                            format!(
-                                "{} active/recent session(s), aggregate equity ${total_eq:.2}",
-                                active.len()
-                            ),
-                            None,
-                        ));
-                        last_sent_day = Some(today);
-                    }
-                }
-            }
-        });
-    }
+    // Unattended 1-minute Live Ops scheduler (SQLite-persisted daily EOD alerts + close policy).
+    quantlab_server::live_ops::spawn_live_ops_loop(state.clone());
 
     let cors = build_loopback_cors_layer(port);
 

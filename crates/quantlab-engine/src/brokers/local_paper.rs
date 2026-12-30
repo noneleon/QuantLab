@@ -148,6 +148,36 @@ impl BrokerAdapter for LocalPaperAdapter {
         Ok(ord)
     }
 
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let ts_ns = now_ns();
+        let ord = self
+            .matching
+            .amend_order(order_id, new_limit_price, new_quantity, ts_ns)
+            .ok_or_else(|| anyhow!("Open order not amendable: {order_id}"))?;
+        self.pending_events
+            .push_back(BrokerEvent::OrderUpdate(ord.clone()));
+        Ok(ord)
+    }
+
+    fn effective_taker_fee_bps(&self) -> f64 {
+        self.matching
+            .config
+            .taker_fee_bps
+            .unwrap_or(self.matching.config.fee_bps)
+    }
+
+    fn effective_maker_fee_bps(&self) -> f64 {
+        self.matching
+            .config
+            .maker_fee_bps
+            .unwrap_or(self.matching.config.fee_bps)
+    }
+
     async fn replace_quotes(
         &mut self,
         symbol: &str,

@@ -429,13 +429,76 @@ impl LiveFeedRecorderManager {
         let sim_start_price = req.sim_start_price.max(0.01);
         let feed_source = req.feed_source;
 
+        let req_ibkr_opt = ibkr_cfg.clone();
+
         tokio::spawn(async move {
             let (pkt_tx, mut pkt_rx) = mpsc::channel::<LiveMarketPacket>(2_048);
             let feed_stop = stop_rx.clone();
             let feed_sym = symbol.clone();
             let feed_err_snap = shared_snap.clone();
 
-            if is_opt_chain && feed_source != MarketFeedSource::SimulatedTick {
+            if is_opt_chain && feed_source == MarketFeedSource::IbkrTws {
+                let p_tx = pkt_tx.clone();
+                let mut p_stop = stop_rx.clone();
+                let p_sym = symbol.clone();
+                let p_ibkr = req_ibkr_opt;
+                let p_snap = shared_snap.clone();
+                let p_interval = opt_interval.max(Duration::from_secs(1));
+                tokio::spawn(async move {
+                    let mut poll_tick = tokio::time::interval(p_interval);
+                    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        match crate::ibkr::fetch_ibkr_option_chain(
+                            &p_ibkr,
+                            &p_sym,
+                            0,
+                            3,
+                            5,
+                            sim_start_price,
+                        )
+                        .await
+                        {
+                            Ok(chain) => {
+                                let ts_ns = chain.ts_ns;
+                                let und_px = chain.underlying_price.max(0.01);
+                                let pkt = LiveMarketPacket {
+                                    tick: Tick {
+                                        symbol: p_sym.clone(),
+                                        ts_ns,
+                                        price: und_px,
+                                        size: 0.0,
+                                        bid: und_px,
+                                        ask: und_px,
+                                        bid_size: 0.0,
+                                        ask_size: 0.0,
+                                    },
+                                    orderbook: None,
+                                    seq_id: None,
+                                    book_update_id: None,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
+                                    option_chain: Some(std::sync::Arc::new(chain)),
+                                };
+                                if p_tx.send(pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                p_snap.write().error =
+                                    Some(format!("IBKR option-chain poll failed ({p_sym}): {err}"));
+                            }
+                        }
+                        tokio::select! {
+                            _ = poll_tick.tick() => {}
+                            _ = p_stop.changed() => {
+                                if *p_stop.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            } else if is_opt_chain && feed_source != MarketFeedSource::SimulatedTick {
                 if let Some(prov) = opt_chain_provider.clone() {
                     let p_tx = pkt_tx.clone();
                     let mut p_stop = stop_rx.clone();

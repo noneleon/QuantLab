@@ -4,22 +4,25 @@ use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const USER_AGENT: &str = "QuantLab/3.4.0";
+const USER_AGENT: &str = "QuantLab/3.5.0";
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub headers: BTreeMap<String, String>,
 }
 
 impl HttpResponse {
@@ -29,6 +32,195 @@ impl HttpResponse {
 
     pub fn text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Parses `Retry-After` seconds header (integer or float seconds).
+    pub fn retry_after_secs(&self) -> Option<f64> {
+        self.header("retry-after")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+    }
+
+    /// Parses Binance's `X-MBX-USED-WEIGHT-1M` rate-limit utilization header.
+    pub fn binance_used_weight_1m(&self) -> Option<u32> {
+        self.header("x-mbx-used-weight-1m")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    }
+}
+
+/// Lightweight per-venue token-bucket rate limiter tracking `HTTP 429` backoff and
+/// Binance `X-MBX-USED-WEIGHT-1M` utilization telemetry for Prometheus export.
+#[derive(Debug, Clone)]
+struct VenueBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+    backoff_until: Option<Instant>,
+    used_weight_1m: u32,
+    weight_limit_1m: u32,
+    throttled_429_count: u64,
+}
+
+impl VenueBucket {
+    fn new(capacity: f64, refill_per_sec: f64, weight_limit_1m: u32) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: Instant::now(),
+            backoff_until: None,
+            used_weight_1m: 0,
+            weight_limit_1m,
+            throttled_429_count: 0,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+    }
+
+    fn utilization(&self) -> f64 {
+        if self.weight_limit_1m > 0 && self.used_weight_1m > 0 {
+            (self.used_weight_1m as f64 / self.weight_limit_1m as f64).clamp(0.0, 1.0)
+        } else if self.capacity > 0.0 {
+            (1.0 - self.tokens / self.capacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Global per-venue token-bucket rate limiter registry shared across REST broker adapters.
+pub struct VenueRateLimiter {
+    buckets: Mutex<HashMap<String, VenueBucket>>,
+}
+
+impl VenueRateLimiter {
+    pub fn global() -> &'static Self {
+        static LIM: OnceLock<VenueRateLimiter> = OnceLock::new();
+        LIM.get_or_init(|| Self {
+            buckets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn defaults_for(venue_key: &str) -> (f64, f64, u32) {
+        match venue_key.to_ascii_lowercase().as_str() {
+            k if k.contains("binance") => (20.0, 10.0, 1200),
+            k if k.contains("bybit") => (20.0, 10.0, 600),
+            k if k.contains("okx") => (20.0, 10.0, 600),
+            k if k.contains("deribit") => (15.0, 8.0, 500),
+            k if k.contains("alpaca") => (15.0, 3.0, 200),
+            k if k.contains("edgar") || k.contains("sec") => (8.0, 8.0, 480),
+            _ => (20.0, 10.0, 600),
+        }
+    }
+
+    pub async fn acquire(&self, venue_key: &str) {
+        let key = venue_key.trim().to_ascii_lowercase();
+        let sleep_dur = {
+            let mut guard = self.buckets.lock();
+            let (cap, rate, wlim) = Self::defaults_for(&key);
+            let b = guard
+                .entry(key)
+                .or_insert_with(|| VenueBucket::new(cap, rate, wlim));
+            let now = Instant::now();
+            b.refill(now);
+            let mut wait = Duration::ZERO;
+            if let Some(until) = b.backoff_until {
+                if until > now {
+                    wait = wait.max(until.duration_since(now));
+                }
+            }
+            if b.tokens >= 1.0 {
+                b.tokens -= 1.0;
+            } else if b.refill_per_sec > 0.0 {
+                let needed = (1.0 - b.tokens) / b.refill_per_sec;
+                b.tokens = 0.0;
+                wait = wait.max(Duration::from_secs_f64(needed.min(5.0)));
+            }
+            wait
+        };
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur.min(Duration::from_secs(10))).await;
+        }
+    }
+
+    pub fn record_response(&self, venue_key: &str, resp: &HttpResponse) {
+        let key = venue_key.trim().to_ascii_lowercase();
+        let mut guard = self.buckets.lock();
+        let (cap, rate, wlim) = Self::defaults_for(&key);
+        let b = guard
+            .entry(key)
+            .or_insert_with(|| VenueBucket::new(cap, rate, wlim));
+        if let Some(w) = resp.binance_used_weight_1m() {
+            b.used_weight_1m = w;
+            if w as f64 >= (b.weight_limit_1m as f64) * 0.85 {
+                let pause = Duration::from_millis(500);
+                b.backoff_until = Some(Instant::now() + pause);
+            }
+        }
+        if resp.status == 429 || resp.status == 418 {
+            b.throttled_429_count = b.throttled_429_count.saturating_add(1);
+            let secs = resp.retry_after_secs().unwrap_or(1.0).clamp(0.05, 15.0);
+            b.backoff_until = Some(Instant::now() + Duration::from_secs_f64(secs));
+        }
+    }
+
+    /// Returns `(venue_key, utilization_0_to_1, used_weight_1m, throttled_429_count)`.
+    pub fn snapshot_metrics(&self) -> Vec<(String, f64, u32, u64)> {
+        self.buckets
+            .lock()
+            .iter()
+            .map(|(k, b)| {
+                (
+                    k.clone(),
+                    b.utilization(),
+                    b.used_weight_1m,
+                    b.throttled_429_count,
+                )
+            })
+            .collect()
+    }
+}
+
+/// Executes an HTTP request through the per-venue token-bucket limiter with automatic
+/// `HTTP 429` / `Retry-After` exponential backoff retry (up to `max_retries` extra attempts).
+pub async fn http_request_with_retry(
+    venue_key: &str,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+    timeout_duration: Option<Duration>,
+    max_retries: usize,
+) -> Result<HttpResponse> {
+    let mut attempt = 0usize;
+    loop {
+        VenueRateLimiter::global().acquire(venue_key).await;
+        let resp = http_request(method, url, headers, body.clone(), timeout_duration).await?;
+        VenueRateLimiter::global().record_response(venue_key, &resp);
+        if resp.status == 429 && attempt < max_retries {
+            let base_ms = (150u64 << attempt.min(6)).min(4_000);
+            let wait = resp
+                .retry_after_secs()
+                .map(|s| Duration::from_secs_f64(s.clamp(0.02, 5.0)))
+                .unwrap_or_else(|| Duration::from_millis(base_ms));
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+            continue;
+        }
+        return Ok(resp);
     }
 }
 
@@ -164,6 +356,12 @@ async fn execute_once(
     };
 
     let status: StatusCode = resp.status();
+    let mut headers = BTreeMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(vs) = v.to_str() {
+            headers.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
     let mut out = Vec::new();
     while let Some(frame_res) = resp.frame().await {
         let frame = frame_res.context("Error reading HTTP response body")?;
@@ -177,6 +375,7 @@ async fn execute_once(
     Ok(HttpResponse {
         status: status.as_u16(),
         body: out,
+        headers,
     })
 }
 

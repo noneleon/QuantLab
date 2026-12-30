@@ -63,6 +63,51 @@ pub struct PersistedSessionConfig {
     pub language: String,
 }
 
+/// Serializable persisted configuration header for resuming a crashed/paused Meta-Portfolio session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedMetaPortfolioConfig {
+    pub spec: crate::portfolio_lab::MetaPortfolioSpec,
+    pub effective_execution: ExecutionConfig,
+    pub effective_risk: RiskConfig,
+    #[serde(default)]
+    pub venue: ExecutionVenue,
+}
+
+/// Unified persisted live session configuration covering both single-strategy and Meta-Portfolio runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum PersistedLiveConfig {
+    Single(PersistedSessionConfig),
+    MetaPortfolio(PersistedMetaPortfolioConfig),
+}
+
+impl PersistedLiveConfig {
+    /// Parses new tagged `v3.5` rows as well as legacy `v3.4` single-session `PersistedSessionConfig`
+    /// and legacy untagged `MetaPortfolioSpec` rows.
+    pub fn from_json_compat(raw: &str) -> Result<Self> {
+        if let Ok(tagged) = serde_json::from_str::<PersistedLiveConfig>(raw) {
+            return Ok(tagged);
+        }
+        if let Ok(single) = serde_json::from_str::<PersistedSessionConfig>(raw) {
+            return Ok(PersistedLiveConfig::Single(single));
+        }
+        let spec = serde_json::from_str::<crate::portfolio_lab::MetaPortfolioSpec>(raw)?;
+        let mut effective_execution = spec.execution.normalized();
+        effective_execution.initial_cash = spec.initial_capital.max(100.0);
+        let effective_risk = spec.risk.clone().unwrap_or_default();
+        let venue = spec.execution_venue;
+        Ok(PersistedLiveConfig::MetaPortfolio(
+            PersistedMetaPortfolioConfig {
+                spec,
+                effective_execution,
+                effective_risk,
+                venue,
+            },
+        ))
+    }
+}
+
 /// Durable header row matching SQLite WAL `live_sessions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSessionRecord {
@@ -117,6 +162,16 @@ pub trait LiveSessionJournal: Send + Sync {
     fn upsert_algo_snapshot(&self, entry: &AlgoParentSnapshotEntry) -> Result<()>;
     fn list_algo_snapshots(&self, session_id: &str) -> Result<Vec<AlgoParentSnapshotEntry>>;
     fn delete_algo_snapshots(&self, session_id: &str) -> Result<()>;
+
+    fn append_audit_event(
+        &self,
+        _session_id: &str,
+        _ts_ns: i64,
+        _event_kind: &str,
+        _payload_json: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Thread-safe in-memory journal used by unit/E2E tests to simulate server crash & restart.
@@ -125,11 +180,21 @@ pub struct InMemorySessionJournal {
     sessions: Mutex<BTreeMap<String, LiveSessionRecord>>,
     orders: Mutex<BTreeMap<(String, String), OmsOrderJournalEntry>>,
     algos: Mutex<BTreeMap<(String, String), AlgoParentSnapshotEntry>>,
+    audit_events: Mutex<Vec<(String, i64, String, String)>>,
 }
 
 impl InMemorySessionJournal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn list_audit_events(&self, session_id: &str) -> Vec<(i64, String, String)> {
+        self.audit_events
+            .lock()
+            .iter()
+            .filter(|(sid, _, _, _)| sid == session_id)
+            .map(|(_, ts, k, p)| (*ts, k.clone(), p.clone()))
+            .collect()
     }
 }
 
@@ -203,6 +268,22 @@ impl LiveSessionJournal for InMemorySessionJournal {
 
     fn delete_algo_snapshots(&self, session_id: &str) -> Result<()> {
         self.algos.lock().retain(|(sid, _), _| sid != session_id);
+        Ok(())
+    }
+
+    fn append_audit_event(
+        &self,
+        session_id: &str,
+        ts_ns: i64,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        self.audit_events.lock().push((
+            session_id.to_string(),
+            ts_ns,
+            event_kind.to_string(),
+            payload_json.to_string(),
+        ));
         Ok(())
     }
 }

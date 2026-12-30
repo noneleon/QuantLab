@@ -67,6 +67,38 @@ export function FundamentalsPanel({ datasetName }: { datasetName: string }) {
     }
   };
 
+  const [edgarTicker, setEdgarTicker] = useState("");
+  const [edgarSector, setEdgarSector] = useState("information_technology");
+  const [edgarYears, setEdgarYears] = useState(10);
+  const [syncingEdgar, setSyncingEdgar] = useState(false);
+
+  const handleSyncEdgar = async () => {
+    const ticker = edgarTicker.trim().toUpperCase();
+    if (!ticker) {
+      notify("Enter a US equity ticker (e.g. AAPL, MSFT) for SEC EDGAR sync.", "err");
+      return;
+    }
+    setSyncingEdgar(true);
+    try {
+      const res = await api.syncDatasetEdgar(datasetName, {
+        ticker,
+        sector: edgarSector,
+        max_years: edgarYears,
+      });
+      setFundJson(JSON.stringify(res.dataset.fundamentals ?? [], null, 2));
+      setCounts({
+        fundamentals: res.dataset.fundamentals?.length ?? 0,
+        earnings: res.dataset.earnings_events?.length ?? 0,
+        windows: Object.keys(res.dataset.constituent_windows ?? {}).length,
+      });
+      notify(`Synced ${res.synced_count} PIT SEC EDGAR filings for ${res.ticker} (CIK ${res.cik})`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setSyncingEdgar(false);
+    }
+  };
+
   return (
     <div className="card" data-testid="pit-fundamentals-panel" style={{ marginTop: 12 }}>
       <div
@@ -78,6 +110,61 @@ export function FundamentalsPanel({ datasetName }: { datasetName: string }) {
         </span>
         <button className="btn-sm btn-primary" disabled={saving} onClick={() => void handleSave()}>
           {saving ? "Saving..." : "Save PIT Metadata"}
+        </button>
+      </div>
+      <div
+        style={{
+          display: "flex",
+          gap: 8,
+          flexWrap: "wrap",
+          alignItems: "center",
+          marginBottom: 10,
+          padding: 8,
+          borderRadius: 6,
+          background: "var(--bg-elevated)",
+          border: "1px solid var(--border)",
+        }}
+      >
+        <input
+          aria-label="SEC EDGAR ticker"
+          placeholder="Ticker (e.g. AAPL)"
+          value={edgarTicker}
+          onChange={(e) => setEdgarTicker(e.target.value)}
+          style={{ width: 125 }}
+        />
+        <select
+          aria-label="SEC EDGAR GICS sector"
+          value={edgarSector}
+          onChange={(e) => setEdgarSector(e.target.value)}
+        >
+          <option value="information_technology">Info Tech</option>
+          <option value="financials">Financials</option>
+          <option value="health_care">Health Care</option>
+          <option value="consumer_discretionary">Cons Disc</option>
+          <option value="consumer_staples">Cons Staples</option>
+          <option value="industrials">Industrials</option>
+          <option value="energy">Energy</option>
+          <option value="communication_services">Comm Services</option>
+          <option value="utilities">Utilities</option>
+          <option value="real_estate">Real Estate</option>
+          <option value="materials">Materials</option>
+        </select>
+        <input
+          aria-label="SEC EDGAR max years"
+          type="number"
+          min={1}
+          max={25}
+          value={edgarYears}
+          onChange={(e) => setEdgarYears(Number(e.target.value) || 10)}
+          style={{ width: 64 }}
+        />
+        <button
+          type="button"
+          className="btn-sm btn-ok"
+          disabled={syncingEdgar}
+          onClick={() => void handleSyncEdgar()}
+        >
+          {syncingEdgar ? "Syncing EDGAR..." : "Sync SEC EDGAR XBRL"}
         </button>
       </div>
       <div className="grid-2" style={{ gap: 10 }}>

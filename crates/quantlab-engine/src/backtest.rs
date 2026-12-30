@@ -86,6 +86,8 @@ pub struct BacktestRunRecord {
     pub plots: Vec<PlotPoint>,
     #[serde(default)]
     pub algo_orders: Vec<quantlab_core::ParentAlgoOrder>,
+    #[serde(default)]
+    pub ipc_round_trips: usize,
     /// Keys actually mutated via `StoreSet` during this run, so callers only UPSERT dirty keys
     /// instead of overwriting unrelated ObjectStore entries modified concurrently.
     #[serde(skip)]
@@ -431,6 +433,7 @@ where
     matcher.exchange_calendar = active_cal;
     matcher.active_resolution = Some(dataset_info.resolution);
     let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
+    let mut auto_hedger = crate::auto_hedger::AutoHedger::new(exec_cfg.auto_hedge.clone());
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
@@ -506,6 +509,7 @@ where
     let mut symbol_abs_mv_sum: HashMap<String, f64> = HashMap::new();
     let mut prev_rth_date: Option<chrono::NaiveDate> = None;
     let mut last_reg_t_date: Option<chrono::NaiveDate> = None;
+    let mut last_factor_refresh_date: Option<chrono::NaiveDate> = None;
     let mut first_prices: HashMap<String, f64> = HashMap::new();
     let mut tracker = LatencyTracker::new(100_000);
     tracker.reset_clock();
@@ -523,6 +527,75 @@ where
     let mut next_idx: usize = 0;
     let mut pending_batch_commit_count: usize = 0;
     let mut batch_flushed_actions: Option<(usize, Vec<StrategyAction>)> = None;
+    let mut ipc_round_trips: usize = 0;
+
+    let order_could_trigger = |ord: &Order, ev: &MarketEvent, is_close_bar: bool| -> bool {
+        if ord.pending_cancel_ts_ns.is_some() {
+            return true;
+        }
+        if matches!(
+            ord.time_in_force,
+            quantlab_core::TimeInForce::Opg | quantlab_core::TimeInForce::Cls
+        ) || is_close_bar
+        {
+            return true;
+        }
+        let osym = ord.symbol.to_uppercase();
+        if ev.symbol().to_uppercase() != osym {
+            return false;
+        }
+        match ord.order_type {
+            quantlab_core::OrderType::Market | quantlab_core::OrderType::TrailingStop => true,
+            quantlab_core::OrderType::Limit => {
+                let Some(lim) = ord.limit_price else {
+                    return true;
+                };
+                match ev {
+                    MarketEvent::Bar(b) => match ord.side {
+                        quantlab_core::OrderSide::Buy => b.low <= lim + 1e-9,
+                        quantlab_core::OrderSide::Sell => b.high >= lim - 1e-9,
+                    },
+                    MarketEvent::Tick(t) => match ord.side {
+                        quantlab_core::OrderSide::Buy => {
+                            t.price <= lim + 1e-9 || (t.ask > 0.0 && t.ask <= lim + 1e-9)
+                        }
+                        quantlab_core::OrderSide::Sell => {
+                            t.price >= lim - 1e-9 || (t.bid > 0.0 && t.bid >= lim - 1e-9)
+                        }
+                    },
+                    MarketEvent::OrderBook(ob) => {
+                        let bb = ob.bids.first().map(|l| l.price).unwrap_or(0.0);
+                        let ba = ob.asks.first().map(|l| l.price).unwrap_or(0.0);
+                        match ord.side {
+                            quantlab_core::OrderSide::Buy => {
+                                (ba > 0.0 && ba <= lim + 1e-9) || (bb > 0.0 && bb <= lim + 1e-9)
+                            }
+                            quantlab_core::OrderSide::Sell => {
+                                (bb > 0.0 && bb >= lim - 1e-9) || (ba > 0.0 && ba >= lim - 1e-9)
+                            }
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            quantlab_core::OrderType::Stop | quantlab_core::OrderType::StopLimit => {
+                let Some(stp) = ord.stop_price else {
+                    return true;
+                };
+                match ev {
+                    MarketEvent::Bar(b) => match ord.side {
+                        quantlab_core::OrderSide::Buy => b.high >= stp - 1e-9,
+                        quantlab_core::OrderSide::Sell => b.low <= stp + 1e-9,
+                    },
+                    MarketEvent::Tick(t) => match ord.side {
+                        quantlab_core::OrderSide::Buy => t.price >= stp - 1e-9,
+                        quantlab_core::OrderSide::Sell => t.price <= stp + 1e-9,
+                    },
+                    _ => true,
+                }
+            }
+        }
+    };
 
     loop {
         let event_cow = if let Some(ev) = lookahead.pop_front() {
@@ -540,28 +613,45 @@ where
             (event_cow, true)
         } else if runtime.supports_batch_events()
             && !exec_cfg.disable_ipc_batching
-            && matcher.open_orders.is_empty()
             && !algo_scheduler.has_active()
-            && schedules.is_empty()
-            && primitives.schedule_rules.is_empty()
-            && consolidators.is_empty()
+            && !auto_hedger.is_enabled()
             && primitives.universe_cfg.is_none()
             && primitives.onnx_bindings.is_empty()
-            && !exec_cfg.enforce_reg_t_eod
-            && portfolio.positions.keys().all(|s| {
-                portfolio.symbols.resolve(s).asset_class
-                    != quantlab_core::AssetClass::OptionContract
-            })
         {
             let first_ts = event_cow.ts_ns();
             let first_day = first_ts.div_euclid(86_400_000_000_000);
             let first_sym = event_cow.symbol().to_uppercase();
+            let opt_expiry_near = |ts: i64| -> bool {
+                portfolio.positions.keys().any(|s| {
+                    quantlab_core::parse_option_symbol(s)
+                        .is_some_and(|spec| ts >= spec.expiry_ts_ns)
+                })
+            };
+            let first_close = matcher.is_session_close_bar(first_ts);
+            let mut scratch_rules = primitives.schedule_rules.clone();
+            let mut scratch_cons = consolidators.clone();
+            let first_rule_fires = scratch_rules.iter_mut().any(|r| r.check_and_fire(first_ts));
+            let first_cons_fires =
+                !scratch_cons.is_empty() && !scratch_cons.on_event(event_cow.as_ref()).is_empty();
+            let first_sched_fires = schedules
+                .iter()
+                .any(|(period, _)| *period > 0 && (idx + 1).is_multiple_of(*period));
+            let first_order_triggers = matcher
+                .open_orders
+                .iter()
+                .any(|o| order_could_trigger(o, event_cow.as_ref(), first_close));
+
             let first_eligible = matches!(
                 event_cow.as_ref(),
                 MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
             ) && (ca_idx >= corporate_actions.len()
                 || corporate_actions[ca_idx].ts_ns > first_ts)
-                && !matcher.is_session_close_bar(first_ts)
+                && !first_close
+                && !opt_expiry_near(first_ts)
+                && !first_rule_fires
+                && !first_cons_fires
+                && !first_sched_fires
+                && !first_order_triggers
                 && primitives.is_in_universe(&first_sym)
                 && prev_utc_day.map(|d| d == first_day).unwrap_or(true);
 
@@ -583,13 +673,30 @@ where
                     let c_ts = cand.ts_ns();
                     let c_day = c_ts.div_euclid(86_400_000_000_000);
                     let c_sym = cand.symbol().to_uppercase();
+                    let c_idx = idx + batch.len();
+                    let c_close = matcher.is_session_close_bar(c_ts);
+                    let c_rule_fires = scratch_rules.iter_mut().any(|r| r.check_and_fire(c_ts));
+                    let c_cons_fires = !scratch_cons.is_empty()
+                        && !scratch_cons.on_event(cand.as_ref()).is_empty();
+                    let c_sched_fires = schedules
+                        .iter()
+                        .any(|(period, _)| *period > 0 && (c_idx + 1).is_multiple_of(*period));
+                    let c_order_triggers = matcher
+                        .open_orders
+                        .iter()
+                        .any(|o| order_could_trigger(o, cand.as_ref(), c_close));
                     let eligible = matches!(
                         cand.as_ref(),
                         MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
                     ) && c_day == first_day
                         && (ca_idx >= corporate_actions.len()
                             || corporate_actions[ca_idx].ts_ns > c_ts)
-                        && !matcher.is_session_close_bar(c_ts)
+                        && !c_close
+                        && !opt_expiry_near(c_ts)
+                        && !c_rule_fires
+                        && !c_cons_fires
+                        && !c_sched_fires
+                        && !c_order_triggers
                         && primitives.is_in_universe(&c_sym);
                     if eligible {
                         batch.push(cand);
@@ -658,6 +765,7 @@ where
                     }
 
                     if build_ok && frames.len() == batch.len() {
+                        ipc_round_trips += 1;
                         let (actions, flushed_at) = runtime.send_batch_event_frames(&frames)?;
                         if let Some(k) = flushed_at {
                             batch_flushed_actions = Some((idx + k, actions));
@@ -917,6 +1025,22 @@ where
         let is_bar_event = matches!(event, MarketEvent::Bar(_));
         let cur_session_date = active_cal.session_date(ts_ns);
         let cur_session_kind = active_cal.classify_session(ts_ns);
+        if risk.has_factor_or_tail_limits() || auto_hedger.is_enabled() {
+            let factor_refresh_due = idx == 0
+                || (!dataset_info.fundamentals.is_empty()
+                    && last_factor_refresh_date != Some(cur_session_date))
+                || (is_bar_event && idx.is_multiple_of(20))
+                || (!is_bar_event && idx.is_multiple_of(500));
+            if factor_refresh_due {
+                last_factor_refresh_date = Some(cur_session_date);
+                let hist_guard = primitives.shared_history.read();
+                risk.refresh_factor_context_from_history(
+                    &hist_guard,
+                    ts_ns,
+                    req.benchmark_symbol.as_deref(),
+                );
+            }
+        }
         if exec_cfg.enforce_reg_t_eod {
             if let Some(prev_dt) = prev_rth_date {
                 if cur_session_date > prev_dt && last_reg_t_date != Some(prev_dt) {
@@ -1056,6 +1180,79 @@ where
             }
         }
 
+        if auto_hedger.is_enabled() && !is_warming_up {
+            let h_sym = auto_hedger.config.hedge_symbol.trim().to_uppercase();
+            if let Some(&h_px) = last_prices.get(&h_sym) {
+                let h_props = portfolio.symbols.resolve(&h_sym);
+                let h_beta = risk.asset_beta(&h_sym);
+                let (_, _, _, p_beta) =
+                    risk.estimate_portfolio_tail_risk(&snap, &portfolio.symbols);
+                let pending_hedge_qty: f64 = matcher
+                    .open_orders
+                    .iter()
+                    .filter(|o| o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG)
+                    .map(|o| {
+                        let rem = (o.quantity - o.filled_qty).max(0.0);
+                        match o.side {
+                            quantlab_core::OrderSide::Buy => rem,
+                            quantlab_core::OrderSide::Sell => -rem,
+                        }
+                    })
+                    .sum();
+                if let Some(h_act) = auto_hedger.evaluate(
+                    ts_ns,
+                    &snap,
+                    h_px,
+                    h_props.contract_multiplier,
+                    h_beta,
+                    p_beta,
+                    h_props.lot_size,
+                    h_props.min_order_qty,
+                    pending_hedge_qty,
+                ) {
+                    let action_vec = match h_act {
+                        crate::auto_hedger::AutoHedgeAction::MarketOrder(req) => {
+                            vec![StrategyAction {
+                                kind: StrategyActionKind::SubmitOrder { request: req },
+                            }]
+                        }
+                        crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
+                            vec![StrategyAction {
+                                kind: StrategyActionKind::SubmitAlgoOrder { spec },
+                            }]
+                        }
+                    };
+                    let _ = process_actions(
+                        action_vec,
+                        false,
+                        is_bar_event,
+                        0,
+                        ts_ns,
+                        &h_sym,
+                        h_px,
+                        bid_ask,
+                        runtime,
+                        &indicators,
+                        &microstructure,
+                        &mut consolidators,
+                        &mut schedules,
+                        &risk,
+                        &mut matcher,
+                        &mut algo_scheduler,
+                        &mut portfolio,
+                        &last_prices,
+                        object_store,
+                        &primitives.shared_history,
+                        &mut dirty_store_keys,
+                        &mut logs,
+                        &mut plots,
+                        stream_tx,
+                        &id,
+                    );
+                }
+            }
+        }
+
         let hist_arc = primitives.shared_history.clone();
         let mut actions = Vec::new();
         if from_batch {
@@ -1081,10 +1278,20 @@ where
             };
             if in_universe {
                 match event {
-                    MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
-                    MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
-                    MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
+                    MarketEvent::Bar(bar) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_bar(bar, &view)?)
+                    }
+                    MarketEvent::Tick(tick) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_tick(tick, &view)?)
+                    }
+                    MarketEvent::OrderBook(ob) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_orderbook(ob, &view)?)
+                    }
                     MarketEvent::OptionChain(ch) => {
+                        ipc_round_trips += 1;
                         actions.extend(runtime.on_option_chain(ch, &view)?)
                     }
                     MarketEvent::TradingHalt { .. } => {}
@@ -1383,6 +1590,12 @@ where
         &symbol_returns,
     ));
 
+    {
+        let (_, _, _, p_beta) =
+            risk.estimate_portfolio_tail_risk(&final_metrics_snap, &portfolio.symbols);
+        metrics.portfolio_beta = p_beta;
+    }
+
     let chart_bars = if !primary_bars.is_empty() {
         downsample_slice(&primary_bars, 1_500)
     } else if let Some(events_slice) = in_memory_events {
@@ -1421,6 +1634,7 @@ where
         },
         plots: downsample_slice(&plots, 3_000),
         algo_orders: algo_scheduler.snapshot(),
+        ipc_round_trips,
         dirty_object_store_keys: dirty_store_keys.into_iter().collect(),
     };
 
@@ -1840,6 +2054,68 @@ fn process_actions(
             } => {
                 matcher.update_order(order_id, *quantity, *limit_price, *stop_price, ts_ns);
             }
+            StrategyActionKind::AmendOrder {
+                order_id,
+                new_limit_price,
+                new_quantity,
+            } => {
+                let existing = matcher
+                    .open_orders
+                    .iter()
+                    .find(|o| o.id == *order_id || o.client_order_id == *order_id)
+                    .cloned();
+                let mut approved = true;
+                if let Some(ref ord) = existing {
+                    let eff_qty = new_quantity.unwrap_or(ord.quantity);
+                    let eff_px = (*new_limit_price).or(ord.limit_price);
+                    let mut check_req = quantlab_core::OrderRequest::simple(
+                        ord.symbol.clone(),
+                        ord.side,
+                        ord.order_type,
+                        eff_qty,
+                    );
+                    check_req.limit_price = eff_px;
+                    check_req.post_only = ord.post_only;
+                    check_req.time_in_force = ord.time_in_force;
+                    let rpx = eff_px
+                        .or_else(|| last_prices.get(&ord.symbol).copied())
+                        .unwrap_or(cur_px);
+                    let other_open: Vec<quantlab_core::Order> = matcher
+                        .open_orders
+                        .iter()
+                        .filter(|o| o.id != ord.id)
+                        .cloned()
+                        .collect();
+                    let snap_now = portfolio.snapshot(ts_ns);
+                    let dec = risk.check_order_with_specs_at(
+                        &check_req,
+                        rpx,
+                        &snap_now,
+                        &matcher.config,
+                        &other_open,
+                        &portfolio.symbols,
+                        ts_ns,
+                    );
+                    if !dec.approved {
+                        approved = false;
+                        push_log(
+                            logs,
+                            ts_ns,
+                            "WARN",
+                            format!(
+                                "Risk rejected amend {}: {}",
+                                order_id,
+                                dec.reason.as_deref().unwrap_or("rejected")
+                            ),
+                            stream_tx,
+                            run_id,
+                        );
+                    }
+                }
+                if approved {
+                    let _ = matcher.amend_order(order_id, *new_limit_price, *new_quantity, ts_ns);
+                }
+            }
             StrategyActionKind::CancelAll { symbol } => {
                 if symbol.is_none() {
                     for cid in algo_scheduler.abort_all(ts_ns, "CancelAll invoked") {
@@ -1903,7 +2179,143 @@ fn submit_and_notify(
     run_id: &str,
 ) -> Result<Option<String>> {
     let mut order_req = order_req;
-    if !order_req.symbol.contains('@') {
+    let is_smart = order_req
+        .venue
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("SMART"))
+        .unwrap_or(false);
+    if is_smart && !order_req.symbol.contains('@') {
+        let (base_sym, _) = quantlab_core::parse_qualified_symbol(&order_req.symbol);
+        let mut candidates: Vec<crate::brokers::multi_venue::SmartVenueCandidate<'_>> = Vec::new();
+        let mut synth_ticks: Vec<(String, quantlab_core::Tick)> = Vec::new();
+        let mut seen_aliases = std::collections::BTreeSet::new();
+        let books = matcher.last_books();
+        for key in books.keys().chain(last_prices.keys()) {
+            let (kb, ka_opt) = quantlab_core::parse_qualified_symbol(key);
+            if kb != base_sym {
+                continue;
+            }
+            if let Some(ka) = ka_opt {
+                if seen_aliases.insert(ka.clone()) {
+                    let qkey = format!("{base_sym}@{}", ka.to_uppercase());
+                    let px = last_prices.get(&qkey).copied().unwrap_or(cur_px);
+                    synth_ticks.push((
+                        ka,
+                        quantlab_core::Tick {
+                            symbol: qkey,
+                            ts_ns,
+                            price: px,
+                            size: 0.0,
+                            bid: px,
+                            ask: px,
+                            bid_size: order_req.quantity,
+                            ask_size: order_req.quantity,
+                        },
+                    ));
+                }
+            }
+        }
+        for (alias, tick) in &synth_ticks {
+            let qkey = &tick.symbol;
+            let props = portfolio.symbols.resolve(qkey);
+            let fee_bps = props
+                .taker_fee_bps
+                .or(matcher.config.taker_fee_bps)
+                .unwrap_or(matcher.config.fee_bps);
+            let ob = books.get(qkey);
+            candidates.push(crate::brokers::multi_venue::SmartVenueCandidate {
+                alias: alias.clone(),
+                taker_fee_bps: fee_bps,
+                lot_size: props.lot_size,
+                min_qty: props.min_order_qty,
+                orderbook: ob,
+                tick: Some(tick),
+            });
+        }
+        if !candidates.is_empty() {
+            let slices = crate::brokers::multi_venue::plan_smart_order_slices(
+                order_req.side,
+                order_req.order_type,
+                order_req.quantity,
+                order_req.limit_price,
+                &candidates,
+            );
+            if !slices.is_empty() {
+                let ref_px_parent = last_prices
+                    .get(&synth_ticks[0].1.symbol)
+                    .copied()
+                    .unwrap_or(cur_px);
+                let snap_now = portfolio.snapshot(ts_ns);
+                let parent_dec = risk.check_order_with_specs_at(
+                    &order_req,
+                    ref_px_parent,
+                    &snap_now,
+                    &matcher.config,
+                    &matcher.open_orders,
+                    &portfolio.symbols,
+                    ts_ns,
+                );
+                if !parent_dec.approved {
+                    push_log(
+                        logs,
+                        ts_ns,
+                        "WARN",
+                        format!(
+                            "Risk rejected SMART {} {}: {}",
+                            order_req.symbol,
+                            order_req.quantity,
+                            parent_dec.reason.as_deref().unwrap_or("rejected")
+                        ),
+                        stream_tx,
+                        run_id,
+                    );
+                    return Ok(None);
+                }
+                let mut first_id = None;
+                for sl in slices {
+                    let mut child = order_req.clone();
+                    child.symbol = format!("{base_sym}@{}", sl.alias.to_uppercase());
+                    child.venue = Some(sl.alias);
+                    child.quantity = sl.quantity;
+                    if matches!(child.order_type, quantlab_core::OrderType::Limit) {
+                        child.limit_price = sl.limit_price;
+                    }
+                    let cid = submit_and_notify(
+                        child,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        microstructure,
+                        consolidators,
+                        schedules,
+                        risk,
+                        matcher,
+                        algo_scheduler,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        shared_history,
+                        dirty_store_keys,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    )?;
+                    if first_id.is_none() {
+                        first_id = cid;
+                    }
+                }
+                return Ok(first_id);
+            }
+        }
+    }
+    if !order_req.symbol.contains('@') && !is_smart {
         if let Some(ref v) = order_req.venue {
             let trimmed_v = v.trim();
             if !trimmed_v.is_empty() {

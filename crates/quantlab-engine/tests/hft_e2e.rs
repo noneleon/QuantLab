@@ -210,3 +210,80 @@ fn python_ofi_stat_arb_hft_sniper_and_rayon_latency_sweep_work() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn v350_l2_diff_depth_sync_and_maker_markout_curve() {
+    use quantlab_engine::adapters::{L2DiffDepthEvent, L2DiffDepthSynchronizer};
+
+    let mut sync = L2DiffDepthSynchronizer::new("btcusdt");
+    assert!(sync.needs_resync);
+
+    // Pre-snapshot deltas are buffered without emitting a book.
+    assert!(sync
+        .apply_diff(
+            L2DiffDepthEvent {
+                first_update_id: 9,
+                final_update_id: 10,
+                ts_ns: 100,
+                bids: vec![(100.0, 2.0)],
+                asks: vec![],
+            },
+            5,
+        )
+        .is_none());
+    assert!(sync
+        .apply_diff(
+            L2DiffDepthEvent {
+                first_update_id: 11,
+                final_update_id: 12,
+                ts_ns: 200,
+                bids: vec![(100.0, 4.5)],
+                asks: vec![(100.5, 3.0)],
+            },
+            5,
+        )
+        .is_none());
+
+    // Applying snapshot at update_id=10 discards stale 9..=10 and replays 11..=12 seamlessly.
+    let snap = sync.apply_snapshot(10, 150, &[(99.5, 1.0)], &[(101.0, 2.0)], 5);
+    assert!(!sync.needs_resync);
+    assert_eq!(sync.gap_count, 0);
+    assert_eq!(sync.last_update_id, Some(12));
+    assert!((snap.bids[0].price - 100.0).abs() < 1e-6);
+    assert!((snap.bids[0].size - 4.5).abs() < 1e-6);
+
+    // Introducing a sequence gap triggers needs_resync and increments gap_count.
+    assert!(sync
+        .apply_diff(
+            L2DiffDepthEvent {
+                first_update_id: 20,
+                final_update_id: 21,
+                ts_ns: 300,
+                bids: vec![(100.0, 1.0)],
+                asks: vec![],
+            },
+            5,
+        )
+        .is_none());
+    assert!(sync.needs_resync);
+    assert_eq!(sync.gap_count, 1);
+
+    // Verify HFT microstructure profiler emits 1s / 5s / 30s maker markout curve.
+    let (tmp_dir, catalog) = temp_catalog_with_hft_ticks(4_000);
+    let rep = analyze_hft_microstructure(
+        &HftAnalyzeRequest {
+            dataset: "hft-btc-1ms".into(),
+            symbol: Some("BTCUSDT".into()),
+        },
+        &catalog,
+    )
+    .expect("analyze HFT microstructure");
+    assert_eq!(rep.maker_markout_curve.len(), 3);
+    assert!((rep.maker_markout_curve[0].horizon_secs - 1.0).abs() < 1e-9);
+    assert!((rep.maker_markout_curve[1].horizon_secs - 5.0).abs() < 1e-9);
+    assert!((rep.maker_markout_curve[2].horizon_secs - 30.0).abs() < 1e-9);
+    assert!(rep.maker_markout_1s_bps.is_finite());
+    assert!(rep.maker_markout_5s_bps.is_finite());
+    assert!(rep.maker_markout_30s_bps.is_finite());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

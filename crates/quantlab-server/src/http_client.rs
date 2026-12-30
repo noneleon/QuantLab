@@ -18,7 +18,7 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.4.0";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.5.0";
 
 /// Rejects private, link-local, multicast, unspecified, documentation, and (unless explicitly
 /// opted in for validated loopback tests) loopback IP addresses to block outbound SSRF.
@@ -155,11 +155,17 @@ pub async fn http_get_public_bytes_with_headers(
             format!("{host}:{port}")
         };
 
+        let has_custom_ua = extra_headers
+            .iter()
+            .any(|(hk, _)| hk.eq_ignore_ascii_case("user-agent"));
         let mut builder = Request::builder()
             .method("GET")
             .uri(path_and_query)
-            .header("Host", &host_header)
-            .header("User-Agent", USER_AGENT)
+            .header("Host", &host_header);
+        if !has_custom_ua {
+            builder = builder.header("User-Agent", USER_AGENT);
+        }
+        builder = builder
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
             .header("Connection", "close");

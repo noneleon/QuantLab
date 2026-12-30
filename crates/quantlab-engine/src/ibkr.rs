@@ -36,6 +36,8 @@ pub enum ExecutionVenue {
     OkxLive,
     AlpacaPaper,
     AlpacaLive,
+    DeribitTestnet,
+    DeribitLive,
 }
 
 impl ExecutionVenue {
@@ -54,6 +56,8 @@ impl ExecutionVenue {
             Self::OkxLive,
             Self::AlpacaPaper,
             Self::AlpacaLive,
+            Self::DeribitTestnet,
+            Self::DeribitLive,
         ]
     }
 
@@ -66,6 +70,7 @@ impl ExecutionVenue {
                 | Self::BybitLive
                 | Self::OkxLive
                 | Self::AlpacaLive
+                | Self::DeribitLive
         )
     }
 
@@ -94,6 +99,7 @@ impl ExecutionVenue {
             Self::BybitTestnet | Self::BybitLive => "bybit",
             Self::OkxDemo | Self::OkxLive => "okx",
             Self::AlpacaPaper | Self::AlpacaLive => "alpaca",
+            Self::DeribitTestnet | Self::DeribitLive => "deribit",
         }
     }
 
@@ -112,6 +118,8 @@ impl ExecutionVenue {
             Self::OkxLive => "OKX V5 Live",
             Self::AlpacaPaper => "Alpaca Paper",
             Self::AlpacaLive => "Alpaca Live",
+            Self::DeribitTestnet => "Deribit Testnet",
+            Self::DeribitLive => "Deribit Live",
         }
     }
 
@@ -129,6 +137,8 @@ impl ExecutionVenue {
             Self::OkxDemo | Self::OkxLive => "https://www.okx.com",
             Self::AlpacaPaper => "https://paper-api.alpaca.markets",
             Self::AlpacaLive => "https://api.alpaca.markets",
+            Self::DeribitTestnet => "https://test.deribit.com",
+            Self::DeribitLive => "https://www.deribit.com",
         }
     }
 
@@ -147,6 +157,8 @@ impl ExecutionVenue {
             Self::OkxLive => "wss://ws.okx.com:8443/ws/v5/private",
             Self::AlpacaPaper => "wss://paper-api.alpaca.markets/stream",
             Self::AlpacaLive => "wss://api.alpaca.markets/stream",
+            Self::DeribitTestnet => "wss://test.deribit.com/ws/api/v2",
+            Self::DeribitLive => "wss://www.deribit.com/ws/api/v2",
         }
     }
 }

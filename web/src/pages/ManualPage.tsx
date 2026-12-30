@@ -22,7 +22,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
     badge: "01 · GETTING STARTED",
     title: "Quick Start, Architecture & Theme Modes",
     summary:
-      "QuantLab v3.4.0 is a 100% self-hosted quantitative research, backtesting, cross-sectional factor analytics, async optimization, portfolio construction, multi-currency FX accounting, and live IBKR / multi-broker execution workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
+      "QuantLab v3.5.0 is a 100% self-hosted quantitative research, backtesting, SEC EDGAR PIT fundamentals, Ledoit-Wolf/Barra optimization, VaR/CVaR/Beta tail-risk gating, CPCV validation, AutoHedger, SOR, Deribit/IBKR live options, and tamper-evident audit workstation powered by a single native Rust server binary (quantlab-server) on http://127.0.0.1:8765.",
     keywords: "quickstart start.ps1 rust architecture light dark theme shortcuts ctrl+k f5 port 8765",
     bullets: [
       "Zero Cloud Lock-In: All strategies, Snappy Apache Parquet datasets, SQLite backtest archives, and persistent Object Store keys remain strictly on your local disk.",

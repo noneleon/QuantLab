@@ -738,6 +738,47 @@ class QCAlgorithm:
         n = len(syms)
         cap_w = max(1e-6, float(max_weight))
 
+        # Auto-compute rolling 60-bar Ledoit-Wolf shrunk covariance from self._history when >= 20 bars overlap.
+        close_vecs: list[list[float]] = []
+        for s in syms:
+            bars = self._history.get(s) or []
+            close_vecs.append([float(b.get("close", 0.0)) for b in bars[-61:]])
+        min_len = min((len(v) for v in close_vecs), default=0)
+        if min_len >= 21:
+            t = min_len - 1
+            rets: list[list[float]] = []
+            for v in close_vecs:
+                tail = v[-(t + 1) :]
+                rets.append(
+                    [
+                        max(-0.95, min(5.0, (tail[k + 1] / tail[k]) - 1.0)) if tail[k] > 1e-12 else 0.0
+                        for k in range(t)
+                    ]
+                )
+            means = [sum(r) / t for r in rets]
+            cen = [[r[k] - means[i] for k in range(t)] for i, r in enumerate(rets)]
+            samp = [[sum(cen[i][k] * cen[j][k] for k in range(t)) / t for j in range(n)] for i in range(n)]
+            vars_i = [max(1e-12, samp[i][i]) for i in range(n)]
+            stds = [v ** 0.5 for v in vars_i]
+            pair_sum = 0.0
+            pair_cnt = 0
+            for i in range(n):
+                for j in range(i + 1, n):
+                    pair_sum += max(-0.999, min(0.999, samp[i][j] / (stds[i] * stds[j])))
+                    pair_cnt += 1
+            r_bar = max(-0.95, min(0.95, pair_sum / pair_cnt)) if pair_cnt > 0 else 0.0
+            target = [[vars_i[i] if i == j else r_bar * stds[i] * stds[j] for j in range(n)] for i in range(n)]
+            delta = 0.25 if n >= t else 0.15
+            cov = [[(delta * target[i][j] + (1.0 - delta) * samp[i][j]) * 252.0 for j in range(n)] for i in range(n)]
+            # Penalize correlated variance (projected-gradient shrinkage step on alpha scores).
+            max_var = max((cov[i][i] for i in range(n)), default=0.04)
+            step = max(1e-3, min(1.0, 0.25 / max(1e-4, max_var)))
+            w_est = [1.0 / n if mode == "long_only" else raw[i] - sum(raw) / n for i in range(n)]
+            for _ in range(12):
+                grads = [sum(cov[i][j] * w_est[j] for j in range(n)) - raw[i] for i in range(n)]
+                w_est = [w_est[i] - step * grads[i] for i in range(n)]
+            raw = w_est
+
         # Apply optional L1 turnover shrinkage toward prev_weights before projection.
         if prev_weights and turnover_penalty > 0.0:
             tp = max(0.0, float(turnover_penalty))
@@ -1268,6 +1309,21 @@ class QCAlgorithm:
                 "quantity": float(quantity) if quantity is not None else None,
                 "limit_price": float(limit_price) if limit_price is not None else None,
                 "stop_price": float(stop_price) if stop_price is not None else None,
+            }
+        )
+
+    def amend_order(
+        self,
+        order_id: str,
+        new_limit_price: float | None = None,
+        new_quantity: float | None = None,
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "amend_order",
+                "order_id": str(order_id),
+                "new_limit_price": float(new_limit_price) if new_limit_price is not None else None,
+                "new_quantity": float(new_quantity) if new_quantity is not None else None,
             }
         )
 

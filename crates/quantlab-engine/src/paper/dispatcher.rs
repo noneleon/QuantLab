@@ -34,8 +34,53 @@ pub(crate) fn resolve_venue_symbol(
     trimmed
 }
 
+pub(crate) fn record_audit_event(
+    journal: Option<&dyn crate::paper::journal::LiveSessionJournal>,
+    session_id: &str,
+    ts_ns: i64,
+    event_kind: &str,
+    payload: serde_json::Value,
+) {
+    if let Some(j) = journal {
+        let ts = if ts_ns > 0 {
+            ts_ns
+        } else {
+            quantlab_core::now_ns()
+        };
+        let _ = j.append_audit_event(session_id, ts, event_kind, &payload.to_string());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn route_broker_order(
+    session_id: &str,
+    req: OrderRequest,
+    ref_price: f64,
+    ts_ns: i64,
+    risk: &RiskGate,
+    portfolio: &PortfolioAccountant,
+    open_orders: &BTreeMap<String, Order>,
+    exec_cfg: &ExecutionConfig,
+    logs: &mut Vec<LogEntry>,
+    alerts: Option<&AlertDispatcher>,
+) -> Option<OrderRequest> {
+    route_broker_order_with_journal(
+        session_id,
+        req,
+        ref_price,
+        ts_ns,
+        risk,
+        portfolio,
+        open_orders,
+        exec_cfg,
+        logs,
+        alerts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_broker_order_with_journal(
     session_id: &str,
     mut req: OrderRequest,
     ref_price: f64,
@@ -46,6 +91,7 @@ pub fn route_broker_order(
     exec_cfg: &ExecutionConfig,
     logs: &mut Vec<LogEntry>,
     alerts: Option<&AlertDispatcher>,
+    journal: Option<&dyn crate::paper::journal::LiveSessionJournal>,
 ) -> Option<OrderRequest> {
     let props = portfolio.symbols.resolve(&req.symbol);
     if let Some(lp) = req.limit_price {
@@ -66,6 +112,19 @@ pub fn route_broker_order(
     if !dec.approved {
         let reason = dec.reason.unwrap_or_else(|| "rejected".into());
         emit_throttle_alert(alerts, session_id, &reason);
+        record_audit_event(
+            journal,
+            session_id,
+            ts_ns,
+            "risk_rejected",
+            serde_json::json!({
+                "symbol": req.symbol,
+                "side": req.side,
+                "order_type": req.order_type,
+                "quantity": req.quantity,
+                "reason": reason,
+            }),
+        );
         logs.push(LogEntry {
             ts_ns,
             level: "RISK".into(),
@@ -177,6 +236,62 @@ pub async fn execute_broker_action_queue(
     logs: &mut Vec<LogEntry>,
     alerts: Option<&AlertDispatcher>,
 ) {
+    execute_broker_action_queue_with_journal(
+        session_id,
+        actions,
+        default_ref_price,
+        ts_ns,
+        allow_orders,
+        adapter,
+        risk,
+        portfolio,
+        exec_cfg,
+        last_prices,
+        bid_asks,
+        algo_scheduler,
+        indicators,
+        consolidators,
+        primary_consolidators,
+        schedules,
+        primitives,
+        object_store,
+        persist_store,
+        open_orders,
+        recent_orders,
+        logs,
+        alerts,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_broker_action_queue_with_journal(
+    session_id: &str,
+    actions: Vec<StrategyAction>,
+    default_ref_price: f64,
+    ts_ns: i64,
+    allow_orders: bool,
+    adapter: &mut dyn BrokerAdapter,
+    risk: &RiskGate,
+    portfolio: &PortfolioAccountant,
+    exec_cfg: &ExecutionConfig,
+    last_prices: &HashMap<String, f64>,
+    bid_asks: &HashMap<String, (f64, f64)>,
+    algo_scheduler: &mut ExecAlgoScheduler,
+    indicators: &mut IndicatorRegistry,
+    consolidators: &mut ConsolidatorRegistry,
+    primary_consolidators: &mut HashMap<String, BarConsolidator>,
+    schedules: &mut Vec<(usize, String)>,
+    primitives: &mut SessionPrimitives,
+    object_store: &mut HashMap<String, String>,
+    persist_store: Option<&ObjectStorePersistFn>,
+    open_orders: &mut BTreeMap<String, Order>,
+    recent_orders: &mut Vec<Order>,
+    logs: &mut Vec<LogEntry>,
+    alerts: Option<&AlertDispatcher>,
+    journal: Option<&dyn crate::paper::journal::LiveSessionJournal>,
+) {
     let snap = portfolio.snapshot(ts_ns);
     for act in actions {
         let is_set_cal = matches!(act.kind, StrategyActionKind::SetCalendar { .. });
@@ -188,17 +303,35 @@ pub async fn execute_broker_action_queue(
         }
         match act.kind {
             StrategyActionKind::SubmitOrder { mut request } if allow_orders => {
-                request.symbol = resolve_venue_symbol(
-                    &request.symbol,
-                    request.venue.as_deref(),
-                    last_prices,
-                    portfolio,
-                );
+                let is_smart = request
+                    .venue
+                    .as_deref()
+                    .map(|v| v.trim().eq_ignore_ascii_case("SMART"))
+                    .unwrap_or(false);
+                if !is_smart {
+                    request.symbol = resolve_venue_symbol(
+                        &request.symbol,
+                        request.venue.as_deref(),
+                        last_prices,
+                        portfolio,
+                    );
+                }
                 let rpx = last_prices
                     .get(&request.symbol)
                     .copied()
+                    .or_else(|| {
+                        if is_smart {
+                            let (base, _) = quantlab_core::parse_qualified_symbol(&request.symbol);
+                            last_prices
+                                .iter()
+                                .find(|(k, _)| quantlab_core::parse_qualified_symbol(k).0 == base)
+                                .map(|(_, p)| *p)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or(default_ref_price);
-                if let Some(approved) = route_broker_order(
+                if let Some(approved) = route_broker_order_with_journal(
                     session_id,
                     request,
                     rpx,
@@ -209,18 +342,48 @@ pub async fn execute_broker_action_queue(
                     exec_cfg,
                     logs,
                     alerts,
+                    journal,
                 ) {
                     let parent_hint = approved.parent_algo_id.clone();
-                    match adapter.submit_order(&approved, rpx).await {
-                        Ok(ord) => {
-                            if let Some(ref reason) = ord.reject_reason {
-                                emit_throttle_alert(alerts, session_id, reason);
+                    let submit_res = if is_smart {
+                        adapter.submit_smart_order(&approved, rpx).await
+                    } else {
+                        adapter.submit_order(&approved, rpx).await.map(|o| vec![o])
+                    };
+                    match submit_res {
+                        Ok(ords) => {
+                            for ord in ords {
+                                if let Some(ref reason) = ord.reject_reason {
+                                    emit_throttle_alert(alerts, session_id, reason);
+                                }
+                                let kind = if ord.status == quantlab_core::OrderStatus::RiskRejected
+                                {
+                                    "risk_rejected"
+                                } else {
+                                    "order_submitted"
+                                };
+                                record_audit_event(
+                                    journal,
+                                    session_id,
+                                    ts_ns,
+                                    kind,
+                                    serde_json::json!({
+                                        "order_id": ord.id,
+                                        "symbol": ord.symbol,
+                                        "side": ord.side,
+                                        "order_type": ord.order_type,
+                                        "quantity": ord.quantity,
+                                        "limit_price": ord.limit_price,
+                                        "status": ord.status,
+                                        "reject_reason": ord.reject_reason,
+                                    }),
+                                );
+                                if let Some(pid) = parent_hint.as_deref() {
+                                    algo_scheduler.register_child_order(pid, &ord.id);
+                                }
+                                algo_scheduler.on_child_order_update(&ord, ts_ns);
+                                push_broker_order_ring(ord, open_orders, recent_orders);
                             }
-                            if let Some(pid) = parent_hint.as_deref() {
-                                algo_scheduler.register_child_order(pid, &ord.id);
-                            }
-                            algo_scheduler.on_child_order_update(&ord, ts_ns);
-                            push_broker_order_ring(ord, open_orders, recent_orders);
                         }
                         Err(err) => logs.push(LogEntry {
                             ts_ns,
@@ -271,6 +434,17 @@ pub async fn execute_broker_action_queue(
                     });
                 }
                 if parent.status == quantlab_core::ParentAlgoStatus::RiskHalted {
+                    record_audit_event(
+                        journal,
+                        session_id,
+                        ts_ns,
+                        "risk_rejected",
+                        serde_json::json!({
+                            "parent_algo_id": parent.parent_id,
+                            "symbol": sym_u,
+                            "reason": parent.reject_reason,
+                        }),
+                    );
                     logs.push(LogEntry {
                         ts_ns,
                         level: "WARN".into(),
@@ -282,7 +456,7 @@ pub async fn execute_broker_action_queue(
                     });
                 }
                 for child_req in init_children {
-                    if let Some(approved) = route_broker_order(
+                    if let Some(approved) = route_broker_order_with_journal(
                         session_id,
                         child_req,
                         rpx,
@@ -293,9 +467,24 @@ pub async fn execute_broker_action_queue(
                         exec_cfg,
                         logs,
                         alerts,
+                        journal,
                     ) {
                         match adapter.submit_order(&approved, rpx).await {
                             Ok(ord) => {
+                                record_audit_event(
+                                    journal,
+                                    session_id,
+                                    ts_ns,
+                                    "order_submitted",
+                                    serde_json::json!({
+                                        "order_id": ord.id,
+                                        "parent_algo_id": parent.parent_id,
+                                        "symbol": ord.symbol,
+                                        "side": ord.side,
+                                        "quantity": ord.quantity,
+                                        "limit_price": ord.limit_price,
+                                    }),
+                                );
                                 algo_scheduler.register_child_order(&parent.parent_id, &ord.id);
                                 algo_scheduler.on_child_order_update(&ord, ts_ns);
                                 push_broker_order_ring(ord, open_orders, recent_orders);
@@ -316,6 +505,16 @@ pub async fn execute_broker_action_queue(
                 for cid in algo_scheduler.cancel_algo(&parent_id, ts_ns) {
                     if adapter.cancel_order(&cid).await.is_ok() {
                         risk.record_cancel();
+                        record_audit_event(
+                            journal,
+                            session_id,
+                            ts_ns,
+                            "order_cancelled",
+                            serde_json::json!({
+                                "order_id": cid,
+                                "parent_algo_id": parent_id,
+                            }),
+                        );
                     }
                     open_orders.remove(&cid);
                 }
@@ -331,6 +530,18 @@ pub async fn execute_broker_action_queue(
                     let reason = dec
                         .reason
                         .unwrap_or_else(|| "Combo order rejected by RiskGate".into());
+                    record_audit_event(
+                        journal,
+                        session_id,
+                        ts_ns,
+                        "risk_rejected",
+                        serde_json::json!({
+                            "underlying": combo.underlying,
+                            "quantity": combo.quantity,
+                            "combo": true,
+                            "reason": reason,
+                        }),
+                    );
                     logs.push(LogEntry {
                         ts_ns,
                         level: "WARN".into(),
@@ -351,6 +562,19 @@ pub async fn execute_broker_action_queue(
                                 });
                             }
                             for o in placed {
+                                record_audit_event(
+                                    journal,
+                                    session_id,
+                                    ts_ns,
+                                    "order_submitted",
+                                    serde_json::json!({
+                                        "order_id": o.id,
+                                        "symbol": o.symbol,
+                                        "side": o.side,
+                                        "quantity": o.quantity,
+                                        "combo": true,
+                                    }),
+                                );
                                 push_broker_order_ring(o, open_orders, recent_orders);
                             }
                         }
@@ -391,6 +615,20 @@ pub async fn execute_broker_action_queue(
                     {
                         Ok(placed) => {
                             for o in placed {
+                                record_audit_event(
+                                    journal,
+                                    session_id,
+                                    ts_ns,
+                                    "order_submitted",
+                                    serde_json::json!({
+                                        "order_id": o.id,
+                                        "symbol": o.symbol,
+                                        "side": o.side,
+                                        "quantity": o.quantity,
+                                        "limit_price": o.limit_price,
+                                        "quote": true,
+                                    }),
+                                );
                                 push_broker_order_ring(o, open_orders, recent_orders);
                             }
                         }
@@ -408,14 +646,117 @@ pub async fn execute_broker_action_queue(
             StrategyActionKind::CancelOrder { order_id } => {
                 if adapter.cancel_order(&order_id).await.is_ok() {
                     risk.record_cancel();
+                    record_audit_event(
+                        journal,
+                        session_id,
+                        ts_ns,
+                        "order_cancelled",
+                        serde_json::json!({ "order_id": order_id }),
+                    );
                 }
                 open_orders.remove(&order_id);
             }
+            StrategyActionKind::AmendOrder {
+                order_id,
+                new_limit_price,
+                new_quantity,
+            } if allow_orders => {
+                let existing = open_orders.get(&order_id).cloned();
+                let mut approved = true;
+                if let Some(ref ord) = existing {
+                    let eff_qty = new_quantity.unwrap_or(ord.quantity);
+                    let eff_px = new_limit_price.or(ord.limit_price);
+                    let mut check_req =
+                        OrderRequest::simple(ord.symbol.clone(), ord.side, ord.order_type, eff_qty);
+                    check_req.limit_price = eff_px;
+                    check_req.post_only = ord.post_only;
+                    check_req.time_in_force = ord.time_in_force;
+                    let rpx = eff_px
+                        .or_else(|| last_prices.get(&ord.symbol).copied())
+                        .unwrap_or(default_ref_price);
+                    let other_open: Vec<Order> = open_orders
+                        .values()
+                        .filter(|o| o.id != order_id)
+                        .cloned()
+                        .collect();
+                    let dec = risk.check_order_with_specs_at(
+                        &check_req,
+                        rpx,
+                        &snap,
+                        exec_cfg,
+                        &other_open,
+                        &portfolio.symbols,
+                        ts_ns,
+                    );
+                    if !dec.approved {
+                        approved = false;
+                        let reason = dec.reason.unwrap_or_else(|| "rejected".into());
+                        emit_throttle_alert(alerts, session_id, &reason);
+                        record_audit_event(
+                            journal,
+                            session_id,
+                            ts_ns,
+                            "risk_rejected",
+                            serde_json::json!({
+                                "order_id": order_id,
+                                "symbol": ord.symbol,
+                                "new_limit_price": eff_px,
+                                "new_quantity": eff_qty,
+                                "reason": reason,
+                            }),
+                        );
+                        logs.push(LogEntry {
+                            ts_ns,
+                            level: "RISK".into(),
+                            message: format!("Blocked amend {order_id}: {reason}"),
+                        });
+                    }
+                }
+                if approved {
+                    match adapter
+                        .amend_order(&order_id, new_limit_price, new_quantity)
+                        .await
+                    {
+                        Ok(amended) => {
+                            record_audit_event(
+                                journal,
+                                session_id,
+                                ts_ns,
+                                "order_amended",
+                                serde_json::json!({
+                                    "order_id": amended.id,
+                                    "prev_order_id": order_id,
+                                    "symbol": amended.symbol,
+                                    "quantity": amended.quantity,
+                                    "limit_price": amended.limit_price,
+                                }),
+                            );
+                            if amended.id != order_id {
+                                open_orders.remove(&order_id);
+                            }
+                            if !amended.status.is_open() {
+                                open_orders.remove(&amended.id);
+                            }
+                            push_broker_order_ring(amended, open_orders, recent_orders);
+                        }
+                        Err(err) => logs.push(LogEntry {
+                            ts_ns,
+                            level: "WARN".into(),
+                            message: format!(
+                                "Broker amend_order error ({}) for {order_id}: {err}",
+                                adapter.venue().label()
+                            ),
+                        }),
+                    }
+                }
+            }
             StrategyActionKind::CancelAll { symbol: s } => {
+                let mut cancelled_cnt = 0usize;
                 if s.is_none() {
                     for cid in algo_scheduler.abort_all(ts_ns, "CancelAll invoked") {
                         if adapter.cancel_order(&cid).await.is_ok() {
                             risk.record_cancel();
+                            cancelled_cnt += 1;
                         }
                         open_orders.remove(&cid);
                     }
@@ -424,6 +765,20 @@ pub async fn execute_broker_action_queue(
                     for _ in 0..n {
                         risk.record_cancel();
                     }
+                    cancelled_cnt += n;
+                }
+                if cancelled_cnt > 0 {
+                    record_audit_event(
+                        journal,
+                        session_id,
+                        ts_ns,
+                        "order_cancelled",
+                        serde_json::json!({
+                            "cancel_all": true,
+                            "symbol": s,
+                            "count": cancelled_cnt,
+                        }),
+                    );
                 }
                 if let Some(ref sym_u) = s {
                     let su = sym_u.to_uppercase();
@@ -436,6 +791,19 @@ pub async fn execute_broker_action_queue(
                 match adapter.flatten_all(s.as_deref()).await {
                     Ok(ords) => {
                         for o in ords {
+                            record_audit_event(
+                                journal,
+                                session_id,
+                                ts_ns,
+                                "order_submitted",
+                                serde_json::json!({
+                                    "order_id": o.id,
+                                    "symbol": o.symbol,
+                                    "side": o.side,
+                                    "quantity": o.quantity,
+                                    "liquidate": true,
+                                }),
+                            );
                             push_broker_order_ring(o, open_orders, recent_orders);
                         }
                     }
@@ -476,7 +844,7 @@ pub async fn execute_broker_action_queue(
                             delta.abs(),
                         );
                         oreq.tag = tag;
-                        if let Some(approved) = route_broker_order(
+                        if let Some(approved) = route_broker_order_with_journal(
                             session_id,
                             oreq,
                             px,
@@ -487,9 +855,24 @@ pub async fn execute_broker_action_queue(
                             exec_cfg,
                             logs,
                             alerts,
+                            journal,
                         ) {
                             match adapter.submit_order(&approved, px).await {
-                                Ok(ord) => push_broker_order_ring(ord, open_orders, recent_orders),
+                                Ok(ord) => {
+                                    record_audit_event(
+                                        journal,
+                                        session_id,
+                                        ts_ns,
+                                        "order_submitted",
+                                        serde_json::json!({
+                                            "order_id": ord.id,
+                                            "symbol": ord.symbol,
+                                            "side": ord.side,
+                                            "quantity": ord.quantity,
+                                        }),
+                                    );
+                                    push_broker_order_ring(ord, open_orders, recent_orders);
+                                }
                                 Err(err) => logs.push(LogEntry {
                                     ts_ns,
                                     level: "ERROR".into(),
@@ -514,7 +897,7 @@ pub async fn execute_broker_action_queue(
                         .get(&oreq.symbol.to_uppercase())
                         .copied()
                         .unwrap_or(default_ref_price);
-                    if let Some(approved) = route_broker_order(
+                    if let Some(approved) = route_broker_order_with_journal(
                         session_id,
                         oreq,
                         rpx,
@@ -525,9 +908,24 @@ pub async fn execute_broker_action_queue(
                         exec_cfg,
                         logs,
                         alerts,
+                        journal,
                     ) {
                         match adapter.submit_order(&approved, rpx).await {
-                            Ok(ord) => push_broker_order_ring(ord, open_orders, recent_orders),
+                            Ok(ord) => {
+                                record_audit_event(
+                                    journal,
+                                    session_id,
+                                    ts_ns,
+                                    "order_submitted",
+                                    serde_json::json!({
+                                        "order_id": ord.id,
+                                        "symbol": ord.symbol,
+                                        "side": ord.side,
+                                        "quantity": ord.quantity,
+                                    }),
+                                );
+                                push_broker_order_ring(ord, open_orders, recent_orders);
+                            }
                             Err(err) => logs.push(LogEntry {
                                 ts_ns,
                                 level: "ERROR".into(),

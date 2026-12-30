@@ -1,0 +1,15 @@
+name = "Cross-Exchange SOR Execution (Rhai)"
+description = "Fee- and L2-depth-aware Smart Order Router (SOR) execution template using ctx.smart_buy, ctx.smart_sell, and ctx.amend_order across bound venues."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-btcusdt-ticks"
+resolution = "tick"
+tags = ["rhai", "sor", "smart-order-router", "multi-venue", "execution", "amend"]
+updated_at = "2026-12-30T00:00:00Z"
+
+[parameters]
+symbol = "BTCUSDT"
+trade_qty = 0.05
+entry_interval_ticks = 25
+hold_ticks = 20
+limit_offset_bps = 15.0

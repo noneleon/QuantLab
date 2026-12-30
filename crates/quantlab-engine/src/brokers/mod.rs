@@ -1,6 +1,7 @@
 pub mod alpaca;
 pub mod binance;
 pub mod bybit;
+pub mod deribit;
 pub mod ibkr_adapter;
 pub mod local_paper;
 pub mod multi_venue;
@@ -22,6 +23,7 @@ use crate::ibkr::{ExecutionVenue, IbkrConfig};
 pub use alpaca::AlpacaAdapter;
 pub use binance::{BinanceSpotAdapter, BinanceUsdmFuturesAdapter};
 pub use bybit::BybitAdapter;
+pub use deribit::DeribitAdapter;
 pub use ibkr_adapter::IbkrTwsAdapter;
 pub use local_paper::LocalPaperAdapter;
 pub use multi_venue::{MultiVenueAdapter, VenueBinding};
@@ -191,6 +193,37 @@ pub trait BrokerAdapter: Send + Sync {
 
     async fn subscribe_market_data(&mut self, symbols: &[String], depth_l2: bool) -> Result<()>;
     async fn submit_order(&mut self, req: &OrderRequest, ref_price: f64) -> Result<Order>;
+    /// Atomically amends an open order's limit price and/or quantity. Preserves FIFO queue
+    /// priority when price is unchanged and quantity does not increase.
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        _new_limit_price: Option<f64>,
+        _new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        bail!(
+            "Order amendment is not supported for order '{}' on venue {}",
+            order_id,
+            self.venue().label()
+        )
+    }
+    /// Effective taker fee rate in basis points used by `SmartOrderRouter` fee-adjusted sweeps.
+    fn effective_taker_fee_bps(&self) -> f64 {
+        5.0
+    }
+    /// Effective maker fee rate in basis points (negative denotes rebate).
+    fn effective_maker_fee_bps(&self) -> f64 {
+        1.0
+    }
+    /// Routes an order across one or more venues when `req.venue` is `"SMART"`, returning all
+    /// generated venue slice orders (single-venue adapters fall back to `submit_order`).
+    async fn submit_smart_order(
+        &mut self,
+        req: &OrderRequest,
+        ref_price: f64,
+    ) -> Result<Vec<Order>> {
+        Ok(vec![self.submit_order(req, ref_price).await?])
+    }
     async fn replace_quotes(
         &mut self,
         symbol: &str,
@@ -295,6 +328,9 @@ pub fn list_broker_venues() -> Vec<BrokerVenueDescriptor> {
                 ExecutionVenue::BybitTestnet | ExecutionVenue::BybitLive => bybit::capabilities(),
                 ExecutionVenue::OkxDemo | ExecutionVenue::OkxLive => okx::capabilities(),
                 ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => alpaca::capabilities(),
+                ExecutionVenue::DeribitTestnet | ExecutionVenue::DeribitLive => {
+                    deribit::capabilities()
+                }
             };
             BrokerVenueDescriptor {
                 venue: v,
@@ -373,6 +409,9 @@ pub fn build_api_broker_adapter_with_ws(
         )),
         ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => Ok(Box::new(
             AlpacaAdapter::new(venue, creds, base_url, arm_live_trading).with_ws_url(ws_url),
+        )),
+        ExecutionVenue::DeribitTestnet | ExecutionVenue::DeribitLive => Ok(Box::new(
+            DeribitAdapter::new(venue, creds, base_url, arm_live_trading).with_ws_url(ws_url),
         )),
         ExecutionVenue::LocalPaper | ExecutionVenue::IbkrPaper | ExecutionVenue::IbkrLive => {
             bail!(

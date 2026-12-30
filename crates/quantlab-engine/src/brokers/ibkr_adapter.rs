@@ -239,6 +239,71 @@ impl BrokerAdapter for IbkrTwsAdapter {
         Ok(ord)
     }
 
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let sock = self
+            .socket
+            .as_mut()
+            .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
+        let ib_id = self
+            .ql_to_ib
+            .get(order_id)
+            .copied()
+            .or_else(|| {
+                order_id
+                    .strip_prefix("ib-")
+                    .and_then(|s| s.parse::<i64>().ok())
+            })
+            .ok_or_else(|| anyhow!("Unknown IBKR order id: {order_id}"))?;
+        let mut existing = self
+            .open_orders
+            .get(&ib_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("IBKR order not found in open orders cache: {order_id}"))?;
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            existing.limit_price = Some(lp);
+        }
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            existing.quantity = qty;
+        }
+        existing.updated_ts_ns = now_ns();
+        let contract = IbkrContractSpec::from_config(&existing.symbol, &self.cfg);
+        let mut id_cursor = ib_id;
+        let wire_orders = build_ibkr_wire_orders(
+            &mut id_cursor,
+            existing.side,
+            existing.order_type,
+            existing.quantity,
+            existing.limit_price,
+            existing.stop_price,
+            existing.trailing_amount,
+            existing.trailing_pct,
+            existing.take_profit,
+            existing.stop_loss,
+            existing.time_in_force,
+            &sock.verified_account,
+            &existing.client_order_id,
+            self.cfg.outside_rth || existing.extended_hours,
+        );
+        if let Some(parent_wo) = wire_orders.first() {
+            sock.place_order(&contract, parent_wo).await?;
+        }
+        self.open_orders.insert(ib_id, existing.clone());
+        Ok(existing)
+    }
+
+    fn effective_taker_fee_bps(&self) -> f64 {
+        1.2
+    }
+
+    fn effective_maker_fee_bps(&self) -> f64 {
+        0.8
+    }
+
     async fn replace_quotes(
         &mut self,
         symbol: &str,
@@ -248,21 +313,63 @@ impl BrokerAdapter for IbkrTwsAdapter {
         ask_size: f64,
         tag: &str,
     ) -> Result<Vec<Order>> {
-        self.cancel_all(Some(symbol)).await?;
+        let sym_u = symbol.to_uppercase();
+        let existing_bid = self
+            .open_orders
+            .values()
+            .find(|o| o.symbol == sym_u && o.side == OrderSide::Buy && o.tag == tag)
+            .cloned();
+        let existing_ask = self
+            .open_orders
+            .values()
+            .find(|o| o.symbol == sym_u && o.side == OrderSide::Sell && o.tag == tag)
+            .cloned();
         let mut out = Vec::new();
-        if let Some(bp) = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0) {
-            let mut req =
-                OrderRequest::simple(symbol.into(), OrderSide::Buy, OrderType::Limit, bid_size);
-            req.limit_price = Some(bp);
-            req.tag = tag.to_string();
-            out.push(self.submit_order(&req, bp).await?);
-        }
-        if let Some(ap) = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0) {
-            let mut req =
-                OrderRequest::simple(symbol.into(), OrderSide::Sell, OrderType::Limit, ask_size);
-            req.limit_price = Some(ap);
-            req.tag = tag.to_string();
-            out.push(self.submit_order(&req, ap).await?);
+        for (side, target_px, target_sz, ex_opt) in [
+            (
+                OrderSide::Buy,
+                bid_price.filter(|p| *p > 0.0 && bid_size > 0.0),
+                bid_size,
+                existing_bid,
+            ),
+            (
+                OrderSide::Sell,
+                ask_price.filter(|p| *p > 0.0 && ask_size > 0.0),
+                ask_size,
+                existing_ask,
+            ),
+        ] {
+            match (target_px, ex_opt) {
+                (Some(px), Some(ex)) => {
+                    let same_px = ex
+                        .limit_price
+                        .map(|old| (old - px).abs() <= 1e-9)
+                        .unwrap_or(false);
+                    if same_px && target_sz <= ex.quantity + 1e-12 {
+                        if let Ok(o) = self.amend_order(&ex.id, Some(px), Some(target_sz)).await {
+                            out.push(o);
+                            continue;
+                        }
+                    }
+                    let _ = self.cancel_order(&ex.id).await;
+                    let mut req =
+                        OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, target_sz);
+                    req.limit_price = Some(px);
+                    req.tag = tag.to_string();
+                    out.push(self.submit_order(&req, px).await?);
+                }
+                (Some(px), None) => {
+                    let mut req =
+                        OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, target_sz);
+                    req.limit_price = Some(px);
+                    req.tag = tag.to_string();
+                    out.push(self.submit_order(&req, px).await?);
+                }
+                (None, Some(ex)) => {
+                    let _ = self.cancel_order(&ex.id).await;
+                }
+                (None, None) => {}
+            }
         }
         Ok(out)
     }

@@ -910,11 +910,13 @@ async fn v301_bybit_okx_and_alpaca_public_ws_market_feeds_stream_real_ticks() {
     use tokio::sync::{mpsc, watch};
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-    // Bybit public WS
+    // Bybit public WS (snapshot u=1 -> contiguous delta u=2 -> gap delta u=5 dropped until resync)
     let b_port = spawn_mock_ws_server(|mut ws| async move {
         let _sub = ws.next().await;
         let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1700000000000,"data":{"s":"BTCUSDT","b":[["68000.0","1.5"]],"a":[["68001.0","2.0"]],"u":1}}"#.into())).await;
-        let _ = ws.send(WsMsg::Text(r#"{"topic":"tickers.BTCUSDT","ts":1700000000050,"data":{"symbol":"BTCUSDT","lastPrice":"68000.5","bid1Price":"68000.0","bid1Size":"1.5","ask1Price":"68001.0","ask1Size":"2.0"}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1700000000020,"data":{"s":"BTCUSDT","b":[["68000.5","2.25"]],"a":[],"u":2}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1700000000030,"data":{"s":"BTCUSDT","b":[["68009.0","9.0"]],"a":[],"u":5}}"#.into())).await;
+        let _ = ws.send(WsMsg::Text(r#"{"topic":"tickers.BTCUSDT","ts":1700000000050,"data":{"symbol":"BTCUSDT","lastPrice":"68000.5","bid1Price":"68000.5","bid1Size":"2.25","ask1Price":"68001.0","ask1Size":"2.0"}}"#.into())).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }).await;
     let (btx, mut brx) = mpsc::channel::<LiveMarketPacket>(16);
@@ -923,12 +925,28 @@ async fn v301_bybit_okx_and_alpaca_public_ws_market_feeds_stream_real_ticks() {
     let bh = tokio::spawn(async move {
         let _ = stream_bybit_public_ws_url("BTCUSDT".into(), &b_url, true, btx, bstop_rx).await;
     });
-    let bpkt = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+    let bpkt1 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(bpkt.tick.symbol, "BTCUSDT");
-    assert!(bpkt.orderbook.is_some());
+    assert_eq!(bpkt1.tick.symbol, "BTCUSDT");
+    assert_eq!(bpkt1.book_update_id, Some(1));
+    let bpkt2 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bpkt2.book_update_id, Some(2));
+    assert_eq!(
+        bpkt2.orderbook.as_ref().unwrap().bids[0].price,
+        68000.5,
+        "Expected L2DiffDepthSynchronizer to merge contiguous delta u=2"
+    );
+    // Next packet must be the ticker frame (gap delta u=5 was dropped by L2DiffDepthSynchronizer).
+    let bpkt3 = tokio::time::timeout(std::time::Duration::from_secs(2), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bpkt3.book_update_id, None);
     let _ = bstop_tx.send(true);
     let _ = bh.await;
 
@@ -2685,4 +2703,612 @@ async fn v340_recorder_polls_real_option_chain_and_never_fabricates_on_error() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn v350_amend_order_queue_priority_http429_and_all_broker_amend_wires() {
+    use quantlab_core::{OrderBookLevel, OrderBookSnapshot};
+    use quantlab_engine::http::{http_request_with_retry, VenueRateLimiter};
+    use quantlab_engine::matching::MatchingEngine;
+    use quantlab_engine::portfolio::PortfolioAccountant;
+    use quantlab_engine::risk::RiskGate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. MatchingEngine FIFO queue-priority preservation on amend_order
+    let cfg = ExecutionConfig {
+        queue_position_model: true,
+        simulated_latency_us: 0,
+        ..Default::default()
+    };
+    let mut me = MatchingEngine::new(cfg.clone());
+    let mut pf = PortfolioAccountant::new(200_000.0);
+    let risk = RiskGate::new(RiskConfig::default(), 200_000.0);
+    let ob = OrderBookSnapshot {
+        symbol: "BTCUSDT".into(),
+        ts_ns: 1_000,
+        bids: vec![OrderBookLevel {
+            price: 99.0,
+            size: 5.0,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 101.0,
+            size: 5.0,
+        }],
+    };
+    me.match_resting_orders(&quantlab_core::MarketEvent::OrderBook(ob), &risk, &mut pf);
+    let mut buy_req = OrderRequest::simple(
+        "BTCUSDT".to_string(),
+        OrderSide::Buy,
+        OrderType::Limit,
+        10.0,
+    );
+    buy_req.limit_price = Some(99.0);
+    buy_req.post_only = true;
+    let (ord, fill) = me.submit_order(
+        buy_req,
+        2_000,
+        100.0,
+        Some((99.0, 101.0)),
+        false,
+        &risk,
+        &mut pf,
+    );
+    assert!(fill.is_none());
+    let ob2 = OrderBookSnapshot {
+        symbol: "BTCUSDT".into(),
+        ts_ns: 2_500,
+        bids: vec![OrderBookLevel {
+            price: 99.0,
+            size: 5.0,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 101.0,
+            size: 5.0,
+        }],
+    };
+    me.match_resting_orders(&quantlab_core::MarketEvent::OrderBook(ob2), &risk, &mut pf);
+    let orig_q = me.open_orders[0].queue_ahead_qty;
+    assert!(
+        (orig_q - 5.0).abs() < 1e-9,
+        "expected initialized queue_ahead_qty == 5.0, got {orig_q}"
+    );
+
+    // Price unchanged + size reduced -> FIFO queue priority MUST be preserved
+    let reduced = me
+        .amend_order(&ord.id, Some(99.0), Some(6.0), 3_000)
+        .unwrap();
+    assert!((reduced.quantity - 6.0).abs() < 1e-9);
+    assert!(
+        (reduced.queue_ahead_qty - orig_q).abs() < 1e-9,
+        "queue priority must stay {orig_q}, got {}",
+        reduced.queue_ahead_qty
+    );
+
+    // Size increase -> FIFO queue priority resets to back of level (-1.0)
+    let increased = me
+        .amend_order(&ord.id, Some(99.0), Some(8.0), 4_000)
+        .unwrap();
+    assert!(increased.queue_ahead_qty < 0.0);
+
+    // Post-Only crossing amend cancels cleanly instead of filling as taker
+    let cancelled = me
+        .amend_order(&ord.id, Some(101.0), Some(4.0), 5_000)
+        .unwrap();
+    assert_eq!(cancelled.status, OrderStatus::Cancelled);
+
+    // 2. HTTP 429 Retry-After backoff helper + rate limiter metrics
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let (p429, _) = spawn_mock_http_server(move |_m, _path, _h, _b| {
+        let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (429, r#"{"msg":"too many requests"}"#.into())
+        } else {
+            (200, r#"{"ok":true}"#.into())
+        }
+    })
+    .await;
+    let resp = http_request_with_retry(
+        "test_venue_429",
+        "GET",
+        &format!("http://127.0.0.1:{p429}/ping"),
+        &[],
+        None,
+        Some(Duration::from_secs(5)),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let metrics = VenueRateLimiter::global().snapshot_metrics();
+    assert!(
+        metrics
+            .iter()
+            .any(|(k, _, _, t)| k == "test_venue_429" && *t >= 1),
+        "expected throttled_429_count >= 1 in VenueRateLimiter metrics: {metrics:?}"
+    );
+
+    // 3. Broker native amend_order wire checks + Deribit full lifecycle & live-arming gate
+    assert!(
+        validate_venue_arming(ExecutionVenue::DeribitLive, false, None, false).is_err(),
+        "DeribitLive must fail closed without arm_live_trading"
+    );
+
+    let (ws_dummy_port, _) = spawn_mock_http_server(|_m, _p, _h, _b| (404, "{}".into())).await;
+    let ws_dummy = format!("ws://127.0.0.1:{ws_dummy_port}");
+
+    // Binance Spot cancelReplace STOP_ON_FAILURE
+    let (bs_port, bs_rec) = spawn_mock_http_server(|m, path, _, _| {
+        if path.starts_with("/api/v3/account") {
+            return (200, r#"{"balances":[{"asset":"USDT","free":"10000"}]}"#.into());
+        }
+        if path.starts_with("/api/v3/userDataStream") {
+            return (200, r#"{"listenKey":"lk-bs"}"#.into());
+        }
+        if m == "POST" && path.starts_with("/api/v3/order/cancelReplace") {
+            return (200, r#"{"newOrderResponse":{"orderId":778,"symbol":"BTCUSDT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"99.0"}}"#.into());
+        }
+        if m == "POST" && path.starts_with("/api/v3/order") {
+            return (200, r#"{"orderId":777,"symbol":"BTCUSDT","side":"BUY","status":"NEW","origQty":"0.5","executedQty":"0","price":"99.0"}"#.into());
+        }
+        (200, "{}".into())
+    })
+    .await;
+    let mut bsa = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BinanceSpotTestnet,
+        Some("bs-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{bs_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("bs-a", None),
+    )
+    .unwrap();
+    bsa.connect().await.unwrap();
+    let mut lim =
+        OrderRequest::simple("BTCUSDT".to_string(), OrderSide::Buy, OrderType::Limit, 0.5);
+    lim.limit_price = Some(99.0);
+    let o_bs = bsa.submit_order(&lim, 100.0).await.unwrap();
+    let o_bs_am = bsa
+        .amend_order(&o_bs.id, Some(99.0), Some(0.2))
+        .await
+        .unwrap();
+    assert!((o_bs_am.quantity - 0.2).abs() < 1e-9);
+    assert!(bs_rec.lock().await.iter().any(|(m, p, _, _)| m == "POST"
+        && p.starts_with("/api/v3/order/cancelReplace")
+        && p.contains("STOP_ON_FAILURE")));
+    bsa.disconnect().await.unwrap();
+
+    // Binance USD-M Futures PUT /fapi/v1/order
+    let (bf_port, bf_rec) = spawn_mock_http_server(|m, path, _, _| {
+        if path.starts_with("/fapi/v2/account") {
+            return (200, r#"{"availableBalance":"10000","totalMarginBalance":"10000","positions":[]}"#.into());
+        }
+        if path.starts_with("/fapi/v1/listenKey") {
+            return (200, r#"{"listenKey":"lk-bf"}"#.into());
+        }
+        if m == "PUT" && path.starts_with("/fapi/v1/order") {
+            return (200, r#"{"orderId":888,"symbol":"BTCUSDT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"98.5"}"#.into());
+        }
+        if m == "POST" && path.starts_with("/fapi/v1/order") {
+            return (200, r#"{"orderId":888,"symbol":"BTCUSDT","side":"BUY","status":"NEW","origQty":"0.5","executedQty":"0","price":"99.0"}"#.into());
+        }
+        (200, "{}".into())
+    })
+    .await;
+    let mut bfa = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BinanceFuturesTestnet,
+        Some("bf-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{bf_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("bf-a", None),
+    )
+    .unwrap();
+    bfa.connect().await.unwrap();
+    let o_bf = bfa.submit_order(&lim, 100.0).await.unwrap();
+    let o_bf_am = bfa
+        .amend_order(&o_bf.id, Some(98.5), Some(0.2))
+        .await
+        .unwrap();
+    assert_eq!(o_bf_am.limit_price, Some(98.5));
+    assert!(bf_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(m, p, _, _)| m == "PUT" && p.starts_with("/fapi/v1/order")));
+    bfa.disconnect().await.unwrap();
+
+    // Bybit V5 POST /v5/order/amend
+    let (by_port, by_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/v5/account/wallet-balance") {
+            return (200, r#"{"retCode":0,"result":{"list":[{"totalEquity":"10000","totalAvailableBalance":"10000"}]}}"#.into());
+        }
+        if path.starts_with("/v5/position/list") {
+            return (200, r#"{"retCode":0,"result":{"list":[]}}"#.into());
+        }
+        if path.starts_with("/v5/order/create") {
+            return (200, r#"{"retCode":0,"result":{"orderId":"by-1"}}"#.into());
+        }
+        if path.starts_with("/v5/order/amend") {
+            return (200, r#"{"retCode":0,"result":{"orderId":"by-1"}}"#.into());
+        }
+        (200, r#"{"retCode":0,"result":{}}"#.into())
+    })
+    .await;
+    let mut bya = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BybitTestnet,
+        Some("by-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{by_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("by-a", None),
+    )
+    .unwrap();
+    bya.connect().await.unwrap();
+    let o_by = bya.submit_order(&lim, 100.0).await.unwrap();
+    let _ = bya
+        .amend_order(&o_by.id, Some(99.5), Some(0.3))
+        .await
+        .unwrap();
+    assert!(by_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(m, p, _, _)| m == "POST" && p.starts_with("/v5/order/amend")));
+    bya.disconnect().await.unwrap();
+
+    // OKX V5 POST /api/v5/trade/amend-order
+    let (ox_port, ox_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/api/v5/account/balance") {
+            return (200, r#"{"code":"0","data":[{"totalEq":"10000","details":[{"ccy":"USDT","availBal":"10000"}]}]}"#.into());
+        }
+        if path.starts_with("/api/v5/account/positions") {
+            return (200, r#"{"code":"0","data":[]}"#.into());
+        }
+        if path.starts_with("/api/v5/trade/order") {
+            return (200, r#"{"code":"0","data":[{"ordId":"ox-1","sCode":"0"}]}"#.into());
+        }
+        if path.starts_with("/api/v5/trade/amend-order") {
+            return (200, r#"{"code":"0","data":[{"ordId":"ox-1","sCode":"0"}]}"#.into());
+        }
+        (200, r#"{"code":"0","data":[]}"#.into())
+    })
+    .await;
+    let mut oxa = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::OkxDemo,
+        Some("ox-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{ox_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("ox-a", Some("pass123")),
+    )
+    .unwrap();
+    oxa.connect().await.unwrap();
+    let o_ox = oxa.submit_order(&lim, 100.0).await.unwrap();
+    let _ = oxa
+        .amend_order(&o_ox.id, Some(99.2), Some(0.4))
+        .await
+        .unwrap();
+    assert!(ox_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(m, p, _, _)| m == "POST" && p.starts_with("/api/v5/trade/amend-order")));
+    oxa.disconnect().await.unwrap();
+
+    // Alpaca PATCH /v2/orders/{id}
+    let (ap_port, ap_rec) = spawn_mock_http_server(|m, path, _, _| {
+        if path.starts_with("/v2/account") {
+            return (200, r#"{"account_number":"PA1","cash":"25000","equity":"25000","buying_power":"25000"}"#.into());
+        }
+        if path.starts_with("/v2/positions") {
+            return (200, "[]".into());
+        }
+        if m == "POST" && path == "/v2/orders" {
+            return (200, r#"{"id":"ap-1","symbol":"SPY","side":"buy","qty":"10","filled_qty":"0","status":"new","type":"limit","limit_price":"500.0"}"#.into());
+        }
+        if m == "PATCH" && path.starts_with("/v2/orders/") {
+            return (200, r#"{"id":"ap-2","symbol":"SPY","side":"buy","qty":"5","filled_qty":"0","status":"new","type":"limit","limit_price":"499.0"}"#.into());
+        }
+        (200, "[]".into())
+    })
+    .await;
+    let mut apa = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::AlpacaPaper,
+        Some("ap-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{ap_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("ap-a", None),
+    )
+    .unwrap();
+    apa.connect().await.unwrap();
+    let mut spy_lim =
+        OrderRequest::simple("SPY".to_string(), OrderSide::Buy, OrderType::Limit, 10.0);
+    spy_lim.limit_price = Some(500.0);
+    let o_ap = apa.submit_order(&spy_lim, 501.0).await.unwrap();
+    let o_ap_am = apa
+        .amend_order(&o_ap.id, Some(499.0), Some(5.0))
+        .await
+        .unwrap();
+    assert!((o_ap_am.quantity - 5.0).abs() < 1e-9);
+    assert!(ap_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(m, p, _, _)| m == "PATCH" && p.starts_with("/v2/orders/")));
+    apa.disconnect().await.unwrap();
+
+    // Deribit Testnet full REST lifecycle: auth -> buy -> edit -> cancel -> reconcile
+    let (dr_port, dr_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/api/v2/public/auth") {
+            return (200, r#"{"result":{"access_token":"tok-drb","expires_in":900}}"#.into());
+        }
+        if path.starts_with("/api/v2/private/get_account_summary") {
+            return (200, r#"{"result":{"equity":2.5,"available_funds":2.0,"balance":2.5}}"#.into());
+        }
+        if path.starts_with("/api/v2/private/get_positions") {
+            return (200, r#"{"result":[{"instrument_name":"BTC-PERPETUAL","size":100.0,"average_price":90000.0,"mark_price":91000.0,"floating_profit_loss":0.01}]}"#.into());
+        }
+        if path.starts_with("/api/v2/private/buy") {
+            return (200, r#"{"result":{"order":{"order_id":"drb-1","instrument_name":"BTC-PERPETUAL","direction":"buy","order_type":"limit","amount":100.0,"filled_amount":0.0,"price":89000.0,"order_state":"open"}}}"#.into());
+        }
+        if path.starts_with("/api/v2/private/edit") {
+            return (200, r#"{"result":{"order":{"order_id":"drb-1","instrument_name":"BTC-PERPETUAL","direction":"buy","order_type":"limit","amount":50.0,"filled_amount":0.0,"price":88500.0,"order_state":"open"}}}"#.into());
+        }
+        if path.starts_with("/api/v2/private/cancel") {
+            return (200, r#"{"result":{"order_id":"drb-1","order_state":"cancelled"}}"#.into());
+        }
+        if path.starts_with("/api/v2/private/get_open_orders_by_currency") {
+            return (200, r#"{"result":[]}"#.into());
+        }
+        if path.starts_with("/api/v2/private/get_user_trades_by_currency") {
+            if path.contains("currency=BTC") {
+                return (200, r#"{"result":{"trades":[{"trade_id":"t1","order_id":"drb-1","instrument_name":"BTC-PERPETUAL","direction":"buy","amount":10.0,"price":89000.0,"fee":0.0001,"timestamp":1700000000000}]}}"#.into());
+            }
+            return (200, r#"{"result":{"trades":[]}}"#.into());
+        }
+        (200, r#"{"result":{}}"#.into())
+    })
+    .await;
+    let mut dra = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::DeribitTestnet,
+        Some("drb-a"),
+        false,
+        Some(&format!("http://127.0.0.1:{dr_port}")),
+        Some(&ws_dummy),
+        true,
+        &make_vault("drb-a", None),
+    )
+    .unwrap();
+    let dr_acct = dra.connect().await.unwrap();
+    assert!((dr_acct.equity - 2.5).abs() < 1e-6);
+    let mut dr_req = OrderRequest::simple(
+        "BTC-PERPETUAL".to_string(),
+        OrderSide::Buy,
+        OrderType::Limit,
+        100.0,
+    );
+    dr_req.limit_price = Some(89_000.0);
+    let o_dr = dra.submit_order(&dr_req, 90_000.0).await.unwrap();
+    let o_dr_ed = dra
+        .amend_order(&o_dr.id, Some(88_500.0), Some(50.0))
+        .await
+        .unwrap();
+    assert!((o_dr_ed.quantity - 50.0).abs() < 1e-9);
+    dra.cancel_order(&o_dr.id).await.unwrap();
+    let dr_sync = dra.reconcile().await.unwrap();
+    assert_eq!(dr_sync.recent_fills.len(), 1);
+    assert!(dr_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/api/v2/private/edit")));
+    dra.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn v350_smart_order_router_fee_adjusted_l2_sweep_and_meta_portfolio_wal_recovery() {
+    use quantlab_core::{OrderBookLevel, OrderBookSnapshot, StrategyLanguage, Tick};
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::brokers::multi_venue::MultiVenueAdapter;
+    use quantlab_engine::paper::{
+        InMemorySessionJournal, LiveSessionJournal, LiveSessionStatus, PaperEngineManager,
+        PersistedLiveConfig,
+    };
+    use quantlab_engine::portfolio_lab::{
+        AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,
+    };
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    // 1. SmartOrderRouter sweeps cheaper fee-adjusted ask first across two LocalPaperAdapters
+    let cfg_a = ExecutionConfig {
+        initial_cash: 200_000.0,
+        taker_fee_bps: Some(10.0), // 100.00 * 1.0010 = 100.10
+        ..Default::default()
+    };
+    let cfg_b = ExecutionConfig {
+        initial_cash: 200_000.0,
+        taker_fee_bps: Some(0.0), // 100.05 * 1.0000 = 100.05 (cheaper after fees!)
+        ..Default::default()
+    };
+
+    let mut mv = MultiVenueAdapter::new(
+        "exa",
+        Box::new(LocalPaperAdapter::new(cfg_a, RiskConfig::default())),
+    );
+    mv.add_venue(
+        "exb",
+        Box::new(LocalPaperAdapter::new(cfg_b, RiskConfig::default())),
+    );
+    mv.connect().await.unwrap();
+
+    let t_a = Tick {
+        symbol: "BTCUSDT@EXA".into(),
+        ts_ns: 1_000,
+        price: 100.0,
+        size: 1.0,
+        bid: 99.9,
+        ask: 100.0,
+        bid_size: 2.0,
+        ask_size: 2.0,
+    };
+    let ob_a = OrderBookSnapshot {
+        symbol: "BTCUSDT@EXA".into(),
+        ts_ns: 1_000,
+        bids: vec![OrderBookLevel {
+            price: 99.9,
+            size: 2.0,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 100.0,
+            size: 2.0,
+        }],
+    };
+    let t_b = Tick {
+        symbol: "BTCUSDT@EXB".into(),
+        ts_ns: 1_000,
+        price: 100.05,
+        size: 1.0,
+        bid: 99.95,
+        ask: 100.05,
+        bid_size: 3.0,
+        ask_size: 3.0,
+    };
+    let ob_b = OrderBookSnapshot {
+        symbol: "BTCUSDT@EXB".into(),
+        ts_ns: 1_000,
+        bids: vec![OrderBookLevel {
+            price: 99.95,
+            size: 3.0,
+        }],
+        asks: vec![OrderBookLevel {
+            price: 100.05,
+            size: 3.0,
+        }],
+    };
+    mv.on_market_packet(&t_a, Some(&ob_a));
+    mv.on_market_packet(&t_b, Some(&ob_b));
+
+    let mut sor_req = OrderRequest::simple(
+        "BTCUSDT".to_string(),
+        OrderSide::Buy,
+        OrderType::Market,
+        4.0,
+    );
+    sor_req.venue = Some("SMART".into());
+    let slices = mv.submit_smart_order(&sor_req, 100.0).await.unwrap();
+    assert_eq!(
+        slices.len(),
+        2,
+        "expected SOR split across EXB (3) and EXA (1)"
+    );
+    let exb_slice = slices.iter().find(|o| o.symbol == "BTCUSDT@EXB").unwrap();
+    let exa_slice = slices.iter().find(|o| o.symbol == "BTCUSDT@EXA").unwrap();
+    assert!((exb_slice.quantity - 3.0).abs() < 1e-9);
+    assert!((exa_slice.quantity - 1.0).abs() < 1e-9);
+
+    // 2. Unified Meta-Portfolio WAL crash/resume & legacy MetaPortfolioSpec compatibility
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let tmp_ws = std::env::temp_dir().join(format!("ql_v350_meta_wal_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    let store = StrategyProjectStore::open_with_workspace(&repo_root, &tmp_ws).unwrap();
+    let proj = store
+        .create_project("Meta Sleeve", "v3.5 WAL test", StrategyLanguage::Rhai, None)
+        .unwrap();
+    store
+        .write_file(
+            &proj.id,
+            "main.rhai",
+            "fn initialize(ctx) {} fn on_tick(ctx, t) {}",
+        )
+        .unwrap();
+    let proj = store.get_project(&proj.id).unwrap();
+    let proj_dir = store.project_dir(&proj.id).unwrap();
+
+    let spec = MetaPortfolioSpec {
+        id: "meta-v350".into(),
+        name: "V350 Unified Meta".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 100_000.0,
+        rebalance_every_steps: 0,
+        rebalance_cost_bps: 0.0,
+        components: vec![MetaPortfolioComponent {
+            project_id: proj.id.clone(),
+            project_name: proj.manifest.name.clone(),
+            symbol: "BTCUSDT".into(),
+            weight: 1.0,
+            parameters: HashMap::new(),
+        }],
+        execution: ExecutionConfig::default(),
+        risk: Some(RiskConfig::default()),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: MarketFeedSource::SimulatedTick,
+        credential_profile: None,
+        arm_live_trading: false,
+        broker_endpoint_override: None,
+        ws_endpoint_override: None,
+        ibkr: Default::default(),
+        created_at: "2026-12-30T00:00:00Z".into(),
+    };
+    // Verify legacy untagged MetaPortfolioSpec JSON deserializes cleanly
+    let legacy_json = serde_json::to_string(&spec).unwrap();
+    assert!(matches!(
+        PersistedLiveConfig::from_json_compat(&legacy_json).unwrap(),
+        PersistedLiveConfig::MetaPortfolio(_)
+    ));
+
+    let journal = Arc::new(InMemorySessionJournal::new());
+    let mgr = PaperEngineManager::new().with_session_journal(journal.clone());
+    let snap = mgr
+        .deploy_meta_portfolio(
+            spec,
+            vec![(proj.clone(), proj_dir.clone())],
+            repo_root.join("runtime"),
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = mgr.stop(&snap.id).await;
+    journal
+        .mark_session_status(&snap.id, LiveSessionStatus::Running)
+        .unwrap();
+
+    // Simulate process restart on fresh manager reading the same WAL journal
+    let mgr2 = PaperEngineManager::new().with_session_journal(journal.clone());
+    let crashed = mgr2.recover_on_startup();
+    assert_eq!(crashed.len(), 1);
+    assert_eq!(crashed[0].status, LiveSessionStatus::Crashed);
+
+    let resumed = mgr2
+        .resume_meta_portfolio_session(
+            &snap.id,
+            vec![(proj, proj_dir)],
+            repo_root.join("runtime"),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(resumed.recovered_from_crash);
+    assert!(resumed.running);
+    let _ = mgr2.stop(&resumed.id).await;
+    let flattened = mgr2.flatten_orphan_session(&resumed.id).await.unwrap();
+    assert!(!flattened.running);
+    assert_eq!(flattened.persisted_status, Some(LiveSessionStatus::Stopped));
+    let _ = std::fs::remove_dir_all(&tmp_ws);
 }

@@ -13,7 +13,7 @@ use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
 };
-use crate::http::http_request;
+use crate::http::http_request_with_retry;
 use crate::ibkr::ExecutionVenue;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -469,12 +469,14 @@ impl BybitAdapter {
         } else {
             Some(body_str.into_bytes())
         };
-        let resp = http_request(
+        let resp = http_request_with_retry(
+            self.venue.provider_id(),
             method,
             &url,
             &headers,
             body_bytes,
             Some(Duration::from_secs(10)),
+            2,
         )
         .await?;
         let parsed: Value = serde_json::from_slice(&resp.body)
@@ -697,6 +699,52 @@ impl BrokerAdapter for BybitAdapter {
         };
         self.open_orders.insert(ord.id.clone(), ord.clone());
         Ok(ord)
+    }
+
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let ex_id = order_id.strip_prefix("byb-").unwrap_or(order_id);
+        let existing = self
+            .open_orders
+            .get(order_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Bybit order not found in open orders cache: {order_id}"))?;
+        let mut payload = json!({
+            "category": self.category,
+            "symbol": existing.symbol,
+            "orderId": ex_id,
+        });
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            payload["price"] = json!(lp.to_string());
+        }
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            payload["qty"] = json!(qty.to_string());
+        }
+        let val = self
+            .signed_call("POST", "/v5/order/amend", "", Some(payload))
+            .await?;
+        let new_ex = val
+            .pointer("/result/orderId")
+            .and_then(|x| x.as_str())
+            .unwrap_or(ex_id);
+        let mut updated = existing;
+        updated.id = format!("byb-{new_ex}");
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            updated.limit_price = Some(lp);
+        }
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            updated.quantity = qty;
+        }
+        updated.updated_ts_ns = now_ns();
+        if updated.id != order_id {
+            self.open_orders.remove(order_id);
+        }
+        self.open_orders.insert(updated.id.clone(), updated.clone());
+        Ok(updated)
     }
 
     async fn replace_quotes(

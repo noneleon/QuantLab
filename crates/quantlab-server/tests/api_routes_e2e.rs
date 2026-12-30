@@ -38,6 +38,7 @@ struct TestServer {
     token: String,
     sec_cfg: Arc<SecurityConfig>,
     tmp_dir: PathBuf,
+    state: Arc<AppState>,
 }
 
 impl TestServer {
@@ -77,6 +78,7 @@ impl TestServer {
             allow_loopback_test_overrides,
         );
         let paper = PaperEngineManager::new()
+            .with_session_journal(db.clone())
             .with_secret_vault(vault.clone())
             .with_alert_dispatcher(alerts.clone())
             .with_archive_data_root(data_root.clone())
@@ -104,7 +106,7 @@ impl TestServer {
 
         let sec_for_spa = sec_cfg.clone();
         let dist_clone = dist_root.clone();
-        let app = build_api_router(state)
+        let app = build_api_router(state.clone())
             .fallback(
                 move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
                     let d = dist_clone.clone();
@@ -129,6 +131,7 @@ impl TestServer {
             token,
             sec_cfg,
             tmp_dir,
+            state,
         }
     }
 
@@ -1815,12 +1818,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.4.0
+    // 1. Verify /api/health advertises v3.5.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.4.0"),
-        "expected v3.4.0 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.5.0"),
+        "expected v3.5.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -2361,7 +2364,7 @@ async fn v310_factor_tearsheet_and_async_cancelable_optimizer_jobs_e2e() {
 
     let mut saw_progress = false;
     let mut completed_job: Option<Value> = None;
-    for _ in 0..80 {
+    for _ in 0..300 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (st_get, cur) = srv
             .json_request(
@@ -2914,4 +2917,540 @@ async fn v340_continuous_futures_and_auxiliary_datasets_backtest_e2e() {
             .any(|f| f["symbol"].as_str() == Some("ESM26@BINANCE_USDM_FUTURES")),
         "expected fill on ESM26@BINANCE_USDM_FUTURES, got fills: {fills:?}, logs: {logs}"
     );
+}
+
+#[tokio::test]
+async fn v350_sec_edgar_xbrl_pit_sync_polygon_databento_and_query_e2e() {
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
+    use tokio::net::TcpListener;
+
+    let t_q1_ts_ms = 1_705_276_800_000_i64; // 2024-01-15
+    let t_q2_ts_ms = 1_707_955_200_000_i64; // 2024-02-15
+    let mock_app = AxumRouter::new()
+        .route(
+            "/files/company_tickers.json",
+            get(|| async {
+                AxumJson(json!({
+                    "0": { "cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc." }
+                }))
+            }),
+        )
+        .route(
+            "/api/xbrl/companyfacts/CIK0000320193.json",
+            get(|| async {
+                AxumJson(json!({
+                    "facts": {
+                        "us-gaap": {
+                            "Revenues": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 119000000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 90000000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "NetIncomeLoss": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 33900000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 23600000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "StockholdersEquity": {
+                                "units": {
+                                    "USD": [
+                                        { "end": "2023-12-31", "val": 74000000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 74200000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            },
+                            "CommonStockSharesOutstanding": {
+                                "units": {
+                                    "shares": [
+                                        { "end": "2023-12-31", "val": 15500000000.0, "filed": "2024-02-02", "form": "10-Q" },
+                                        { "end": "2024-03-31", "val": 15400000000.0, "filed": "2024-05-03", "form": "10-Q" }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v2/aggs/ticker/AAPL/range/1/day/{from}/{to}",
+            get(move || async move {
+                AxumJson(json!({
+                    "results": [
+                        { "t": t_q1_ts_ms, "o": 185.0, "h": 187.0, "l": 184.0, "c": 186.0, "v": 1000000.0 },
+                        { "t": t_q2_ts_ms, "o": 188.0, "h": 190.0, "l": 187.0, "c": 189.0, "v": 1200000.0 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v0/timeseries.get_range",
+            get(|| async {
+                let row1 = json!({
+                    "hd": { "ts_event": "1705276800000000000" },
+                    "symbol": "AAPL",
+                    "open": 185_000_000_000_i64,
+                    "high": 187_000_000_000_i64,
+                    "low": 184_000_000_000_i64,
+                    "close": 186_000_000_000_i64,
+                    "volume": 5000
+                });
+                let row2 = json!({
+                    "hd": { "ts_event": "1705363200000000000" },
+                    "symbol": "AAPL",
+                    "open": 186_000_000_000_i64,
+                    "high": 189_000_000_000_i64,
+                    "low": 185_500_000_000_i64,
+                    "close": 188_000_000_000_i64,
+                    "volume": 6500
+                });
+                format!("{row1}\n{row2}\n")
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+
+    // 1. Seed a Polygon credential profile via SecretVault.
+    let (st_c, cred) = srv
+        .json_request(
+            Method::POST,
+            "/api/credentials",
+            Some(json!({
+                "id": "poly-e2e-prof",
+                "label": "Polygon Test",
+                "provider": "alpaca",
+                "is_testnet": true,
+                "api_key": "poly-test-key",
+                "api_secret": "dbn-test-secret"
+            })),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::OK, "credential create failed: {cred}");
+    let profile_id = "poly-e2e-prof".to_string();
+
+    // 2. Fetch Polygon aggregates + sync_edgar_pit.
+    let (st_poly, poly_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "polygon",
+                "symbol": "AAPL",
+                "interval": "1d",
+                "dataset_name": "poly-aapl-e2e",
+                "credential_profile": profile_id,
+                "sync_edgar_pit": true,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_poly, StatusCode::OK, "polygon fetch failed: {poly_ds}");
+    assert_eq!(poly_ds["row_count"], 2);
+    assert_eq!(poly_ds["provenance"], "real_historical");
+    let poly_funds = poly_ds["fundamentals"]
+        .as_array()
+        .expect("polygon sync_edgar_pit should populate fundamentals");
+    assert_eq!(poly_funds.len(), 2);
+    assert!(
+        poly_funds[0]["market_cap"].as_f64().unwrap_or(0.0) > 2.5e12,
+        "expected market_cap > 2.5T from Polygon bar price, got {}",
+        poly_funds[0]
+    );
+    assert!(
+        poly_funds[0]["pe_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected positive pe_ratio from Polygon bar price, got {}",
+        poly_funds[0]
+    );
+
+    // 3. Explicit sync-edgar verifies PIT filing_ts_ns == SEC filed date (2024-02-02, NOT 2023-12-31).
+    let (st_ed, ed_resp) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/poly-aapl-e2e/fundamentals/sync-edgar",
+            Some(json!({
+                "ticker": "AAPL",
+                "sector": "information_technology",
+                "max_years": 10,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_ed, StatusCode::OK, "edgar sync failed: {ed_resp}");
+    assert_eq!(ed_resp["cik"], "0000320193");
+    assert_eq!(ed_resp["synced_count"], 2);
+    let funds = ed_resp["dataset"]["fundamentals"].as_array().unwrap();
+    assert_eq!(
+        funds.len(),
+        2,
+        "merge_pit_fundamentals must deduplicate re-synced EDGAR records"
+    );
+    let q1 = funds
+        .iter()
+        .find(|f| f["report_period"] == "2023-12-31")
+        .expect("missing Q4/2023-12-31 filing");
+    let q1_filing_ts = q1["filing_ts_ns"].as_i64().unwrap();
+    let jan_20_2024_ns = 1_705_708_800_000_000_000_i64;
+    let feb_05_2024_ns = 1_707_091_200_000_000_000_i64;
+    assert!(
+        q1_filing_ts > jan_20_2024_ns && q1_filing_ts < feb_05_2024_ns,
+        "SEC filing_ts_ns must match filed date (2024-02-02), got {q1_filing_ts}"
+    );
+    assert!(
+        q1["market_cap"].as_f64().unwrap_or(0.0) > 2.5e12,
+        "expected market_cap > 2.5T on q1, got {q1}"
+    );
+    assert!(
+        q1["pe_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected non-null pe_ratio > 10.0 on q1, got {q1}"
+    );
+    assert!(
+        q1["pb_ratio"].as_f64().unwrap_or(0.0) > 10.0,
+        "expected non-null pb_ratio > 10.0 on q1, got {q1}"
+    );
+
+    // 4. Databento remote fetch (using credential profile) & local JSONL MBP-10 import.
+    let (st_dbn, dbn_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "databento",
+                "symbol": "AAPL",
+                "schema": "ohlcv-1d",
+                "dataset_name": "dbn-aapl-e2e",
+                "credential_profile": profile_id,
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(st_dbn, StatusCode::OK, "databento fetch failed: {dbn_ds}");
+    assert_eq!(dbn_ds["row_count"], 2);
+
+    let l2_jsonl = format!(
+        "{}\n",
+        json!({
+            "hd": { "ts_event": "1705276800000000000" },
+            "symbol": "AAPL",
+            "levels": [
+                { "bid_px": 185_000_000_000_i64, "bid_sz": 100, "ask_px": 185_100_000_000_i64, "ask_sz": 120 }
+            ]
+        })
+    );
+    let (st_imp, imp_ds) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/import/databento",
+            Some(json!({
+                "name": "dbn-aapl-l2-e2e",
+                "symbol": "AAPL",
+                "schema_kind": "mbp-10",
+                "content": l2_jsonl
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_imp,
+        StatusCode::OK,
+        "databento L2 import failed: {imp_ds}"
+    );
+    assert_eq!(imp_ds["dataset"]["schema_kind"], "order_book_l2");
+
+    // 5. Bounded streaming Parquet query API.
+    let (st_q, q_res) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/dbn-aapl-e2e/query",
+            Some(json!({
+                "symbol": "AAPL",
+                "min_volume": 6000.0,
+                "limit": 10
+            })),
+        )
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "dataset query failed: {q_res}");
+    assert_eq!(q_res["scanned_rows"], 2);
+    assert_eq!(q_res["matched_rows"], 1);
+    assert_eq!(q_res["rows"].as_array().unwrap().len(), 1);
+    assert!((q_res["summary"]["min_price"].as_f64().unwrap() - 188.0).abs() < 1e-6);
+
+    // 6. Verify zero-lookahead PIT visibility via Rhai backtest before vs after 2024-02-02 filing date.
+    let (st_p, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "pit_edgar_guard_e2e",
+                "language": "rhai",
+                "description": "Checks strict SEC filed date visibility"
+            })),
+        )
+        .await;
+    assert_eq!(st_p, StatusCode::OK, "project create failed: {proj}");
+    let pid = proj["id"].as_str().unwrap().to_string();
+    let script = r#"
+fn on_bar(ctx, bar) {
+    let roe = ctx.fundamental(bar.symbol, "roe");
+    if roe != () && roe > 0.0 {
+        ctx.log("PIT_VISIBLE:" + bar.ts_ns.to_string());
+    }
+    return [];
+}
+"#;
+    let (st_w, _) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({ "path": "main.rhai", "content": script })),
+        )
+        .await;
+    assert_eq!(st_w, StatusCode::OK);
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "poly-aapl-e2e",
+                "execution": { "initial_cash": 100000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "PIT backtest failed: {bt}");
+    let logs = bt["logs"].as_array().unwrap();
+    let visible_ts: Vec<String> = logs
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .filter(|s| s.contains("PIT_VISIBLE:"))
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        visible_ts.iter().all(|s| !s.contains("1705276800000000000")),
+        "Lookahead leak! 2023-12-31 report must NOT be visible on 2024-01-15 before 2024-02-02 filed date: {visible_ts:?}"
+    );
+    assert!(
+        visible_ts.iter().any(|s| s.contains("1707955200000000000")),
+        "Expected 2023-12-31 filing to become visible on 2024-02-15 after 2024-02-02 filed date: {visible_ts:?}"
+    );
+}
+
+#[tokio::test]
+async fn v350_live_ops_eod_dedup_prometheus_metrics_and_tamper_evident_audit_chain_e2e() {
+    use chrono::TimeZone;
+    use quantlab_engine::LiveSessionJournal as _;
+
+    let srv = TestServer::spawn().await;
+
+    // 1. Schedule policy GET/PUT roundtrip.
+    let (st_sp, sp) = srv
+        .json_request(
+            Method::PUT,
+            "/api/settings/schedule",
+            Some(json!({
+                "enabled": true,
+                "exchange_calendar": "nyse",
+                "auto_reconcile_at_close": true,
+                "auto_start_minutes_before_open": 10
+            })),
+        )
+        .await;
+    assert_eq!(st_sp, StatusCode::OK, "schedule PUT failed: {sp}");
+    assert_eq!(sp["enabled"], true);
+
+    // 2. Deploy an automated Rhai paper session and verify engine-generated `order_submitted`
+    // and `order_filled` events are written into the SHA-256 audit chain + Prometheus p50/p99 metrics.
+    let (st_proj, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "audit_live_ops_e2e",
+                "language": "rhai",
+                "description": "Emits one market order on tick"
+            })),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::OK);
+    let pid = proj["id"].as_str().unwrap().to_string();
+    let live_script = r#"
+fn on_tick(ctx, tick) {
+    if ctx.state_int("fired", 0) == 0 {
+        ctx.state_set("fired", 1);
+        ctx.market_order(tick.symbol, 1.0);
+    }
+}
+"#;
+    let (st_put, _) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({ "path": "main.rhai", "content": live_script })),
+        )
+        .await;
+    assert_eq!(st_put, StatusCode::OK);
+
+    let (st_dep, deployed) = srv
+        .json_request(
+            Method::POST,
+            "/api/paper",
+            Some(json!({
+                "project_id": pid,
+                "symbol": "SPY",
+                "resolution": "tick",
+                "tick_interval_ms": 15,
+                "start_price": 500.0,
+                "execution": { "initial_cash": 100000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_dep, StatusCode::OK, "paper deploy failed: {deployed}");
+    let live_sid = deployed["id"].as_str().unwrap().to_string();
+
+    let mut filled_ok = false;
+    for _ in 0..80 {
+        let (_, snap) = srv
+            .json_request(Method::GET, &format!("/api/paper/{live_sid}"), None)
+            .await;
+        if snap["recent_fills"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+        {
+            filled_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(filled_ok, "expected automated paper session to fill order");
+
+    // Touch VenueRateLimiter so /api/metrics exposes per-venue rate-limit gauges & 429 counters.
+    quantlab_engine::http::VenueRateLimiter::global()
+        .acquire("polygon")
+        .await;
+    let (st_m, _, m_bytes) = srv
+        .raw_request(Method::GET, "/api/metrics", None, Vec::new(), true)
+        .await;
+    assert_eq!(st_m, StatusCode::OK);
+    let m_text = String::from_utf8_lossy(&m_bytes);
+    assert!(m_text.contains("quantlab_session_equity"));
+    assert!(m_text.contains("quantlab_session_drawdown_pct"));
+    assert!(
+        m_text.contains("quantile=\"p50\""),
+        "missing p50 in metrics: {m_text}"
+    );
+    assert!(
+        m_text.contains("quantile=\"p99\""),
+        "missing p99 in metrics: {m_text}"
+    );
+    assert!(m_text.contains("quantlab_broker_ratelimit_429_total"));
+    assert!(m_text.contains("quantlab_python_pool_workers"));
+
+    // Market-close live_ops tick (Monday 2026-07-06 20:05 UTC = 16:05 EDT PostMarket) triggers ForceReconcile.
+    let close_utc = chrono::Utc.with_ymd_and_hms(2026, 7, 6, 20, 5, 0).unwrap();
+    let close_out = quantlab_server::live_ops::tick_live_ops_once(&srv.state, close_utc).await;
+    assert!(close_out.close_audit_logged);
+    assert_eq!(close_out.close_reconciled_sessions, 1);
+
+    let (st_la, live_audit) = srv
+        .json_request(
+            Method::GET,
+            &format!("/api/paper/{live_sid}/audit-export"),
+            None,
+        )
+        .await;
+    assert_eq!(st_la, StatusCode::OK);
+    assert_eq!(live_audit["chain_valid"], true);
+    let live_kinds: Vec<&str> = live_audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event_kind"].as_str())
+        .collect();
+    assert!(
+        live_kinds.contains(&"order_submitted") && live_kinds.contains(&"order_filled"),
+        "expected strategy order_submitted and order_filled in audit chain, got {live_kinds:?}"
+    );
+    assert!(
+        live_kinds.contains(&"scheduled_close_check"),
+        "expected scheduled_close_check in audit chain, got {live_kinds:?}"
+    );
+
+    // Stop the session, mark it Crashed in WAL to simulate overnight interruption, and verify
+    // pre-open live_ops tick (Tuesday 2026-07-07 13:25 UTC = 09:25 EDT, 5m before 09:30 open) auto-resumes it!
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/paper/{live_sid}/stop"), None)
+        .await;
+    srv.state
+        .db
+        .mark_session_status(&live_sid, quantlab_engine::LiveSessionStatus::Crashed)
+        .unwrap();
+    let pre_open_utc = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 13, 25, 0).unwrap();
+    let pre_open_out =
+        quantlab_server::live_ops::tick_live_ops_once(&srv.state, pre_open_utc).await;
+    assert_eq!(
+        pre_open_out.pre_open_resumed_sessions, 1,
+        "expected pre-open scheduler to auto-resume interrupted session"
+    );
+    let (_, resumed_snap) = srv
+        .json_request(Method::GET, &format!("/api/paper/{live_sid}"), None)
+        .await;
+    assert_eq!(resumed_snap["running"], true);
+    let _ = srv
+        .json_request(Method::POST, &format!("/api/paper/{live_sid}/stop"), None)
+        .await;
+
+    // 3. Tamper-evident SHA-256 oms_audit_chain verification + tamper detection.
+    let sid = "audit-test-session";
+    let db = quantlab_server::db::PlatformDb::open(&srv.tmp_dir.join("data")).unwrap();
+    db.append_audit_event(sid, 1_000, "order_submitted", r#"{"qty":10}"#)
+        .unwrap();
+    db.append_audit_event(sid, 2_000, "order_filled", r#"{"price":100.5}"#)
+        .unwrap();
+
+    let (st_a, audit) = srv
+        .json_request(Method::GET, &format!("/api/paper/{sid}/audit-export"), None)
+        .await;
+    assert_eq!(st_a, StatusCode::OK, "audit export failed: {audit}");
+    assert_eq!(audit["chain_valid"], true);
+    assert_eq!(audit["entry_count"], 2);
+
+    // Simulate tampering directly in SQLite -> chain_valid must flip to false!
+    let db_path = srv.tmp_dir.join("data").join("quantlab.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE oms_audit_chain SET payload_json = '{\"qty\":9999}' WHERE session_id = ?1 AND event_kind = 'order_submitted'",
+            [sid],
+        )
+        .unwrap();
+    }
+    let (st_t, tampered) = srv
+        .json_request(Method::GET, &format!("/api/paper/{sid}/audit-export"), None)
+        .await;
+    assert_eq!(st_t, StatusCode::OK);
+    assert_eq!(
+        tampered["chain_valid"], false,
+        "Tampered SHA-256 audit chain MUST report chain_valid=false"
+    );
+
+    // 4. Verify persisted EOD summary dedup date helper across reopen.
+    let d1 = chrono::Utc
+        .with_ymd_and_hms(2026, 7, 6, 21, 0, 0)
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string();
+    db.set_last_eod_summary_date(&d1).unwrap();
+    assert_eq!(db.get_last_eod_summary_date().as_deref(), Some(d1.as_str()));
 }

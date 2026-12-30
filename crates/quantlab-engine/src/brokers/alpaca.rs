@@ -12,7 +12,7 @@ use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
 };
-use crate::http::http_request;
+use crate::http::http_request_with_retry;
 use crate::ibkr::ExecutionVenue;
 
 pub fn capabilities() -> BrokerCapabilities {
@@ -423,12 +423,14 @@ impl AlpacaAdapter {
             ("Content-Type", "application/json"),
         ];
         let body_bytes = body.map(|b| b.to_string().into_bytes());
-        let resp = http_request(
+        let resp = http_request_with_retry(
+            self.venue.provider_id(),
             method,
             &url,
             &headers,
             body_bytes,
             Some(Duration::from_secs(10)),
+            2,
         )
         .await?;
         let parsed: Value = if resp.body.is_empty() {
@@ -668,6 +670,84 @@ impl BrokerAdapter for AlpacaAdapter {
         Ok(ord)
     }
 
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let ex_id = order_id.strip_prefix("alp-").unwrap_or(order_id);
+        let mut payload = json!({});
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            payload["qty"] = json!(qty.to_string());
+        }
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            payload["limit_price"] = json!(lp.to_string());
+        }
+        let val = self
+            .call("PATCH", &format!("/v2/orders/{ex_id}"), Some(payload))
+            .await?;
+        let existing = self.open_orders.remove(order_id);
+        let new_id = val
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(|id| format!("alp-{id}"))
+            .unwrap_or_else(|| order_id.to_string());
+        let mut ord = existing.unwrap_or_else(|| Order {
+            id: new_id.clone(),
+            client_order_id: new_id.clone(),
+            symbol: val
+                .get("symbol")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_uppercase(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: new_quantity.unwrap_or(0.0),
+            filled_qty: 0.0,
+            avg_fill_price: 0.0,
+            limit_price: new_limit_price,
+            stop_price: None,
+            trailing_amount: None,
+            trailing_pct: None,
+            take_profit: None,
+            stop_loss: None,
+            oco_group: None,
+            time_in_force: TimeInForce::Gtc,
+            post_only: false,
+            queue_ahead_qty: 0.0,
+            effective_ts_ns: now_ns(),
+            pending_cancel_ts_ns: None,
+            parent_algo_id: None,
+            extended_hours: false,
+            status: OrderStatus::Accepted,
+            fee: 0.0,
+            slippage: 0.0,
+            created_ts_ns: now_ns(),
+            updated_ts_ns: now_ns(),
+            reject_reason: None,
+            tag: String::new(),
+        });
+        ord.id = new_id;
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            ord.quantity = qty;
+        }
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            ord.limit_price = Some(lp);
+        }
+        ord.updated_ts_ns = now_ns();
+        self.open_orders.insert(ord.id.clone(), ord.clone());
+        Ok(ord)
+    }
+
+    fn effective_taker_fee_bps(&self) -> f64 {
+        0.3
+    }
+
+    fn effective_maker_fee_bps(&self) -> f64 {
+        0.0
+    }
+
     async fn replace_quotes(
         &mut self,
         symbol: &str,
@@ -677,21 +757,63 @@ impl BrokerAdapter for AlpacaAdapter {
         ask_size: f64,
         tag: &str,
     ) -> Result<Vec<Order>> {
-        let _ = self.cancel_all(Some(symbol)).await;
+        let sym_u = symbol.to_uppercase();
+        let existing_bid = self
+            .open_orders
+            .values()
+            .find(|o| o.symbol == sym_u && o.side == OrderSide::Buy && o.tag == tag)
+            .cloned();
+        let existing_ask = self
+            .open_orders
+            .values()
+            .find(|o| o.symbol == sym_u && o.side == OrderSide::Sell && o.tag == tag)
+            .cloned();
         let mut out = Vec::new();
-        if let Some(bp) = bid_price.filter(|p| *p > 0.0 && bid_size > 0.0) {
-            let mut r =
-                OrderRequest::simple(symbol.into(), OrderSide::Buy, OrderType::Limit, bid_size);
-            r.limit_price = Some(bp);
-            r.tag = tag.to_string();
-            out.push(self.submit_order(&r, bp).await?);
-        }
-        if let Some(ap) = ask_price.filter(|p| *p > 0.0 && ask_size > 0.0) {
-            let mut r =
-                OrderRequest::simple(symbol.into(), OrderSide::Sell, OrderType::Limit, ask_size);
-            r.limit_price = Some(ap);
-            r.tag = tag.to_string();
-            out.push(self.submit_order(&r, ap).await?);
+        for (side, target_px, target_sz, ex_opt) in [
+            (
+                OrderSide::Buy,
+                bid_price.filter(|p| *p > 0.0 && bid_size > 0.0),
+                bid_size,
+                existing_bid,
+            ),
+            (
+                OrderSide::Sell,
+                ask_price.filter(|p| *p > 0.0 && ask_size > 0.0),
+                ask_size,
+                existing_ask,
+            ),
+        ] {
+            match (target_px, ex_opt) {
+                (Some(px), Some(ex)) => {
+                    let same_px = ex
+                        .limit_price
+                        .map(|old| (old - px).abs() <= 1e-9)
+                        .unwrap_or(false);
+                    if same_px && target_sz <= ex.quantity + 1e-12 {
+                        if let Ok(o) = self.amend_order(&ex.id, Some(px), Some(target_sz)).await {
+                            out.push(o);
+                            continue;
+                        }
+                    }
+                    let _ = self.cancel_order(&ex.id).await;
+                    let mut r =
+                        OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, target_sz);
+                    r.limit_price = Some(px);
+                    r.tag = tag.to_string();
+                    out.push(self.submit_order(&r, px).await?);
+                }
+                (Some(px), None) => {
+                    let mut r =
+                        OrderRequest::simple(sym_u.clone(), side, OrderType::Limit, target_sz);
+                    r.limit_price = Some(px);
+                    r.tag = tag.to_string();
+                    out.push(self.submit_order(&r, px).await?);
+                }
+                (None, Some(ex)) => {
+                    let _ = self.cancel_order(&ex.id).await;
+                }
+                (None, None) => {}
+            }
         }
         Ok(out)
     }

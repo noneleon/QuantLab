@@ -24,7 +24,7 @@ use crate::exec_algos::ExecAlgoScheduler;
 use crate::ibkr::ExecutionVenue;
 use crate::paper::dispatcher::{
     dispatch_live_order_event, evaluate_strategy_on_option_chain, evaluate_strategy_on_tick,
-    execute_broker_action_queue, route_broker_order,
+    execute_broker_action_queue_with_journal, record_audit_event, route_broker_order_with_journal,
 };
 use crate::paper::journal::{checkpoint_session_with_dedup, LiveSessionJournal, LiveSessionStatus};
 use crate::paper::reconciler::{
@@ -153,6 +153,7 @@ pub fn resolve_effective_feed(
                 requested
             }
         }
+        ExecutionVenue::DeribitTestnet | ExecutionVenue::DeribitLive => requested,
         ExecutionVenue::LocalPaper => match requested {
             MarketFeedSource::IbkrTws => MarketFeedSource::SimulatedTick,
             other => other,
@@ -412,9 +413,137 @@ pub(crate) fn synthesize_l2_book(tick: &Tick) -> OrderBookSnapshot {
     }
 }
 
+/// Individual weighted strategy sleeve executed inside `run_unified_session` for Meta-Portfolios.
+pub struct MetaSleeveRuntime {
+    pub name: String,
+    pub symbol: String,
+    pub weight: f64,
+    pub resolution: Resolution,
+    pub runtime: Box<dyn StrategyRuntime>,
+    pub indicators: IndicatorRegistry,
+    pub consolidators: ConsolidatorRegistry,
+    pub primary_consolidators: HashMap<String, BarConsolidator>,
+    pub schedules: Vec<(usize, String)>,
+    pub primitives: SessionPrimitives,
+    pub primary_event_count: usize,
+}
+
+fn scale_meta_actions(
+    actions: Vec<quantlab_core::StrategyAction>,
+    sleeve_name: &str,
+    sleeve_weight: f64,
+    portfolio: &PortfolioAccountant,
+    last_prices: &HashMap<String, f64>,
+) -> Vec<quantlab_core::StrategyAction> {
+    use quantlab_core::{StrategyAction, StrategyActionKind};
+    let w = sleeve_weight.max(0.0);
+    let mut out = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act.kind {
+            StrategyActionKind::SubmitOrder { mut request } => {
+                request.quantity *= w;
+                if !request.tag.starts_with("meta:") {
+                    request.tag = format!("meta:{sleeve_name}:{}", request.tag);
+                }
+                if request.quantity > 1e-9 {
+                    out.push(StrategyAction {
+                        kind: StrategyActionKind::SubmitOrder { request },
+                    });
+                }
+            }
+            StrategyActionKind::SetHoldings {
+                symbol,
+                target_weight,
+                tag,
+            } => {
+                if let Some(oreq) = crate::matching::MatchingEngine::build_target_weight_order(
+                    &symbol,
+                    target_weight * w,
+                    if tag.starts_with("meta:") {
+                        tag
+                    } else {
+                        format!("meta:{sleeve_name}:{tag}")
+                    },
+                    portfolio,
+                    last_prices,
+                ) {
+                    out.push(StrategyAction {
+                        kind: StrategyActionKind::SubmitOrder { request: oreq },
+                    });
+                }
+            }
+            StrategyActionKind::RebalancePortfolio { targets, tag } => {
+                let scaled: BTreeMap<String, f64> =
+                    targets.into_iter().map(|(k, v)| (k, v * w)).collect();
+                let full_tag = if tag.starts_with("meta:") {
+                    tag
+                } else {
+                    format!("meta:{sleeve_name}:{tag}")
+                };
+                for oreq in crate::matching::MatchingEngine::build_portfolio_rebalance_orders(
+                    &scaled,
+                    &full_tag,
+                    portfolio,
+                    last_prices,
+                ) {
+                    out.push(StrategyAction {
+                        kind: StrategyActionKind::SubmitOrder { request: oreq },
+                    });
+                }
+            }
+            StrategyActionKind::SubmitAlgoOrder { mut spec } => {
+                spec.total_quantity *= w;
+                if !spec.tag.starts_with("meta:") {
+                    spec.tag = format!("meta:{sleeve_name}:{}", spec.tag);
+                }
+                if spec.total_quantity > 1e-9 {
+                    out.push(StrategyAction {
+                        kind: StrategyActionKind::SubmitAlgoOrder { spec },
+                    });
+                }
+            }
+            StrategyActionKind::Liquidate { symbol, mut tag } => {
+                if !tag.starts_with("meta:") {
+                    tag = format!("meta:{sleeve_name}:{tag}");
+                }
+                out.push(StrategyAction {
+                    kind: StrategyActionKind::Liquidate { symbol, tag },
+                });
+            }
+            StrategyActionKind::QuoteTwoSided {
+                symbol,
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+                price_tolerance_bps,
+                mut tag,
+            } => {
+                if !tag.starts_with("meta:") {
+                    tag = format!("meta:{sleeve_name}:{tag}");
+                }
+                out.push(StrategyAction {
+                    kind: StrategyActionKind::QuoteTwoSided {
+                        symbol,
+                        bid_price,
+                        bid_size: bid_size * w,
+                        ask_price,
+                        ask_size: ask_size * w,
+                        price_tolerance_bps,
+                        tag,
+                    },
+                });
+            }
+            other => out.push(StrategyAction { kind: other }),
+        }
+    }
+    out
+}
+
 pub struct UnifiedSessionInputs {
     pub session_id: String,
     pub symbol: String,
+    pub extra_symbols: Vec<String>,
     pub primary_alias: Option<String>,
     pub extra_feed_specs: Vec<ExtraVenueFeedSpec>,
     pub feed_source: MarketFeedSource,
@@ -424,12 +553,14 @@ pub struct UnifiedSessionInputs {
     pub start_price: f64,
     pub adapter: Box<dyn BrokerAdapter>,
     pub alpaca_creds: Option<BrokerCredentials>,
+    pub ibkr_opt_cfg: Option<crate::ibkr::IbkrConfig>,
     pub capture_option_chain: bool,
     pub option_chain_provider: Option<String>,
     pub option_chain_interval_secs: u64,
     pub option_chain_endpoint_override: Option<String>,
     pub allow_loopback_overrides: bool,
     pub runtime: Box<dyn StrategyRuntime>,
+    pub meta_sleeves: Vec<MetaSleeveRuntime>,
     pub indicators: IndicatorRegistry,
     pub consolidators: ConsolidatorRegistry,
     pub primitives: SessionPrimitives,
@@ -469,6 +600,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     let start_price = input.start_price;
     let mut adapter = input.adapter;
     let mut runtime = input.runtime;
+    let mut meta_sleeves = input.meta_sleeves;
     let mut indicators = input.indicators;
     let mut consolidators = input.consolidators;
     let mut primitives = input.primitives;
@@ -489,6 +621,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     let stop_rx = input.stop_rx;
     let mut cmd_rx = input.cmd_rx;
     let mut algo_scheduler = input.algo_scheduler;
+    let mut auto_hedger = crate::auto_hedger::AutoHedger::new(exec_cfg.auto_hedge.clone());
 
     let mut risk = RiskGate::new(input.risk_cfg, portfolio.initial_cash);
     if let Some(ref rst) = input.initial_risk_state {
@@ -504,6 +637,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
     let mut primary_consolidators: HashMap<String, BarConsolidator> = HashMap::new();
     let mut primary_event_count = 0usize;
     let mut ticks_processed = 0u64;
+    let mut ws_reconnect_count = 0u64;
     let mut recent_orders: Vec<Order> = Vec::new();
     let mut open_orders: BTreeMap<String, Order> = BTreeMap::new();
     for o in input.initial_open_orders {
@@ -557,6 +691,25 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             pkt_tx.clone(),
             stop_rx.clone(),
         );
+        if !adapter.venue().is_ibkr() {
+            for (i, esym) in input.extra_symbols.iter().enumerate() {
+                let (base_es, _) = quantlab_core::parse_qualified_symbol(esym);
+                if base_es.eq_ignore_ascii_case(&base_primary) {
+                    continue;
+                }
+                spawn_public_market_feed_tagged(
+                    input.feed_source,
+                    adapter.venue(),
+                    base_es,
+                    None,
+                    start_price + ((i + 1) as f64) * 50.0,
+                    input.tick_interval_ms,
+                    input.alpaca_creds.clone(),
+                    pkt_tx.clone(),
+                    stop_rx.clone(),
+                );
+            }
+        }
         for extra in input.extra_feed_specs {
             let (base_ext, _) = quantlab_core::parse_qualified_symbol(&extra.symbol);
             spawn_public_market_feed_tagged(
@@ -572,41 +725,26 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             );
         }
         if input.capture_option_chain {
-            let opt_prov = input
-                .option_chain_provider
+            if let Some(ib_cfg) = input
+                .ibkr_opt_cfg
                 .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| match input.feed_source {
-                    MarketFeedSource::BybitWs => Some("bybit_options".into()),
-                    MarketFeedSource::OkxWs => Some("okx_options".into()),
-                    MarketFeedSource::AlpacaWs => Some("alpaca_options".into()),
-                    MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => {
-                        Some("deribit_options".into())
-                    }
-                    _ => None,
-                });
-            if let Some(prov) = opt_prov {
+                .filter(|_| adapter.venue().is_ibkr())
+            {
                 let p_tx = pkt_tx.clone();
                 let mut p_stop = stop_rx.clone();
-                let p_sym = base_primary;
-                let p_creds = input
-                    .alpaca_creds
-                    .clone()
-                    .map(|c| (c.api_key, c.api_secret));
-                let p_ep = input.option_chain_endpoint_override.clone();
-                let allow_lb = input.allow_loopback_overrides;
+                let p_sym = base_primary.clone();
                 let p_int = Duration::from_secs(input.option_chain_interval_secs.clamp(1, 300));
                 tokio::spawn(async move {
                     let mut poll_tick = tokio::time::interval(p_int);
                     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
-                        let cred_ref = p_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
-                        match crate::option_chain_feed::poll_venue_option_chain(
-                            &prov,
+                        match crate::ibkr::fetch_ibkr_option_chain(
+                            &ib_cfg,
                             &p_sym,
-                            cred_ref,
-                            p_ep.as_deref(),
-                            allow_lb,
+                            0,
+                            3,
+                            5,
+                            start_price,
                         )
                         .await
                         {
@@ -637,7 +775,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             }
                             Err(err) => {
                                 tracing::warn!(
-                                    "Live option-chain poll failed for {p_sym} on provider {prov}: {err}"
+                                    "Live IBKR option-chain poll failed for {p_sym}: {err}"
                                 );
                             }
                         }
@@ -651,6 +789,87 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         }
                     }
                 });
+            } else {
+                let opt_prov = input
+                    .option_chain_provider
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| match input.feed_source {
+                        MarketFeedSource::BybitWs => Some("bybit_options".into()),
+                        MarketFeedSource::OkxWs => Some("okx_options".into()),
+                        MarketFeedSource::AlpacaWs => Some("alpaca_options".into()),
+                        MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => {
+                            Some("deribit_options".into())
+                        }
+                        _ => None,
+                    });
+                if let Some(prov) = opt_prov {
+                    let p_tx = pkt_tx.clone();
+                    let mut p_stop = stop_rx.clone();
+                    let p_sym = base_primary;
+                    let p_creds = input
+                        .alpaca_creds
+                        .clone()
+                        .map(|c| (c.api_key, c.api_secret));
+                    let p_ep = input.option_chain_endpoint_override.clone();
+                    let allow_lb = input.allow_loopback_overrides;
+                    let p_int = Duration::from_secs(input.option_chain_interval_secs.clamp(1, 300));
+                    tokio::spawn(async move {
+                        let mut poll_tick = tokio::time::interval(p_int);
+                        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            let cred_ref = p_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
+                            match crate::option_chain_feed::poll_venue_option_chain(
+                                &prov,
+                                &p_sym,
+                                cred_ref,
+                                p_ep.as_deref(),
+                                allow_lb,
+                            )
+                            .await
+                            {
+                                Ok(chain) => {
+                                    let ts_ns = chain.ts_ns;
+                                    let und_px = chain.underlying_price.max(0.01);
+                                    let pkt = LiveMarketPacket {
+                                        tick: Tick {
+                                            symbol: p_sym.clone(),
+                                            ts_ns,
+                                            price: und_px,
+                                            size: 0.0,
+                                            bid: und_px,
+                                            ask: und_px,
+                                            bid_size: 0.0,
+                                            ask_size: 0.0,
+                                        },
+                                        orderbook: None,
+                                        seq_id: None,
+                                        book_update_id: None,
+                                        funding_rate_bps: None,
+                                        next_funding_ts_ns: None,
+                                        option_chain: Some(Arc::new(chain)),
+                                    };
+                                    if p_tx.send(pkt).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Live option-chain poll failed for {p_sym} on provider {prov}: {err}"
+                                    );
+                                }
+                            }
+                            tokio::select! {
+                                _ = poll_tick.tick() => {}
+                                _ = p_stop.changed() => {
+                                    if *p_stop.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
             }
         }
         drop(pkt_tx);
@@ -675,6 +894,16 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         );
     }
 
+    {
+        let init_ts = now_ns();
+        for sleeve in &meta_sleeves {
+            let hg = sleeve.primitives.shared_history.read();
+            risk.refresh_factor_context_from_history(&hg, init_ts, None);
+        }
+        let hg = primitives.shared_history.read();
+        risk.refresh_factor_context_from_history(&hg, init_ts, None);
+    }
+    let mut last_factor_refresh = Instant::now();
     let mut first_reconcile_pending = input.run_startup_reconcile;
 
     loop {
@@ -705,7 +934,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             req.extended_hours = mreq.extended_hours;
                             req.time_in_force = mreq.time_in_force;
                             req.tag = "manual".into();
-                            if let Some(approved) = route_broker_order(
+                            if let Some(approved) = route_broker_order_with_journal(
                                 &session_id,
                                 req.clone(),
                                 rpx,
@@ -716,11 +945,25 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &exec_cfg,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             ) {
                                 match adapter.submit_order(&approved, rpx).await {
                                     Ok(ord) => {
                                         if let Some(ref reason) = ord.reject_reason {
                                             emit_throttle_alert(alerts.as_ref(), &session_id, reason);
+                                        }
+                                        if ord.status == OrderStatus::RiskRejected {
+                                            record_audit_event(
+                                                journal.as_deref(),
+                                                &session_id,
+                                                ts,
+                                                "risk_rejected",
+                                                serde_json::json!({
+                                                    "order_id": ord.id,
+                                                    "symbol": ord.symbol,
+                                                    "reason": ord.reject_reason,
+                                                }),
+                                            );
                                         }
                                         logs.push(LogEntry {
                                             ts_ns: ts,
@@ -867,6 +1110,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 message: "Updated live pre-trade risk limits.".into(),
                             });
                         }
+                        SessionCommand::ForceReconcile => {
+                            do_reconcile = true;
+                        }
                         SessionCommand::Stop => {
                             stop_now = true;
                         }
@@ -892,6 +1138,13 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         for cid in a_cancels {
                             if adapter.cancel_order(&cid).await.is_ok() {
                                 risk.record_cancel();
+                                record_audit_event(
+                                    journal.as_deref(),
+                                    &session_id,
+                                    ts_ns,
+                                    "order_cancelled",
+                                    serde_json::json!({ "order_id": cid, "algo_timer": true }),
+                                );
                             }
                             open_orders.remove(&cid);
                             force_checkpoint = true;
@@ -901,7 +1154,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 .get(&child_req.symbol.to_uppercase())
                                 .copied()
                                 .unwrap_or(start_price);
-                            if let Some(approved) = route_broker_order(
+                            if let Some(approved) = route_broker_order_with_journal(
                                 &session_id,
                                 child_req,
                                 rpx,
@@ -912,8 +1165,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &exec_cfg,
                                 &mut logs,
                                 alerts.as_ref(),
+                                journal.as_deref(),
                             ) {
                                 if let Ok(ord) = adapter.submit_order(&approved, rpx).await {
+                                    record_audit_event(
+                                        journal.as_deref(),
+                                        &session_id,
+                                        ts_ns,
+                                        "order_submitted",
+                                        serde_json::json!({
+                                            "order_id": ord.id,
+                                            "parent_algo_id": pid,
+                                            "symbol": ord.symbol,
+                                            "side": ord.side,
+                                            "quantity": ord.quantity,
+                                        }),
+                                    );
                                     algo_scheduler.register_child_order(&pid, &ord.id);
                                     algo_scheduler.on_child_order_update(&ord, ts_ns);
                                     push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
@@ -937,51 +1204,106 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             if let Some(chain) = pkt.option_chain {
                 portfolio.mark_to_market(&last_prices);
                 let c_snap = portfolio.snapshot(chain.ts_ns);
-                let acts = evaluate_strategy_on_option_chain(
-                    runtime.as_mut(),
-                    chain.as_ref(),
-                    &c_snap,
-                    &mut indicators,
-                    &microstructure,
-                    &primitives,
-                    &last_prices,
-                    &object_store,
-                    &mut logs,
-                );
-                if !acts.is_empty() {
-                    let ref_px = if chain.underlying_price > 0.0 {
-                        chain.underlying_price
-                    } else {
-                        start_price
-                    };
-                    execute_broker_action_queue(
-                        &session_id,
-                        acts,
-                        ref_px,
-                        chain.ts_ns,
-                        true,
-                        adapter.as_mut(),
-                        &risk,
-                        &portfolio,
-                        &exec_cfg,
-                        &last_prices,
-                        &bid_asks,
-                        &mut algo_scheduler,
+                let ref_px = if chain.underlying_price > 0.0 {
+                    chain.underlying_price
+                } else {
+                    start_price
+                };
+                if meta_sleeves.is_empty() {
+                    let acts = evaluate_strategy_on_option_chain(
+                        runtime.as_mut(),
+                        chain.as_ref(),
+                        &c_snap,
                         &mut indicators,
-                        &mut consolidators,
-                        &mut primary_consolidators,
-                        &mut schedules,
-                        &mut primitives,
-                        &mut object_store,
-                        persist_store.as_ref(),
-                        &mut open_orders,
-                        &mut recent_orders,
+                        &microstructure,
+                        &primitives,
+                        &last_prices,
+                        &object_store,
                         &mut logs,
-                        alerts.as_ref(),
-                    )
-                    .await;
-                    force_broadcast = true;
-                    force_checkpoint = true;
+                    );
+                    if !acts.is_empty() {
+                        execute_broker_action_queue_with_journal(
+                            &session_id,
+                            acts,
+                            ref_px,
+                            chain.ts_ns,
+                            true,
+                            adapter.as_mut(),
+                            &risk,
+                            &portfolio,
+                            &exec_cfg,
+                            &last_prices,
+                            &bid_asks,
+                            &mut algo_scheduler,
+                            &mut indicators,
+                            &mut consolidators,
+                            &mut primary_consolidators,
+                            &mut schedules,
+                            &mut primitives,
+                            &mut object_store,
+                            persist_store.as_ref(),
+                            &mut open_orders,
+                            &mut recent_orders,
+                            &mut logs,
+                            alerts.as_ref(),
+                            journal.as_deref(),
+                        )
+                        .await;
+                        force_broadcast = true;
+                        force_checkpoint = true;
+                    }
+                } else {
+                    for sleeve in &mut meta_sleeves {
+                        let raw_acts = evaluate_strategy_on_option_chain(
+                            sleeve.runtime.as_mut(),
+                            chain.as_ref(),
+                            &c_snap,
+                            &mut sleeve.indicators,
+                            &microstructure,
+                            &sleeve.primitives,
+                            &last_prices,
+                            &object_store,
+                            &mut logs,
+                        );
+                        let acts = scale_meta_actions(
+                            raw_acts,
+                            &sleeve.name,
+                            sleeve.weight,
+                            &portfolio,
+                            &last_prices,
+                        );
+                        if !acts.is_empty() {
+                            execute_broker_action_queue_with_journal(
+                                &session_id,
+                                acts,
+                                ref_px,
+                                chain.ts_ns,
+                                true,
+                                adapter.as_mut(),
+                                &risk,
+                                &portfolio,
+                                &exec_cfg,
+                                &last_prices,
+                                &bid_asks,
+                                &mut algo_scheduler,
+                                &mut sleeve.indicators,
+                                &mut sleeve.consolidators,
+                                &mut sleeve.primary_consolidators,
+                                &mut sleeve.schedules,
+                                &mut sleeve.primitives,
+                                &mut object_store,
+                                persist_store.as_ref(),
+                                &mut open_orders,
+                                &mut recent_orders,
+                                &mut logs,
+                                alerts.as_ref(),
+                                journal.as_deref(),
+                            )
+                            .await;
+                            force_broadcast = true;
+                            force_checkpoint = true;
+                        }
+                    }
                 }
             }
 
@@ -1077,11 +1399,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 for cid in a_cancels {
                     if adapter.cancel_order(&cid).await.is_ok() {
                         risk.record_cancel();
+                        record_audit_event(
+                            journal.as_deref(),
+                            &session_id,
+                            tick.ts_ns,
+                            "order_cancelled",
+                            serde_json::json!({ "order_id": cid, "algo_market_event": true }),
+                        );
                     }
                     open_orders.remove(&cid);
                 }
                 for (pid, child_req) in a_children {
-                    if let Some(approved) = route_broker_order(
+                    if let Some(approved) = route_broker_order_with_journal(
                         &session_id,
                         child_req,
                         tick.price,
@@ -1092,13 +1421,179 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         &exec_cfg,
                         &mut logs,
                         alerts.as_ref(),
+                        journal.as_deref(),
                     ) {
                         if let Ok(ord) = adapter.submit_order(&approved, tick.price).await {
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                tick.ts_ns,
+                                "order_submitted",
+                                serde_json::json!({
+                                    "order_id": ord.id,
+                                    "parent_algo_id": pid,
+                                    "symbol": ord.symbol,
+                                    "side": ord.side,
+                                    "quantity": ord.quantity,
+                                }),
+                            );
                             algo_scheduler.register_child_order(&pid, &ord.id);
                             algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
                             push_broker_order_ring(ord, &mut open_orders, &mut recent_orders);
                             force_broadcast = true;
                             force_checkpoint = true;
+                        }
+                    }
+                }
+            }
+
+            if last_factor_refresh.elapsed() >= Duration::from_secs(5) {
+                last_factor_refresh = Instant::now();
+                for sleeve in &meta_sleeves {
+                    let hg = sleeve.primitives.shared_history.read();
+                    risk.refresh_factor_context_from_history(&hg, tick.ts_ns, None);
+                }
+                let hg = primitives.shared_history.read();
+                risk.refresh_factor_context_from_history(&hg, tick.ts_ns, None);
+            }
+
+            if auto_hedger.is_enabled() {
+                let h_sym = auto_hedger.config.hedge_symbol.trim().to_uppercase();
+                if let Some(&h_px) = last_prices.get(&h_sym) {
+                    let pf_snap_h = portfolio.snapshot(tick.ts_ns);
+                    let h_props = portfolio.symbols.resolve(&h_sym);
+                    let h_beta = risk.asset_beta(&h_sym);
+                    let (_, _, _, p_beta) =
+                        risk.estimate_portfolio_tail_risk(&pf_snap_h, &portfolio.symbols);
+                    let pending_hedge_qty: f64 = open_orders
+                        .values()
+                        .filter(|o| {
+                            o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG
+                        })
+                        .map(|o| {
+                            let rem = (o.quantity - o.filled_qty).max(0.0);
+                            match o.side {
+                                quantlab_core::OrderSide::Buy => rem,
+                                quantlab_core::OrderSide::Sell => -rem,
+                            }
+                        })
+                        .sum();
+                    if let Some(h_act) = auto_hedger.evaluate(
+                        tick.ts_ns,
+                        &pf_snap_h,
+                        h_px,
+                        h_props.contract_multiplier,
+                        h_beta,
+                        p_beta,
+                        h_props.lot_size,
+                        h_props.min_order_qty,
+                        pending_hedge_qty,
+                    ) {
+                        match h_act {
+                            crate::auto_hedger::AutoHedgeAction::MarketOrder(h_req) => {
+                                if let Some(approved) = route_broker_order_with_journal(
+                                    &session_id,
+                                    h_req,
+                                    h_px,
+                                    tick.ts_ns,
+                                    &risk,
+                                    &portfolio,
+                                    &open_orders,
+                                    &exec_cfg,
+                                    &mut logs,
+                                    alerts.as_ref(),
+                                    journal.as_deref(),
+                                ) {
+                                    if let Ok(ord) = adapter.submit_order(&approved, h_px).await {
+                                        record_audit_event(
+                                            journal.as_deref(),
+                                            &session_id,
+                                            tick.ts_ns,
+                                            "order_submitted",
+                                            serde_json::json!({
+                                                "order_id": ord.id,
+                                                "symbol": ord.symbol,
+                                                "side": ord.side,
+                                                "quantity": ord.quantity,
+                                                "auto_hedge": true,
+                                            }),
+                                        );
+                                        push_broker_order_ring(
+                                            ord,
+                                            &mut open_orders,
+                                            &mut recent_orders,
+                                        );
+                                        force_broadcast = true;
+                                        force_checkpoint = true;
+                                    }
+                                }
+                            }
+                            crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
+                                let open_vec: Vec<Order> = open_orders.values().cloned().collect();
+                                let (parent, init_children, warn_opt) = algo_scheduler.submit(
+                                    spec,
+                                    tick.ts_ns,
+                                    h_px,
+                                    bid_asks.get(&h_sym).copied(),
+                                    &pf_snap_h,
+                                    &risk,
+                                    &exec_cfg,
+                                    &portfolio.symbols,
+                                    adapter.venue(),
+                                    None,
+                                    &open_vec,
+                                );
+                                if let Some(w) = warn_opt {
+                                    logs.push(LogEntry {
+                                        ts_ns: tick.ts_ns,
+                                        level: "WARN".into(),
+                                        message: w,
+                                    });
+                                }
+                                for child_req in init_children {
+                                    if let Some(approved) = route_broker_order_with_journal(
+                                        &session_id,
+                                        child_req,
+                                        h_px,
+                                        tick.ts_ns,
+                                        &risk,
+                                        &portfolio,
+                                        &open_orders,
+                                        &exec_cfg,
+                                        &mut logs,
+                                        alerts.as_ref(),
+                                        journal.as_deref(),
+                                    ) {
+                                        if let Ok(ord) = adapter.submit_order(&approved, h_px).await
+                                        {
+                                            record_audit_event(
+                                                journal.as_deref(),
+                                                &session_id,
+                                                tick.ts_ns,
+                                                "order_submitted",
+                                                serde_json::json!({
+                                                    "order_id": ord.id,
+                                                    "parent_algo_id": parent.parent_id,
+                                                    "symbol": ord.symbol,
+                                                    "side": ord.side,
+                                                    "quantity": ord.quantity,
+                                                    "auto_hedge": true,
+                                                }),
+                                            );
+                                            algo_scheduler
+                                                .register_child_order(&parent.parent_id, &ord.id);
+                                            algo_scheduler.on_child_order_update(&ord, tick.ts_ns);
+                                            push_broker_order_ring(
+                                                ord,
+                                                &mut open_orders,
+                                                &mut recent_orders,
+                                            );
+                                        }
+                                    }
+                                }
+                                force_broadcast = true;
+                                force_checkpoint = true;
+                            }
                         }
                     }
                 }
@@ -1156,6 +1651,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             risk.update_equity_at(snap.equity, tick.ts_ns);
             if !risk.daily_loss_triggered {
                 if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                    record_audit_event(
+                        journal.as_deref(),
+                        &session_id,
+                        tick.ts_ns,
+                        "kill_switch_triggered",
+                        serde_json::json!({
+                            "trigger": "daily_loss_limit",
+                            "reason": reason,
+                            "equity": snap.equity,
+                            "auto_flatten": risk.config.auto_flatten_on_daily_loss,
+                        }),
+                    );
                     logs.push(LogEntry {
                         ts_ns: tick.ts_ns,
                         level: "RISK".into(),
@@ -1193,71 +1700,162 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 }
             }
 
-            let mut actions = primitives
-                .maybe_run_universe_selection(
-                    tick.ts_ns,
-                    false,
+            if meta_sleeves.is_empty() {
+                let mut actions = primitives
+                    .maybe_run_universe_selection(
+                        tick.ts_ns,
+                        false,
+                        &snap,
+                        &mut indicators,
+                        &microstructure,
+                        &mut consolidators,
+                        &last_prices,
+                        &object_store,
+                        runtime.as_mut(),
+                        Some(&mut logs),
+                    )
+                    .unwrap_or_default();
+                primitives.evaluate_onnx_bindings(
+                    &tick.symbol,
+                    tick.price,
+                    &microstructure,
+                    &mut indicators,
+                );
+                actions.extend(evaluate_strategy_on_tick(
+                    runtime.as_mut(),
+                    resolution,
+                    &tick,
                     &snap,
                     &mut indicators,
                     &microstructure,
                     &mut consolidators,
+                    &mut primary_consolidators,
+                    &schedules,
+                    &mut primitives,
+                    &mut primary_event_count,
                     &last_prices,
                     &object_store,
-                    runtime.as_mut(),
-                    Some(&mut logs),
-                )
-                .unwrap_or_default();
-            primitives.evaluate_onnx_bindings(
-                &tick.symbol,
-                tick.price,
-                &microstructure,
-                &mut indicators,
-            );
-            actions.extend(evaluate_strategy_on_tick(
-                runtime.as_mut(),
-                resolution,
-                &tick,
-                &snap,
-                &mut indicators,
-                &microstructure,
-                &mut consolidators,
-                &mut primary_consolidators,
-                &schedules,
-                &mut primitives,
-                &mut primary_event_count,
-                &last_prices,
-                &object_store,
-                &mut logs,
-            ));
-            if !actions.is_empty() {
-                execute_broker_action_queue(
-                    &session_id,
-                    actions,
-                    tick.price,
-                    tick.ts_ns,
-                    true,
-                    adapter.as_mut(),
-                    &risk,
-                    &portfolio,
-                    &exec_cfg,
-                    &last_prices,
-                    &bid_asks,
-                    &mut algo_scheduler,
-                    &mut indicators,
-                    &mut consolidators,
-                    &mut primary_consolidators,
-                    &mut schedules,
-                    &mut primitives,
-                    &mut object_store,
-                    persist_store.as_ref(),
-                    &mut open_orders,
-                    &mut recent_orders,
                     &mut logs,
-                    alerts.as_ref(),
-                )
-                .await;
-                if is_local_sim {
-                    adapter.sync_local_portfolio(&mut portfolio);
+                ));
+                if !actions.is_empty() {
+                    execute_broker_action_queue_with_journal(
+                        &session_id,
+                        actions,
+                        tick.price,
+                        tick.ts_ns,
+                        true,
+                        adapter.as_mut(),
+                        &risk,
+                        &portfolio,
+                        &exec_cfg,
+                        &last_prices,
+                        &bid_asks,
+                        &mut algo_scheduler,
+                        &mut indicators,
+                        &mut consolidators,
+                        &mut primary_consolidators,
+                        &mut schedules,
+                        &mut primitives,
+                        &mut object_store,
+                        persist_store.as_ref(),
+                        &mut open_orders,
+                        &mut recent_orders,
+                        &mut logs,
+                        alerts.as_ref(),
+                        journal.as_deref(),
+                    )
+                    .await;
+                    if is_local_sim {
+                        adapter.sync_local_portfolio(&mut portfolio);
+                    }
+                }
+            } else {
+                let (tick_base, _) = quantlab_core::parse_qualified_symbol(&tick.symbol);
+                for sleeve in &mut meta_sleeves {
+                    if !sleeve.symbol.eq_ignore_ascii_case(&tick.symbol)
+                        && !sleeve.symbol.eq_ignore_ascii_case(&tick_base)
+                    {
+                        continue;
+                    }
+                    sleeve
+                        .primitives
+                        .push_event(&MarketEvent::Tick(tick.clone()));
+                    let mut raw_actions = sleeve
+                        .primitives
+                        .maybe_run_universe_selection(
+                            tick.ts_ns,
+                            false,
+                            &snap,
+                            &mut sleeve.indicators,
+                            &microstructure,
+                            &mut sleeve.consolidators,
+                            &last_prices,
+                            &object_store,
+                            sleeve.runtime.as_mut(),
+                            Some(&mut logs),
+                        )
+                        .unwrap_or_default();
+                    sleeve.primitives.evaluate_onnx_bindings(
+                        &tick.symbol,
+                        tick.price,
+                        &microstructure,
+                        &mut sleeve.indicators,
+                    );
+                    raw_actions.extend(evaluate_strategy_on_tick(
+                        sleeve.runtime.as_mut(),
+                        sleeve.resolution,
+                        &tick,
+                        &snap,
+                        &mut sleeve.indicators,
+                        &microstructure,
+                        &mut sleeve.consolidators,
+                        &mut sleeve.primary_consolidators,
+                        &sleeve.schedules,
+                        &mut sleeve.primitives,
+                        &mut sleeve.primary_event_count,
+                        &last_prices,
+                        &object_store,
+                        &mut logs,
+                    ));
+                    let actions = scale_meta_actions(
+                        raw_actions,
+                        &sleeve.name,
+                        sleeve.weight,
+                        &portfolio,
+                        &last_prices,
+                    );
+                    if !actions.is_empty() {
+                        execute_broker_action_queue_with_journal(
+                            &session_id,
+                            actions,
+                            tick.price,
+                            tick.ts_ns,
+                            true,
+                            adapter.as_mut(),
+                            &risk,
+                            &portfolio,
+                            &exec_cfg,
+                            &last_prices,
+                            &bid_asks,
+                            &mut algo_scheduler,
+                            &mut sleeve.indicators,
+                            &mut sleeve.consolidators,
+                            &mut sleeve.primary_consolidators,
+                            &mut sleeve.schedules,
+                            &mut sleeve.primitives,
+                            &mut object_store,
+                            persist_store.as_ref(),
+                            &mut open_orders,
+                            &mut recent_orders,
+                            &mut logs,
+                            alerts.as_ref(),
+                            journal.as_deref(),
+                        )
+                        .await;
+                        if is_local_sim {
+                            adapter.sync_local_portfolio(&mut portfolio);
+                        }
+                    }
                 }
             }
             last_tick = Some(tick);
@@ -1282,6 +1880,18 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     risk.update_equity_at(snap.equity, tick.ts_ns);
                     if !risk.daily_loss_triggered {
                         if let Some(reason) = risk.check_daily_loss_breach(snap.equity) {
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                tick.ts_ns,
+                                "kill_switch_triggered",
+                                serde_json::json!({
+                                    "trigger": "daily_loss_limit",
+                                    "reason": reason,
+                                    "equity": snap.equity,
+                                    "auto_flatten": risk.config.auto_flatten_on_daily_loss,
+                                }),
+                            );
                             logs.push(LogEntry {
                                 ts_ns: tick.ts_ns,
                                 level: "RISK".into(),
@@ -1298,49 +1908,116 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                             }
                         }
                     }
-                    let acts = evaluate_strategy_on_tick(
-                        runtime.as_mut(),
-                        resolution,
-                        &tick,
-                        &snap,
-                        &mut indicators,
-                        &microstructure,
-                        &mut consolidators,
-                        &mut primary_consolidators,
-                        &schedules,
-                        &mut primitives,
-                        &mut primary_event_count,
-                        &last_prices,
-                        &object_store,
-                        &mut logs,
-                    );
-                    if !acts.is_empty() {
-                        execute_broker_action_queue(
-                            &session_id,
-                            acts,
-                            tick.price,
-                            tick.ts_ns,
-                            true,
-                            adapter.as_mut(),
-                            &risk,
-                            &portfolio,
-                            &exec_cfg,
-                            &last_prices,
-                            &bid_asks,
-                            &mut algo_scheduler,
+                    if meta_sleeves.is_empty() {
+                        let acts = evaluate_strategy_on_tick(
+                            runtime.as_mut(),
+                            resolution,
+                            &tick,
+                            &snap,
                             &mut indicators,
+                            &microstructure,
                             &mut consolidators,
                             &mut primary_consolidators,
-                            &mut schedules,
+                            &schedules,
                             &mut primitives,
-                            &mut object_store,
-                            persist_store.as_ref(),
-                            &mut open_orders,
-                            &mut recent_orders,
+                            &mut primary_event_count,
+                            &last_prices,
+                            &object_store,
                             &mut logs,
-                            alerts.as_ref(),
-                        )
-                        .await;
+                        );
+                        if !acts.is_empty() {
+                            execute_broker_action_queue_with_journal(
+                                &session_id,
+                                acts,
+                                tick.price,
+                                tick.ts_ns,
+                                true,
+                                adapter.as_mut(),
+                                &risk,
+                                &portfolio,
+                                &exec_cfg,
+                                &last_prices,
+                                &bid_asks,
+                                &mut algo_scheduler,
+                                &mut indicators,
+                                &mut consolidators,
+                                &mut primary_consolidators,
+                                &mut schedules,
+                                &mut primitives,
+                                &mut object_store,
+                                persist_store.as_ref(),
+                                &mut open_orders,
+                                &mut recent_orders,
+                                &mut logs,
+                                alerts.as_ref(),
+                                journal.as_deref(),
+                            )
+                            .await;
+                        }
+                    } else {
+                        let (tick_base, _) = quantlab_core::parse_qualified_symbol(&tick.symbol);
+                        for sleeve in &mut meta_sleeves {
+                            if !sleeve.symbol.eq_ignore_ascii_case(&tick.symbol)
+                                && !sleeve.symbol.eq_ignore_ascii_case(&tick_base)
+                            {
+                                continue;
+                            }
+                            sleeve
+                                .primitives
+                                .push_event(&MarketEvent::Tick(tick.clone()));
+                            let raw_acts = evaluate_strategy_on_tick(
+                                sleeve.runtime.as_mut(),
+                                sleeve.resolution,
+                                &tick,
+                                &snap,
+                                &mut sleeve.indicators,
+                                &microstructure,
+                                &mut sleeve.consolidators,
+                                &mut sleeve.primary_consolidators,
+                                &sleeve.schedules,
+                                &mut sleeve.primitives,
+                                &mut sleeve.primary_event_count,
+                                &last_prices,
+                                &object_store,
+                                &mut logs,
+                            );
+                            let acts = scale_meta_actions(
+                                raw_acts,
+                                &sleeve.name,
+                                sleeve.weight,
+                                &portfolio,
+                                &last_prices,
+                            );
+                            if !acts.is_empty() {
+                                execute_broker_action_queue_with_journal(
+                                    &session_id,
+                                    acts,
+                                    tick.price,
+                                    tick.ts_ns,
+                                    true,
+                                    adapter.as_mut(),
+                                    &risk,
+                                    &portfolio,
+                                    &exec_cfg,
+                                    &last_prices,
+                                    &bid_asks,
+                                    &mut algo_scheduler,
+                                    &mut sleeve.indicators,
+                                    &mut sleeve.consolidators,
+                                    &mut sleeve.primary_consolidators,
+                                    &mut sleeve.schedules,
+                                    &mut sleeve.primitives,
+                                    &mut object_store,
+                                    persist_store.as_ref(),
+                                    &mut open_orders,
+                                    &mut recent_orders,
+                                    &mut logs,
+                                    alerts.as_ref(),
+                                    journal.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
                     }
                     last_tick = Some(tick);
                     force_broadcast = true;
@@ -1354,44 +2031,97 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 BrokerEvent::OptionChain(chain) => {
                     portfolio.mark_to_market(&last_prices);
                     let c_snap = portfolio.snapshot(chain.ts_ns);
-                    let acts = evaluate_strategy_on_option_chain(
-                        runtime.as_mut(),
-                        chain.as_ref(),
-                        &c_snap,
-                        &mut indicators,
-                        &microstructure,
-                        &primitives,
-                        &last_prices,
-                        &object_store,
-                        &mut logs,
-                    );
-                    if !acts.is_empty() {
-                        execute_broker_action_queue(
-                            &session_id,
-                            acts,
-                            chain.underlying_price.max(start_price),
-                            chain.ts_ns,
-                            true,
-                            adapter.as_mut(),
-                            &risk,
-                            &portfolio,
-                            &exec_cfg,
-                            &last_prices,
-                            &bid_asks,
-                            &mut algo_scheduler,
+                    if meta_sleeves.is_empty() {
+                        let acts = evaluate_strategy_on_option_chain(
+                            runtime.as_mut(),
+                            chain.as_ref(),
+                            &c_snap,
                             &mut indicators,
-                            &mut consolidators,
-                            &mut primary_consolidators,
-                            &mut schedules,
-                            &mut primitives,
-                            &mut object_store,
-                            persist_store.as_ref(),
-                            &mut open_orders,
-                            &mut recent_orders,
+                            &microstructure,
+                            &primitives,
+                            &last_prices,
+                            &object_store,
                             &mut logs,
-                            alerts.as_ref(),
-                        )
-                        .await;
+                        );
+                        if !acts.is_empty() {
+                            execute_broker_action_queue_with_journal(
+                                &session_id,
+                                acts,
+                                chain.underlying_price.max(start_price),
+                                chain.ts_ns,
+                                true,
+                                adapter.as_mut(),
+                                &risk,
+                                &portfolio,
+                                &exec_cfg,
+                                &last_prices,
+                                &bid_asks,
+                                &mut algo_scheduler,
+                                &mut indicators,
+                                &mut consolidators,
+                                &mut primary_consolidators,
+                                &mut schedules,
+                                &mut primitives,
+                                &mut object_store,
+                                persist_store.as_ref(),
+                                &mut open_orders,
+                                &mut recent_orders,
+                                &mut logs,
+                                alerts.as_ref(),
+                                journal.as_deref(),
+                            )
+                            .await;
+                        }
+                    } else {
+                        for sleeve in &mut meta_sleeves {
+                            let raw_acts = evaluate_strategy_on_option_chain(
+                                sleeve.runtime.as_mut(),
+                                chain.as_ref(),
+                                &c_snap,
+                                &mut sleeve.indicators,
+                                &microstructure,
+                                &sleeve.primitives,
+                                &last_prices,
+                                &object_store,
+                                &mut logs,
+                            );
+                            let acts = scale_meta_actions(
+                                raw_acts,
+                                &sleeve.name,
+                                sleeve.weight,
+                                &portfolio,
+                                &last_prices,
+                            );
+                            if !acts.is_empty() {
+                                execute_broker_action_queue_with_journal(
+                                    &session_id,
+                                    acts,
+                                    chain.underlying_price.max(start_price),
+                                    chain.ts_ns,
+                                    true,
+                                    adapter.as_mut(),
+                                    &risk,
+                                    &portfolio,
+                                    &exec_cfg,
+                                    &last_prices,
+                                    &bid_asks,
+                                    &mut algo_scheduler,
+                                    &mut sleeve.indicators,
+                                    &mut sleeve.consolidators,
+                                    &mut sleeve.primary_consolidators,
+                                    &mut sleeve.schedules,
+                                    &mut sleeve.primitives,
+                                    &mut object_store,
+                                    persist_store.as_ref(),
+                                    &mut open_orders,
+                                    &mut recent_orders,
+                                    &mut logs,
+                                    alerts.as_ref(),
+                                    journal.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
                     }
                     None
                 }
@@ -1453,6 +2183,22 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                         } else {
                             portfolio.apply_fill(&mut fill);
                         }
+                        let fill_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
+                        record_audit_event(
+                            journal.as_deref(),
+                            &session_id,
+                            fill_ts,
+                            "order_filled",
+                            serde_json::json!({
+                                "fill_id": fill.fill_id,
+                                "order_id": fill.order_id,
+                                "symbol": fill.symbol,
+                                "side": fill.side,
+                                "quantity": fill.quantity,
+                                "price": fill.price,
+                                "fee": fill.fee,
+                            }),
+                        );
                         let ord_snap = synthesize_or_update_order_from_fill(
                             &fill,
                             &mut open_orders,
@@ -1506,6 +2252,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     None
                 }
                 BrokerEvent::Warning(msg) => {
+                    if msg.to_ascii_lowercase().contains("reconnect") {
+                        ws_reconnect_count = ws_reconnect_count.saturating_add(1);
+                    }
                     logs.push(LogEntry {
                         ts_ns: now_ns(),
                         level: "WARN".into(),
@@ -1514,6 +2263,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                     None
                 }
                 BrokerEvent::Disconnected(msg) => {
+                    ws_reconnect_count = ws_reconnect_count.saturating_add(1);
                     let full_msg = format!("{} disconnected: {msg}", adapter.venue().label());
                     logs.push(LogEntry {
                         ts_ns: now_ns(),
@@ -1542,52 +2292,124 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                 };
                 portfolio.mark_to_market(&last_prices);
                 let cb_snap = portfolio.snapshot(cb_ts);
-                let follow_acts = dispatch_live_order_event(
-                    runtime.as_mut(),
-                    &cb_ord,
-                    cb_ts,
-                    &cb_snap,
-                    &indicators,
-                    &microstructure,
-                    &last_prices,
-                    &mut object_store,
-                    persist_store.as_ref(),
-                    &primitives.shared_history,
-                    &mut logs,
-                );
-                runtime.flush_dynamic_indicators(&mut indicators);
                 let default_px = last_prices
                     .get(&cb_ord.symbol.to_uppercase())
                     .copied()
                     .unwrap_or(cb_ord.avg_fill_price.max(start_price));
-                execute_broker_action_queue(
-                    &session_id,
-                    follow_acts,
-                    default_px,
-                    cb_ts,
-                    1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
-                    adapter.as_mut(),
-                    &risk,
-                    &portfolio,
-                    &exec_cfg,
-                    &last_prices,
-                    &bid_asks,
-                    &mut algo_scheduler,
-                    &mut indicators,
-                    &mut consolidators,
-                    &mut primary_consolidators,
-                    &mut schedules,
-                    &mut primitives,
-                    &mut object_store,
-                    persist_store.as_ref(),
-                    &mut open_orders,
-                    &mut recent_orders,
-                    &mut logs,
-                    alerts.as_ref(),
-                )
-                .await;
-                if is_local_sim {
-                    adapter.sync_local_portfolio(&mut portfolio);
+                if meta_sleeves.is_empty() {
+                    let follow_acts = dispatch_live_order_event(
+                        runtime.as_mut(),
+                        &cb_ord,
+                        cb_ts,
+                        &cb_snap,
+                        &indicators,
+                        &microstructure,
+                        &last_prices,
+                        &mut object_store,
+                        persist_store.as_ref(),
+                        &primitives.shared_history,
+                        &mut logs,
+                    );
+                    runtime.flush_dynamic_indicators(&mut indicators);
+                    execute_broker_action_queue_with_journal(
+                        &session_id,
+                        follow_acts,
+                        default_px,
+                        cb_ts,
+                        1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
+                        adapter.as_mut(),
+                        &risk,
+                        &portfolio,
+                        &exec_cfg,
+                        &last_prices,
+                        &bid_asks,
+                        &mut algo_scheduler,
+                        &mut indicators,
+                        &mut consolidators,
+                        &mut primary_consolidators,
+                        &mut schedules,
+                        &mut primitives,
+                        &mut object_store,
+                        persist_store.as_ref(),
+                        &mut open_orders,
+                        &mut recent_orders,
+                        &mut logs,
+                        alerts.as_ref(),
+                        journal.as_deref(),
+                    )
+                    .await;
+                    if is_local_sim {
+                        adapter.sync_local_portfolio(&mut portfolio);
+                    }
+                } else {
+                    let (cb_base, _) = quantlab_core::parse_qualified_symbol(&cb_ord.symbol);
+                    let tag_matched = meta_sleeves
+                        .iter()
+                        .any(|s| cb_ord.tag.starts_with(&format!("meta:{}:", s.name)));
+                    for sleeve in &mut meta_sleeves {
+                        let hit = if tag_matched {
+                            cb_ord.tag.starts_with(&format!("meta:{}:", sleeve.name))
+                        } else {
+                            sleeve.symbol.eq_ignore_ascii_case(&cb_ord.symbol)
+                                || sleeve.symbol.eq_ignore_ascii_case(&cb_base)
+                        };
+                        if !hit {
+                            continue;
+                        }
+                        let raw_follow = dispatch_live_order_event(
+                            sleeve.runtime.as_mut(),
+                            &cb_ord,
+                            cb_ts,
+                            &cb_snap,
+                            &sleeve.indicators,
+                            &microstructure,
+                            &last_prices,
+                            &mut object_store,
+                            persist_store.as_ref(),
+                            &sleeve.primitives.shared_history,
+                            &mut logs,
+                        );
+                        sleeve
+                            .runtime
+                            .flush_dynamic_indicators(&mut sleeve.indicators);
+                        let follow_acts = scale_meta_actions(
+                            raw_follow,
+                            &sleeve.name,
+                            sleeve.weight,
+                            &portfolio,
+                            &last_prices,
+                        );
+                        execute_broker_action_queue_with_journal(
+                            &session_id,
+                            follow_acts,
+                            default_px,
+                            cb_ts,
+                            1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
+                            adapter.as_mut(),
+                            &risk,
+                            &portfolio,
+                            &exec_cfg,
+                            &last_prices,
+                            &bid_asks,
+                            &mut algo_scheduler,
+                            &mut sleeve.indicators,
+                            &mut sleeve.consolidators,
+                            &mut sleeve.primary_consolidators,
+                            &mut sleeve.schedules,
+                            &mut sleeve.primitives,
+                            &mut object_store,
+                            persist_store.as_ref(),
+                            &mut open_orders,
+                            &mut recent_orders,
+                            &mut logs,
+                            alerts.as_ref(),
+                            journal.as_deref(),
+                        )
+                        .await;
+                        if is_local_sim {
+                            adapter.sync_local_portfolio(&mut portfolio);
+                        }
+                    }
                 }
             }
         }
@@ -1634,6 +2456,23 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 &mut logs,
                                 alerts.as_ref(),
                             );
+                            let cb_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
+                            record_audit_event(
+                                journal.as_deref(),
+                                &session_id,
+                                cb_ts,
+                                "order_filled",
+                                serde_json::json!({
+                                    "fill_id": fill.fill_id,
+                                    "order_id": fill.order_id,
+                                    "symbol": fill.symbol,
+                                    "side": fill.side,
+                                    "quantity": fill.quantity,
+                                    "price": fill.price,
+                                    "fee": fill.fee,
+                                    "reconciled": true,
+                                }),
+                            );
                             let ord_snap = synthesize_or_update_order_from_fill(
                                 &fill,
                                 &mut open_orders,
@@ -1648,52 +2487,121 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
                                 fill.ts_ns,
                             );
                             algo_scheduler.on_child_order_update(&ord_snap, fill.ts_ns);
-                            let cb_ts = if fill.ts_ns > 0 { fill.ts_ns } else { now_ns() };
                             let cb_snap = portfolio.snapshot(cb_ts);
                             recent_fills.push(fill);
                             if recent_fills.len() > 200 {
                                 recent_fills.remove(0);
                             }
-                            let follow_acts = dispatch_live_order_event(
-                                runtime.as_mut(),
-                                &ord_snap,
-                                cb_ts,
-                                &cb_snap,
-                                &indicators,
-                                &microstructure,
-                                &last_prices,
-                                &mut object_store,
-                                persist_store.as_ref(),
-                                &primitives.shared_history,
-                                &mut logs,
-                            );
-                            runtime.flush_dynamic_indicators(&mut indicators);
-                            execute_broker_action_queue(
-                                &session_id,
-                                follow_acts,
-                                arrival_px,
-                                cb_ts,
-                                1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
-                                adapter.as_mut(),
-                                &risk,
-                                &portfolio,
-                                &exec_cfg,
-                                &last_prices,
-                                &bid_asks,
-                                &mut algo_scheduler,
-                                &mut indicators,
-                                &mut consolidators,
-                                &mut primary_consolidators,
-                                &mut schedules,
-                                &mut primitives,
-                                &mut object_store,
-                                persist_store.as_ref(),
-                                &mut open_orders,
-                                &mut recent_orders,
-                                &mut logs,
-                                alerts.as_ref(),
-                            )
-                            .await;
+                            if meta_sleeves.is_empty() {
+                                let follow_acts = dispatch_live_order_event(
+                                    runtime.as_mut(),
+                                    &ord_snap,
+                                    cb_ts,
+                                    &cb_snap,
+                                    &indicators,
+                                    &microstructure,
+                                    &last_prices,
+                                    &mut object_store,
+                                    persist_store.as_ref(),
+                                    &primitives.shared_history,
+                                    &mut logs,
+                                );
+                                runtime.flush_dynamic_indicators(&mut indicators);
+                                execute_broker_action_queue_with_journal(
+                                    &session_id,
+                                    follow_acts,
+                                    arrival_px,
+                                    cb_ts,
+                                    1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
+                                    adapter.as_mut(),
+                                    &risk,
+                                    &portfolio,
+                                    &exec_cfg,
+                                    &last_prices,
+                                    &bid_asks,
+                                    &mut algo_scheduler,
+                                    &mut indicators,
+                                    &mut consolidators,
+                                    &mut primary_consolidators,
+                                    &mut schedules,
+                                    &mut primitives,
+                                    &mut object_store,
+                                    persist_store.as_ref(),
+                                    &mut open_orders,
+                                    &mut recent_orders,
+                                    &mut logs,
+                                    alerts.as_ref(),
+                                    journal.as_deref(),
+                                )
+                                .await;
+                            } else {
+                                let (cb_base, _) =
+                                    quantlab_core::parse_qualified_symbol(&ord_snap.symbol);
+                                let tag_matched = meta_sleeves.iter().any(|s| {
+                                    ord_snap.tag.starts_with(&format!("meta:{}:", s.name))
+                                });
+                                for sleeve in &mut meta_sleeves {
+                                    let hit = if tag_matched {
+                                        ord_snap.tag.starts_with(&format!("meta:{}:", sleeve.name))
+                                    } else {
+                                        sleeve.symbol.eq_ignore_ascii_case(&ord_snap.symbol)
+                                            || sleeve.symbol.eq_ignore_ascii_case(&cb_base)
+                                    };
+                                    if !hit {
+                                        continue;
+                                    }
+                                    let raw_follow = dispatch_live_order_event(
+                                        sleeve.runtime.as_mut(),
+                                        &ord_snap,
+                                        cb_ts,
+                                        &cb_snap,
+                                        &sleeve.indicators,
+                                        &microstructure,
+                                        &last_prices,
+                                        &mut object_store,
+                                        persist_store.as_ref(),
+                                        &sleeve.primitives.shared_history,
+                                        &mut logs,
+                                    );
+                                    sleeve
+                                        .runtime
+                                        .flush_dynamic_indicators(&mut sleeve.indicators);
+                                    let follow_acts = scale_meta_actions(
+                                        raw_follow,
+                                        &sleeve.name,
+                                        sleeve.weight,
+                                        &portfolio,
+                                        &last_prices,
+                                    );
+                                    execute_broker_action_queue_with_journal(
+                                        &session_id,
+                                        follow_acts,
+                                        arrival_px,
+                                        cb_ts,
+                                        1 <= MAX_LIVE_EVENT_CHAIN_DEPTH,
+                                        adapter.as_mut(),
+                                        &risk,
+                                        &portfolio,
+                                        &exec_cfg,
+                                        &last_prices,
+                                        &bid_asks,
+                                        &mut algo_scheduler,
+                                        &mut sleeve.indicators,
+                                        &mut sleeve.consolidators,
+                                        &mut sleeve.primary_consolidators,
+                                        &mut sleeve.schedules,
+                                        &mut sleeve.primitives,
+                                        &mut object_store,
+                                        persist_store.as_ref(),
+                                        &mut open_orders,
+                                        &mut recent_orders,
+                                        &mut logs,
+                                        alerts.as_ref(),
+                                        journal.as_deref(),
+                                    )
+                                    .await;
+                                }
+                            }
                             force_broadcast = true;
                         }
                     }
@@ -1757,6 +2665,9 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             }
             let _ = adapter.disconnect().await;
             let _ = stop_tx.send(true);
+            for sleeve in &mut meta_sleeves {
+                let _ = sleeve.runtime.shutdown();
+            }
             let mut w = shared_snap.write();
             w.running = false;
             w.broker_connected = false;
@@ -1764,7 +2675,16 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             w.recent_orders = recent_orders.clone();
             w.recent_fills = recent_fills.clone();
             w.algo_orders = algo_scheduler.snapshot();
-            w.portfolio = portfolio.snapshot(now_ns());
+            let mut snap_end = portfolio.snapshot(now_ns());
+            let (v95, v99, cv99, pb) =
+                risk.estimate_portfolio_tail_risk(&snap_end, &portfolio.symbols);
+            snap_end.var_95_pct = v95;
+            snap_end.var_99_pct = v99;
+            snap_end.cvar_99_pct = cv99;
+            snap_end.portfolio_beta = pb;
+            w.drawdown_pct = risk.current_drawdown_pct(snap_end.equity);
+            w.ws_reconnect_count = ws_reconnect_count;
+            w.portfolio = snap_end;
             w.logs = logs.clone();
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
                 snapshot: w.clone(),
@@ -1774,7 +2694,14 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
 
         if force_broadcast || last_broadcast.elapsed() >= Duration::from_millis(200) {
             last_broadcast = Instant::now();
-            let snap_now = portfolio.snapshot(now_ns());
+            let mut snap_now = portfolio.snapshot(now_ns());
+            let (v95, v99, cv99, pb) =
+                risk.estimate_portfolio_tail_risk(&snap_now, &portfolio.symbols);
+            snap_now.var_95_pct = v95;
+            snap_now.var_99_pct = v99;
+            snap_now.cvar_99_pct = cv99;
+            snap_now.portfolio_beta = pb;
+            let dd_pct = risk.current_drawdown_pct(snap_now.equity);
             let mut w = shared_snap.write();
             w.portfolio = snap_now;
             w.last_tick = last_tick.clone();
@@ -1789,6 +2716,8 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             w.kill_switch_active = risk.config.kill_switch_active;
             w.broker_connected = adapter.is_connected();
             w.latency = tracker.report();
+            w.drawdown_pct = dd_pct;
+            w.ws_reconnect_count = ws_reconnect_count;
             w.ticks_processed = ticks_processed;
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
                 snapshot: w.clone(),

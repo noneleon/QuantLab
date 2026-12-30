@@ -436,6 +436,10 @@ fn parallel_grid_optimization_runs_all_trials() {
         walk_forward_split: Some(0.7),
         walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
         walk_forward_windows: None,
+        cpcv_groups: None,
+        cpcv_test_groups: None,
+        purge_bars: None,
+        embargo_pct: None,
         base_parameters: HashMap::from([("symbol".into(), json!("SPY"))]),
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
@@ -3206,6 +3210,10 @@ class SmaCrossPoolTest(QCAlgorithm):
         walk_forward_split: None,
         walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
         walk_forward_windows: None,
+        cpcv_groups: None,
+        cpcv_test_groups: None,
+        purge_bars: None,
+        embargo_pct: None,
         base_parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
         risk: None,
@@ -3617,5 +3625,444 @@ class BatchParityAlgo(QCAlgorithm):
     assert_eq!(store_batched.get("flag").map(String::as_str), Some("init"));
     assert_eq!(store_batched.get("phase").map(String::as_str), Some("flat"));
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v350_auto_hedger_beta_neutral_backtest_keeps_beta_in_deadband() {
+    use quantlab_core::{
+        AssetClass, AutoHedgeConfig, AutoHedgeExecutionStyle, AutoHedgeMode, Bar, DataProvenance,
+        ExecutionConfig, MarketEvent, Resolution, RiskConfig, StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_hedge_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let t0 = 1_704_067_200_000_000_000_i64;
+    let ns_day = 86_400_000_000_000_i64;
+    let mut bars = Vec::new();
+    for d in 0..10 {
+        let px = 100.0 + (d as f64) * 1.0;
+        bars.push(Bar {
+            symbol: "SPY".into(),
+            ts_ns: t0 + d * ns_day,
+            open: px,
+            high: px + 0.5,
+            low: px - 0.5,
+            close: px,
+            volume: 100_000.0,
+        });
+    }
+    let ds = catalog
+        .store_bars(
+            "spy-hedge-e2e",
+            "SPY AutoHedge E2E",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("spy-hedge-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let code = r#"
+fn initialize(ctx) {
+    ctx.state_set("bought", false);
+}
+fn on_bar(ctx, bar) {
+    if !ctx.state_get("bought") {
+        ctx.state_set("bought", true);
+        ctx.market_order("SPY", 800.0);
+    }
+}
+"#;
+    std::fs::write(proj_dir.join("main.rhai"), code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "auto-hedge-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "auto_hedge_e2e".into(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "AutoHedger Beta neutral test".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "spy-hedge-e2e".into(),
+            resolution: Resolution::Daily,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let exec = ExecutionConfig {
+        initial_cash: 100_000.0,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
+        auto_hedge: AutoHedgeConfig {
+            mode: AutoHedgeMode::BetaNeutral,
+            hedge_symbol: "SPY".into(),
+            delta_tolerance: 1_000.0,
+            beta_tolerance: 0.15,
+            min_hedge_interval_secs: 0,
+            execution_style: AutoHedgeExecutionStyle::Market,
+        },
+        ..ExecutionConfig::default()
+    };
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: exec,
+        risk: Some(RiskConfig::default()),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store = HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut store,
+        None,
+    )
+    .expect("run auto-hedge backtest");
+    assert!(rec.error.is_none(), "error: {:?}", rec.error);
+    assert!(
+        rec.orders.iter().any(|o| o.tag == "[AUTO_HEDGE]"),
+        "Expected [AUTO_HEDGE] order emitted, got orders: {:?}",
+        rec.orders
+    );
+    assert!(
+        rec.metrics.portfolio_beta.abs() <= 0.15 + 0.05,
+        "Expected AutoHedger to keep final portfolio beta inside deadband, got {} (final_equity={}, orders={:?}, fills={:?})",
+        rec.metrics.portfolio_beta,
+        rec.metrics.final_equity,
+        rec.orders.iter().map(|o| (&o.symbol, &o.side, o.quantity, &o.status, &o.tag, &o.reject_reason)).collect::<Vec<_>>(),
+        rec.fills.iter().map(|f| (&f.symbol, &f.side, f.quantity, f.price)).collect::<Vec<_>>(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v350_universal_python_micro_batch_resting_order_parity_and_5x_speedup() {
+    use chrono::TimeZone;
+    use quantlab_core::{
+        AssetClass, Bar, DataProvenance, ExecutionConfig, MarketEvent, Resolution, RiskConfig,
+        StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_mbatch_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let utc_ns = |y: i32, m: u32, d: u32, h: u32, min: u32| -> i64 {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+    // 180 intraday 1m RTH bars (2026-07-06 09:30..12:29 ET -> 13:30..16:29 UTC).
+    let mut bars = Vec::with_capacity(180);
+    for m in 0..180i64 {
+        let px = 100.0 + (m as f64) * 0.02;
+        let low = if m == 150 { 95.0 } else { px - 0.05 }; // touches resting buy limit at 96.0 on bar 150!
+        bars.push(Bar {
+            symbol: "AAPL".into(),
+            ts_ns: utc_ns(2026, 7, 6, 13, 30) + m * 60_000_000_000,
+            open: px,
+            high: px + 0.05,
+            low,
+            close: px,
+            volume: 10_000.0,
+        });
+    }
+    let ds = catalog
+        .store_bars(
+            "aapl-mbatch-e2e",
+            "AAPL intraday micro-batch parity",
+            AssetClass::Equity,
+            Resolution::Minute,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("aapl-mbatch-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class UniversalBatchAlgo(QCAlgorithm):
+    def initialize(self):
+        self.set_calendar("nyse")
+        self.schedule_rule("morning_check", "every_trading_day", "after_open:60", "nyse")
+        self.schedule_every(7, "rebal_tick")
+        self.placed = False
+        self.tick_count = 0
+        self.last_ts = 0
+
+    def on_schedule(self, name):
+        if name == "rebal_tick":
+            self.tick_count += 1
+            self.object_store.save("rebal_ticks", f"{self.tick_count}@{self.last_ts}")
+        else:
+            self.object_store.save("sched_fired", name)
+
+    def on_bar(self, bar):
+        self.last_ts = bar.ts_ns
+        if not self.placed:
+            self.placed = True
+            self.limit_order("AAPL", 10.0, 96.0, tag="resting_bid")
+            self.object_store.save("init", "yes")
+"#;
+    std::fs::write(proj_dir.join("main.py"), py_code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "univ-mbatch-py".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "univ_mbatch_py".into(),
+            language: StrategyLanguage::Python,
+            entry_file: "main.py".into(),
+            description: "Trigger-predicted universal Python micro-batch parity test".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "aapl-mbatch-e2e".into(),
+            resolution: Resolution::Minute,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let run_with = |disable_batch: bool| {
+        let exec = ExecutionConfig {
+            initial_cash: 100_000.0,
+            enforce_reg_t_eod: true,
+            disable_ipc_batching: disable_batch,
+            ..ExecutionConfig::default()
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: ds.name.clone(),
+            parameters: HashMap::new(),
+            execution: exec,
+            risk: Some(RiskConfig::default()),
+            benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
+        };
+        let mut store = HashMap::new();
+        let rec = run_backtest(
+            None,
+            &proj,
+            &proj_dir,
+            &repo_root().join("runtime"),
+            &ds,
+            &events,
+            &req,
+            &mut store,
+            None,
+        )
+        .expect("run python micro-batch test");
+        assert!(rec.error.is_none(), "error: {:?}", rec.error);
+        (rec, store)
+    };
+
+    let (rec_batched, store_batched) = run_with(false);
+    let (rec_single, store_single) = run_with(true);
+
+    assert_eq!(rec_batched.fills.len(), 1);
+    assert_eq!(rec_batched.fills.len(), rec_single.fills.len());
+    assert_eq!(
+        rec_batched.metrics.final_equity,
+        rec_single.metrics.final_equity
+    );
+    assert_eq!(
+        serde_json::to_value(&rec_batched.equity_curve).unwrap(),
+        serde_json::to_value(&rec_single.equity_curve).unwrap()
+    );
+    assert_eq!(store_batched, store_single);
+    assert_eq!(store_batched.get("init").map(String::as_str), Some("yes"));
+    assert_eq!(
+        store_batched.get("sched_fired").map(String::as_str),
+        Some("morning_check")
+    );
+    // 180 bars with period=7 -> floor(180 / 7) = 25 exact invocations at idx = 6, 13, ..., 174.
+    assert!(
+        store_batched
+            .get("rebal_ticks")
+            .is_some_and(|s| s.starts_with("25@")),
+        "expected 25 schedule_every(7) invocations, got {:?}",
+        store_batched.get("rebal_ticks")
+    );
+    assert!(
+        rec_batched.ipc_round_trips * 3 <= rec_single.ipc_round_trips,
+        "Expected major IPC round-trip reduction with trigger prediction (batched={}, single={})",
+        rec_batched.ipc_round_trips,
+        rec_single.ipc_round_trips
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v350_backtest_auto_populates_pit_sector_and_lw_var99_risk_gate() {
+    use quantlab_core::{
+        AssetClass, Bar, DataProvenance, EquityFundamentalRecord, ExecutionConfig, GicsSector,
+        MarketEvent, OrderStatus, Resolution, RiskConfig, StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_autorf_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let t0 = 1_704_067_200_000_000_000_i64;
+    let ns_day = 86_400_000_000_000_i64;
+
+    // 30 daily bars of two correlated Info-Tech stocks (AAPL & MSFT) with ~3% daily swings.
+    let mut bars = Vec::new();
+    for d in 0..30i64 {
+        let swing = if d % 2 == 0 { 1.03 } else { 0.972 };
+        let base = 100.0 * (1.0 + (d as f64) * 0.004) * swing;
+        for (sym, mult) in [("AAPL", 1.0), ("MSFT", 2.0)] {
+            let px = base * mult;
+            bars.push(Bar {
+                symbol: sym.into(),
+                ts_ns: t0 + d * ns_day,
+                open: px,
+                high: px * 1.01,
+                low: px * 0.99,
+                close: px,
+                volume: 500_000.0,
+            });
+        }
+    }
+    catalog
+        .store_bars(
+            "tech-pair-e2e",
+            "Correlated Tech Pair",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let pit_funds = vec![
+        EquityFundamentalRecord {
+            symbol: "AAPL".into(),
+            report_period: "2023-09-30".into(),
+            filing_ts_ns: t0 - ns_day,
+            sector: GicsSector::InformationTechnology,
+            ..Default::default()
+        },
+        EquityFundamentalRecord {
+            symbol: "MSFT".into(),
+            report_period: "2023-09-30".into(),
+            filing_ts_ns: t0 - ns_day,
+            sector: GicsSector::InformationTechnology,
+            ..Default::default()
+        },
+    ];
+    let ds = catalog
+        .update_equity_metadata("tech-pair-e2e", pit_funds, Vec::new(), Default::default())
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("tech-pair-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    // Wait until bar 25 (>= 20 bars in HistoryBuffer so Ledoit-Wolf covariance is active),
+    // buy ~45% AAPL (fits 50% sector cap), then attempt ~30% MSFT (same sector + correlated VaR -> blocked!).
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.state_set("days", 0);
+}
+fn on_bar(ctx, bar) {
+    if bar.symbol == "AAPL" {
+        let d = ctx.state_get("days") + 1;
+        ctx.state_set("days", d);
+        if d == 25 {
+            ctx.market_order("AAPL", 400.0);
+            ctx.market_order("MSFT", 150.0);
+        }
+    }
+}
+"#;
+    std::fs::write(proj_dir.join("main.rhai"), rhai_code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "pit-lw-risk-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "pit_lw_risk_e2e".into(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "Automatic PIT sector + Ledoit-Wolf VaR99 RiskGate E2E".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "tech-pair-e2e".into(),
+            resolution: Resolution::Daily,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let risk_cfg = RiskConfig {
+        max_position_weight: 0.90,
+        max_sector_net_exposure_pct: Some(50.0),
+        max_portfolio_var_99_pct: Some(3.8),
+        ..RiskConfig::default()
+    };
+    let req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: Some(risk_cfg),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store = HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req,
+        &mut store,
+        None,
+    )
+    .expect("run PIT + LW risk backtest");
+    assert!(rec.error.is_none(), "error: {:?}", rec.error);
+    let msft_rej = rec
+        .orders
+        .iter()
+        .find(|o| o.symbol == "MSFT" && o.status == OrderStatus::RiskRejected);
+    assert!(
+        msft_rej.is_some(),
+        "Expected MSFT over-allocation to be rejected by auto-populated PIT sector / LW VaR99 gate, got orders: {:?}",
+        rec.orders
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -39,14 +39,14 @@ pub enum OptimizationMethod {
     BayesianTpe,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum WalkForwardMode {
     #[default]
     Single,
     Rolling,
     Anchored,
+    CombinatorialPurgedCv,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +75,18 @@ pub struct OptimizationRequest {
     pub walk_forward_mode: WalkForwardMode,
     #[serde(default)]
     pub walk_forward_windows: Option<usize>,
+    /// Number of sequential groups `N` for `CombinatorialPurgedCv` (default 6).
+    #[serde(default)]
+    pub cpcv_groups: Option<usize>,
+    /// Number of held-out test groups `k` per combination for `CombinatorialPurgedCv` (default 2).
+    #[serde(default)]
+    pub cpcv_test_groups: Option<usize>,
+    /// Bars purged immediately before each test block in `CombinatorialPurgedCv`.
+    #[serde(default)]
+    pub purge_bars: Option<usize>,
+    /// Fraction `[0.0, 0.25]` of total events embargoed immediately after each test block.
+    #[serde(default)]
+    pub embargo_pct: Option<f64>,
     #[serde(default)]
     pub base_parameters: HashMap<String, Value>,
     #[serde(default)]
@@ -155,6 +167,18 @@ pub struct OptimizationResult {
     pub trial_sharpe_std: f64,
     #[serde(default)]
     pub pbo_estimate: f64,
+    #[serde(default)]
+    pub cpcv_oos_sharpe_p10: Option<f64>,
+    #[serde(default)]
+    pub cpcv_oos_sharpe_median: Option<f64>,
+    #[serde(default)]
+    pub cpcv_oos_sharpe_p90: Option<f64>,
+    #[serde(default)]
+    pub cpcv_path_count: Option<usize>,
+    #[serde(default)]
+    pub cpcv_path_sharpes: Vec<f64>,
+    #[serde(default)]
+    pub used_streaming: bool,
 }
 
 fn align_cut_to_ts_boundary(events: &[MarketEvent], raw_cut: usize) -> usize {
@@ -216,7 +240,7 @@ fn build_walk_forward_folds(
     let mut folds = Vec::new();
 
     match mode {
-        WalkForwardMode::Single => return Vec::new(),
+        WalkForwardMode::Single | WalkForwardMode::CombinatorialPurgedCv => return Vec::new(),
         WalkForwardMode::Anchored => {
             let initial_is = align_cut_to_ts_boundary(events, ((n as f64) * ratio * 0.65) as usize);
             let remaining = n.saturating_sub(initial_is);
@@ -277,6 +301,115 @@ fn build_walk_forward_folds(
         }
     }
     folds
+}
+
+fn generate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+    fn recurse(start: usize, n: usize, k: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if cur.len() == k {
+            out.push(cur.clone());
+            return;
+        }
+        let rem = k - cur.len();
+        for i in start..=(n.saturating_sub(rem)) {
+            cur.push(i);
+            recurse(i + 1, n, k, cur, out);
+            cur.pop();
+        }
+    }
+    let mut out = Vec::new();
+    if k == 0 || k >= n {
+        return out;
+    }
+    recurse(0, n, k, &mut Vec::with_capacity(k), &mut out);
+    out
+}
+
+pub struct CpcvFoldData {
+    pub test_group_ids: Vec<usize>,
+    pub train_events: Vec<MarketEvent>,
+    pub test_events: Vec<MarketEvent>,
+}
+
+/// Builds Marcos Lopez de Prado Combinatorial Purged Cross-Validation (`CPCV`) splits
+/// over `n_groups` sequential timestamp-aligned blocks with `k_test` held-out groups.
+/// Enforces `purge_bars` before each test block and `embargo_pct` after each test block.
+/// Returns `(folds, backtest_path_count)` where `backtest_path_count = C(n-1, k-1)`.
+pub fn build_cpcv_folds(
+    events: &[MarketEvent],
+    n_groups: usize,
+    k_test: usize,
+    purge_bars: usize,
+    embargo_pct: f64,
+) -> (Vec<CpcvFoldData>, usize) {
+    let n = events.len();
+    let g = n_groups.clamp(3, 10);
+    let k = k_test.clamp(1, g - 1);
+    if n < g * 8 {
+        return (Vec::new(), 0);
+    }
+    let embargo_n = ((n as f64) * embargo_pct.clamp(0.0, 0.25)).ceil() as usize;
+
+    // Build contiguous timestamp-aligned group ranges.
+    let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(g);
+    let mut start = 0usize;
+    for gi in 0..g {
+        let raw_end = if gi + 1 == g {
+            n
+        } else {
+            align_cut_to_ts_boundary(events, ((gi + 1) * n) / g)
+        };
+        let end = raw_end.max(start.min(n)).min(n);
+        if end > start {
+            bounds.push((start, end));
+        }
+        start = end;
+    }
+    if bounds.len() < g {
+        return (Vec::new(), 0);
+    }
+
+    let combos = generate_combinations(g, k);
+    let mut folds = Vec::with_capacity(combos.len());
+    for combo in combos {
+        let mut mask = vec![0u8; n]; // 0 = train, 1 = test, 2 = purged/embargoed
+        for &tg in &combo {
+            let (ts, te) = bounds[tg];
+            for item in &mut mask[ts..te] {
+                *item = 1;
+            }
+            let p_start = ts.saturating_sub(purge_bars);
+            for item in &mut mask[p_start..ts] {
+                if *item == 0 {
+                    *item = 2;
+                }
+            }
+            let e_end = te.saturating_add(embargo_n).min(n);
+            for item in &mut mask[te..e_end] {
+                if *item == 0 {
+                    *item = 2;
+                }
+            }
+        }
+        let mut train_events = Vec::new();
+        let mut test_events = Vec::new();
+        for (idx, ev) in events.iter().enumerate() {
+            match mask[idx] {
+                0 => train_events.push(ev.clone()),
+                1 => test_events.push(ev.clone()),
+                _ => {}
+            }
+        }
+        if train_events.len() >= 12 && test_events.len() >= 8 {
+            folds.push(CpcvFoldData {
+                test_group_ids: combo,
+                train_events,
+                test_events,
+            });
+        }
+    }
+    // Combinatorial path count = C(N - 1, k - 1)
+    let paths = generate_combinations(g - 1, k - 1).len().max(1);
+    (folds, paths)
 }
 
 fn infer_oos_warmup_events(req: &OptimizationRequest, dataset_info: &DatasetInfo) -> usize {
@@ -924,21 +1057,34 @@ pub fn run_optimization_with_control(
     } else {
         build_parameter_grid(req, eff_cap).0.len().max(1)
     };
-    let folds_planned = if req.walk_forward_mode != WalkForwardMode::Single {
-        let fold_count = req.walk_forward_windows.unwrap_or(4);
-        let split_ratio = req.walk_forward_split.unwrap_or(0.7);
-        build_walk_forward_folds(
-            events,
-            req.walk_forward_mode,
-            fold_count,
-            split_ratio,
-            warmup_hint,
-        )
-    } else {
-        Vec::new()
+    let folds_planned = match req.walk_forward_mode {
+        WalkForwardMode::Rolling | WalkForwardMode::Anchored => {
+            let fold_count = req.walk_forward_windows.unwrap_or(4);
+            let split_ratio = req.walk_forward_split.unwrap_or(0.7);
+            build_walk_forward_folds(
+                events,
+                req.walk_forward_mode,
+                fold_count,
+                split_ratio,
+                warmup_hint,
+            )
+        }
+        _ => Vec::new(),
     };
+    let (cpcv_folds_planned, cpcv_path_count_opt) =
+        if req.walk_forward_mode == WalkForwardMode::CombinatorialPurgedCv {
+            let g = req.cpcv_groups.unwrap_or(6);
+            let k = req.cpcv_test_groups.unwrap_or(2);
+            let purge = req.purge_bars.unwrap_or(0);
+            let embargo = req.embargo_pct.unwrap_or(0.01);
+            let (f, p) = build_cpcv_folds(events, g, k, purge, embargo);
+            (f, Some(p))
+        } else {
+            (Vec::new(), None)
+        };
     let fold_trial_budget = req.max_trials.clamp(1, eff_cap).min(24);
-    let total_units = planned_main + folds_planned.len() * fold_trial_budget;
+    let total_units =
+        planned_main + (folds_planned.len() + cpcv_folds_planned.len()) * fold_trial_budget;
 
     let py_pool: Option<quantlab_runtime::PythonWorkerPool> =
         if project.manifest.language == quantlab_core::StrategyLanguage::Python {
@@ -1020,7 +1166,129 @@ pub fn run_optimization_with_control(
     let mut stitched_oos_metrics: Option<BacktestMetrics> = None;
     let mut pbo_estimate = 0.0;
 
-    if req.walk_forward_mode != WalkForwardMode::Single {
+    let mut cpcv_oos_sharpe_p10: Option<f64> = None;
+    let mut cpcv_oos_sharpe_median: Option<f64> = None;
+    let mut cpcv_oos_sharpe_p90: Option<f64> = None;
+    let mut cpcv_path_sharpes: Vec<f64> = Vec::new();
+
+    if req.walk_forward_mode == WalkForwardMode::CombinatorialPurgedCv
+        && !cpcv_folds_planned.is_empty()
+    {
+        let mut fold_req = req.clone();
+        fold_req.walk_forward_mode = WalkForwardMode::Single;
+        fold_req.walk_forward_split = None;
+        fold_req.max_trials = fold_trial_budget;
+
+        let mut underperform_zero = 0usize;
+        for (fi, fold) in cpcv_folds_planned.iter().enumerate() {
+            if ctrl.is_cancelled() {
+                return Err(anyhow!("Optimization cancelled"));
+            }
+            let (mut f_res, _, _) = run_single_pass_trials(
+                project,
+                project_dir,
+                runtime_dir,
+                dataset_info,
+                &fold.train_events,
+                None,
+                &fold_req,
+                &ctrl,
+            );
+            if ctrl.is_cancelled() {
+                return Err(anyhow!("Optimization cancelled"));
+            }
+            if f_res.is_empty() {
+                continue;
+            }
+            f_res.sort_by(|a, b| {
+                b.0.objective_value
+                    .partial_cmp(&a.0.objective_value)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let winner = f_res.remove(0).0;
+            let oos_req = BacktestRequest {
+                run_id: None,
+                project_id: project.id.clone(),
+                dataset: dataset_info.name.clone(),
+                parameters: winner.parameters.clone(),
+                execution: req.execution.clone(),
+                risk: req.risk.clone(),
+                benchmark_symbol: None,
+                auxiliary_datasets: Vec::new(),
+            };
+            let mut oos_store = HashMap::new();
+            let oos_res = if let Some(pool) = py_pool.as_ref() {
+                pool.acquire().and_then(|mut leased| {
+                    run_backtest_with_pooled_python(
+                        None,
+                        project,
+                        project_dir,
+                        runtime_dir,
+                        dataset_info,
+                        &fold.test_events,
+                        &mut leased,
+                        &oos_req,
+                        &mut oos_store,
+                        None,
+                    )
+                })
+            } else {
+                run_backtest(
+                    None,
+                    project,
+                    project_dir,
+                    runtime_dir,
+                    dataset_info,
+                    &fold.test_events,
+                    &oos_req,
+                    &mut oos_store,
+                    None,
+                )
+            };
+            if let Ok(oos_rec) = oos_res {
+                let oos_sr = oos_rec.metrics.sharpe_ratio;
+                cpcv_path_sharpes.push(oos_sr);
+                let eff = if winner.sharpe_ratio.abs() > 1e-6 {
+                    oos_sr / winner.sharpe_ratio
+                } else {
+                    0.0
+                };
+                walk_forward_folds.push(WalkForwardFold {
+                    fold_index: fi + 1,
+                    is_start_ts: fold.train_events.first().map(|e| e.ts_ns()).unwrap_or(0),
+                    is_end_ts: fold.train_events.last().map(|e| e.ts_ns()).unwrap_or(0),
+                    oos_start_ts: fold.test_events.first().map(|e| e.ts_ns()).unwrap_or(0),
+                    oos_end_ts: fold.test_events.last().map(|e| e.ts_ns()).unwrap_or(0),
+                    best_parameters: winner.parameters,
+                    is_sharpe: winner.sharpe_ratio,
+                    oos_sharpe: oos_sr,
+                    oos_return_pct: oos_rec.metrics.total_return_pct,
+                    oos_max_dd_pct: oos_rec.metrics.max_drawdown_pct,
+                    efficiency_ratio: eff,
+                });
+            }
+        }
+        if !cpcv_path_sharpes.is_empty() {
+            let mut sorted = cpcv_path_sharpes.clone();
+            sorted.sort_by(f64::total_cmp);
+            let pct_at = |p: f64| -> f64 {
+                let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+                sorted[idx.min(sorted.len() - 1)]
+            };
+            cpcv_oos_sharpe_p10 = Some(pct_at(0.10));
+            cpcv_oos_sharpe_median = Some(pct_at(0.50));
+            cpcv_oos_sharpe_p90 = Some(pct_at(0.90));
+            for &s in &sorted {
+                if s <= 0.0 {
+                    underperform_zero += 1;
+                }
+            }
+            pbo_estimate = underperform_zero as f64 / sorted.len() as f64;
+        }
+    } else if matches!(
+        req.walk_forward_mode,
+        WalkForwardMode::Rolling | WalkForwardMode::Anchored
+    ) {
         let mut fold_req = req.clone();
         fold_req.walk_forward_mode = WalkForwardMode::Single;
         fold_req.walk_forward_split = None;
@@ -1212,6 +1480,173 @@ pub fn run_optimization_with_control(
         expected_max_sharpe: expected_max_sr,
         trial_sharpe_std: sr_std,
         pbo_estimate,
+        cpcv_oos_sharpe_p10,
+        cpcv_oos_sharpe_median,
+        cpcv_oos_sharpe_p90,
+        cpcv_path_count: cpcv_path_count_opt,
+        cpcv_path_sharpes,
+        used_streaming: false,
+    })
+}
+
+/// Out-of-core bounded-memory optimization executing every trial via `run_backtest_stream`
+/// over `catalog.open_event_stream(...)` without materializing the entire Parquet dataset in RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn run_optimization_streaming(
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    catalog: &quantlab_data::DataCatalog,
+    dataset_info: &DatasetInfo,
+    req: &OptimizationRequest,
+    max_trials_cap: usize,
+    cancel_flag: Option<&AtomicBool>,
+    progress_cb: Option<&(dyn Fn(OptimizationProgress) + Sync)>,
+) -> Result<OptimizationResult> {
+    if req.param_ranges.is_empty() {
+        return Err(anyhow!("Provide at least one parameter range to optimize"));
+    }
+    let started = Instant::now();
+    let eff_cap = max_trials_cap.clamp(1, MAX_ASYNC_OPTIMIZATION_TRIALS);
+    let (grid, total_grid_size) = build_parameter_grid(req, eff_cap);
+    let grid_truncated = total_grid_size > grid.len();
+    let total_units = grid.len().max(1);
+    let completed = AtomicUsize::new(0);
+    let best_obj: Mutex<Option<f64>> = Mutex::new(None);
+
+    let evaluated: Vec<(OptimizationTrial, f64, f64, usize)> = grid
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, params)| {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let (_, stream) = catalog.open_event_stream(&dataset_info.name).ok()?;
+            let bt_req = BacktestRequest {
+                run_id: None,
+                project_id: project.id.clone(),
+                dataset: dataset_info.name.clone(),
+                parameters: req
+                    .base_parameters
+                    .clone()
+                    .into_iter()
+                    .chain(params.clone())
+                    .collect(),
+                execution: req.execution.clone(),
+                risk: req.risk.clone(),
+                benchmark_symbol: None,
+                auxiliary_datasets: Vec::new(),
+            };
+            let mut store = HashMap::new();
+            let rec = crate::backtest::run_backtest_stream(
+                None,
+                project,
+                project_dir,
+                runtime_dir,
+                dataset_info,
+                stream,
+                Some(dataset_info.row_count),
+                &bt_req,
+                &mut store,
+                None,
+            )
+            .ok()?;
+            let obj = match req.objective.as_str() {
+                "total_return_pct" => rec.metrics.total_return_pct,
+                "sortino_ratio" => rec.metrics.sortino_ratio,
+                "calmar_ratio" => rec.metrics.calmar_ratio,
+                "profit_factor" => rec.metrics.profit_factor,
+                _ => rec.metrics.sharpe_ratio,
+            };
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            {
+                let mut g = best_obj.lock().unwrap_or_else(|e| e.into_inner());
+                if g.map(|v| obj > v).unwrap_or(true) {
+                    *g = Some(obj);
+                }
+                if let Some(cb) = progress_cb {
+                    cb(OptimizationProgress {
+                        completed: done,
+                        total: total_units,
+                        best_objective: *g,
+                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
+            let sampled = resample_equity_for_returns(&rec.equity_curve).0;
+            Some((
+                OptimizationTrial {
+                    trial_index: idx,
+                    parameters: params.clone(),
+                    objective_value: obj,
+                    total_return_pct: rec.metrics.total_return_pct,
+                    sharpe_ratio: rec.metrics.sharpe_ratio,
+                    sortino_ratio: rec.metrics.sortino_ratio,
+                    max_drawdown_pct: rec.metrics.max_drawdown_pct,
+                    win_rate_pct: rec.metrics.win_rate_pct,
+                    total_trades: rec.metrics.total_trades,
+                    p99_us: rec.latency.p99_us,
+                    oos_return_pct: None,
+                    oos_sharpe: None,
+                },
+                rec.metrics.skewness,
+                rec.metrics.kurtosis,
+                sampled.len(),
+            ))
+        })
+        .collect();
+
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(anyhow!("Optimization cancelled"));
+    }
+    if evaluated.is_empty() {
+        return Err(anyhow!("No valid streaming optimization trials completed"));
+    }
+    let mut sorted = evaluated;
+    sorted.sort_by(|a, b| {
+        b.0.objective_value
+            .partial_cmp(&a.0.objective_value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let all_srs: Vec<f64> = sorted.iter().map(|(t, _, _, _)| t.sharpe_ratio).collect();
+    let (best_sr, best_skew, best_kurt, best_t_len) = (
+        sorted[0].0.sharpe_ratio,
+        sorted[0].1,
+        sorted[0].2,
+        sorted[0].3,
+    );
+    let (dsr, expected_max_sr, sr_std) =
+        compute_deflated_sharpe_ratio(best_sr, &all_srs, best_t_len, best_skew, best_kurt);
+    let trials: Vec<OptimizationTrial> = sorted.into_iter().map(|(t, _, _, _)| t).collect();
+    let best_trial = trials.first().cloned();
+    Ok(OptimizationResult {
+        id: Uuid::new_v4().to_string(),
+        project_id: project.id.clone(),
+        project_name: project.manifest.name.clone(),
+        dataset_name: dataset_info.name.clone(),
+        method: req.method,
+        objective: req.objective.clone(),
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        trial_count: trials.len(),
+        total_grid_size,
+        grid_truncated,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        best_trial,
+        trials,
+        walk_forward_mode: req.walk_forward_mode,
+        walk_forward_folds: Vec::new(),
+        stitched_oos_equity: Vec::new(),
+        stitched_oos_metrics: None,
+        deflated_sharpe_ratio: dsr,
+        expected_max_sharpe: expected_max_sr,
+        trial_sharpe_std: sr_std,
+        pbo_estimate: 0.0,
+        cpcv_oos_sharpe_p10: None,
+        cpcv_oos_sharpe_median: None,
+        cpcv_oos_sharpe_p90: None,
+        cpcv_path_count: None,
+        cpcv_path_sharpes: Vec::new(),
+        used_streaming: true,
     })
 }
 
@@ -1355,6 +1790,10 @@ mod tests {
             walk_forward_split: None,
             walk_forward_mode: WalkForwardMode::Single,
             walk_forward_windows: None,
+            cpcv_groups: None,
+            cpcv_test_groups: None,
+            purge_bars: None,
+            embargo_pct: None,
             base_parameters: HashMap::new(),
             execution: ExecutionConfig::default(),
             risk: Some(RiskConfig::default()),
@@ -1478,5 +1917,42 @@ mod tests {
         let anchored = build_walk_forward_folds(&events, WalkForwardMode::Anchored, 3, 0.7, 10);
         assert_eq!(rolling.len(), 3);
         assert_eq!(anchored.len(), 3);
+    }
+
+    #[test]
+    fn v350_cpcv_enforces_purge_embargo_and_zero_overlap() {
+        let events: Vec<MarketEvent> = (0..240i64)
+            .map(|i| {
+                MarketEvent::Bar(Bar {
+                    symbol: "SPY".into(),
+                    ts_ns: (i + 1) * 60_000_000_000,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.0 + i as f64 * 0.1,
+                    volume: 10.0,
+                })
+            })
+            .collect();
+        let (folds, path_count) = build_cpcv_folds(&events, 6, 2, 3, 0.02);
+        // C(6, 2) = 15 combinations, C(5, 1) = 5 backtest paths
+        assert_eq!(folds.len(), 15);
+        assert_eq!(path_count, 5);
+        for f in &folds {
+            let test_ts: std::collections::HashSet<i64> =
+                f.test_events.iter().map(|e| e.ts_ns()).collect();
+            for tr in &f.train_events {
+                assert!(
+                    !test_ts.contains(&tr.ts_ns()),
+                    "CPCV train event leaked into test fold {:?}",
+                    f.test_group_ids
+                );
+            }
+            // Total retained events must be strictly less than 240 due to purge + embargo.
+            assert!(
+                f.train_events.len() + f.test_events.len() < events.len(),
+                "Expected purge + embargo to drop boundary events"
+            );
+        }
     }
 }

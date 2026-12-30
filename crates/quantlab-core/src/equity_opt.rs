@@ -60,6 +60,15 @@ fn default_max_sector_gross() -> f64 {
     0.50
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CovarianceModel {
+    Diagonal,
+    #[default]
+    LedoitWolf,
+    BarraFactor,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EquityBasketOptimizeRequest {
@@ -68,6 +77,12 @@ pub struct EquityBasketOptimizeRequest {
     /// Optional symmetric N x N annualized covariance matrix aligned with `assets`.
     #[serde(default)]
     pub covariance: Option<Vec<Vec<f64>>>,
+    /// Optional aligned per-symbol simple return series used when `covariance` is omitted.
+    #[serde(default)]
+    pub returns: Option<BTreeMap<String, Vec<f64>>>,
+    /// Covariance estimator applied when `covariance` is omitted and `returns` has >= 20 bars.
+    #[serde(default)]
+    pub covariance_model: CovarianceModel,
     #[serde(default = "default_risk_aversion")]
     pub risk_aversion: f64,
     #[serde(default = "default_capital")]
@@ -101,6 +116,8 @@ impl Default for EquityBasketOptimizeRequest {
             mandate: EquityMandateMode::DollarNeutralLongShort,
             assets: Vec::new(),
             covariance: None,
+            returns: None,
+            covariance_model: CovarianceModel::LedoitWolf,
             risk_aversion: 1.0,
             capital_usd: 1_000_000.0,
             gross_leverage: 2.0,
@@ -265,12 +282,53 @@ pub fn optimize_equity_basket(
         hi.push(h);
     }
 
-    // Build variance/covariance matrix.
+    // Build variance/covariance matrix (explicit -> rolling returns estimator -> diagonal fallback).
     let cov: Vec<Vec<f64>> = if let Some(ref c) = req.covariance {
         if c.len() == n && c.iter().all(|row| row.len() == n) {
             c.clone()
         } else {
             warnings.push("Provided covariance matrix dimensions did not match asset count; using diagonal volatility covariance".into());
+            diag_cov(&req.assets)
+        }
+    } else if req.covariance_model != CovarianceModel::Diagonal {
+        if let Some(ref ret_map) = req.returns {
+            let aligned: Vec<Vec<f64>> = req
+                .assets
+                .iter()
+                .map(|a| {
+                    ret_map
+                        .get(&a.symbol)
+                        .or_else(|| ret_map.get(&a.symbol.to_ascii_uppercase()))
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            let min_t = aligned.iter().map(Vec::len).min().unwrap_or(0);
+            if min_t >= 20 {
+                let tail: Vec<Vec<f64>> = aligned
+                    .into_iter()
+                    .map(|v| {
+                        let start = v.len() - min_t;
+                        v[start..].to_vec()
+                    })
+                    .collect();
+                match req.covariance_model {
+                    CovarianceModel::LedoitWolf => {
+                        let (lw, _delta) = estimate_ledoit_wolf_covariance(&tail, 252.0);
+                        lw
+                    }
+                    CovarianceModel::BarraFactor => {
+                        let betas: Vec<f64> = req.assets.iter().map(|a| a.beta).collect();
+                        let sectors: Vec<GicsSector> =
+                            req.assets.iter().map(|a| a.sector).collect();
+                        estimate_barra_factor_covariance(&tail, &betas, &sectors, 252.0)
+                    }
+                    CovarianceModel::Diagonal => diag_cov(&req.assets),
+                }
+            } else {
+                diag_cov(&req.assets)
+            }
+        } else {
             diag_cov(&req.assets)
         }
     } else {
@@ -510,6 +568,372 @@ fn diag_cov(assets: &[EquityBasketAssetInput]) -> Vec<Vec<f64>> {
     c
 }
 
+/// Computes aligned simple return series `(p[t]/p[t-1] - 1)` from equal-or-unequal close price vectors.
+pub fn compute_aligned_returns_from_closes(
+    closes_by_asset: &[Vec<f64>],
+    max_returns: usize,
+) -> Vec<Vec<f64>> {
+    let min_len = closes_by_asset.iter().map(Vec::len).min().unwrap_or(0);
+    if min_len < 2 {
+        return vec![Vec::new(); closes_by_asset.len()];
+    }
+    let ret_len = (min_len - 1).min(max_returns.max(1));
+    closes_by_asset
+        .iter()
+        .map(|prices| {
+            let start = prices.len() - (ret_len + 1);
+            let mut r = Vec::with_capacity(ret_len);
+            for w in prices[start..].windows(2) {
+                if w[0].is_finite() && w[1].is_finite() && w[0] > 1e-12 {
+                    r.push((w[1] / w[0] - 1.0).clamp(-0.95, 5.0));
+                } else {
+                    r.push(0.0);
+                }
+            }
+            r
+        })
+        .collect()
+}
+
+fn symmetrize_and_floor_pd(mat: &mut [Vec<f64>], min_var_floor: f64) {
+    let n = mat.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let avg = 0.5 * (mat[i][j] + mat[j][i]);
+            let clean = if avg.is_finite() { avg } else { 0.0 };
+            mat[i][j] = clean;
+            mat[j][i] = clean;
+        }
+        if !mat[i][i].is_finite() || mat[i][i] < min_var_floor {
+            mat[i][i] = min_var_floor;
+        }
+    }
+    // Check positive-definiteness via Cholesky probe; add minimal diagonal ridge if needed (e.g. N > T).
+    let mut ridge = min_var_floor;
+    for _ in 0..12 {
+        if is_positive_definite(mat) {
+            return;
+        }
+        for (i, row) in mat.iter_mut().enumerate() {
+            row[i] += ridge;
+        }
+        ridge *= 4.0;
+    }
+}
+
+fn is_positive_definite(mat: &[Vec<f64>]) -> bool {
+    let n = mat.len();
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut s = mat[i][j];
+            for k in 0..j {
+                s -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !s.is_finite() || s <= 1e-12 {
+                    return false;
+                }
+                l[i][j] = s.sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    true
+}
+
+/// Pure-Rust Ledoit-Wolf (2004) constant-correlation shrinkage covariance estimator.
+/// Returns `(annualized_cov, optimal_shrinkage_delta)` where `delta in [0, 1]`.
+/// Guaranteed symmetric positive-definite even when asset count `N > T` observations.
+pub fn estimate_ledoit_wolf_covariance(
+    returns_by_asset: &[Vec<f64>],
+    annualization: f64,
+) -> (Vec<Vec<f64>>, f64) {
+    let n = returns_by_asset.len();
+    if n == 0 {
+        return (Vec::new(), 1.0);
+    }
+    let t = returns_by_asset.iter().map(Vec::len).min().unwrap_or(0);
+    let ann = annualization.max(1.0);
+    let min_floor = 1e-6 * ann;
+    if t < 2 {
+        let mut id = vec![vec![0.0; n]; n];
+        for (i, row) in id.iter_mut().enumerate() {
+            row[i] = 0.04 * ann / 252.0;
+        }
+        return (id, 1.0);
+    }
+
+    // Center each asset series over the aligned trailing T observations.
+    let mut means = vec![0.0; n];
+    let mut centered: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for (i, series) in returns_by_asset.iter().enumerate() {
+        let start = series.len() - t;
+        let slice = &series[start..];
+        let m = slice.iter().copied().sum::<f64>() / t as f64;
+        means[i] = m;
+        centered.push(slice.iter().map(|&x| x - m).collect());
+    }
+
+    // Sample covariance S = (1/T) X X^T
+    let mut sample = vec![vec![0.0; n]; n];
+    let mut vars = vec![0.0; n];
+    let mut stds = vec![0.0; n];
+    for i in 0..n {
+        for j in i..n {
+            let mut acc = 0.0;
+            for k in 0..t {
+                acc += centered[i][k] * centered[j][k];
+            }
+            let c = acc / t as f64;
+            sample[i][j] = c;
+            sample[j][i] = c;
+        }
+        vars[i] = sample[i][i].max(1e-12);
+        stds[i] = vars[i].sqrt();
+    }
+
+    // Constant-correlation shrinkage target F
+    let mut sum_corr = 0.0;
+    let mut pair_count = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let r = (sample[i][j] / (stds[i] * stds[j])).clamp(-0.999, 0.999);
+            sum_corr += r;
+            pair_count += 1;
+        }
+    }
+    let r_bar = if pair_count > 0 {
+        (sum_corr / pair_count as f64).clamp(-0.95, 0.95)
+    } else {
+        0.0
+    };
+    let mut target = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            target[i][j] = if i == j {
+                vars[i]
+            } else {
+                r_bar * stds[i] * stds[j]
+            };
+        }
+    }
+
+    // Ledoit-Wolf asymptotic shrinkage parameters: pi_hat, rho_hat, gamma_hat
+    let mut pi_hat = 0.0;
+    let mut pi_mat = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = 0.0;
+            for k in 0..t {
+                let d = centered[i][k] * centered[j][k] - sample[i][j];
+                acc += d * d;
+            }
+            let p_ij = acc / t as f64;
+            pi_mat[i][j] = p_ij;
+            pi_hat += p_ij;
+        }
+    }
+
+    let mut rho_hat = 0.0;
+    for i in 0..n {
+        rho_hat += pi_mat[i][i];
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let mut theta_ii_ij = 0.0;
+            let mut theta_jj_ij = 0.0;
+            for k in 0..t {
+                let xij = centered[i][k] * centered[j][k] - sample[i][j];
+                let xii = centered[i][k] * centered[i][k] - sample[i][i];
+                let xjj = centered[j][k] * centered[j][k] - sample[j][j];
+                theta_ii_ij += xii * xij;
+                theta_jj_ij += xjj * xij;
+            }
+            theta_ii_ij /= t as f64;
+            theta_jj_ij /= t as f64;
+            let ratio = stds[j] / stds[i];
+            let ratio_inv = stds[i] / stds[j];
+            rho_hat += 0.5 * r_bar * (ratio * theta_ii_ij + ratio_inv * theta_jj_ij);
+        }
+    }
+
+    let mut gamma_hat = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            let d = target[i][j] - sample[i][j];
+            gamma_hat += d * d;
+        }
+    }
+
+    let delta = if t >= 2 && gamma_hat > 1e-18 {
+        let kappa = (pi_hat - rho_hat) / gamma_hat;
+        (kappa / t as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // Enforce stronger shrinkage when N >= T so matrix stays well-conditioned.
+    let delta_eff = if n >= t { delta.max(0.25) } else { delta };
+
+    let mut shrunk = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            shrunk[i][j] = (delta_eff * target[i][j] + (1.0 - delta_eff) * sample[i][j]) * ann;
+        }
+    }
+    symmetrize_and_floor_pd(&mut shrunk, min_floor.max(1e-6));
+    (shrunk, delta_eff)
+}
+
+fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    let mut mat = a.to_vec();
+    let mut rhs = b.to_vec();
+    for i in 0..n {
+        let mut piv = i;
+        let mut best = mat[i][i].abs();
+        for (r, row) in mat.iter().enumerate().skip(i + 1) {
+            if row[i].abs() > best {
+                best = row[i].abs();
+                piv = r;
+            }
+        }
+        if piv != i {
+            mat.swap(i, piv);
+            rhs.swap(i, piv);
+        }
+        let diag = mat[i][i];
+        if diag.abs() < 1e-12 {
+            continue;
+        }
+        for r in (i + 1)..n {
+            let factor = mat[r][i] / diag;
+            mat[r][i] = 0.0;
+            for c in (i + 1)..n {
+                let v = mat[i][c];
+                mat[r][c] -= factor * v;
+            }
+            rhs[r] -= factor * rhs[i];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut s = rhs[i];
+        for c in (i + 1)..n {
+            s -= mat[i][c] * x[c];
+        }
+        let diag = mat[i][i];
+        x[i] = if diag.abs() > 1e-12 { s / diag } else { 0.0 };
+    }
+    x
+}
+
+/// Structured Barra-style factor covariance estimator: `Sigma = B F B^T + D`,
+/// where `B` contains `[market_beta, GICS_sector_dummies...]`, `F` is shrunk factor covariance,
+/// and `D` is strictly positive idiosyncratic diagonal variance.
+pub fn estimate_barra_factor_covariance(
+    returns_by_asset: &[Vec<f64>],
+    asset_betas: &[f64],
+    asset_sectors: &[GicsSector],
+    annualization: f64,
+) -> Vec<Vec<f64>> {
+    let n = returns_by_asset.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let t = returns_by_asset.iter().map(Vec::len).min().unwrap_or(0);
+    let ann = annualization.max(1.0);
+    if t < 3 || n < 2 {
+        return estimate_ledoit_wolf_covariance(returns_by_asset, ann).0;
+    }
+
+    // Collect distinct active GICS sectors present in the basket.
+    let mut sectors_present: Vec<GicsSector> = Vec::new();
+    for &s in asset_sectors {
+        if s != GicsSector::Unknown && !sectors_present.contains(&s) {
+            sectors_present.push(s);
+        }
+    }
+    let k = 1 + sectors_present.len(); // Factor 0: Market Beta; 1..k: Sector dummies
+    let mut b_mat = vec![vec![0.0; k]; n];
+    for (i, row) in b_mat.iter_mut().enumerate() {
+        let beta = asset_betas.get(i).copied().unwrap_or(1.0);
+        row[0] = if beta.is_finite() && beta.abs() > 1e-4 {
+            beta
+        } else {
+            1.0
+        };
+        if let Some(&sec) = asset_sectors.get(i) {
+            if let Some(pos) = sectors_present.iter().position(|&s| s == sec) {
+                row[1 + pos] = 1.0;
+            }
+        }
+    }
+
+    // Precompute ridge normal matrix (B^T B + lambda I)
+    let mut btb = vec![vec![0.0; k]; k];
+    for i in 0..k {
+        for j in 0..k {
+            let mut s = 0.0;
+            for row in &b_mat {
+                s += row[i] * row[j];
+            }
+            btb[i][j] = s;
+        }
+        btb[i][i] += 0.25; // Ridge stabilization when assets < sectors or collinear
+    }
+
+    // Estimate cross-sectional factor returns f_t and residuals e_{i,t} for each bar t.
+    let mut factor_returns: Vec<Vec<f64>> = vec![Vec::with_capacity(t); k];
+    let mut resid_sq = vec![0.0; n];
+    let mut resid_sum = vec![0.0; n];
+    for step in 0..t {
+        let mut btr = vec![0.0; k];
+        for f in 0..k {
+            let mut s = 0.0;
+            for i in 0..n {
+                let start = returns_by_asset[i].len() - t;
+                s += b_mat[i][f] * returns_by_asset[i][start + step];
+            }
+            btr[f] = s;
+        }
+        let ft = solve_linear_system(&btb, &btr);
+        for f in 0..k {
+            factor_returns[f].push(ft[f]);
+        }
+        for i in 0..n {
+            let start = returns_by_asset[i].len() - t;
+            let ret = returns_by_asset[i][start + step];
+            let pred: f64 = (0..k).map(|f| b_mat[i][f] * ft[f]).sum();
+            let e = ret - pred;
+            resid_sum[i] += e;
+            resid_sq[i] += e * e;
+        }
+    }
+
+    // Shrink factor covariance F via Ledoit-Wolf and add idiosyncratic diagonal variance D.
+    let (f_cov, _) = estimate_ledoit_wolf_covariance(&factor_returns, ann);
+    let mut sigma = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = 0.0;
+            for p in 0..k {
+                for q in 0..k {
+                    acc += b_mat[i][p] * f_cov[p][q] * b_mat[j][q];
+                }
+            }
+            sigma[i][j] = acc;
+        }
+        let mean_e = resid_sum[i] / t as f64;
+        let var_e = ((resid_sq[i] / t as f64) - mean_e * mean_e).max(1e-6);
+        sigma[i][i] += var_e * ann;
+    }
+    symmetrize_and_floor_pd(&mut sigma, 1e-6);
+    sigma
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +1013,88 @@ mod tests {
         assert!((ext.net_exposure - 1.0).abs() < 1e-2);
         assert!((ext.long_exposure - 1.30).abs() < 1e-2);
         assert!((ext.short_exposure - 0.30).abs() < 1e-2);
+    }
+
+    #[test]
+    fn v350_ledoit_wolf_and_barra_covariance_are_pd_even_when_n_exceeds_t() {
+        // Construct N = 8 assets over only T = 5 observations (singular sample covariance!).
+        let returns: Vec<Vec<f64>> = (0..8)
+            .map(|i| {
+                (0..5)
+                    .map(|t| {
+                        let base = 0.01 * ((t as f64) - 2.0);
+                        let noise = 0.004 * (((i * 7 + t * 13) % 5) as f64 - 2.0);
+                        base + noise
+                    })
+                    .collect()
+            })
+            .collect();
+        let (lw, delta) = estimate_ledoit_wolf_covariance(&returns, 252.0);
+        assert_eq!(lw.len(), 8);
+        assert!((0.0..=1.0).contains(&delta));
+        assert!(
+            is_positive_definite(&lw),
+            "Ledoit-Wolf matrix must remain strictly positive-definite when N > T"
+        );
+
+        let betas = vec![1.2, 1.1, 0.9, 0.8, 1.3, 1.0, 0.7, 1.15];
+        let sectors = vec![
+            GicsSector::InformationTechnology,
+            GicsSector::InformationTechnology,
+            GicsSector::HealthCare,
+            GicsSector::HealthCare,
+            GicsSector::Financials,
+            GicsSector::Energy,
+            GicsSector::Utilities,
+            GicsSector::Industrials,
+        ];
+        let barra = estimate_barra_factor_covariance(&returns, &betas, &sectors, 252.0);
+        assert_eq!(barra.len(), 8);
+        assert!(
+            is_positive_definite(&barra),
+            "Barra factor covariance matrix must remain strictly positive-definite when N > T"
+        );
+
+        // Verify correlated assets get penalized relative to uncorrelated assets.
+        let r_a: Vec<f64> = (0..30).map(|t| 0.02 * (t as f64 * 0.4).sin()).collect();
+        let r_b: Vec<f64> = r_a.iter().map(|&x| x * 0.98).collect();
+        let r_c: Vec<f64> = (0..30).map(|t| 0.02 * (t as f64 * 0.4).cos()).collect();
+        let mut ret_map = BTreeMap::new();
+        ret_map.insert("A".into(), r_a);
+        ret_map.insert("B".into(), r_b);
+        ret_map.insert("C".into(), r_c);
+        let res = optimize_equity_basket(&EquityBasketOptimizeRequest {
+            mandate: EquityMandateMode::LongOnly,
+            assets: vec![
+                EquityBasketAssetInput {
+                    symbol: "A".into(),
+                    alpha: 0.05,
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "B".into(),
+                    alpha: 0.05,
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "C".into(),
+                    alpha: 0.05,
+                    ..Default::default()
+                },
+            ],
+            returns: Some(ret_map),
+            covariance_model: CovarianceModel::LedoitWolf,
+            risk_aversion: 8.0,
+            max_weight: 0.80,
+            max_sector_net_weight: 1.0,
+            max_sector_gross_weight: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            res.weights["C"] > res.weights["A"] + 0.02,
+            "Uncorrelated asset C must receive higher weight than correlated pair (A, B): {:?}",
+            res.weights
+        );
     }
 }

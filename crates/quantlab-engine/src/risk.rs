@@ -107,6 +107,15 @@ fn estimate_order_fee(notional: f64, cfg: &ExecutionConfig, is_maker: bool) -> f
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RiskModelContext {
+    asset_betas: std::collections::HashMap<String, f64>,
+    asset_sectors: std::collections::HashMap<String, quantlab_core::GicsSector>,
+    asset_vols: std::collections::HashMap<String, f64>,
+    cov_symbols: Vec<String>,
+    cov_matrix: Vec<Vec<f64>>,
+}
+
 /// Centralized pre-trade & intraday risk gate enforced outside strategy code.
 pub struct RiskGate {
     pub config: RiskConfig,
@@ -115,6 +124,7 @@ pub struct RiskGate {
     pub current_utc_day: i64,
     pub daily_loss_triggered: bool,
     rate_state: Mutex<OrderRateState>,
+    risk_model: Mutex<RiskModelContext>,
 }
 
 impl RiskGate {
@@ -127,7 +137,504 @@ impl RiskGate {
             current_utc_day: now_ns().div_euclid(NS_PER_DAY),
             daily_loss_triggered: false,
             rate_state: Mutex::new(OrderRateState::default()),
+            risk_model: Mutex::new(RiskModelContext::default()),
         }
+    }
+
+    /// Configures live factor betas, GICS sectors, annualized vols, and optional covariance matrix.
+    pub fn set_factor_context(
+        &self,
+        betas: std::collections::HashMap<String, f64>,
+        sectors: std::collections::HashMap<String, quantlab_core::GicsSector>,
+        vols: std::collections::HashMap<String, f64>,
+        cov_symbols: Vec<String>,
+        cov_matrix: Vec<Vec<f64>>,
+    ) {
+        let mut ctx = self.risk_model.lock();
+        ctx.asset_betas = betas
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_uppercase(), v))
+            .collect();
+        ctx.asset_sectors = sectors
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_uppercase(), v))
+            .collect();
+        ctx.asset_vols = vols
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_uppercase(), v.max(0.01)))
+            .collect();
+        ctx.cov_symbols = cov_symbols
+            .into_iter()
+            .map(|s| s.trim().to_uppercase())
+            .collect();
+        ctx.cov_matrix = cov_matrix;
+    }
+
+    /// Updates a single symbol's beta, sector, or annualized volatility metadata on the live risk gate.
+    pub fn set_symbol_risk_meta(
+        &self,
+        symbol: &str,
+        beta: Option<f64>,
+        sector: Option<quantlab_core::GicsSector>,
+        ann_vol: Option<f64>,
+    ) {
+        let up = symbol.trim().to_uppercase();
+        let mut ctx = self.risk_model.lock();
+        if let Some(b) = beta.filter(|v| v.is_finite()) {
+            ctx.asset_betas.insert(up.clone(), b);
+        }
+        if let Some(s) = sector {
+            ctx.asset_sectors.insert(up.clone(), s);
+        }
+        if let Some(v) = ann_vol.filter(|v| v.is_finite() && *v > 0.0) {
+            ctx.asset_vols.insert(up, v.max(0.01));
+        }
+    }
+
+    fn asset_beta_in_ctx(ctx: &RiskModelContext, sym: &str) -> f64 {
+        let up = sym.trim().to_uppercase();
+        ctx.asset_betas.get(&up).copied().unwrap_or(1.0)
+    }
+
+    fn asset_vol_in_ctx(ctx: &RiskModelContext, sym: &str) -> f64 {
+        let up = sym.trim().to_uppercase();
+        ctx.asset_vols.get(&up).copied().unwrap_or(0.20)
+    }
+
+    fn compute_tail_risk_for_exposures(
+        ctx: &RiskModelContext,
+        dollar_exposures: &std::collections::BTreeMap<String, f64>,
+        equity: f64,
+        gamma_1pct_dollars: f64,
+    ) -> (f64, f64, f64, f64) {
+        let eq = equity.max(1.0);
+        let mut port_beta = 0.0;
+        let mut weights: Vec<(String, f64)> = Vec::new();
+        for (sym, &exp_usd) in dollar_exposures {
+            if exp_usd.abs() < 1e-6 {
+                continue;
+            }
+            let w = exp_usd / eq;
+            let b = Self::asset_beta_in_ctx(ctx, sym);
+            port_beta += w * b;
+            weights.push((sym.clone(), w));
+        }
+        if weights.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+
+        let mut ann_var = 0.0;
+        let use_cov = !ctx.cov_symbols.is_empty()
+            && ctx.cov_matrix.len() == ctx.cov_symbols.len()
+            && ctx
+                .cov_matrix
+                .iter()
+                .all(|r| r.len() == ctx.cov_symbols.len());
+
+        if use_cov {
+            let idx_map: std::collections::HashMap<&str, usize> = ctx
+                .cov_symbols
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_str(), i))
+                .collect();
+            let mut in_cov: Vec<(usize, f64)> = Vec::new();
+            for (s, w) in &weights {
+                if let Some(&idx) = idx_map.get(s.as_str()) {
+                    in_cov.push((idx, *w));
+                } else {
+                    let v = Self::asset_vol_in_ctx(ctx, s);
+                    ann_var += w * w * v * v;
+                }
+            }
+            for &(i, wi) in &in_cov {
+                for &(j, wj) in &in_cov {
+                    ann_var += wi * ctx.cov_matrix[i][j] * wj;
+                }
+            }
+        } else {
+            // Diagonal fallback plus conservative beta-driven market co-movement term.
+            let mut sys_beta = 0.0;
+            let mut idio_var = 0.0;
+            for (s, w) in &weights {
+                let v = Self::asset_vol_in_ctx(ctx, s);
+                let b = Self::asset_beta_in_ctx(ctx, s);
+                sys_beta += w * b;
+                // Split variance into ~40% idiosyncratic + systematic market factor (~16% ann vol).
+                idio_var += w * w * (0.40 * v * v);
+            }
+            ann_var = idio_var + (sys_beta * 0.16).powi(2);
+        }
+
+        let daily_sigma = (ann_var.max(0.0) / 252.0).sqrt();
+        // Delta-gamma convexity tail adjustment for net short gamma options.
+        let gamma_loss_frac = if gamma_1pct_dollars < 0.0 {
+            (0.5 * gamma_1pct_dollars.abs() * (2.3263_f64 / 1.0)) / eq
+        } else {
+            0.0
+        };
+        let var_95_pct = (1.6448536 * daily_sigma + 0.5 * gamma_loss_frac) * 100.0;
+        let var_99_pct = (2.3263479 * daily_sigma + gamma_loss_frac) * 100.0;
+        // Normal Expected Shortfall ES_99 = phi(z_0.99) / 0.01 = 2.6652142.
+        let cvar_99_pct = (2.6652142 * daily_sigma + 1.2 * gamma_loss_frac) * 100.0;
+        (var_95_pct, var_99_pct, cvar_99_pct, port_beta)
+    }
+
+    /// Returns `true` when any factor, sector, or parametric VaR/CVaR limit is active on `RiskConfig`.
+    pub fn has_factor_or_tail_limits(&self) -> bool {
+        self.config
+            .max_portfolio_var_99_pct
+            .is_some_and(|v| v > 0.0)
+            || self
+                .config
+                .max_portfolio_cvar_99_pct
+                .is_some_and(|v| v > 0.0)
+            || self.config.max_portfolio_abs_beta.is_some_and(|v| v > 0.0)
+            || self
+                .config
+                .max_sector_net_exposure_pct
+                .is_some_and(|v| v > 0.0)
+    }
+
+    /// Rebuilds rolling asset betas, GICS sectors (PIT-gated at `ts_ns`), annualized realized
+    /// volatilities, and Ledoit-Wolf shrunk covariance from `HistoryBuffer` (`>= 20` bars).
+    pub fn refresh_factor_context_from_history(
+        &self,
+        history: &quantlab_core::HistoryBuffer,
+        ts_ns: i64,
+        benchmark_symbol: Option<&str>,
+    ) {
+        let mut sectors: std::collections::HashMap<String, quantlab_core::GicsSector> =
+            std::collections::HashMap::new();
+        let mut candidate_syms: std::collections::BTreeSet<String> =
+            history.symbols().into_iter().collect();
+        for rec in history.pit_fundamentals() {
+            candidate_syms.insert(rec.symbol.trim().to_uppercase());
+        }
+        for sym in &candidate_syms {
+            if let Some(rec) = history.pit_fundamental_record(sym, ts_ns) {
+                if rec.sector != quantlab_core::GicsSector::Unknown {
+                    sectors.insert(sym.clone(), rec.sector);
+                }
+            }
+        }
+
+        let mut active_series: Vec<(String, Vec<f64>, f64)> = Vec::new();
+        for sym in history.symbols() {
+            let bars = history.window(&sym, 61, None);
+            if bars.len() >= 20 {
+                let dt_secs = ((bars[bars.len() - 1].ts_ns - bars[0].ts_ns).abs()
+                    / ((bars.len() - 1) as i64 * 1_000_000_000))
+                    .max(1);
+                let ann = if dt_secs >= 43_200 {
+                    252.0
+                } else if dt_secs >= 1_800 {
+                    252.0 * 6.5
+                } else {
+                    (252.0 * 6.5 * 3600.0 / (dt_secs as f64)).clamp(252.0, 252.0 * 390.0)
+                };
+                let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+                active_series.push((sym, closes, ann));
+            }
+        }
+
+        let mut betas: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        let mut vols: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        let mut cov_symbols: Vec<String> = Vec::new();
+        let mut cov_matrix: Vec<Vec<f64>> = Vec::new();
+
+        if !active_series.is_empty() {
+            let ann = active_series[0].2;
+            let syms: Vec<String> = active_series.iter().map(|x| x.0.clone()).collect();
+            let closes_vec: Vec<Vec<f64>> = active_series.iter().map(|x| x.1.clone()).collect();
+            let aligned = quantlab_core::compute_aligned_returns_from_closes(&closes_vec, 60);
+            let t_len = aligned.first().map(Vec::len).unwrap_or(0);
+            if t_len >= 19 {
+                for (sym, rets) in syms.iter().zip(aligned.iter()) {
+                    let m = rets.iter().copied().sum::<f64>() / (t_len as f64);
+                    let var = rets.iter().map(|&r| (r - m) * (r - m)).sum::<f64>()
+                        / ((t_len.saturating_sub(1)).max(1) as f64);
+                    let ann_vol = (var.max(0.0).sqrt() * ann.sqrt()).clamp(0.01, 5.0);
+                    vols.insert(sym.clone(), ann_vol);
+                }
+
+                let bm_upper = benchmark_symbol.map(|b| b.trim().to_uppercase());
+                let bm_idx = bm_upper
+                    .as_deref()
+                    .and_then(|bm| syms.iter().position(|s| s == bm));
+                let mut mkt = vec![0.0_f64; t_len];
+                if let Some(bi) = bm_idx {
+                    mkt.copy_from_slice(&aligned[bi]);
+                } else {
+                    let inv_n = 1.0 / (aligned.len() as f64);
+                    for series in &aligned {
+                        for (t, &r) in series.iter().enumerate() {
+                            mkt[t] += r * inv_n;
+                        }
+                    }
+                }
+                let m_mkt = mkt.iter().copied().sum::<f64>() / (t_len as f64);
+                let var_mkt =
+                    mkt.iter().map(|&r| (r - m_mkt) * (r - m_mkt)).sum::<f64>() / (t_len as f64);
+                for (sym, rets) in syms.iter().zip(aligned.iter()) {
+                    let b_est = if syms.len() >= 2 && var_mkt > 1e-14 {
+                        let m_i = rets.iter().copied().sum::<f64>() / (t_len as f64);
+                        let cov_im = rets
+                            .iter()
+                            .zip(mkt.iter())
+                            .map(|(&ri, &rm)| (ri - m_i) * (rm - m_mkt))
+                            .sum::<f64>()
+                            / (t_len as f64);
+                        (cov_im / var_mkt).clamp(-5.0, 5.0)
+                    } else {
+                        1.0
+                    };
+                    betas.insert(sym.clone(), b_est);
+                }
+
+                let (lw_cov, _) = quantlab_core::estimate_ledoit_wolf_covariance(&aligned, ann);
+                cov_symbols = syms;
+                cov_matrix = lw_cov;
+            }
+        }
+
+        // Preserve any previously registered per-symbol overrides not present in `history`
+        {
+            let mut ctx = self.risk_model.lock();
+            for (k, v) in sectors {
+                ctx.asset_sectors.insert(k, v);
+            }
+            for (k, v) in vols {
+                ctx.asset_vols.insert(k, v);
+            }
+            for (k, v) in betas {
+                ctx.asset_betas.insert(k, v);
+            }
+            if !cov_symbols.is_empty() {
+                ctx.cov_symbols = cov_symbols;
+                ctx.cov_matrix = cov_matrix;
+            }
+        }
+    }
+
+    /// Aggregates directional underlying dollar exposures across spot/futures/FX positions and
+    /// option contracts (mapping options by delta-adjusted underlying spot dollars so short puts
+    /// register positive underlying delta exposure and long puts register negative underlying delta).
+    fn build_underlying_dollar_exposures(
+        portfolio: &PortfolioSnapshot,
+        symbol_specs: &SymbolPropertiesRegistry,
+        eval_ts_ns: i64,
+    ) -> std::collections::BTreeMap<String, f64> {
+        let mut exps: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        let mut non_opt_by_und: std::collections::BTreeMap<String, f64> =
+            std::collections::BTreeMap::new();
+        let mut opt_by_und: std::collections::BTreeMap<
+            String,
+            Vec<(quantlab_core::OptionSpec, &quantlab_core::Position, String)>,
+        > = std::collections::BTreeMap::new();
+
+        for (sym, pos) in &portfolio.positions {
+            if pos.quantity.abs() < 1e-12 {
+                continue;
+            }
+            if let Some(opt_spec) = quantlab_core::parse_option_symbol(sym) {
+                opt_by_und
+                    .entry(opt_spec.underlying.to_uppercase())
+                    .or_default()
+                    .push((opt_spec, pos, sym.clone()));
+            } else {
+                let key = sym.to_uppercase();
+                let px = if pos.market_price > 0.0 {
+                    pos.market_price
+                } else {
+                    pos.avg_cost
+                };
+                let usd = pos.quantity * px * symbol_specs.unit_scale(sym);
+                *exps.entry(key.clone()).or_insert(0.0) += usd;
+                *non_opt_by_und.entry(key).or_insert(0.0) += usd;
+            }
+        }
+
+        let total_non_opt_usd: f64 = non_opt_by_und.values().sum();
+        let single_opt_und = opt_by_und.len() == 1;
+        for (und, legs) in &opt_by_und {
+            if let Some(ug) = portfolio.portfolio_greeks.by_underlying.get(und) {
+                let non_opt = non_opt_by_und.get(und).copied().unwrap_or(0.0);
+                let opt_delta_usd = ug.net_delta_dollars - non_opt;
+                *exps.entry(und.clone()).or_insert(0.0) += opt_delta_usd;
+            } else if single_opt_und && portfolio.portfolio_greeks.net_delta_dollars.abs() > 1e-6 {
+                let opt_delta_usd =
+                    portfolio.portfolio_greeks.net_delta_dollars - total_non_opt_usd;
+                *exps.entry(und.clone()).or_insert(0.0) += opt_delta_usd;
+            } else {
+                let und_spot = portfolio
+                    .positions
+                    .get(und)
+                    .map(|p| {
+                        if p.market_price > 0.0 {
+                            p.market_price
+                        } else {
+                            p.avg_cost
+                        }
+                    })
+                    .filter(|&p| p > 0.0);
+                for (spec, pos, raw_sym) in legs {
+                    let spot = und_spot.unwrap_or_else(|| spec.strike.max(1.0));
+                    let mark_px = if pos.market_price > 0.0 {
+                        pos.market_price
+                    } else {
+                        pos.avg_cost.max(0.01)
+                    };
+                    let props = symbol_specs.resolve(raw_sym);
+                    let leg_in = quantlab_core::ClusterLegInput {
+                        symbol: raw_sym.clone(),
+                        quantity: pos.quantity,
+                        mark_price: mark_px,
+                        spot_price: spot,
+                        implied_vol: 0.30,
+                        contract_multiplier: spec.multiplier,
+                        fx_rate_to_base: props.fx_rate_to_base,
+                        option_spec: Some(spec.clone()),
+                    };
+                    let eff_ts = if eval_ts_ns > 0 {
+                        eval_ts_ns
+                    } else {
+                        spec.expiry_ts_ns.saturating_sub(30 * 86_400_000_000_000)
+                    };
+                    let (dd, _, _, _) =
+                        quantlab_core::compute_leg_dollar_greeks(&leg_in, eff_ts, 0.045, 0.0);
+                    *exps.entry(und.clone()).or_insert(0.0) += dd;
+                }
+            }
+        }
+
+        if opt_by_und.is_empty()
+            && exps.is_empty()
+            && portfolio.portfolio_greeks.net_delta_dollars.abs() > 1e-6
+        {
+            exps.insert(
+                "PORTFOLIO".into(),
+                portfolio.portfolio_greeks.net_delta_dollars,
+            );
+        }
+        exps
+    }
+
+    /// Computes live rolling 1-day parametric `VaR_95`, `VaR_99`, `CVaR_99` (%), and `portfolio_beta`.
+    pub fn estimate_portfolio_tail_risk(
+        &self,
+        portfolio: &PortfolioSnapshot,
+        symbol_specs: &SymbolPropertiesRegistry,
+    ) -> (f64, f64, f64, f64) {
+        let exps =
+            Self::build_underlying_dollar_exposures(portfolio, symbol_specs, portfolio.ts_ns);
+        let ctx = self.risk_model.lock();
+        Self::compute_tail_risk_for_exposures(
+            &ctx,
+            &exps,
+            portfolio.equity,
+            portfolio.portfolio_greeks.net_gamma_1pct_dollars,
+        )
+    }
+
+    /// Returns the asset beta currently registered on `RiskGate` (defaults to `1.0`).
+    pub fn asset_beta(&self, symbol: &str) -> f64 {
+        let ctx = self.risk_model.lock();
+        Self::asset_beta_in_ctx(&ctx, symbol)
+    }
+
+    fn check_tail_factor_sector_limits(
+        &self,
+        dollar_deltas: &[(String, f64)],
+        d_gamma_1pct: f64,
+        portfolio: &PortfolioSnapshot,
+        symbol_specs: &SymbolPropertiesRegistry,
+        is_flatten_tag: bool,
+        eval_ts_ns: i64,
+    ) -> RiskDecision {
+        if is_flatten_tag {
+            return RiskDecision::allow();
+        }
+        let has_any = self.config.max_portfolio_var_99_pct.is_some()
+            || self.config.max_portfolio_cvar_99_pct.is_some()
+            || self.config.max_portfolio_abs_beta.is_some()
+            || self.config.max_sector_net_exposure_pct.is_some();
+        if !has_any {
+            return RiskDecision::allow();
+        }
+        let eq = portfolio.equity.max(1.0);
+        let cur_exps = Self::build_underlying_dollar_exposures(portfolio, symbol_specs, eval_ts_ns);
+        let mut proj_exps = cur_exps.clone();
+        for (s, d_usd) in dollar_deltas {
+            *proj_exps.entry(s.to_uppercase()).or_insert(0.0) += *d_usd;
+        }
+
+        let ctx = self.risk_model.lock();
+        let (_, cur_var99, cur_cvar99, cur_beta) = Self::compute_tail_risk_for_exposures(
+            &ctx,
+            &cur_exps,
+            eq,
+            portfolio.portfolio_greeks.net_gamma_1pct_dollars,
+        );
+        let (_, proj_var99, proj_cvar99, proj_beta) = Self::compute_tail_risk_for_exposures(
+            &ctx,
+            &proj_exps,
+            eq,
+            portfolio.portfolio_greeks.net_gamma_1pct_dollars + d_gamma_1pct,
+        );
+
+        if let Some(cap) = self.config.max_portfolio_var_99_pct.filter(|&c| c > 0.0) {
+            if proj_var99 > cap + 1e-6 && proj_var99 > cur_var99 + 1e-6 {
+                return RiskDecision::reject(format!(
+                    "Portfolio VaR 99% cap breached: projected {proj_var99:.2}% > max_portfolio_var_99_pct {cap:.2}% (current {cur_var99:.2}%)"
+                ));
+            }
+        }
+        if let Some(cap) = self.config.max_portfolio_cvar_99_pct.filter(|&c| c > 0.0) {
+            if proj_cvar99 > cap + 1e-6 && proj_cvar99 > cur_cvar99 + 1e-6 {
+                return RiskDecision::reject(format!(
+                    "Portfolio CVaR 99% cap breached: projected {proj_cvar99:.2}% > max_portfolio_cvar_99_pct {cap:.2}% (current {cur_cvar99:.2}%)"
+                ));
+            }
+        }
+        if let Some(cap) = self.config.max_portfolio_abs_beta.filter(|&c| c > 0.0) {
+            if proj_beta.abs() > cap + 1e-6 && proj_beta.abs() > cur_beta.abs() + 1e-6 {
+                return RiskDecision::reject(format!(
+                    "Portfolio Beta cap breached: projected |{proj_beta:.3}| > max_portfolio_abs_beta {cap:.3} (current |{cur_beta:.3}|)"
+                ));
+            }
+        }
+        if let Some(cap_pct) = self.config.max_sector_net_exposure_pct.filter(|&c| c > 0.0) {
+            let mut cur_sec: std::collections::BTreeMap<&'static str, f64> =
+                std::collections::BTreeMap::new();
+            let mut proj_sec: std::collections::BTreeMap<&'static str, f64> =
+                std::collections::BTreeMap::new();
+            for (s, usd) in &cur_exps {
+                if let Some(sec) = ctx.asset_sectors.get(s) {
+                    if *sec != quantlab_core::GicsSector::Unknown {
+                        *cur_sec.entry(sec.as_str()).or_insert(0.0) += *usd;
+                    }
+                }
+            }
+            for (s, usd) in &proj_exps {
+                if let Some(sec) = ctx.asset_sectors.get(s) {
+                    if *sec != quantlab_core::GicsSector::Unknown {
+                        *proj_sec.entry(sec.as_str()).or_insert(0.0) += *usd;
+                    }
+                }
+            }
+            for (sec_name, p_usd) in proj_sec {
+                let c_usd = cur_sec.get(sec_name).copied().unwrap_or(0.0);
+                let p_pct = (p_usd.abs() / eq) * 100.0;
+                let c_pct = (c_usd.abs() / eq) * 100.0;
+                if p_pct > cap_pct + 1e-6 && p_pct > c_pct + 1e-6 {
+                    return RiskDecision::reject(format!(
+                        "GICS sector '{sec_name}' net exposure cap breached: projected {p_pct:.2}% > max_sector_net_exposure_pct {cap_pct:.2}%"
+                    ));
+                }
+            }
+        }
+        RiskDecision::allow()
     }
 
     pub fn update_equity(&mut self, equity: f64) {
@@ -867,6 +1374,64 @@ impl RiskGate {
             }
         }
 
+        let eval_ts_ns = rate_ts_ns.unwrap_or(portfolio.ts_ns);
+        let (tail_key, d_delta_tail, d_gamma_1pct_tail) =
+            if let Some(opt_spec) = quantlab_core::parse_option_symbol(&sym) {
+                let signed_q = match req.side {
+                    OrderSide::Buy => req.quantity,
+                    OrderSide::Sell => -req.quantity,
+                };
+                let und_spot = portfolio
+                    .positions
+                    .get(&opt_spec.underlying)
+                    .map(|p| p.market_price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .unwrap_or_else(|| {
+                        if ref_price > opt_spec.strike * 0.25 {
+                            ref_price
+                        } else {
+                            opt_spec.strike.max(1.0)
+                        }
+                    });
+                let leg_in = quantlab_core::ClusterLegInput {
+                    symbol: sym.clone(),
+                    quantity: signed_q,
+                    mark_price: price,
+                    spot_price: und_spot,
+                    implied_vol: 0.30,
+                    contract_multiplier: opt_spec.multiplier,
+                    fx_rate_to_base: props.fx_rate_to_base,
+                    option_spec: Some(opt_spec.clone()),
+                };
+                let eff_ts = if eval_ts_ns > 0 {
+                    eval_ts_ns
+                } else {
+                    opt_spec
+                        .expiry_ts_ns
+                        .saturating_sub(30 * 86_400_000_000_000)
+                };
+                let (dd, dg, _, _) =
+                    quantlab_core::compute_leg_dollar_greeks(&leg_in, eff_ts, 0.045, 0.0);
+                (opt_spec.underlying, dd, dg)
+            } else {
+                let signed_notional = match req.side {
+                    OrderSide::Buy => notional,
+                    OrderSide::Sell => -notional,
+                };
+                (sym.clone(), signed_notional, 0.0)
+            };
+        let tail_dec = self.check_tail_factor_sector_limits(
+            &[(tail_key, d_delta_tail)],
+            d_gamma_1pct_tail,
+            portfolio,
+            symbol_specs,
+            is_flatten_tag,
+            eval_ts_ns,
+        );
+        if !tail_dec.approved {
+            return tail_dec;
+        }
+
         if let Some(ts_ns) = rate_ts_ns {
             if !is_reducing && !is_flatten_tag {
                 let rate_dec = self.check_and_record_order_rate(ts_ns);
@@ -896,10 +1461,13 @@ impl RiskGate {
                 "Daily loss limit circuit breaker active — new combo orders blocked",
             );
         }
+        let mut d_gamma_combo = 0.0;
         if !is_flatten_tag
             && (self.config.max_abs_delta_dollars > 0.0
                 || self.config.max_abs_gamma_dollars > 0.0
-                || self.config.max_abs_vega_dollars > 0.0)
+                || self.config.max_abs_vega_dollars > 0.0
+                || self.config.max_portfolio_var_99_pct.is_some()
+                || self.config.max_portfolio_cvar_99_pct.is_some())
         {
             let cur_g = &portfolio.portfolio_greeks;
             let (mut d_delta, mut d_gamma, mut d_vega) = (0.0, 0.0, 0.0);
@@ -910,6 +1478,7 @@ impl RiskGate {
                 d_gamma += dg;
                 d_vega += dv;
             }
+            d_gamma_combo = d_gamma;
             let proj_d = cur_g.net_delta_dollars + d_delta;
             if self.config.max_abs_delta_dollars > 0.0
                 && proj_d.abs() > self.config.max_abs_delta_dollars + 1e-6
@@ -940,6 +1509,31 @@ impl RiskGate {
                     self.config.max_abs_vega_dollars
                 ));
             }
+        }
+        let combo_deltas: Vec<(String, f64)> = leg_inputs
+            .iter()
+            .map(|leg| {
+                let key = leg
+                    .option_spec
+                    .as_ref()
+                    .map(|s| s.underlying.clone())
+                    .unwrap_or_else(|| leg.symbol.to_uppercase());
+                let (dd, _, _, _) =
+                    quantlab_core::compute_leg_dollar_greeks(leg, ts_ns, 0.045, 0.0);
+                (key, dd)
+            })
+            .collect();
+        let default_specs = SymbolPropertiesRegistry::new("USD", None);
+        let tail_dec = self.check_tail_factor_sector_limits(
+            &combo_deltas,
+            d_gamma_combo,
+            portfolio,
+            &default_specs,
+            is_flatten_tag,
+            ts_ns,
+        );
+        if !tail_dec.approved {
+            return tail_dec;
         }
         if !is_flatten_tag {
             let rate_dec = self.check_and_record_order_rate(ts_ns);
@@ -1369,6 +1963,70 @@ mod tests {
         assert!(
             !dec_vega.approved,
             "Opening short option breaching Vega/Gamma cap must reject"
+        );
+    }
+
+    #[test]
+    fn v350_var_cvar_beta_sector_risk_gate_blocks_entries_and_permits_hedges() {
+        let mut cfg = RiskConfig::default();
+        cfg.max_portfolio_var_99_pct = Some(3.0);
+        cfg.max_portfolio_cvar_99_pct = Some(3.5);
+        cfg.max_portfolio_abs_beta = Some(1.1);
+        cfg.max_sector_net_exposure_pct = Some(60.0);
+        let gate = RiskGate::new(cfg, 100_000.0);
+
+        let mut betas = std::collections::HashMap::new();
+        betas.insert("NVDA".into(), 1.8);
+        betas.insert("SPY".into(), 1.0);
+        let mut sectors = std::collections::HashMap::new();
+        sectors.insert(
+            "NVDA".into(),
+            quantlab_core::GicsSector::InformationTechnology,
+        );
+        let mut vols = std::collections::HashMap::new();
+        vols.insert("NVDA".into(), 0.45);
+        vols.insert("SPY".into(), 0.16);
+        gate.set_factor_context(betas, sectors, vols, Vec::new(), Vec::new());
+
+        let snap = snap_with(50_000.0, vec![("NVDA", 500.0, 100.0)]); // $50k = 50% tech, beta = 0.9
+        let specs = SymbolPropertiesRegistry::new("USD", None);
+        let (v95, v99, cv99, p_beta) = gate.estimate_portfolio_tail_risk(&snap, &specs);
+        assert!(v99 > v95 && cv99 > v99);
+        assert!((p_beta - 0.9).abs() < 1e-6);
+
+        // Adding another $30k NVDA pushes beta to 1.44, VaR > 3%, and Tech > 60% -> rejected!
+        let add_nvda =
+            OrderRequest::simple("NVDA".into(), OrderSide::Buy, OrderType::Market, 300.0);
+        let dec_bad = gate.check_order(&add_nvda, 100.0, &snap, &ExecutionConfig::default(), &[]);
+        assert!(
+            !dec_bad.approved,
+            "Expected tail-risk/beta/sector rejection"
+        );
+
+        // Selling $30k SPY hedges Beta & VaR down -> MUST be approved!
+        let hedge_spy =
+            OrderRequest::simple("SPY".into(), OrderSide::Sell, OrderType::Market, 60.0);
+        let dec_hedge =
+            gate.check_order(&hedge_spy, 500.0, &snap, &ExecutionConfig::default(), &[]);
+        assert!(
+            dec_hedge.approved,
+            "Risk-reducing Beta/VaR hedge must be approved: {:?}",
+            dec_hedge.reason
+        );
+
+        // Short SPY put (`quantity < 0`) must register POSITIVE underlying SPY delta exposure (positive beta),
+        // whereas long SPY put (`quantity > 0`) must register NEGATIVE underlying SPY delta exposure (negative beta).
+        let short_put_snap = snap_with(100_000.0, vec![("SPY-20261218-500-P", -2.0, 12.0)]);
+        let (_, sp_v99, _, sp_beta) = gate.estimate_portfolio_tail_risk(&short_put_snap, &specs);
+        assert!(
+            sp_beta > 0.15 && sp_v99 > 0.0,
+            "Short put must register positive underlying delta/beta exposure, got beta={sp_beta}, var99={sp_v99}"
+        );
+        let long_put_snap = snap_with(100_000.0, vec![("SPY-20261218-500-P", 2.0, 12.0)]);
+        let (_, _, _, lp_beta) = gate.estimate_portfolio_tail_risk(&long_put_snap, &specs);
+        assert!(
+            lp_beta < -0.15,
+            "Long put must register negative underlying delta/beta exposure, got beta={lp_beta}"
         );
     }
 }

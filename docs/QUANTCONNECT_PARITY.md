@@ -1,8 +1,8 @@
-# QuantConnect Cloud / LEAN vs. QuantLab v3.4.0 (Native Rust Local Edition)
+# QuantConnect Cloud / LEAN vs. QuantLab v3.5.0 (Native Rust Local Edition)
 
-This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.4.0 (100% Self-Hosted Native Rust Edition)**.
+This matrix compares **QuantConnect (Cloud + LEAN Engine)** against **QuantLab v3.5.0 (100% Self-Hosted Native Rust Edition)**.
 
-| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.4.0 Local Rust Implementation | Status |
+| Capability Area | QuantConnect Cloud / LEAN | QuantLab v3.5.0 Local Rust Implementation | Status |
 |---|---|---|---|
 | **Core Event Engine** | C# / .NET LEAN Event Loop | **Native Rust Nanosecond-Clock Event Engine** (Tick / Second / Minute / Hour / Daily + 5-level L2 OrderBook + `OptionChain` replay) | Active |
 | **Dynamic Strategy Runtimes** | Python (`pythonnet`) + C# | **Zero-Hardcoded Dual Runtimes + ONNX**:<br>1. **Rhai** embedded Rust AST (~5-35 μs P50)<br>2. **Python `QCAlgorithm`** persistent stdio IPC worker (~30-150 μs P50)<br>3. **In-process Rust ONNX (`ort 2.0`)** zero-copy inference | Active |

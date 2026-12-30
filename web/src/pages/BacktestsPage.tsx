@@ -378,11 +378,17 @@ export function BacktestsPage() {
                     </div>
                   </div>
                   <div className="kpi-box">
-                    <div className="kpi-label">Max DD / VaR 95%</div>
+                    <div className="kpi-label">Max DD / VaR 95% / 99%</div>
                     <div className="kpi-val num-neg">
                       -{selected.metrics.max_drawdown_pct.toFixed(2)}%
                     </div>
-                    <div className="kpi-sub">VaR {fmtPct(selected.metrics.var_95_pct)}</div>
+                    <div className="kpi-sub">
+                      VaR95 {fmtPct(selected.metrics.var_95_pct)} · VaR99{" "}
+                      {fmtPct(selected.metrics.var_99_pct ?? selected.metrics.var_95_pct)}
+                      {(selected.metrics.cvar_99_pct ?? 0) !== 0
+                        ? ` · CVaR99 ${fmtPct(selected.metrics.cvar_99_pct ?? 0)}`
+                        : ""}
+                    </div>
                   </div>
                   <div className="kpi-box">
                     <div className="kpi-label">Win Rate / Expectancy</div>

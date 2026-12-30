@@ -34,6 +34,149 @@ pub struct LiveMarketPacket {
     pub option_chain: Option<std::sync::Arc<quantlab_core::OptionChainSnapshot>>,
 }
 
+/// Incremental L2 diff-depth update carrying exchange `firstUpdateId` (`U`) / `finalUpdateId` (`u`).
+#[derive(Debug, Clone)]
+pub struct L2DiffDepthEvent {
+    pub first_update_id: i64,
+    pub final_update_id: i64,
+    pub ts_ns: i64,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+}
+
+/// Sequence-checked L2 diff-depth synchronizer enforcing `U <= last_update_id + 1 <= u`
+/// continuity across snapshots and flagging `needs_resync` on sequence gaps.
+#[derive(Debug, Clone, Default)]
+pub struct L2DiffDepthSynchronizer {
+    pub symbol: String,
+    pub last_update_id: Option<i64>,
+    pub gap_count: u64,
+    pub needs_resync: bool,
+    buffered_deltas: Vec<L2DiffDepthEvent>,
+    bids: std::collections::BTreeMap<i64, f64>,
+    asks: std::collections::BTreeMap<i64, f64>,
+    price_scale: f64,
+}
+
+impl L2DiffDepthSynchronizer {
+    pub fn new(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into().trim().to_uppercase(),
+            last_update_id: None,
+            gap_count: 0,
+            needs_resync: true,
+            buffered_deltas: Vec::new(),
+            bids: std::collections::BTreeMap::new(),
+            asks: std::collections::BTreeMap::new(),
+            price_scale: 1e6,
+        }
+    }
+
+    fn key(&self, px: f64) -> i64 {
+        (px * self.price_scale).round() as i64
+    }
+
+    fn apply_levels(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
+        for &(px, sz) in bids {
+            if px <= 0.0 {
+                continue;
+            }
+            let k = self.key(px);
+            if sz <= 1e-12 {
+                self.bids.remove(&k);
+            } else {
+                self.bids.insert(k, sz);
+            }
+        }
+        for &(px, sz) in asks {
+            if px <= 0.0 {
+                continue;
+            }
+            let k = self.key(px);
+            if sz <= 1e-12 {
+                self.asks.remove(&k);
+            } else {
+                self.asks.insert(k, sz);
+            }
+        }
+    }
+
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot_update_id: i64,
+        ts_ns: i64,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+        depth: usize,
+    ) -> OrderBookSnapshot {
+        self.bids.clear();
+        self.asks.clear();
+        self.apply_levels(bids, asks);
+        self.last_update_id = Some(snapshot_update_id);
+        self.needs_resync = false;
+        let pending = std::mem::take(&mut self.buffered_deltas);
+        for d in pending {
+            if d.final_update_id <= snapshot_update_id {
+                continue;
+            }
+            let _ = self.apply_diff(d, depth);
+        }
+        self.to_snapshot(ts_ns, depth)
+    }
+
+    pub fn apply_diff(&mut self, ev: L2DiffDepthEvent, depth: usize) -> Option<OrderBookSnapshot> {
+        let Some(last_id) = self.last_update_id else {
+            if self.buffered_deltas.len() < 1_024 {
+                self.buffered_deltas.push(ev);
+            }
+            return None;
+        };
+        if ev.final_update_id <= last_id {
+            return None;
+        }
+        if ev.first_update_id > last_id + 1 {
+            self.gap_count = self.gap_count.saturating_add(1);
+            self.needs_resync = true;
+            self.last_update_id = None;
+            self.buffered_deltas.clear();
+            self.buffered_deltas.push(ev);
+            return None;
+        }
+        self.apply_levels(&ev.bids, &ev.asks);
+        self.last_update_id = Some(ev.final_update_id);
+        Some(self.to_snapshot(ev.ts_ns, depth))
+    }
+
+    pub fn to_snapshot(&self, ts_ns: i64, depth: usize) -> OrderBookSnapshot {
+        let max_d = depth.max(1);
+        let bids = self
+            .bids
+            .iter()
+            .rev()
+            .take(max_d)
+            .map(|(k, sz)| OrderBookLevel {
+                price: (*k as f64) / self.price_scale,
+                size: *sz,
+            })
+            .collect();
+        let asks = self
+            .asks
+            .iter()
+            .take(max_d)
+            .map(|(k, sz)| OrderBookLevel {
+                price: (*k as f64) / self.price_scale,
+                size: *sz,
+            })
+            .collect();
+        OrderBookSnapshot {
+            symbol: self.symbol.clone(),
+            ts_ns,
+            bids,
+            asks,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDescriptor {
     pub id: String,
@@ -477,7 +620,6 @@ pub async fn stream_bybit_public_ws_url(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     use futures_util::SinkExt;
-    use std::collections::BTreeMap;
     use tokio_tungstenite::tungstenite::Message;
 
     let (ws_stream, _) = connect_async(url).await?;
@@ -490,8 +632,7 @@ pub async fn stream_bybit_public_ws_url(
     let sub = serde_json::json!({ "op": "subscribe", "args": args });
     write.send(Message::Text(sub.to_string().into())).await?;
 
-    let mut bid_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
-    let mut ask_map: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut book_sync = L2DiffDepthSynchronizer::new(&sym_upper);
     let mut best_bid = 0.0_f64;
     let mut best_ask = 0.0_f64;
     let mut best_bid_sz = 1.0_f64;
@@ -527,86 +668,95 @@ pub async fn stream_bybit_public_ws_url(
 
                 if topic.starts_with("orderbook.") {
                     let is_snapshot = root.get("type").and_then(|v| v.as_str()) == Some("snapshot");
-                    if is_snapshot {
-                        bid_map.clear();
-                        ask_map.clear();
-                    }
-                    if let Some(arr) = data.get("b").and_then(|x| x.as_array()) {
-                        for lvl in arr {
-                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
-                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                            if let Ok(px) = px_s.parse::<f64>() {
-                                if sz <= 0.0 {
-                                    bid_map.remove(px_s);
-                                } else {
-                                    bid_map.insert(px_s.to_string(), (px, sz));
+                    let parse_side = |key: &str| -> Vec<(f64, f64)> {
+                        let mut levels = Vec::new();
+                        if let Some(arr) = data.get(key).and_then(|x| x.as_array()) {
+                            for lvl in arr {
+                                let px_opt = lvl
+                                    .get(0)
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|s| s.parse::<f64>().ok());
+                                let sz_opt = lvl
+                                    .get(1)
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|s| s.parse::<f64>().ok());
+                                if let (Some(px), Some(sz)) = (px_opt, sz_opt) {
+                                    levels.push((px, sz.max(0.0)));
                                 }
                             }
                         }
-                    }
-                    if let Some(arr) = data.get("a").and_then(|x| x.as_array()) {
-                        for lvl in arr {
-                            let px_s = lvl.get(0).and_then(|x| x.as_str()).unwrap_or("");
-                            let sz = lvl.get(1).and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                            if let Ok(px) = px_s.parse::<f64>() {
-                                if sz <= 0.0 {
-                                    ask_map.remove(px_s);
-                                } else {
-                                    ask_map.insert(px_s.to_string(), (px, sz));
-                                }
-                            }
+                        levels
+                    };
+                    let bid_updates = parse_side("b");
+                    let ask_updates = parse_side("a");
+                    let seq_id = data.get("seq").and_then(|v| v.as_i64());
+                    let update_id = data.get("u").and_then(|v| v.as_i64());
+
+                    // Bybit V5 uses `"type":"snapshot"` (or `"u":1` on engine restart) for full L2 state,
+                    // and `"type":"delta"` with monotonic `"u"` (+1 per book update) for incremental diffs.
+                    let ob_opt = if is_snapshot || update_id == Some(1) {
+                        let snap_u = update_id.or(seq_id).unwrap_or(1);
+                        Some(book_sync.apply_snapshot(snap_u, ts_ns, &bid_updates, &ask_updates, 5))
+                    } else {
+                        let final_u = update_id
+                            .or(seq_id)
+                            .unwrap_or_else(|| book_sync.last_update_id.unwrap_or(0) + 1);
+                        let first_u = data
+                            .get("U")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(final_u);
+                        let out = book_sync.apply_diff(
+                            L2DiffDepthEvent {
+                                first_update_id: first_u,
+                                final_update_id: final_u,
+                                ts_ns,
+                                bids: bid_updates,
+                                asks: ask_updates,
+                            },
+                            5,
+                        );
+                        if book_sync.needs_resync {
+                            let resub = serde_json::json!({
+                                "op": "subscribe",
+                                "args": [format!("orderbook.50.{sym_upper}")]
+                            });
+                            let _ = write.send(Message::Text(resub.to_string().into())).await;
                         }
-                    }
-                    let mut bids: Vec<OrderBookLevel> = bid_map
-                        .values()
-                        .map(|&(price, size)| OrderBookLevel { price, size })
-                        .collect();
-                    bids.sort_by(|a, b| b.price.partial_cmp(&a.price).unwrap_or(std::cmp::Ordering::Equal));
-                    bids.truncate(5);
-                    let mut asks: Vec<OrderBookLevel> = ask_map
-                        .values()
-                        .map(|&(price, size)| OrderBookLevel { price, size })
-                        .collect();
-                    asks.sort_by(|a, b| a.price.partial_cmp(&b.price).unwrap_or(std::cmp::Ordering::Equal));
-                    asks.truncate(5);
-                    if let (Some(b0), Some(a0)) = (bids.first(), asks.first()) {
-                        best_bid = b0.price;
-                        best_bid_sz = b0.size.max(1e-8);
-                        best_ask = a0.price;
-                        best_ask_sz = a0.size.max(1e-8);
-                        let ob = OrderBookSnapshot {
-                            symbol: sym_upper.clone(),
-                            ts_ns,
-                            bids,
-                            asks,
-                        };
-                        latest_book = Some(ob.clone());
-                        let tick = Tick {
-                            symbol: sym_upper.clone(),
-                            ts_ns,
-                            price: (best_bid + best_ask) * 0.5,
-                            size: 0.0,
-                            bid: best_bid,
-                            ask: best_ask,
-                            bid_size: best_bid_sz,
-                            ask_size: best_ask_sz,
-                        };
-                        let seq_id = data.get("seq").and_then(|v| v.as_i64());
-                        let update_id = data.get("u").and_then(|v| v.as_i64());
-                        if tx
-                            .send(LiveMarketPacket {
-                                tick,
-                                orderbook: Some(ob),
-                                seq_id,
-                                book_update_id: update_id,
-                                funding_rate_bps: None,
-                                next_funding_ts_ns: None,
-                                option_chain: None,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
+                        out
+                    };
+
+                    if let Some(ob) = ob_opt {
+                        if let (Some(b0), Some(a0)) = (ob.bids.first(), ob.asks.first()) {
+                            best_bid = b0.price;
+                            best_bid_sz = b0.size.max(1e-8);
+                            best_ask = a0.price;
+                            best_ask_sz = a0.size.max(1e-8);
+                            latest_book = Some(ob.clone());
+                            let tick = Tick {
+                                symbol: sym_upper.clone(),
+                                ts_ns,
+                                price: (best_bid + best_ask) * 0.5,
+                                size: 0.0,
+                                bid: best_bid,
+                                ask: best_ask,
+                                bid_size: best_bid_sz,
+                                ask_size: best_ask_sz,
+                            };
+                            if tx
+                                .send(LiveMarketPacket {
+                                    tick,
+                                    orderbook: Some(ob),
+                                    seq_id,
+                                    book_update_id: update_id,
+                                    funding_rate_bps: None,
+                                    next_funding_ts_ns: None,
+                                    option_chain: None,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 } else if topic.starts_with("tickers.") {

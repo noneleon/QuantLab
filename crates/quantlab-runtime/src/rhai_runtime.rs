@@ -944,9 +944,40 @@ impl ScriptContext {
                 -max_weight
             },
         );
+        let mut returns_map: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        if let Some(ref hist_arc) = hist_opt {
+            let h = hist_arc.read();
+            let mut close_vecs: Vec<Vec<f64>> = Vec::with_capacity(assets.len());
+            for a in &assets {
+                let bars = h.window(&a.symbol, 61, None);
+                close_vecs.push(bars.into_iter().map(|b| b.close).collect());
+            }
+            let aligned = quantlab_core::compute_aligned_returns_from_closes(&close_vecs, 60);
+            let min_t = aligned.iter().map(Vec::len).min().unwrap_or(0);
+            if min_t >= 20 {
+                for (a, r) in assets.iter().zip(aligned) {
+                    returns_map.insert(a.symbol.clone(), r);
+                }
+            }
+        }
+        let cov_model = opts
+            .get("covariance_model")
+            .and_then(|v| v.clone().into_immutable_string().ok())
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "barra" | "barra_factor" => quantlab_core::CovarianceModel::BarraFactor,
+                "diagonal" | "diag" => quantlab_core::CovarianceModel::Diagonal,
+                _ => quantlab_core::CovarianceModel::LedoitWolf,
+            })
+            .unwrap_or(quantlab_core::CovarianceModel::LedoitWolf);
         let req = quantlab_core::EquityBasketOptimizeRequest {
             mandate,
             assets,
+            returns: if returns_map.is_empty() {
+                None
+            } else {
+                Some(returns_map)
+            },
+            covariance_model: cov_model,
             capital_usd: equity,
             gross_leverage: if gross_leverage > 0.0 {
                 gross_leverage
@@ -1196,6 +1227,69 @@ impl ScriptContext {
                 },
                 stop_price: None,
             },
+        });
+    }
+
+    fn amend_order(&mut self, order_id: ImmutableString, new_price: f64, new_qty: f64) {
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::AmendOrder {
+                order_id: order_id.to_string(),
+                new_limit_price: (new_price.is_finite() && new_price > 0.0).then_some(new_price),
+                new_quantity: (new_qty.is_finite() && new_qty > 0.0).then_some(new_qty),
+            },
+        });
+    }
+
+    fn smart_buy(&mut self, symbol: ImmutableString, qty: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req = OrderRequest::simple(
+            symbol.to_uppercase(),
+            OrderSide::Buy,
+            OrderType::Market,
+            qty,
+        );
+        req.venue = Some("SMART".into());
+        req.tag = "smart-sor".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_sell(&mut self, symbol: ImmutableString, qty: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req = OrderRequest::simple(
+            symbol.to_uppercase(),
+            OrderSide::Sell,
+            OrderType::Market,
+            qty,
+        );
+        req.venue = Some("SMART".into());
+        req.tag = "smart-sor".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_limit_order(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty.abs() <= 1e-12 || !limit_price.is_finite() || limit_price <= 0.0 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Limit, qty.abs());
+        req.limit_price = Some(limit_price);
+        req.venue = Some("SMART".into());
+        req.tag = "smart-sor".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
         });
     }
 
@@ -1998,6 +2092,10 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("ioc_limit", ScriptContext::ioc_limit)
         .register_fn("fok_limit", ScriptContext::fok_limit)
         .register_fn("modify_order", ScriptContext::modify_order)
+        .register_fn("amend_order", ScriptContext::amend_order)
+        .register_fn("smart_buy", ScriptContext::smart_buy)
+        .register_fn("smart_sell", ScriptContext::smart_sell)
+        .register_fn("smart_limit_order", ScriptContext::smart_limit_order)
         .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
         .register_fn("twap_order", ScriptContext::twap_order)
         .register_fn("vwap_order", ScriptContext::vwap_order)

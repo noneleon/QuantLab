@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.4.0 headless quantitative trading CLI"
+    about = "QuantLab v3.5.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -109,6 +109,19 @@ enum DataAction {
         /// Automatically ingest splits, dividends, or perpetual 8h funding-rate schedules.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         include_actions: bool,
+    },
+    /// Sync 10-year point-in-time SEC EDGAR XBRL fundamentals into an existing equity dataset.
+    SyncEdgar {
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        sector: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        max_years: usize,
+        #[arg(long)]
+        user_agent: Option<String>,
     },
     /// Resample an existing bar/tick dataset into a higher bar resolution.
     Resample {
@@ -511,6 +524,61 @@ async fn run() -> Result<()> {
                 )
                 .await?;
                 emit_output(cli.json, &resp, format!("Fetched dataset for {symbol}"));
+            }
+            DataAction::SyncEdgar {
+                dataset,
+                symbol,
+                sector,
+                max_years,
+                user_agent,
+            } => {
+                let local_bars: Vec<(i64, f64)> = DataCatalog::open(&data_dir)
+                    .and_then(|cat| cat.load_bars(dataset.trim(), None))
+                    .map(|bars| {
+                        let target = symbol.trim().to_ascii_uppercase();
+                        let mut pairs: Vec<(i64, f64)> = bars
+                            .iter()
+                            .filter(|b| {
+                                b.close.is_finite()
+                                    && b.close > 0.0
+                                    && (b.symbol.trim().eq_ignore_ascii_case(&target)
+                                        || quantlab_core::parse_qualified_symbol(&b.symbol).0
+                                            == target)
+                            })
+                            .map(|b| (b.ts_ns, b.close))
+                            .collect();
+                        if pairs.is_empty() {
+                            pairs = bars
+                                .iter()
+                                .filter(|b| b.close.is_finite() && b.close > 0.0)
+                                .map(|b| (b.ts_ns, b.close))
+                                .collect();
+                        }
+                        pairs.sort_by_key(|&(ts, _)| ts);
+                        pairs
+                    })
+                    .unwrap_or_default();
+                let path = format!("/api/datasets/{}/fundamentals/sync-edgar", dataset.trim());
+                let payload = json!({
+                    "ticker": symbol,
+                    "sector": sector,
+                    "max_years": max_years,
+                    "user_agent": user_agent,
+                    "historical_bars": local_bars,
+                });
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    &path,
+                    Some(payload),
+                )
+                .await?;
+                emit_output(
+                    cli.json,
+                    &resp,
+                    format!("Synced SEC EDGAR PIT fundamentals for {symbol} into {dataset}"),
+                );
             }
             DataAction::Resample {
                 dataset,

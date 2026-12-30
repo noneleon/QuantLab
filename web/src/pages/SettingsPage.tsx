@@ -78,6 +78,28 @@ export function SettingsPage() {
     }
   };
 
+  const [schedulePolicy, setSchedulePolicy] = useState<{
+    enabled: boolean;
+    exchange_calendar: string;
+    auto_reconcile_at_close: boolean;
+    auto_start_minutes_before_open: number;
+  }>({
+    enabled: false,
+    exchange_calendar: "nyse",
+    auto_reconcile_at_close: true,
+    auto_start_minutes_before_open: 15,
+  });
+
+  const saveSchedulePolicy = async () => {
+    try {
+      const saved = await api.putSchedulePolicy(schedulePolicy);
+      setSchedulePolicy(saved);
+      notify("Unattended session schedule policy saved to SQLite.", "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
   useEffect(() => {
     Promise.all([
       api.health(),
@@ -91,14 +113,16 @@ export function SettingsPage() {
         eod_summary_hour_utc: 21,
         channels: [],
       })),
+      api.getSchedulePolicy().catch(() => null),
     ])
-      .then(([h, a, r, ib, creds, al]) => {
+      .then(([h, a, r, ib, creds, al, sched]) => {
         setHealth(h);
         setAdapters(a.adapters);
         setRisk(r);
         setIbkr(ib);
         setCredentials(creds.profiles);
         setAlertsCfg(al);
+        if (sched) setSchedulePolicy(sched);
       })
       .catch((e: Error) => notify(e.message, "err"));
   }, [notify]);
@@ -689,6 +713,56 @@ export function SettingsPage() {
                   />
                 </div>
               </div>
+              <div className="grid-2">
+                <div className="form-row">
+                  <label>Max Portfolio VaR 99% (0=off)</label>
+                  <input
+                    aria-label="Max Portfolio VaR 99%"
+                    type="number"
+                    step="0.5"
+                    value={risk.max_portfolio_var_99_pct ?? 0}
+                    onChange={(e) =>
+                      setRisk({ ...risk, max_portfolio_var_99_pct: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                <div className="form-row">
+                  <label>Max Portfolio CVaR 99% (0=off)</label>
+                  <input
+                    aria-label="Max Portfolio CVaR 99%"
+                    type="number"
+                    step="0.5"
+                    value={risk.max_portfolio_cvar_99_pct ?? 0}
+                    onChange={(e) =>
+                      setRisk({ ...risk, max_portfolio_cvar_99_pct: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                <div className="form-row">
+                  <label>Max Abs Portfolio Beta (0=off)</label>
+                  <input
+                    aria-label="Max Abs Portfolio Beta"
+                    type="number"
+                    step="0.1"
+                    value={risk.max_portfolio_abs_beta ?? 0}
+                    onChange={(e) =>
+                      setRisk({ ...risk, max_portfolio_abs_beta: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                <div className="form-row">
+                  <label>Max Sector Net Exposure % (0=off)</label>
+                  <input
+                    aria-label="Max Sector Net Exposure %"
+                    type="number"
+                    step="1"
+                    value={risk.max_sector_net_exposure_pct ?? 0}
+                    onChange={(e) =>
+                      setRisk({ ...risk, max_sector_net_exposure_pct: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              </div>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                 <input
                   type="checkbox"
@@ -1044,6 +1118,88 @@ export function SettingsPage() {
             onClick={saveExecDefaults}
           >
             Save Equity &amp; Tax Defaults
+          </button>
+        </div>
+      </div>
+
+      <div
+        className="card"
+        data-testid="schedule-policy-card"
+        style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="card-title">
+          <span>Unattended Session Schedule Policy &amp; Close Audit</span>
+          <span className="badge badge-muted">SQLite WAL</span>
+        </div>
+        <div className="grid-3">
+          <div className="form-row">
+            <label>Exchange Calendar</label>
+            <select
+              aria-label="Schedule policy calendar"
+              value={schedulePolicy.exchange_calendar}
+              onChange={(e) =>
+                setSchedulePolicy({ ...schedulePolicy, exchange_calendar: e.target.value })
+              }
+            >
+              <option value="nyse">NYSE (US Equities)</option>
+              <option value="hkex">HKEX (Hong Kong)</option>
+              <option value="sse_szse">SSE / SZSE (China A-Shares)</option>
+              <option value="lse">LSE (London)</option>
+              <option value="tse">TSE (Tokyo)</option>
+              <option value="cme">CME (Futures)</option>
+              <option value="crypto24x7">Crypto 24/7</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Pre-Open Lead (Minutes)</label>
+            <input
+              aria-label="Schedule pre-open lead minutes"
+              type="number"
+              min={0}
+              max={120}
+              value={schedulePolicy.auto_start_minutes_before_open}
+              onChange={(e) =>
+                setSchedulePolicy({
+                  ...schedulePolicy,
+                  auto_start_minutes_before_open: Number(e.target.value) || 0,
+                })
+              }
+            />
+          </div>
+          <div className="form-row" style={{ justifyContent: "flex-end" }}>
+            <label style={{ fontSize: 12, display: "inline-flex", gap: 6, alignItems: "center" }}>
+              <input
+                type="checkbox"
+                checked={schedulePolicy.enabled}
+                onChange={(e) =>
+                  setSchedulePolicy({ ...schedulePolicy, enabled: e.target.checked })
+                }
+              />
+              Enable Scheduled Ops Pulse
+            </label>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
+          <label style={{ fontSize: 12, display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={schedulePolicy.auto_reconcile_at_close}
+              onChange={(e) =>
+                setSchedulePolicy({
+                  ...schedulePolicy,
+                  auto_reconcile_at_close: e.target.checked,
+                })
+              }
+            />
+            Record market-close audit &amp; VaR check into SHA-256 chain
+          </label>
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ marginLeft: "auto" }}
+            onClick={() => void saveSchedulePolicy()}
+          >
+            Save Schedule Policy
           </button>
         </div>
       </div>

@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod alerting;
 pub mod analytics;
+pub mod auto_hedger;
 pub mod backtest;
 pub mod brokers;
 pub mod exec_algos;
@@ -41,16 +42,16 @@ pub use ibkr::{
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
-    compute_deflated_sharpe_ratio, run_optimization, run_optimization_with_control,
-    OptimizationMethod, OptimizationProgress, OptimizationRequest, OptimizationResult,
-    OptimizationTrial, ParamRange, WalkForwardFold, WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS,
-    MAX_SYNC_OPTIMIZATION_TRIALS,
+    build_cpcv_folds, compute_deflated_sharpe_ratio, run_optimization, run_optimization_streaming,
+    run_optimization_with_control, CpcvFoldData, OptimizationMethod, OptimizationProgress,
+    OptimizationRequest, OptimizationResult, OptimizationTrial, ParamRange, WalkForwardFold,
+    WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS, MAX_SYNC_OPTIMIZATION_TRIALS,
 };
 pub use paper::{
     AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
     LiveSessionStatus, ManualOrderRequest, ObjectStorePersistFn, OmsOrderJournalEntry,
     PaperDeployRequest, PaperEngineManager, PaperSessionSnapshot, PaperWsEvent,
-    PersistedSessionConfig,
+    PersistedLiveConfig, PersistedMetaPortfolioConfig, PersistedSessionConfig,
 };
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,

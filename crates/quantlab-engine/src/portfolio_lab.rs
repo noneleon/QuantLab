@@ -697,6 +697,7 @@ mod tests {
             logs: Vec::new(),
             plots: Vec::new(),
             algo_orders: Vec::new(),
+            ipc_round_trips: 0,
             dirty_object_store_keys: Vec::new(),
         }
     }
