@@ -34,7 +34,9 @@ export type ExecutionVenue =
   | "okx_demo"
   | "okx_live"
   | "alpaca_paper"
-  | "alpaca_live";
+  | "alpaca_live"
+  | "deribit_testnet"
+  | "deribit_live";
 export type IbkrTradingMode = "paper" | "live";
 
 export interface BrokerVenueDescriptor {
@@ -390,11 +392,29 @@ export interface ExecutionConfig {
   enable_drip?: boolean;
   dividend_withholding_tax_rate?: number;
   streaming_threshold_rows?: number;
+  strict_trade_queue_depletion?: boolean;
+  cancel_queue_position_ratio?: number;
+  maker_adverse_selection_bps?: number;
+  auto_hedge?: AutoHedgeConfig;
   symbol_properties?: Record<string, SymbolProperties>;
   corporate_actions?: CorporateAction[];
   start_ts_ns?: number | null;
   end_ts_ns?: number | null;
   max_events?: number | null;
+}
+
+export type AutoHedgeMode = "disabled" | "delta_neutral" | "beta_neutral" | "delta_and_beta";
+export type AutoHedgeExecutionStyle = "market" | "twap_slice";
+
+export interface AutoHedgeConfig {
+  mode: AutoHedgeMode;
+  hedge_symbol: string;
+  target_delta?: number;
+  target_beta?: number;
+  deadband_notional_usd?: number;
+  deadband_beta?: number;
+  cooldown_secs?: number;
+  execution_style?: AutoHedgeExecutionStyle;
 }
 
 export interface RiskConfig {
@@ -412,6 +432,10 @@ export interface RiskConfig {
   max_cancel_to_fill_ratio?: number;
   cancel_ratio_min_orders?: number;
   max_realized_slippage_bps?: number;
+  max_portfolio_var_99_pct?: number;
+  max_portfolio_cvar_99_pct?: number;
+  max_portfolio_abs_beta?: number;
+  max_sector_net_exposure_pct?: number;
 }
 
 export type AlertChannelKind = "webhook" | "telegram" | "discord" | "slack";
@@ -532,6 +556,9 @@ export interface BacktestMetrics {
   information_ratio: number;
   var_95_pct: number;
   cvar_95_pct: number;
+  var_99_pct?: number;
+  cvar_99_pct?: number;
+  portfolio_beta?: number;
   ulcer_index: number;
   skewness: number;
   kurtosis: number;
@@ -944,7 +971,7 @@ export interface OptimizationResult {
   created_at: string;
   best_trial: OptimizationTrial | null;
   trials: OptimizationTrial[];
-  walk_forward_mode?: "single" | "rolling" | "anchored";
+  walk_forward_mode?: "single" | "rolling" | "anchored" | "combinatorial_purged_cv";
   walk_forward_folds?: WalkForwardFold[];
   stitched_oos_equity?: EquityPoint[];
   stitched_oos_metrics?: BacktestMetrics | null;
@@ -952,6 +979,12 @@ export interface OptimizationResult {
   expected_max_sharpe?: number;
   trial_sharpe_std?: number;
   pbo_estimate?: number;
+  cpcv_oos_sharpe_p10?: number | null;
+  cpcv_oos_sharpe_median?: number | null;
+  cpcv_oos_sharpe_p90?: number | null;
+  cpcv_path_count?: number;
+  cpcv_path_sharpes?: number[];
+  used_streaming?: boolean;
 }
 
 export type FactorPreset =
@@ -1057,6 +1090,8 @@ export interface EquityBasketOptimizeRequest {
   max_portfolio_beta?: number | null;
   turnover_penalty?: number;
   max_adv_pct?: number | null;
+  covariance_model?: "diagonal" | "ledoit_wolf" | "barra_factor";
+  dataset?: string | null;
 }
 
 export interface EquityBasketOptimizeResult {
@@ -1147,6 +1182,10 @@ export interface PortfolioSnapshot {
   cash_balances?: Record<string, number>;
   portfolio_greeks?: PortfolioGreeks;
   stress_margin_req?: number;
+  var_95_pct?: number;
+  var_99_pct?: number;
+  cvar_99_pct?: number;
+  portfolio_beta?: number;
   positions: Record<string, Position>;
 }
 
@@ -1196,6 +1235,14 @@ export interface HftSeriesPoint {
   tick_rate_hz: number;
 }
 
+export interface MakerMarkoutPoint {
+  horizon_secs: number;
+  avg_bid_markout_bps: number;
+  avg_ask_markout_bps: number;
+  avg_combined_markout_bps: number;
+  sample_count: number;
+}
+
 export interface HftMicrostructureReport {
   dataset: string;
   symbol: string;
@@ -1211,6 +1258,10 @@ export interface HftMicrostructureReport {
   peak_tick_rate_hz: number;
   avg_realized_vol_bps: number;
   avg_kyle_lambda: number;
+  maker_markout_1s_bps?: number;
+  maker_markout_5s_bps?: number;
+  maker_markout_30s_bps?: number;
+  maker_markout_curve?: MakerMarkoutPoint[];
   elapsed_ms: number;
   signal_alpha: HftSignalAlphaRow[];
   series: HftSeriesPoint[];
@@ -1720,7 +1771,9 @@ export const api = {
       | "bybit_options"
       | "okx_options"
       | "deribit_options"
-      | "alpaca_options";
+      | "alpaca_options"
+      | "polygon"
+      | "databento";
     symbol: string;
     interval: string;
     limit: number;
@@ -1729,12 +1782,83 @@ export const api = {
     end_ts?: string;
     append_to_existing?: boolean;
     include_actions?: boolean;
+    sync_edgar_pit?: boolean;
+    schema?: string;
     credential_profile?: string;
     run_id?: string;
     max_pages?: number;
     pacing_ms?: number;
   }) =>
     req<DatasetInfo>("/api/datasets/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  syncDatasetEdgar: (
+    name: string,
+    body: {
+      ticker: string;
+      sector?: string;
+      user_agent?: string;
+      max_years?: number;
+    }
+  ) =>
+    req<{
+      cik: string;
+      ticker: string;
+      synced_count: number;
+      dataset: DatasetInfo;
+    }>(`/api/datasets/${encodeURIComponent(name)}/fundamentals/sync-edgar`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  queryDataset: (
+    name: string,
+    body: {
+      start_ts_ns?: number;
+      end_ts_ns?: number;
+      symbol?: string;
+      min_volume?: number;
+      max_spread_bps?: number;
+      offset?: number;
+      limit?: number;
+    }
+  ) =>
+    req<{
+      dataset: string;
+      schema_kind: string;
+      scanned_rows: number;
+      matched_rows: number;
+      offset: number;
+      limit: number;
+      summary: {
+        min_price: number | null;
+        max_price: number | null;
+        p50_price: number | null;
+        p95_price: number | null;
+        min_spread_bps: number | null;
+        max_spread_bps: number | null;
+        p50_spread_bps: number | null;
+        p95_spread_bps: number | null;
+        stats_sampled: number;
+      };
+      rows: Record<string, unknown>[];
+    }>(`/api/datasets/${encodeURIComponent(name)}/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  importDatabentoLocal: (body: {
+    name: string;
+    symbol: string;
+    description?: string;
+    asset_class?: AssetClass;
+    schema_kind?: "bars" | "ticks" | "orderbook_l2";
+    resolution?: Resolution;
+    content: string;
+  }) =>
+    req<DatasetInfo>("/api/datasets/import/databento", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -1986,8 +2110,12 @@ export const api = {
     max_trials: number;
     objective: string;
     walk_forward_split: number | null;
-    walk_forward_mode?: "single" | "rolling" | "anchored";
+    walk_forward_mode?: "single" | "rolling" | "anchored" | "combinatorial_purged_cv";
     walk_forward_windows?: number | null;
+    cpcv_groups?: number | null;
+    cpcv_test_groups?: number | null;
+    purge_bars?: number | null;
+    embargo_pct?: number | null;
     base_parameters: Record<string, unknown>;
     execution: ExecutionConfig;
     risk?: RiskConfig | null;
@@ -2011,8 +2139,12 @@ export const api = {
     max_trials: number;
     objective: string;
     walk_forward_split: number | null;
-    walk_forward_mode?: "single" | "rolling" | "anchored";
+    walk_forward_mode?: "single" | "rolling" | "anchored" | "combinatorial_purged_cv";
     walk_forward_windows?: number | null;
+    cpcv_groups?: number | null;
+    cpcv_test_groups?: number | null;
+    purge_bars?: number | null;
+    embargo_pct?: number | null;
     base_parameters: Record<string, unknown>;
     execution: ExecutionConfig;
     risk?: RiskConfig | null;
@@ -2108,6 +2240,52 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cfg),
     }),
+  exportAuditChain: (id: string) =>
+    req<{
+      session_id: string;
+      chain_valid: boolean;
+      entry_count: number;
+      entries: {
+        seq: number;
+        session_id: string;
+        ts_ns: number;
+        event_kind: string;
+        payload_json: string;
+        prev_hash: string;
+        entry_hash: string;
+      }[];
+    }>(`/api/paper/${encodeURIComponent(id)}/audit-export`),
+  getSchedulePolicy: () =>
+    req<{
+      enabled: boolean;
+      exchange_calendar: string;
+      auto_reconcile_at_close: boolean;
+      auto_start_minutes_before_open: number;
+    }>("/api/settings/schedule"),
+  putSchedulePolicy: (body: {
+    enabled: boolean;
+    exchange_calendar: string;
+    auto_reconcile_at_close: boolean;
+    auto_start_minutes_before_open: number;
+  }) =>
+    req<{
+      enabled: boolean;
+      exchange_calendar: string;
+      auto_reconcile_at_close: boolean;
+      auto_start_minutes_before_open: number;
+    }>("/api/settings/schedule", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  fetchPrometheusMetrics: async (): Promise<string> => {
+    const token = getLocalSessionToken() || (await ensureLocalSessionToken());
+    const headers = new Headers();
+    if (token) headers.set("X-QuantLab-Token", token);
+    const res = await fetch("/api/metrics", { headers, credentials: "same-origin" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  },
 
   listObjectStore: () => req<ObjectStoreItem[]>("/api/object-store"),
   putObjectStore: (key: string, value: string) =>
@@ -2265,6 +2443,10 @@ export function fmtExecutionVenue(venue?: ExecutionVenue): {
       return { label: "ALPACA PAPER", badgeClass: "badge-python" };
     case "alpaca_live":
       return { label: "ALPACA LIVE", badgeClass: "badge-bad" };
+    case "deribit_testnet":
+      return { label: "DERIBIT TESTNET", badgeClass: "badge-rhai" };
+    case "deribit_live":
+      return { label: "DERIBIT LIVE", badgeClass: "badge-bad" };
     default:
       return { label: "LOCAL PAPER", badgeClass: "badge-ok" };
   }

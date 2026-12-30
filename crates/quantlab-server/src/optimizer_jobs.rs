@@ -183,7 +183,9 @@ impl OptimizationJobManager {
                 if req.risk.is_none() {
                     req.risk = Some(db_bg.get_default_risk());
                 }
-                let (dataset_info, events) = catalog.load_events(&req.dataset)?;
+                let dataset_info = catalog.get(&req.dataset)?;
+                let use_streaming = dataset_info.row_count > req.execution.streaming_threshold_rows
+                    && req.walk_forward_mode == quantlab_engine::WalkForwardMode::Single;
 
                 let last_emit = parking_lot::Mutex::new(
                     Instant::now()
@@ -225,17 +227,32 @@ impl OptimizationJobManager {
                     }
                 };
 
-                let res = run_optimization_with_control(
-                    &project,
-                    &project_dir,
-                    &runtime_dir,
-                    &dataset_info,
-                    &events,
-                    &req,
-                    MAX_ASYNC_OPTIMIZATION_TRIALS,
-                    Some(cancel_bg.as_ref()),
-                    Some(&cb),
-                )?;
+                let res = if use_streaming {
+                    quantlab_engine::run_optimization_streaming(
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &catalog,
+                        &dataset_info,
+                        &req,
+                        MAX_ASYNC_OPTIMIZATION_TRIALS,
+                        Some(cancel_bg.as_ref()),
+                        Some(&cb),
+                    )?
+                } else {
+                    let (ds_full, events) = catalog.load_events(&req.dataset)?;
+                    run_optimization_with_control(
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &ds_full,
+                        &events,
+                        &req,
+                        MAX_ASYNC_OPTIMIZATION_TRIALS,
+                        Some(cancel_bg.as_ref()),
+                        Some(&cb),
+                    )?
+                };
                 if cancel_bg.load(Ordering::Relaxed) {
                     return Err(anyhow!("Optimization cancelled"));
                 }

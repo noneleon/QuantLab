@@ -462,7 +462,56 @@ export function HftLabPage() {
                 <div className="kpi-val">{report.avg_realized_vol_bps.toFixed(2)} bps</div>
                 <div className="kpi-sub">λ = {report.avg_kyle_lambda.toFixed(4)} bp/unit</div>
               </div>
+              <div className="kpi-box" data-testid="hft-markout-kpi">
+                <div className="kpi-label">Maker Markout (1s / 5s / 30s)</div>
+                <div
+                  className={`kpi-val ${
+                    (report.maker_markout_5s_bps ?? 0) >= 0 ? "num-pos" : "num-neg"
+                  }`}
+                >
+                  {(report.maker_markout_5s_bps ?? 0) >= 0 ? "+" : ""}
+                  {(report.maker_markout_5s_bps ?? 0).toFixed(2)} bps
+                </div>
+                <div className="kpi-sub">
+                  1s {(report.maker_markout_1s_bps ?? 0).toFixed(2)} · 30s{" "}
+                  {(report.maker_markout_30s_bps ?? 0).toFixed(2)} bps
+                </div>
+              </div>
             </div>
+
+            {report.maker_markout_curve && report.maker_markout_curve.length > 0 && (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  border: "1px solid var(--border)",
+                  background: "var(--bg-elevated)",
+                  fontSize: 11.5,
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 14,
+                  alignItems: "center",
+                }}
+                data-testid="hft-markout-curve"
+              >
+                <strong>Post-Fill Adverse Selection Markout Curve:</strong>
+                {report.maker_markout_curve.map((pt) => (
+                  <span key={pt.horizon_secs} className="mono">
+                    +{pt.horizon_secs}s:{" "}
+                    <span
+                      className={
+                        pt.avg_combined_markout_bps >= 0 ? "num-pos" : "num-neg"
+                      }
+                    >
+                      {pt.avg_combined_markout_bps >= 0 ? "+" : ""}
+                      {pt.avg_combined_markout_bps.toFixed(2)} bps
+                    </span>{" "}
+                    <span className="muted">(n={pt.sample_count})</span>
+                  </span>
+                ))}
+              </div>
+            )}
 
             <div style={{ marginBottom: 14 }}>
               <div className="card-title">

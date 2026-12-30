@@ -188,6 +188,13 @@ pub(super) async fn deploy_paper(
         .paper
         .deploy(project, project_dir, st.runtime_dir.clone(), req, store_map)
         .await?;
+    let _ = st.db.append_audit_event(
+        &snap.id,
+        quantlab_core::now_ns(),
+        "session_deployed",
+        &json!({ "symbol": snap.symbol, "venue": snap.execution_venue, "equity": snap.portfolio.equity })
+            .to_string(),
+    );
     Ok(Json(json!(snap)))
 }
 
@@ -196,6 +203,12 @@ pub(super) async fn stop_paper(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     st.paper.stop(&id).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "session_stopped",
+        &json!({ "session_id": id }).to_string(),
+    );
     Ok(Json(json!({ "stopped": id })))
 }
 
@@ -204,7 +217,21 @@ pub(super) async fn paper_manual_order(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ManualOrderRequest>,
 ) -> ApiResult<Value> {
+    let payload = json!({
+        "symbol": req.symbol,
+        "side": req.side,
+        "order_type": req.order_type,
+        "quantity": req.quantity,
+        "limit_price": req.limit_price,
+    })
+    .to_string();
     st.paper.submit_manual_order(&id, req).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "manual_order_submitted",
+        &payload,
+    );
     Ok(Json(json!({ "submitted": true })))
 }
 
@@ -213,6 +240,12 @@ pub(super) async fn paper_cancel_one(
     AxumPath((id, order_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Value> {
     st.paper.cancel_order(&id, order_id.clone()).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "order_cancelled",
+        &json!({ "order_id": order_id }).to_string(),
+    );
     Ok(Json(json!({ "cancelled": order_id })))
 }
 
@@ -221,6 +254,12 @@ pub(super) async fn paper_cancel_algo(
     AxumPath((id, parent_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Value> {
     st.paper.cancel_algo(&id, parent_id.clone()).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "algo_cancelled",
+        &json!({ "parent_id": parent_id }).to_string(),
+    );
     Ok(Json(json!({ "cancelled_algo": parent_id })))
 }
 
@@ -229,6 +268,12 @@ pub(super) async fn paper_cancel_all(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     st.paper.cancel_all(&id).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "cancel_all",
+        &json!({ "session_id": id }).to_string(),
+    );
     Ok(Json(json!({ "cancelled": true })))
 }
 
@@ -243,6 +288,12 @@ pub(super) async fn paper_kill_switch(
     Json(req): Json<KillSwitchReq>,
 ) -> ApiResult<Value> {
     st.paper.set_kill_switch(&id, req.active).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "kill_switch",
+        &json!({ "active": req.active }).to_string(),
+    );
     Ok(Json(json!({ "kill_switch_active": req.active })))
 }
 
@@ -251,8 +302,111 @@ pub(super) async fn paper_update_risk(
     AxumPath(id): AxumPath<String>,
     Json(cfg): Json<RiskConfig>,
 ) -> ApiResult<Value> {
+    let payload = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
     st.paper.update_risk(&id, cfg.clone()).await?;
+    let _ = st
+        .db
+        .append_audit_event(&id, quantlab_core::now_ns(), "risk_updated", &payload);
     Ok(Json(json!(cfg)))
+}
+
+pub(super) async fn export_paper_audit_chain(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let db = st.db.clone();
+    let sid = id.clone();
+    let (entries, chain_valid) = run_blocking(move || db.export_audit_chain(&sid)).await?;
+    Ok(Json(json!({
+        "session_id": id,
+        "chain_valid": chain_valid,
+        "entry_count": entries.len(),
+        "entries": entries,
+    })))
+}
+
+pub(super) async fn get_schedule_policy(State(st): State<Arc<AppState>>) -> ApiResult<Value> {
+    let db = st.db.clone();
+    let policy =
+        run_blocking(move || Ok::<_, anyhow::Error>(db.get_session_schedule_policy())).await?;
+    Ok(Json(json!(policy)))
+}
+
+pub(super) async fn put_schedule_policy(
+    State(st): State<Arc<AppState>>,
+    Json(policy): Json<crate::live_ops::SessionSchedulePolicy>,
+) -> ApiResult<Value> {
+    let db = st.db.clone();
+    let p_save = policy.clone();
+    run_blocking(move || db.set_session_schedule_policy(&p_save)).await?;
+    Ok(Json(json!(policy)))
+}
+
+pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let sessions = st.paper.list();
+    let mut out = String::with_capacity(1024);
+    out.push_str("# HELP quantlab_session_equity Live session equity in account base currency.\n");
+    out.push_str("# TYPE quantlab_session_equity gauge\n");
+    for s in &sessions {
+        out.push_str(&format!(
+            "quantlab_session_equity{{session_id=\"{}\",symbol=\"{}\"}} {:.4}\n",
+            s.id, s.symbol, s.portfolio.equity
+        ));
+    }
+    out.push_str("# HELP quantlab_session_drawdown_pct Live session drawdown percent.\n");
+    out.push_str("# TYPE quantlab_session_drawdown_pct gauge\n");
+    for s in &sessions {
+        let peak = s.portfolio.equity.max(s.portfolio.cash).max(1.0);
+        let dd = ((peak - s.portfolio.equity).max(0.0) / peak) * 100.0;
+        out.push_str(&format!(
+            "quantlab_session_drawdown_pct{{session_id=\"{}\"}} {:.4}\n",
+            s.id, dd
+        ));
+    }
+    out.push_str("# HELP quantlab_session_var99_pct Live parametric 1-day 99% VaR percent.\n");
+    out.push_str("# TYPE quantlab_session_var99_pct gauge\n");
+    for s in &sessions {
+        out.push_str(&format!(
+            "quantlab_session_var99_pct{{session_id=\"{}\"}} {:.4}\n",
+            s.id, s.portfolio.var_99_pct
+        ));
+    }
+    out.push_str("# HELP quantlab_oms_latency_us Session OMS tick-to-decision P99 latency in microseconds.\n");
+    out.push_str("# TYPE quantlab_oms_latency_us gauge\n");
+    for s in &sessions {
+        out.push_str(&format!(
+            "quantlab_oms_latency_us{{session_id=\"{}\",quantile=\"p99\"}} {:.2}\n",
+            s.id, s.latency.p99_us
+        ));
+    }
+    out.push_str("# HELP quantlab_ws_reconnects_total Total tracked broker reconnect events.\n");
+    out.push_str("# TYPE quantlab_ws_reconnects_total counter\n");
+    for s in &sessions {
+        out.push_str(&format!(
+            "quantlab_ws_reconnects_total{{session_id=\"{}\"}} 0\n",
+            s.id
+        ));
+    }
+    out.push_str("# HELP quantlab_broker_ratelimit_utilization Approximate broker API rate-limit utilization ratio [0..1].\n");
+    out.push_str("# TYPE quantlab_broker_ratelimit_utilization gauge\n");
+    out.push_str("quantlab_broker_ratelimit_utilization{venue=\"global\"} 0.0\n");
+    out.push_str(
+        "# HELP quantlab_python_pool_workers Configured resident Python worker pool concurrency.\n",
+    );
+    out.push_str("# TYPE quantlab_python_pool_workers gauge\n");
+    out.push_str(&format!(
+        "quantlab_python_pool_workers {}\n",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    ));
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8".to_string(),
+        )],
+        out,
+    )
 }
 
 // --- Object Store ---

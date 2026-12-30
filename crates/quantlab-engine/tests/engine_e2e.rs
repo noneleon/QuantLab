@@ -436,6 +436,10 @@ fn parallel_grid_optimization_runs_all_trials() {
         walk_forward_split: Some(0.7),
         walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
         walk_forward_windows: None,
+        cpcv_groups: None,
+        cpcv_test_groups: None,
+        purge_bars: None,
+        embargo_pct: None,
         base_parameters: HashMap::from([("symbol".into(), json!("SPY"))]),
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
@@ -3206,6 +3210,10 @@ class SmaCrossPoolTest(QCAlgorithm):
         walk_forward_split: None,
         walk_forward_mode: quantlab_engine::WalkForwardMode::Single,
         walk_forward_windows: None,
+        cpcv_groups: None,
+        cpcv_test_groups: None,
+        purge_bars: None,
+        embargo_pct: None,
         base_parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
         risk: None,
@@ -3743,6 +3751,156 @@ fn on_bar(ctx, bar) {
         rec.metrics.final_equity,
         rec.orders.iter().map(|o| (&o.symbol, &o.side, o.quantity, &o.status, &o.tag, &o.reject_reason)).collect::<Vec<_>>(),
         rec.fills.iter().map(|f| (&f.symbol, &f.side, f.quantity, f.price)).collect::<Vec<_>>(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v350_universal_python_micro_batch_resting_order_parity_and_5x_speedup() {
+    use chrono::TimeZone;
+    use quantlab_core::{
+        AssetClass, Bar, DataProvenance, ExecutionConfig, MarketEvent, Resolution, RiskConfig,
+        StrategyLanguage,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v350_mbatch_{}", uuid::Uuid::new_v4()));
+    let catalog = DataCatalog::open(&tmp_dir).unwrap();
+    let utc_ns = |y: i32, m: u32, d: u32, h: u32, min: u32| -> i64 {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    };
+    // 180 intraday 1m RTH bars (2026-07-06 09:30..12:29 ET -> 13:30..16:29 UTC).
+    let mut bars = Vec::with_capacity(180);
+    for m in 0..180i64 {
+        let px = 100.0 + (m as f64) * 0.02;
+        let low = if m == 150 { 95.0 } else { px - 0.05 }; // touches resting buy limit at 96.0 on bar 150!
+        bars.push(Bar {
+            symbol: "AAPL".into(),
+            ts_ns: utc_ns(2026, 7, 6, 13, 30) + m * 60_000_000_000,
+            open: px,
+            high: px + 0.05,
+            low,
+            close: px,
+            volume: 10_000.0,
+        });
+    }
+    let ds = catalog
+        .store_bars(
+            "aapl-mbatch-e2e",
+            "AAPL intraday micro-batch parity",
+            AssetClass::Equity,
+            Resolution::Minute,
+            DataProvenance::Synthetic,
+            bars,
+        )
+        .unwrap();
+    let events: Vec<MarketEvent> = catalog
+        .load_bars("aapl-mbatch-e2e", None)
+        .unwrap()
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class UniversalBatchAlgo(QCAlgorithm):
+    def initialize(self):
+        self.set_calendar("nyse")
+        self.schedule_rule("morning_check", "every_trading_day", "after_open:60", "nyse")
+        self.placed = False
+
+    def on_schedule(self, name):
+        self.object_store.save("sched_fired", name)
+
+    def on_bar(self, bar):
+        if not self.placed:
+            self.placed = True
+            self.limit_order("AAPL", 10.0, 96.0, tag="resting_bid")
+            self.object_store.save("init", "yes")
+"#;
+    std::fs::write(proj_dir.join("main.py"), py_code).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "univ-mbatch-py".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "univ_mbatch_py".into(),
+            language: StrategyLanguage::Python,
+            entry_file: "main.py".into(),
+            description: "Trigger-predicted universal Python micro-batch parity test".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "aapl-mbatch-e2e".into(),
+            resolution: Resolution::Minute,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let run_with = |disable_batch: bool| {
+        let exec = ExecutionConfig {
+            initial_cash: 100_000.0,
+            enforce_reg_t_eod: true,
+            disable_ipc_batching: disable_batch,
+            ..ExecutionConfig::default()
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: ds.name.clone(),
+            parameters: HashMap::new(),
+            execution: exec,
+            risk: Some(RiskConfig::default()),
+            benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
+        };
+        let mut store = HashMap::new();
+        let rec = run_backtest(
+            None,
+            &proj,
+            &proj_dir,
+            &repo_root().join("runtime"),
+            &ds,
+            &events,
+            &req,
+            &mut store,
+            None,
+        )
+        .expect("run python micro-batch test");
+        assert!(rec.error.is_none(), "error: {:?}", rec.error);
+        (rec, store)
+    };
+
+    let (rec_batched, store_batched) = run_with(false);
+    let (rec_single, store_single) = run_with(true);
+
+    assert_eq!(rec_batched.fills.len(), 1);
+    assert_eq!(rec_batched.fills.len(), rec_single.fills.len());
+    assert_eq!(
+        rec_batched.metrics.final_equity,
+        rec_single.metrics.final_equity
+    );
+    assert_eq!(
+        serde_json::to_value(&rec_batched.equity_curve).unwrap(),
+        serde_json::to_value(&rec_single.equity_curve).unwrap()
+    );
+    assert_eq!(store_batched, store_single);
+    assert_eq!(store_batched.get("init").map(String::as_str), Some("yes"));
+    assert_eq!(
+        store_batched.get("sched_fired").map(String::as_str),
+        Some("morning_check")
+    );
+    assert!(
+        rec_batched.ipc_round_trips * 5 <= rec_single.ipc_round_trips,
+        "Expected >= 5x IPC round-trip reduction with trigger prediction (batched={}, single={})",
+        rec_batched.ipc_round_trips,
+        rec_single.ipc_round_trips
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

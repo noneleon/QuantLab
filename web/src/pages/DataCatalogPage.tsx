@@ -37,7 +37,9 @@ type PublicProvider =
   | "bybit_options"
   | "okx_options"
   | "deribit_options"
-  | "alpaca_options";
+  | "alpaca_options"
+  | "polygon"
+  | "databento";
 
 const PUBLIC_PRESETS: {
   label: string;
@@ -138,6 +140,22 @@ export function DataCatalogPage() {
     { id: string; label: string; provider: string }[]
   >([]);
   const [recCredProfile, setRecCredProfile] = useState("");
+  const [qSymbol, setQSymbol] = useState("");
+  const [qMinVol, setQMinVol] = useState("");
+  const [qMaxSpread, setQMaxSpread] = useState("");
+  const [qBusy, setQBusy] = useState(false);
+  const [qResult, setQResult] = useState<{
+    scanned_rows: number;
+    matched_rows: number;
+    summary: {
+      min_price: number | null;
+      max_price: number | null;
+      p50_price: number | null;
+      p95_price: number | null;
+      p95_spread_bps: number | null;
+    };
+    rows: Record<string, unknown>[];
+  } | null>(null);
   const [recStarting, setRecStarting] = useState(false);
   const [recBusyId, setRecBusyId] = useState<string | null>(null);
 
@@ -343,7 +361,12 @@ export function DataCatalogPage() {
               append_to_existing: appendFlag,
               include_actions: dlIncludeActions,
               credential_profile:
-                provider === "alpaca_options" && dlCredProfile ? dlCredProfile : undefined,
+                (provider === "alpaca_options" ||
+                  provider === "polygon" ||
+                  provider === "databento") &&
+                dlCredProfile
+                  ? dlCredProfile
+                  : undefined,
               run_id: runId,
             });
       notify(
@@ -809,19 +832,28 @@ export function DataCatalogPage() {
                 <option value="okx_options">OKX V5 Option Chain (Snapshot)</option>
                 <option value="deribit_options">Deribit Option Chain (Snapshot)</option>
                 <option value="alpaca_options">Alpaca US Option Chain (Snapshot)</option>
+                <option value="polygon">Polygon.io (US Equities / Crypto + Div/Split)</option>
+                <option value="databento">Databento (Historical API / Local DBN)</option>
               </select>
             </div>
-            {dlProvider === "alpaca_options" && (
+            {(dlProvider === "alpaca_options" ||
+              dlProvider === "polygon" ||
+              dlProvider === "databento") && (
               <div className="form-row">
-                <label>Alpaca Keyring Profile</label>
+                <label>Keyring Profile ({dlProvider})</label>
                 <select
-                  aria-label="Alpaca options credential profile"
+                  aria-label="Provider credential profile"
                   value={dlCredProfile}
                   onChange={(e) => setDlCredProfile(e.target.value)}
                 >
-                  <option value="">Env fallback (APCA_API_KEY_ID)</option>
+                  <option value="">Env fallback</option>
                   {recCredentials
-                    .filter((c) => c.provider.toLowerCase().includes("alpaca"))
+                    .filter((c) => {
+                      const p = c.provider.toLowerCase();
+                      if (dlProvider === "polygon") return p.includes("polygon");
+                      if (dlProvider === "databento") return p.includes("databento");
+                      return p.includes("alpaca");
+                    })
                     .map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.label} ({c.provider})
@@ -1685,6 +1717,70 @@ export function DataCatalogPage() {
               )}
 
               <FundamentalsPanel datasetName={selected.info.name} />
+
+              <div
+                className="card"
+                data-testid="parquet-query-panel"
+                style={{ marginTop: 12 }}
+              >
+                <div className="card-title">
+                  <span>Bounded Streaming Parquet Query</span>
+                  <button
+                    type="button"
+                    className="btn-sm btn-primary"
+                    disabled={qBusy}
+                    onClick={async () => {
+                      setQBusy(true);
+                      try {
+                        const res = await api.queryDataset(selected.info.name, {
+                          symbol: qSymbol.trim() || undefined,
+                          min_volume: qMinVol.trim() ? Number(qMinVol) : undefined,
+                          max_spread_bps: qMaxSpread.trim() ? Number(qMaxSpread) : undefined,
+                          limit: 100,
+                        });
+                        setQResult(res);
+                      } catch (e) {
+                        notify((e as Error).message, "err");
+                      } finally {
+                        setQBusy(false);
+                      }
+                    }}
+                  >
+                    {qBusy ? "Scanning..." : "Run Query"}
+                  </button>
+                </div>
+                <div className="grid-3" style={{ gap: 8 }}>
+                  <input
+                    aria-label="Query symbol filter"
+                    placeholder="Symbol (optional)"
+                    value={qSymbol}
+                    onChange={(e) => setQSymbol(e.target.value)}
+                  />
+                  <input
+                    aria-label="Query min volume"
+                    type="number"
+                    placeholder="Min volume"
+                    value={qMinVol}
+                    onChange={(e) => setQMinVol(e.target.value)}
+                  />
+                  <input
+                    aria-label="Query max spread bps"
+                    type="number"
+                    placeholder="Max spread (bps)"
+                    value={qMaxSpread}
+                    onChange={(e) => setQMaxSpread(e.target.value)}
+                  />
+                </div>
+                {qResult && (
+                  <div style={{ marginTop: 8, fontSize: 11.5 }} className="mono">
+                    Matched {qResult.matched_rows.toLocaleString()} /{" "}
+                    {qResult.scanned_rows.toLocaleString()} rows · Px P50{" "}
+                    {qResult.summary.p50_price?.toFixed(2) ?? "—"} · P95{" "}
+                    {qResult.summary.p95_price?.toFixed(2) ?? "—"} · Spread P95{" "}
+                    {qResult.summary.p95_spread_bps?.toFixed(2) ?? "—"} bps
+                  </div>
+                )}
+              </div>
 
               {/* L2 OrderBook Depth Ladder Preview (#14) */}
               {firstBook && (

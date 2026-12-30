@@ -42,10 +42,10 @@ pub use ibkr::{
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
-    compute_deflated_sharpe_ratio, run_optimization, run_optimization_with_control,
-    OptimizationMethod, OptimizationProgress, OptimizationRequest, OptimizationResult,
-    OptimizationTrial, ParamRange, WalkForwardFold, WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS,
-    MAX_SYNC_OPTIMIZATION_TRIALS,
+    build_cpcv_folds, compute_deflated_sharpe_ratio, run_optimization, run_optimization_streaming,
+    run_optimization_with_control, CpcvFoldData, OptimizationMethod, OptimizationProgress,
+    OptimizationRequest, OptimizationResult, OptimizationTrial, ParamRange, WalkForwardFold,
+    WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS, MAX_SYNC_OPTIMIZATION_TRIALS,
 };
 pub use paper::{
     AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,

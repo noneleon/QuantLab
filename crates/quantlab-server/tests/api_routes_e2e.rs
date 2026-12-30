@@ -1815,12 +1815,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.4.0
+    // 1. Verify /api/health advertises v3.5.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.4.0"),
-        "expected v3.4.0 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.5.0"),
+        "expected v3.5.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -3210,4 +3210,80 @@ fn on_bar(ctx, bar) {
         visible_ts.iter().any(|s| s.contains("1707955200000000000")),
         "Expected 2023-12-31 filing to become visible on 2024-02-15 after 2024-02-02 filed date: {visible_ts:?}"
     );
+}
+
+#[tokio::test]
+async fn v350_live_ops_eod_dedup_prometheus_metrics_and_tamper_evident_audit_chain_e2e() {
+    use chrono::TimeZone;
+
+    let srv = TestServer::spawn().await;
+
+    // 1. Schedule policy GET/PUT roundtrip.
+    let (st_sp, sp) = srv
+        .json_request(
+            Method::PUT,
+            "/api/settings/schedule",
+            Some(json!({
+                "enabled": true,
+                "exchange_calendar": "nyse",
+                "auto_reconcile_at_close": true,
+                "auto_start_minutes_before_open": 10
+            })),
+        )
+        .await;
+    assert_eq!(st_sp, StatusCode::OK, "schedule PUT failed: {sp}");
+    assert_eq!(sp["enabled"], true);
+
+    // 2. Prometheus /api/metrics returns valid OpenMetrics text exposition.
+    let (st_m, _, m_bytes) = srv
+        .raw_request(Method::GET, "/api/metrics", None, Vec::new(), true)
+        .await;
+    assert_eq!(st_m, StatusCode::OK);
+    let m_text = String::from_utf8_lossy(&m_bytes);
+    assert!(m_text.contains("quantlab_session_equity"));
+    assert!(m_text.contains("quantlab_oms_latency_us"));
+    assert!(m_text.contains("quantlab_python_pool_workers"));
+
+    // 3. Tamper-evident SHA-256 oms_audit_chain verification + tamper detection.
+    let sid = "audit-test-session";
+    let db = quantlab_server::db::PlatformDb::open(&srv.tmp_dir.join("data")).unwrap();
+    db.append_audit_event(sid, 1_000, "order_submitted", r#"{"qty":10}"#)
+        .unwrap();
+    db.append_audit_event(sid, 2_000, "order_filled", r#"{"price":100.5}"#)
+        .unwrap();
+
+    let (st_a, audit) = srv
+        .json_request(Method::GET, &format!("/api/paper/{sid}/audit-export"), None)
+        .await;
+    assert_eq!(st_a, StatusCode::OK, "audit export failed: {audit}");
+    assert_eq!(audit["chain_valid"], true);
+    assert_eq!(audit["entry_count"], 2);
+
+    // Simulate tampering directly in SQLite -> chain_valid must flip to false!
+    let db_path = srv.tmp_dir.join("data").join("quantlab.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE oms_audit_chain SET payload_json = '{\"qty\":9999}' WHERE session_id = ?1 AND event_kind = 'order_submitted'",
+            [sid],
+        )
+        .unwrap();
+    }
+    let (st_t, tampered) = srv
+        .json_request(Method::GET, &format!("/api/paper/{sid}/audit-export"), None)
+        .await;
+    assert_eq!(st_t, StatusCode::OK);
+    assert_eq!(
+        tampered["chain_valid"], false,
+        "Tampered SHA-256 audit chain MUST report chain_valid=false"
+    );
+
+    // 4. Verify persisted EOD summary dedup date helper across reopen.
+    let d1 = chrono::Utc
+        .with_ymd_and_hms(2026, 7, 6, 21, 0, 0)
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string();
+    db.set_last_eod_summary_date(&d1).unwrap();
+    assert_eq!(db.get_last_eod_summary_date().as_deref(), Some(d1.as_str()));
 }

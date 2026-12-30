@@ -86,6 +86,8 @@ pub struct BacktestRunRecord {
     pub plots: Vec<PlotPoint>,
     #[serde(default)]
     pub algo_orders: Vec<quantlab_core::ParentAlgoOrder>,
+    #[serde(default)]
+    pub ipc_round_trips: usize,
     /// Keys actually mutated via `StoreSet` during this run, so callers only UPSERT dirty keys
     /// instead of overwriting unrelated ObjectStore entries modified concurrently.
     #[serde(skip)]
@@ -524,6 +526,75 @@ where
     let mut next_idx: usize = 0;
     let mut pending_batch_commit_count: usize = 0;
     let mut batch_flushed_actions: Option<(usize, Vec<StrategyAction>)> = None;
+    let mut ipc_round_trips: usize = 0;
+
+    let order_could_trigger = |ord: &Order, ev: &MarketEvent, is_close_bar: bool| -> bool {
+        if ord.pending_cancel_ts_ns.is_some() {
+            return true;
+        }
+        if matches!(
+            ord.time_in_force,
+            quantlab_core::TimeInForce::Opg | quantlab_core::TimeInForce::Cls
+        ) || is_close_bar
+        {
+            return true;
+        }
+        let osym = ord.symbol.to_uppercase();
+        if ev.symbol().to_uppercase() != osym {
+            return false;
+        }
+        match ord.order_type {
+            quantlab_core::OrderType::Market | quantlab_core::OrderType::TrailingStop => true,
+            quantlab_core::OrderType::Limit => {
+                let Some(lim) = ord.limit_price else {
+                    return true;
+                };
+                match ev {
+                    MarketEvent::Bar(b) => match ord.side {
+                        quantlab_core::OrderSide::Buy => b.low <= lim + 1e-9,
+                        quantlab_core::OrderSide::Sell => b.high >= lim - 1e-9,
+                    },
+                    MarketEvent::Tick(t) => match ord.side {
+                        quantlab_core::OrderSide::Buy => {
+                            t.price <= lim + 1e-9 || (t.ask > 0.0 && t.ask <= lim + 1e-9)
+                        }
+                        quantlab_core::OrderSide::Sell => {
+                            t.price >= lim - 1e-9 || (t.bid > 0.0 && t.bid >= lim - 1e-9)
+                        }
+                    },
+                    MarketEvent::OrderBook(ob) => {
+                        let bb = ob.bids.first().map(|l| l.price).unwrap_or(0.0);
+                        let ba = ob.asks.first().map(|l| l.price).unwrap_or(0.0);
+                        match ord.side {
+                            quantlab_core::OrderSide::Buy => {
+                                (ba > 0.0 && ba <= lim + 1e-9) || (bb > 0.0 && bb <= lim + 1e-9)
+                            }
+                            quantlab_core::OrderSide::Sell => {
+                                (bb > 0.0 && bb >= lim - 1e-9) || (ba > 0.0 && ba >= lim - 1e-9)
+                            }
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            quantlab_core::OrderType::Stop | quantlab_core::OrderType::StopLimit => {
+                let Some(stp) = ord.stop_price else {
+                    return true;
+                };
+                match ev {
+                    MarketEvent::Bar(b) => match ord.side {
+                        quantlab_core::OrderSide::Buy => b.high >= stp - 1e-9,
+                        quantlab_core::OrderSide::Sell => b.low <= stp + 1e-9,
+                    },
+                    MarketEvent::Tick(t) => match ord.side {
+                        quantlab_core::OrderSide::Buy => t.price >= stp - 1e-9,
+                        quantlab_core::OrderSide::Sell => t.price <= stp + 1e-9,
+                    },
+                    _ => true,
+                }
+            }
+        }
+    };
 
     loop {
         let event_cow = if let Some(ev) = lookahead.pop_front() {
@@ -541,29 +612,45 @@ where
             (event_cow, true)
         } else if runtime.supports_batch_events()
             && !exec_cfg.disable_ipc_batching
-            && matcher.open_orders.is_empty()
             && !algo_scheduler.has_active()
             && !auto_hedger.is_enabled()
-            && schedules.is_empty()
-            && primitives.schedule_rules.is_empty()
-            && consolidators.is_empty()
             && primitives.universe_cfg.is_none()
             && primitives.onnx_bindings.is_empty()
-            && !exec_cfg.enforce_reg_t_eod
-            && portfolio.positions.keys().all(|s| {
-                portfolio.symbols.resolve(s).asset_class
-                    != quantlab_core::AssetClass::OptionContract
-            })
         {
             let first_ts = event_cow.ts_ns();
             let first_day = first_ts.div_euclid(86_400_000_000_000);
             let first_sym = event_cow.symbol().to_uppercase();
+            let opt_expiry_near = |ts: i64| -> bool {
+                portfolio.positions.keys().any(|s| {
+                    quantlab_core::parse_option_symbol(s)
+                        .is_some_and(|spec| ts >= spec.expiry_ts_ns)
+                })
+            };
+            let first_close = matcher.is_session_close_bar(first_ts);
+            let mut scratch_rules = primitives.schedule_rules.clone();
+            let mut scratch_cons = consolidators.clone();
+            let first_rule_fires = scratch_rules.iter_mut().any(|r| r.check_and_fire(first_ts));
+            let first_cons_fires =
+                !scratch_cons.is_empty() && !scratch_cons.on_event(event_cow.as_ref()).is_empty();
+            let first_sched_fires = schedules
+                .iter()
+                .any(|(period, _)| *period > 0 && idx.is_multiple_of(*period));
+            let first_order_triggers = matcher
+                .open_orders
+                .iter()
+                .any(|o| order_could_trigger(o, event_cow.as_ref(), first_close));
+
             let first_eligible = matches!(
                 event_cow.as_ref(),
                 MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
             ) && (ca_idx >= corporate_actions.len()
                 || corporate_actions[ca_idx].ts_ns > first_ts)
-                && !matcher.is_session_close_bar(first_ts)
+                && !first_close
+                && !opt_expiry_near(first_ts)
+                && !first_rule_fires
+                && !first_cons_fires
+                && !first_sched_fires
+                && !first_order_triggers
                 && primitives.is_in_universe(&first_sym)
                 && prev_utc_day.map(|d| d == first_day).unwrap_or(true);
 
@@ -585,13 +672,30 @@ where
                     let c_ts = cand.ts_ns();
                     let c_day = c_ts.div_euclid(86_400_000_000_000);
                     let c_sym = cand.symbol().to_uppercase();
+                    let c_idx = idx + batch.len();
+                    let c_close = matcher.is_session_close_bar(c_ts);
+                    let c_rule_fires = scratch_rules.iter_mut().any(|r| r.check_and_fire(c_ts));
+                    let c_cons_fires = !scratch_cons.is_empty()
+                        && !scratch_cons.on_event(cand.as_ref()).is_empty();
+                    let c_sched_fires = schedules
+                        .iter()
+                        .any(|(period, _)| *period > 0 && c_idx.is_multiple_of(*period));
+                    let c_order_triggers = matcher
+                        .open_orders
+                        .iter()
+                        .any(|o| order_could_trigger(o, cand.as_ref(), c_close));
                     let eligible = matches!(
                         cand.as_ref(),
                         MarketEvent::Bar(_) | MarketEvent::Tick(_) | MarketEvent::OrderBook(_)
                     ) && c_day == first_day
                         && (ca_idx >= corporate_actions.len()
                             || corporate_actions[ca_idx].ts_ns > c_ts)
-                        && !matcher.is_session_close_bar(c_ts)
+                        && !c_close
+                        && !opt_expiry_near(c_ts)
+                        && !c_rule_fires
+                        && !c_cons_fires
+                        && !c_sched_fires
+                        && !c_order_triggers
                         && primitives.is_in_universe(&c_sym);
                     if eligible {
                         batch.push(cand);
@@ -660,6 +764,7 @@ where
                     }
 
                     if build_ok && frames.len() == batch.len() {
+                        ipc_round_trips += 1;
                         let (actions, flushed_at) = runtime.send_batch_event_frames(&frames)?;
                         if let Some(k) = flushed_at {
                             batch_flushed_actions = Some((idx + k, actions));
@@ -1156,10 +1261,20 @@ where
             };
             if in_universe {
                 match event {
-                    MarketEvent::Bar(bar) => actions.extend(runtime.on_bar(bar, &view)?),
-                    MarketEvent::Tick(tick) => actions.extend(runtime.on_tick(tick, &view)?),
-                    MarketEvent::OrderBook(ob) => actions.extend(runtime.on_orderbook(ob, &view)?),
+                    MarketEvent::Bar(bar) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_bar(bar, &view)?)
+                    }
+                    MarketEvent::Tick(tick) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_tick(tick, &view)?)
+                    }
+                    MarketEvent::OrderBook(ob) => {
+                        ipc_round_trips += 1;
+                        actions.extend(runtime.on_orderbook(ob, &view)?)
+                    }
                     MarketEvent::OptionChain(ch) => {
+                        ipc_round_trips += 1;
                         actions.extend(runtime.on_option_chain(ch, &view)?)
                     }
                     MarketEvent::TradingHalt { .. } => {}
@@ -1502,6 +1617,7 @@ where
         },
         plots: downsample_slice(&plots, 3_000),
         algo_orders: algo_scheduler.snapshot(),
+        ipc_round_trips,
         dirty_object_store_keys: dirty_store_keys.into_iter().collect(),
     };
 

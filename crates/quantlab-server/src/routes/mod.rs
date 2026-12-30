@@ -123,6 +123,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
     Router::new()
         // System & Platform
         .route("/api/health", get(health))
+        .route("/api/metrics", get(prometheus_metrics))
         .route("/api/adapters", get(get_adapters))
         .route("/api/indicators", get(get_indicators))
         .route("/api/symbols/presets", get(get_symbol_presets))
@@ -145,9 +146,17 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             "/api/settings/alerts",
             get(get_alert_settings).put(put_alert_settings),
         )
+        .route(
+            "/api/settings/schedule",
+            get(get_schedule_policy).put(put_schedule_policy),
+        )
         .route("/api/alerts/test", post(send_test_alert))
         .route("/api/paper/archives", get(list_paper_archives))
         .route("/api/paper/{id}/reconcile", post(reconcile_paper_session))
+        .route(
+            "/api/paper/{id}/audit-export",
+            get(export_paper_audit_chain),
+        )
         // Strategy Projects (Dynamic, Zero Hardcoding)
         .route("/api/templates", get(list_templates))
         .route("/api/projects", get(list_projects).post(create_project))
@@ -319,7 +328,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.4.0 (WAL Recovery + Multi-Venue Router + Global Calendars/Tax-Lots/DRIP + Out-of-Core Parquet Streaming + PythonWorkerPool)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.5.0 (Meta-Portfolio WAL + SOR + Deribit/IBKR Options + SEC EDGAR PIT + Ledoit-Wolf/Barra + VaR/CVaR/AutoHedger + CPCV + Tamper-Evident Audit)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },

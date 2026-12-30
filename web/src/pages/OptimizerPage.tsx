@@ -84,9 +84,15 @@ export function OptimizerPage() {
   const [objective, setObjective] = useState("sharpe_ratio");
   const [maxTrials, setMaxTrials] = useState(27);
   const [wfEnabled, setWfEnabled] = useState(true);
-  const [wfMode, setWfMode] = useState<"single" | "rolling" | "anchored">("single");
+  const [wfMode, setWfMode] = useState<
+    "single" | "rolling" | "anchored" | "combinatorial_purged_cv"
+  >("single");
   const [wfWindows, setWfWindows] = useState(4);
   const [wfSplit, setWfSplit] = useState(0.7);
+  const [cpcvGroups, setCpcvGroups] = useState(6);
+  const [cpcvTestGroups, setCpcvTestGroups] = useState(2);
+  const [purgeBars, setPurgeBars] = useState(10);
+  const [embargoPct, setEmbargoPct] = useState(0.01);
   const [ranges, setRanges] = useState<ParamRange[]>([
     { name: "fast", min: 5, max: 20, step: 5, is_int: true },
     { name: "slow", min: 25, max: 55, step: 10, is_int: true },
@@ -235,7 +241,13 @@ export function OptimizerPage() {
         objective,
         walk_forward_split: wfEnabled ? wfSplit : null,
         walk_forward_mode: wfEnabled ? wfMode : "single",
-        walk_forward_windows: wfEnabled && wfMode !== "single" ? wfWindows : null,
+        walk_forward_windows:
+          wfEnabled && (wfMode === "rolling" || wfMode === "anchored") ? wfWindows : null,
+        cpcv_groups: wfEnabled && wfMode === "combinatorial_purged_cv" ? cpcvGroups : null,
+        cpcv_test_groups:
+          wfEnabled && wfMode === "combinatorial_purged_cv" ? cpcvTestGroups : null,
+        purge_bars: wfEnabled && wfMode === "combinatorial_purged_cv" ? purgeBars : null,
+        embargo_pct: wfEnabled && wfMode === "combinatorial_purged_cv" ? embargoPct : null,
         base_parameters: proj?.manifest.parameters ?? {},
         execution: DEFAULT_EXECUTION,
       });
@@ -412,14 +424,24 @@ export function OptimizerPage() {
               <div className="form-row">
                 <label>Walk-Forward Mode</label>
                 <select
+                  aria-label="Walk-Forward Mode"
                   value={wfMode}
                   onChange={(e) =>
-                    setWfMode(e.target.value as "single" | "rolling" | "anchored")
+                    setWfMode(
+                      e.target.value as
+                        | "single"
+                        | "rolling"
+                        | "anchored"
+                        | "combinatorial_purged_cv"
+                    )
                   }
                 >
                   <option value="single">Single Split (IS / OOS)</option>
                   <option value="rolling">Rolling Matrix (Multi-Fold)</option>
                   <option value="anchored">Anchored Matrix (Expanding IS)</option>
+                  <option value="combinatorial_purged_cv">
+                    Combinatorial Purged CV (CPCV)
+                  </option>
                 </select>
               </div>
               <div className="form-row">
@@ -428,9 +450,58 @@ export function OptimizerPage() {
                   type="number"
                   min={2}
                   max={10}
-                  disabled={wfMode === "single"}
+                  disabled={wfMode === "single" || wfMode === "combinatorial_purged_cv"}
                   value={wfWindows}
                   onChange={(e) => setWfWindows(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          )}
+          {wfEnabled && wfMode === "combinatorial_purged_cv" && (
+            <div className="grid-2" data-testid="cpcv-controls">
+              <div className="form-row">
+                <label>CPCV Groups (N)</label>
+                <input
+                  aria-label="CPCV Groups (N)"
+                  type="number"
+                  min={4}
+                  max={12}
+                  value={cpcvGroups}
+                  onChange={(e) => setCpcvGroups(Number(e.target.value) || 6)}
+                />
+              </div>
+              <div className="form-row">
+                <label>Test Groups (k)</label>
+                <input
+                  aria-label="CPCV Test Groups (k)"
+                  type="number"
+                  min={1}
+                  max={4}
+                  value={cpcvTestGroups}
+                  onChange={(e) => setCpcvTestGroups(Number(e.target.value) || 2)}
+                />
+              </div>
+              <div className="form-row">
+                <label>Purge Bars</label>
+                <input
+                  aria-label="CPCV Purge Bars"
+                  type="number"
+                  min={0}
+                  max={500}
+                  value={purgeBars}
+                  onChange={(e) => setPurgeBars(Number(e.target.value) || 0)}
+                />
+              </div>
+              <div className="form-row">
+                <label>Embargo Fraction</label>
+                <input
+                  aria-label="CPCV Embargo Fraction"
+                  type="number"
+                  step="0.005"
+                  min={0}
+                  max={0.25}
+                  value={embargoPct}
+                  onChange={(e) => setEmbargoPct(Number(e.target.value) || 0)}
                 />
               </div>
             </div>
@@ -729,6 +800,39 @@ export function OptimizerPage() {
                   </div>
                 )}
               </div>
+
+              {(activeResult.cpcv_path_count ?? 0) > 0 && (
+                <div
+                  className="card"
+                  data-testid="cpcv-summary"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 16,
+                    alignItems: "center",
+                    fontSize: 12,
+                  }}
+                >
+                  <strong>
+                    CPCV ({activeResult.cpcv_path_count} paths)
+                  </strong>
+                  <span className="mono">
+                    P10 {(activeResult.cpcv_oos_sharpe_p10 ?? 0).toFixed(2)}
+                  </span>
+                  <span className="mono">
+                    Median {(activeResult.cpcv_oos_sharpe_median ?? 0).toFixed(2)}
+                  </span>
+                  <span className="mono">
+                    P90 {(activeResult.cpcv_oos_sharpe_p90 ?? 0).toFixed(2)}
+                  </span>
+                  <span className="mono">
+                    PBO {((activeResult.pbo_estimate ?? 0) * 100).toFixed(1)}%
+                  </span>
+                  {activeResult.used_streaming && (
+                    <span className="badge badge-python">STREAMING PARQUET</span>
+                  )}
+                </div>
+              )}
 
               {activeResult.walk_forward_folds &&
                 activeResult.walk_forward_folds.length > 0 && (

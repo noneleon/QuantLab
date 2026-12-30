@@ -138,7 +138,17 @@ impl PlatformDb {
                 parent_id TEXT NOT NULL,
                 algo_state_json TEXT NOT NULL,
                 PRIMARY KEY (session_id, parent_id)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS oms_audit_chain (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                ts_ns INTEGER NOT NULL,
+                event_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                sha256_hash TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_audit_session_seq ON oms_audit_chain (session_id, seq);",
         )?;
         // Seamless idempotent migration for pre-v3.4.0.1 SQLite WAL databases.
         for ddl in [
@@ -767,6 +777,176 @@ impl quantlab_engine::LiveSessionJournal for PlatformDb {
             params![session_id],
         )?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AuditChainEntry {
+    pub seq: i64,
+    pub session_id: String,
+    pub ts_ns: i64,
+    pub event_kind: String,
+    pub payload_json: String,
+    pub prev_hash: String,
+    pub sha256_hash: String,
+}
+
+fn compute_audit_sha256(
+    prev_hash: &str,
+    session_id: &str,
+    ts_ns: i64,
+    event_kind: &str,
+    payload_json: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher
+        .update(format!("{prev_hash}|{session_id}|{ts_ns}|{event_kind}|{payload_json}").as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+impl PlatformDb {
+    pub fn get_setting_str(&self, key: &str) -> Option<String> {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+    }
+
+    pub fn set_setting_str(&self, key: &str, value: &str) -> Result<()> {
+        let json_val = serde_json::to_string(value)?;
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![key, json_val],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_last_eod_summary_date(&self) -> Option<String> {
+        self.get_setting_str("last_eod_summary_date")
+    }
+
+    pub fn set_last_eod_summary_date(&self, ymd: &str) -> Result<()> {
+        self.set_setting_str("last_eod_summary_date", ymd)
+    }
+
+    pub fn get_session_schedule_policy(&self) -> crate::live_ops::SessionSchedulePolicy {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = 'session_schedule_policy'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+    }
+
+    pub fn set_session_schedule_policy(
+        &self,
+        policy: &crate::live_ops::SessionSchedulePolicy,
+    ) -> Result<()> {
+        let json_val = serde_json::to_string(policy)?;
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('session_schedule_policy', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json_val],
+        )?;
+        Ok(())
+    }
+
+    /// Appends an immutable event to the per-session SHA-256 tamper-evident `oms_audit_chain`.
+    pub fn append_audit_event(
+        &self,
+        session_id: &str,
+        ts_ns: i64,
+        event_kind: &str,
+        payload_json: &str,
+    ) -> Result<AuditChainEntry> {
+        let conn = self.write_conn.lock();
+        let prev_hash: String = conn
+            .query_row(
+                "SELECT sha256_hash FROM oms_audit_chain WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "GENESIS".to_string());
+        let sha256_hash =
+            compute_audit_sha256(&prev_hash, session_id, ts_ns, event_kind, payload_json);
+        conn.execute(
+            "INSERT INTO oms_audit_chain (session_id, ts_ns, event_kind, payload_json, prev_hash, sha256_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                ts_ns,
+                event_kind,
+                payload_json,
+                prev_hash,
+                sha256_hash
+            ],
+        )?;
+        let seq = conn.last_insert_rowid();
+        Ok(AuditChainEntry {
+            seq,
+            session_id: session_id.to_string(),
+            ts_ns,
+            event_kind: event_kind.to_string(),
+            payload_json: payload_json.to_string(),
+            prev_hash,
+            sha256_hash,
+        })
+    }
+
+    /// Exports the per-session audit chain and cryptographically verifies every SHA-256 link.
+    pub fn export_audit_chain(&self, session_id: &str) -> Result<(Vec<AuditChainEntry>, bool)> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT seq, session_id, ts_ns, event_kind, payload_json, prev_hash, sha256_hash
+             FROM oms_audit_chain WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(AuditChainEntry {
+                seq: row.get(0)?,
+                session_id: row.get(1)?,
+                ts_ns: row.get(2)?,
+                event_kind: row.get(3)?,
+                payload_json: row.get(4)?,
+                prev_hash: row.get(5)?,
+                sha256_hash: row.get(6)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        let mut expected_prev = "GENESIS".to_string();
+        let mut valid = true;
+        for row in rows {
+            let e = row?;
+            let recomputed = compute_audit_sha256(
+                &e.prev_hash,
+                &e.session_id,
+                e.ts_ns,
+                &e.event_kind,
+                &e.payload_json,
+            );
+            if e.prev_hash != expected_prev || e.sha256_hash != recomputed {
+                valid = false;
+            }
+            expected_prev = e.sha256_hash.clone();
+            entries.push(e);
+        }
+        Ok((entries, valid))
     }
 }
 

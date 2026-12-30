@@ -217,7 +217,8 @@ export function PaperTradingPage() {
     venue === "binance_futures_live" ||
     venue === "bybit_live" ||
     venue === "okx_live" ||
-    venue === "alpaca_live";
+    venue === "alpaca_live" ||
+    venue === "deribit_live";
 
   const handleVenueChange = (nextVenue: ExecutionVenue) => {
     setVenue(nextVenue);
@@ -537,6 +538,25 @@ export function PaperTradingPage() {
               {reconciling ? "Reconciling..." : "Reconcile Against Backtest"}
             </button>
           )}
+          {live && (
+            <button
+              type="button"
+              aria-label="Export Tamper-Evident Audit Chain"
+              onClick={async () => {
+                try {
+                  const res = await api.exportAuditChain(live.id);
+                  notify(
+                    `Audit chain (${res.entry_count} entries): ${res.chain_valid ? "VERIFIED SHA-256" : "INTEGRITY MISMATCH"}`,
+                    res.chain_valid ? "ok" : "err"
+                  );
+                } catch (e) {
+                  notify((e as Error).message, "err");
+                }
+              }}
+            >
+              Audit Export
+            </button>
+          )}
           {live && !live.running && (
             <button
               className="btn-danger"
@@ -781,6 +801,8 @@ export function PaperTradingPage() {
               <option value="okx_live">OKX V5 — LIVE Mainnet</option>
               <option value="alpaca_paper">Alpaca US Equities — Paper</option>
               <option value="alpaca_live">Alpaca US Equities — LIVE Real-Money</option>
+              <option value="deribit_testnet">Deribit Options &amp; Perps — Testnet</option>
+              <option value="deribit_live">Deribit Options &amp; Perps — LIVE Mainnet</option>
             </select>
           </div>
 
@@ -1350,6 +1372,31 @@ export function PaperTradingPage() {
               fundingCash={live.portfolio.total_funding_cash}
               carryCost={live.portfolio.total_carry_cost}
             />
+          </div>
+
+          <div
+            data-testid="live-tail-risk-strip"
+            style={{
+              display: "flex",
+              gap: 10,
+              flexWrap: "wrap",
+              alignItems: "center",
+              marginBottom: 10,
+              fontSize: 11.5,
+            }}
+          >
+            <span className="badge badge-muted mono">
+              VaR 95%: {(live.portfolio.var_95_pct ?? 0).toFixed(2)}%
+            </span>
+            <span className="badge badge-warn mono">
+              VaR 99%: {(live.portfolio.var_99_pct ?? 0).toFixed(2)}%
+            </span>
+            <span className="badge badge-bad mono">
+              CVaR 99%: {(live.portfolio.cvar_99_pct ?? 0).toFixed(2)}%
+            </span>
+            <span className="badge badge-python mono">
+              Portfolio β: {(live.portfolio.portfolio_beta ?? 0).toFixed(2)}
+            </span>
           </div>
 
           {live.microstructure && (
