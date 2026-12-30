@@ -188,15 +188,33 @@ pub async fn execute_broker_action_queue(
         }
         match act.kind {
             StrategyActionKind::SubmitOrder { mut request } if allow_orders => {
-                request.symbol = resolve_venue_symbol(
-                    &request.symbol,
-                    request.venue.as_deref(),
-                    last_prices,
-                    portfolio,
-                );
+                let is_smart = request
+                    .venue
+                    .as_deref()
+                    .map(|v| v.trim().eq_ignore_ascii_case("SMART"))
+                    .unwrap_or(false);
+                if !is_smart {
+                    request.symbol = resolve_venue_symbol(
+                        &request.symbol,
+                        request.venue.as_deref(),
+                        last_prices,
+                        portfolio,
+                    );
+                }
                 let rpx = last_prices
                     .get(&request.symbol)
                     .copied()
+                    .or_else(|| {
+                        if is_smart {
+                            let (base, _) = quantlab_core::parse_qualified_symbol(&request.symbol);
+                            last_prices
+                                .iter()
+                                .find(|(k, _)| quantlab_core::parse_qualified_symbol(k).0 == base)
+                                .map(|(_, p)| *p)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or(default_ref_price);
                 if let Some(approved) = route_broker_order(
                     session_id,
@@ -211,16 +229,23 @@ pub async fn execute_broker_action_queue(
                     alerts,
                 ) {
                     let parent_hint = approved.parent_algo_id.clone();
-                    match adapter.submit_order(&approved, rpx).await {
-                        Ok(ord) => {
-                            if let Some(ref reason) = ord.reject_reason {
-                                emit_throttle_alert(alerts, session_id, reason);
+                    let submit_res = if is_smart {
+                        adapter.submit_smart_order(&approved, rpx).await
+                    } else {
+                        adapter.submit_order(&approved, rpx).await.map(|o| vec![o])
+                    };
+                    match submit_res {
+                        Ok(ords) => {
+                            for ord in ords {
+                                if let Some(ref reason) = ord.reject_reason {
+                                    emit_throttle_alert(alerts, session_id, reason);
+                                }
+                                if let Some(pid) = parent_hint.as_deref() {
+                                    algo_scheduler.register_child_order(pid, &ord.id);
+                                }
+                                algo_scheduler.on_child_order_update(&ord, ts_ns);
+                                push_broker_order_ring(ord, open_orders, recent_orders);
                             }
-                            if let Some(pid) = parent_hint.as_deref() {
-                                algo_scheduler.register_child_order(pid, &ord.id);
-                            }
-                            algo_scheduler.on_child_order_update(&ord, ts_ns);
-                            push_broker_order_ring(ord, open_orders, recent_orders);
                         }
                         Err(err) => logs.push(LogEntry {
                             ts_ns,
@@ -410,6 +435,74 @@ pub async fn execute_broker_action_queue(
                     risk.record_cancel();
                 }
                 open_orders.remove(&order_id);
+            }
+            StrategyActionKind::AmendOrder {
+                order_id,
+                new_limit_price,
+                new_quantity,
+            } if allow_orders => {
+                let existing = open_orders.get(&order_id).cloned();
+                let mut approved = true;
+                if let Some(ref ord) = existing {
+                    let eff_qty = new_quantity.unwrap_or(ord.quantity);
+                    let eff_px = new_limit_price.or(ord.limit_price);
+                    let mut check_req =
+                        OrderRequest::simple(ord.symbol.clone(), ord.side, ord.order_type, eff_qty);
+                    check_req.limit_price = eff_px;
+                    check_req.post_only = ord.post_only;
+                    check_req.time_in_force = ord.time_in_force;
+                    let rpx = eff_px
+                        .or_else(|| last_prices.get(&ord.symbol).copied())
+                        .unwrap_or(default_ref_price);
+                    let other_open: Vec<Order> = open_orders
+                        .values()
+                        .filter(|o| o.id != order_id)
+                        .cloned()
+                        .collect();
+                    let dec = risk.check_order_with_specs_at(
+                        &check_req,
+                        rpx,
+                        &snap,
+                        exec_cfg,
+                        &other_open,
+                        &portfolio.symbols,
+                        ts_ns,
+                    );
+                    if !dec.approved {
+                        approved = false;
+                        let reason = dec.reason.unwrap_or_else(|| "rejected".into());
+                        emit_throttle_alert(alerts, session_id, &reason);
+                        logs.push(LogEntry {
+                            ts_ns,
+                            level: "RISK".into(),
+                            message: format!("Blocked amend {order_id}: {reason}"),
+                        });
+                    }
+                }
+                if approved {
+                    match adapter
+                        .amend_order(&order_id, new_limit_price, new_quantity)
+                        .await
+                    {
+                        Ok(amended) => {
+                            if amended.id != order_id {
+                                open_orders.remove(&order_id);
+                            }
+                            if !amended.status.is_open() {
+                                open_orders.remove(&amended.id);
+                            }
+                            push_broker_order_ring(amended, open_orders, recent_orders);
+                        }
+                        Err(err) => logs.push(LogEntry {
+                            ts_ns,
+                            level: "WARN".into(),
+                            message: format!(
+                                "Broker amend_order error ({}) for {order_id}: {err}",
+                                adapter.venue().label()
+                            ),
+                        }),
+                    }
+                }
             }
             StrategyActionKind::CancelAll { symbol: s } => {
                 if s.is_none() {

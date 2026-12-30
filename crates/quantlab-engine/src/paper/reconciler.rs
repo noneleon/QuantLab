@@ -226,6 +226,7 @@ pub fn is_perp_venue_or_symbol(venue: ExecutionVenue, symbol: &str) -> bool {
                 | ExecutionVenue::OkxDemo
                 | ExecutionVenue::OkxLive
         )
+        || base.ends_with("-PERPETUAL")
         || base.ends_with("-SWAP")
         || base.ends_with("-PERP")
         || base.ends_with("PERP")

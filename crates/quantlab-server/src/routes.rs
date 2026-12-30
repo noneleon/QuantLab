@@ -3251,22 +3251,55 @@ async fn resume_paper_session(
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let sid = id.clone();
-    let (project, project_dir, store_map) = run_blocking(move || {
+    enum ResumeTarget {
+        Single(Box<quantlab_runtime::StrategyProject>, std::path::PathBuf),
+        Meta(Vec<(quantlab_runtime::StrategyProject, std::path::PathBuf)>),
+    }
+    let (target, store_map) = run_blocking(move || {
         let rec = st_bg
             .db
             .get_session(&sid)?
             .ok_or_else(|| anyhow::anyhow!("Persisted session not found: {sid}"))?;
-        let cfg: quantlab_engine::PersistedSessionConfig = serde_json::from_str(&rec.config_json)?;
-        let project = st_bg.projects.get_project(&cfg.deploy.project_id)?;
-        let project_dir = st_bg.projects.project_dir(&cfg.deploy.project_id)?;
         let store_map = st_bg.db.load_object_store_map()?;
-        Ok((project, project_dir, store_map))
+        match quantlab_engine::PersistedLiveConfig::from_json_compat(&rec.config_json)? {
+            quantlab_engine::PersistedLiveConfig::Single(cfg) => {
+                let project = st_bg.projects.get_project(&cfg.deploy.project_id)?;
+                let project_dir = st_bg.projects.project_dir(&cfg.deploy.project_id)?;
+                Ok((
+                    ResumeTarget::Single(Box::new(project), project_dir),
+                    store_map,
+                ))
+            }
+            quantlab_engine::PersistedLiveConfig::MetaPortfolio(mcfg) => {
+                let mut comps = Vec::with_capacity(mcfg.spec.components.len());
+                for c in &mcfg.spec.components {
+                    let project = st_bg.projects.get_project(&c.project_id)?;
+                    let project_dir = st_bg.projects.project_dir(&c.project_id)?;
+                    comps.push((project, project_dir));
+                }
+                Ok((ResumeTarget::Meta(comps), store_map))
+            }
+        }
     })
     .await?;
-    let snap = st
-        .paper
-        .resume_session(&id, project, project_dir, st.runtime_dir.clone(), store_map)
-        .await?;
+    let snap = match target {
+        ResumeTarget::Single(project, project_dir) => {
+            st.paper
+                .resume_session(
+                    &id,
+                    *project,
+                    project_dir,
+                    st.runtime_dir.clone(),
+                    store_map,
+                )
+                .await?
+        }
+        ResumeTarget::Meta(components) => {
+            st.paper
+                .resume_meta_portfolio_session(&id, components, st.runtime_dir.clone(), store_map)
+                .await?
+        }
+    };
     Ok(Json(json!(snap)))
 }
 

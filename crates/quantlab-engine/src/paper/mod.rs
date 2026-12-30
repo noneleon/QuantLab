@@ -7,23 +7,24 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use quantlab_core::{
-    now_ns, AssetClass, BarConsolidator, ConsolidatorRegistry, ExchangeCalendar, ExecutionConfig,
-    Fill, IndicatorRegistry, LatencyReport, LatencyTracker, LogEntry, MarketEvent,
-    MicrostructureRegistry, MicrostructureSnapshot, Order, OrderBookSnapshot, OrderRequest,
-    OrderSide, OrderStatus, OrderType, PortfolioSnapshot, Resolution, RiskConfig, StrategyAction,
+    now_ns, AssetClass, Bar, ConsolidatorRegistry, ExchangeCalendar, ExecutionConfig, Fill,
+    IndicatorRegistry, LatencyReport, LogEntry, MicrostructureSnapshot, Order, OrderBookSnapshot,
+    OrderSide, OrderType, PortfolioSnapshot, Resolution, RiskConfig, StrategyAction,
     StrategyActionKind, StrategyLanguage, SymbolPropertiesRegistry, Tick, TimeInForce,
 };
-use quantlab_runtime::{build_runtime, StrategyInitContext, StrategyProject, StrategyRuntime};
+use quantlab_runtime::{
+    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
-use crate::adapters::{LiveMarketPacket, MarketFeedSource};
+use crate::adapters::MarketFeedSource;
 use crate::alerting::{AlertDispatcher, AlertEvent, AlertSeverity};
 use crate::brokers::{
     build_api_broker_adapter_with_ws, BrokerAdapter, BrokerCredentials, IbkrTwsAdapter,
@@ -31,11 +32,9 @@ use crate::brokers::{
 };
 use crate::exec_algos::ExecAlgoScheduler;
 use crate::ibkr::{ExecutionVenue, IbkrConfig, IbkrTradingMode};
-use crate::matching::MatchingEngine;
 use crate::portfolio::PortfolioAccountant;
 use crate::primitives::SessionPrimitives;
 use crate::reconcile::{save_session_archive, LiveSessionArchive};
-use crate::risk::RiskGate;
 
 pub use dispatcher::{
     dispatch_live_order_event, evaluate_strategy_on_option_chain, evaluate_strategy_on_tick,
@@ -43,13 +42,14 @@ pub use dispatcher::{
 };
 pub use engine::{
     resolve_effective_feed, run_unified_session, spawn_public_market_feed,
-    spawn_public_market_feed_tagged, ExtraVenueFeedSpec, UnifiedSessionInputs,
+    spawn_public_market_feed_tagged, ExtraVenueFeedSpec, MetaSleeveRuntime, UnifiedSessionInputs,
 };
 pub(crate) use engine::{run_sim_tick_feed, synthesize_l2_book};
 pub use journal::{
     checkpoint_session, checkpoint_session_with_dedup, load_recovered_state,
     AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
-    LiveSessionStatus, OmsOrderJournalEntry, PersistedSessionConfig,
+    LiveSessionStatus, OmsOrderJournalEntry, PersistedLiveConfig, PersistedMetaPortfolioConfig,
+    PersistedSessionConfig,
 };
 pub use reconciler::{
     check_fill_slippage_guard, emit_throttle_alert, funding_bucket_8h, is_new_broker_fill,
@@ -234,18 +234,36 @@ pub enum PaperWsEvent {
     Log { session_id: String, entry: LogEntry },
 }
 
-struct MetaChildRuntime {
-    name: String,
-    symbol: String,
-    weight: f64,
-    resolution: Resolution,
-    runtime: Box<dyn StrategyRuntime>,
-    indicators: IndicatorRegistry,
-    consolidators: ConsolidatorRegistry,
-    primary_consolidators: HashMap<String, BarConsolidator>,
-    schedules: Vec<(usize, String)>,
-    primitives: SessionPrimitives,
-    primary_event_count: usize,
+struct NoopMetaRuntime;
+
+impl StrategyRuntime for NoopMetaRuntime {
+    fn language(&self) -> StrategyLanguage {
+        StrategyLanguage::Rhai
+    }
+    fn initialize(&mut self, _ctx: &mut StrategyInitContext<'_>) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
+    fn on_bar(
+        &mut self,
+        _bar: &Bar,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
+    fn on_tick(
+        &mut self,
+        _tick: &Tick,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
+    fn on_order_event(
+        &mut self,
+        _order: &Order,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Vec<StrategyAction>> {
+        Ok(Vec::new())
+    }
 }
 
 pub enum SessionCommand {
@@ -371,42 +389,94 @@ impl PaperEngineManager {
                 let _ = j.mark_session_status(&rec.session_id, LiveSessionStatus::Crashed);
                 rec.status = LiveSessionStatus::Crashed;
                 let recovered = load_recovered_state(j.as_ref(), &rec);
-                if let Ok(cfg) = serde_json::from_str::<PersistedSessionConfig>(&rec.config_json) {
-                    let lang = match cfg.language.as_str() {
-                        "python" => StrategyLanguage::Python,
-                        _ => StrategyLanguage::Rhai,
+                if let Ok(live_cfg) = PersistedLiveConfig::from_json_compat(&rec.config_json) {
+                    let (
+                        project_id,
+                        project_name,
+                        lang,
+                        symbol,
+                        venue,
+                        feed_source,
+                        resolution,
+                        tick_interval_ms,
+                        effective_exec,
+                        effective_risk,
+                        effective_params,
+                    ) = match live_cfg {
+                        PersistedLiveConfig::Single(cfg) => (
+                            cfg.deploy.project_id.clone(),
+                            cfg.project_name.clone(),
+                            match cfg.language.as_str() {
+                                "python" => StrategyLanguage::Python,
+                                _ => StrategyLanguage::Rhai,
+                            },
+                            cfg.deploy.symbol.clone(),
+                            cfg.venue,
+                            cfg.deploy.feed_source,
+                            cfg.deploy.resolution.unwrap_or(Resolution::Minute),
+                            cfg.deploy.tick_interval_ms,
+                            cfg.effective_execution,
+                            cfg.effective_risk,
+                            cfg.effective_parameters,
+                        ),
+                        PersistedLiveConfig::MetaPortfolio(mcfg) => {
+                            let syms: Vec<String> = mcfg
+                                .spec
+                                .components
+                                .iter()
+                                .map(|c| {
+                                    let s = c.symbol.trim().to_uppercase();
+                                    if s.is_empty() {
+                                        "SPY".into()
+                                    } else {
+                                        s
+                                    }
+                                })
+                                .collect();
+                            (
+                                mcfg.spec.id.clone(),
+                                format!("Meta: {}", mcfg.spec.name),
+                                StrategyLanguage::Rhai,
+                                syms.join(","),
+                                mcfg.venue,
+                                mcfg.spec.feed_source,
+                                Resolution::Minute,
+                                150,
+                                mcfg.effective_execution,
+                                mcfg.effective_risk,
+                                HashMap::new(),
+                            )
+                        }
                     };
                     let portfolio_snap = recovered.portfolio_snapshot.unwrap_or_else(|| {
-                        let syms = SymbolPropertiesRegistry::new(
-                            &cfg.effective_execution.base_currency,
-                            None,
-                        );
+                        let syms =
+                            SymbolPropertiesRegistry::new(&effective_exec.base_currency, None);
                         PortfolioAccountant::with_config(
-                            cfg.effective_execution.initial_cash,
-                            cfg.effective_execution.account_type,
+                            effective_exec.initial_cash,
+                            effective_exec.account_type,
                             syms,
                         )
                         .snapshot(now_ns())
                     });
                     let init_snap = PaperSessionSnapshot {
                         id: rec.session_id.clone(),
-                        project_id: cfg.deploy.project_id.clone(),
-                        project_name: cfg.project_name.clone(),
+                        project_id,
+                        project_name,
                         language: lang,
-                        symbol: cfg.deploy.symbol.clone(),
-                        execution_venue: cfg.venue,
-                        feed_source: cfg.deploy.feed_source,
-                        resolution: cfg.deploy.resolution.unwrap_or(Resolution::Minute),
-                        tick_interval_ms: cfg.deploy.tick_interval_ms,
+                        symbol,
+                        execution_venue: venue,
+                        feed_source,
+                        resolution,
+                        tick_interval_ms,
                         running: false,
-                        kill_switch_active: cfg.effective_risk.kill_switch_active,
+                        kill_switch_active: effective_risk.kill_switch_active,
                         broker_connected: false,
                         broker_account: None,
                         broker_endpoint: None,
                         broker_server_version: None,
                         recovered_from_crash: true,
                         persisted_status: Some(LiveSessionStatus::Crashed),
-                        risk_config: cfg.effective_risk.clone(),
+                        risk_config: effective_risk,
                         portfolio: portfolio_snap,
                         last_tick: None,
                         orderbook: None,
@@ -440,8 +510,8 @@ impl PaperEngineManager {
                         LiveSessionHandle {
                             snapshot: Arc::new(RwLock::new(init_snap)),
                             archived_ticks: Arc::new(RwLock::new(Vec::new())),
-                            deploy_exec: cfg.effective_execution,
-                            deploy_params: cfg.effective_parameters,
+                            deploy_exec: effective_exec,
+                            deploy_params: effective_params,
                             cmd_tx,
                             stop_tx,
                             ws_tx,
@@ -577,7 +647,14 @@ impl PaperEngineManager {
         let rec = j
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("Persisted session not found: {session_id}"))?;
-        let cfg: PersistedSessionConfig = serde_json::from_str(&rec.config_json)?;
+        let cfg = match PersistedLiveConfig::from_json_compat(&rec.config_json)? {
+            PersistedLiveConfig::Single(c) => c,
+            PersistedLiveConfig::MetaPortfolio(_) => {
+                return Err(anyhow!(
+                    "Session {session_id} is a Meta-Portfolio; call resume_meta_portfolio_session"
+                ));
+            }
+        };
         let mut req = cfg.deploy;
         req.execution = cfg.effective_execution;
         req.risk = Some(cfg.effective_risk);
@@ -593,6 +670,44 @@ impl PaperEngineManager {
         .await
     }
 
+    /// Resumes a crashed or stopped Meta-Portfolio session from SQLite WAL via `run_unified_session`.
+    pub async fn resume_meta_portfolio_session(
+        &self,
+        session_id: &str,
+        components: Vec<(StrategyProject, PathBuf)>,
+        runtime_dir: PathBuf,
+        initial_object_store: HashMap<String, String>,
+    ) -> Result<PaperSessionSnapshot> {
+        let j = self
+            .journal
+            .as_ref()
+            .ok_or_else(|| anyhow!("No durable session journal configured"))?;
+        let rec = j
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("Persisted session not found: {session_id}"))?;
+        let mcfg = match PersistedLiveConfig::from_json_compat(&rec.config_json)? {
+            PersistedLiveConfig::MetaPortfolio(m) => m,
+            PersistedLiveConfig::Single(_) => {
+                return Err(anyhow!(
+                    "Session {session_id} is a single-strategy session; call resume_session"
+                ));
+            }
+        };
+        let mut spec = mcfg.spec;
+        spec.execution = mcfg.effective_execution;
+        spec.risk = Some(mcfg.effective_risk.clone());
+        self.deploy_meta_portfolio_internal(
+            Some((rec, j.clone())),
+            spec,
+            components,
+            runtime_dir,
+            initial_object_store,
+            mcfg.effective_risk,
+            true,
+        )
+        .await
+    }
+
     /// Connects to the persisted session's venue, cancels all orphan open orders, flattens open
     /// positions, and marks the session cleanly `Stopped`.
     pub async fn flatten_orphan_session(&self, session_id: &str) -> Result<PaperSessionSnapshot> {
@@ -603,7 +718,25 @@ impl PaperEngineManager {
         let rec = j
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("Persisted session not found: {session_id}"))?;
-        let cfg: PersistedSessionConfig = serde_json::from_str(&rec.config_json)?;
+        let (venue, ibkr_cfg, cred_profile, arm_live, rest_override, ws_override) =
+            match PersistedLiveConfig::from_json_compat(&rec.config_json)? {
+                PersistedLiveConfig::Single(cfg) => (
+                    cfg.venue,
+                    cfg.deploy.ibkr,
+                    cfg.deploy.credential_profile,
+                    cfg.deploy.arm_live_trading,
+                    cfg.deploy.broker_endpoint_override,
+                    cfg.deploy.ws_endpoint_override,
+                ),
+                PersistedLiveConfig::MetaPortfolio(mcfg) => (
+                    mcfg.venue,
+                    mcfg.spec.ibkr,
+                    mcfg.spec.credential_profile,
+                    mcfg.spec.arm_live_trading,
+                    mcfg.spec.broker_endpoint_override,
+                    mcfg.spec.ws_endpoint_override,
+                ),
+            };
         let recovered = load_recovered_state(j.as_ref(), &rec);
         let mut logs = vec![LogEntry {
             ts_ns: now_ns(),
@@ -612,8 +745,8 @@ impl PaperEngineManager {
         }];
         let mut portfolio_snap = recovered.portfolio_snapshot;
 
-        if cfg.venue.is_ibkr() {
-            let mut adapter = IbkrTwsAdapter::new(cfg.venue, cfg.deploy.ibkr.clone());
+        if venue.is_ibkr() {
+            let mut adapter = IbkrTwsAdapter::new(venue, ibkr_cfg);
             adapter.connect().await?;
             if let Some(ref acct) = recovered.account_snapshot {
                 adapter.restore_account_state(acct, &recovered.open_orders);
@@ -626,13 +759,13 @@ impl PaperEngineManager {
                 }
             }
             let _ = adapter.disconnect().await;
-        } else if cfg.venue.requires_credentials() {
+        } else if venue.requires_credentials() {
             let mut adapter = build_api_broker_adapter_with_ws(
-                cfg.venue,
-                cfg.deploy.credential_profile.as_deref(),
-                cfg.deploy.arm_live_trading,
-                cfg.deploy.broker_endpoint_override.as_deref(),
-                cfg.deploy.ws_endpoint_override.as_deref(),
+                venue,
+                cred_profile.as_deref(),
+                arm_live,
+                rest_override.as_deref(),
+                ws_override.as_deref(),
                 self.allow_loopback_overrides,
                 &self.vault,
             )?;
@@ -1201,7 +1334,7 @@ impl PaperEngineManager {
             });
         }
 
-        let persisted_cfg = PersistedSessionConfig {
+        let persisted_cfg = PersistedLiveConfig::Single(PersistedSessionConfig {
             deploy: req.clone(),
             effective_execution: exec_cfg.clone(),
             effective_risk: risk_cfg.clone(),
@@ -1209,7 +1342,7 @@ impl PaperEngineManager {
             venue,
             project_name: project.manifest.name.clone(),
             language: project.manifest.language.as_str().to_string(),
-        };
+        });
         let journal_config_json =
             serde_json::to_string(&persisted_cfg).unwrap_or_else(|_| "{}".into());
 
@@ -1276,6 +1409,7 @@ impl PaperEngineManager {
         tokio::spawn(run_unified_session(UnifiedSessionInputs {
             session_id: id,
             symbol: primary_symbol,
+            extra_symbols: Vec::new(),
             primary_alias: primary_alias_opt,
             extra_feed_specs,
             feed_source: effective_feed,
@@ -1285,12 +1419,14 @@ impl PaperEngineManager {
             start_price: req.start_price.max(0.01),
             adapter,
             alpaca_creds,
+            ibkr_opt_cfg: (venue.is_ibkr() && req.capture_option_chain).then_some(ibkr_cfg),
             capture_option_chain: req.capture_option_chain,
             option_chain_provider: req.option_chain_provider.clone(),
             option_chain_interval_secs: req.option_chain_interval_secs,
             option_chain_endpoint_override: req.option_chain_endpoint_override.clone(),
             allow_loopback_overrides,
             runtime,
+            meta_sleeves: Vec::new(),
             indicators,
             consolidators,
             primitives,
@@ -1332,15 +1468,42 @@ impl PaperEngineManager {
         initial_object_store: HashMap<String, String>,
         default_risk: RiskConfig,
     ) -> Result<PaperSessionSnapshot> {
+        self.deploy_meta_portfolio_internal(
+            None,
+            spec,
+            components,
+            runtime_dir,
+            initial_object_store,
+            default_risk,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deploy_meta_portfolio_internal(
+        &self,
+        recovery: Option<(LiveSessionRecord, Arc<dyn LiveSessionJournal>)>,
+        spec: crate::portfolio_lab::MetaPortfolioSpec,
+        components: Vec<(StrategyProject, PathBuf)>,
+        runtime_dir: PathBuf,
+        initial_object_store: HashMap<String, String>,
+        default_risk: RiskConfig,
+        is_recovery: bool,
+    ) -> Result<PaperSessionSnapshot> {
         if spec.components.is_empty() || components.len() != spec.components.len() {
             return Err(anyhow!(
                 "Meta-portfolio requires matching component specs and loaded projects"
             ));
         }
+        let existing_id = recovery.as_ref().map(|(r, _)| r.session_id.clone());
         let active_count = self
             .sessions
             .iter()
-            .filter(|e| e.value().snapshot.read().running)
+            .filter(|e| {
+                e.value().snapshot.read().running
+                    && existing_id.as_deref() != Some(e.key().as_str())
+            })
             .count();
         if active_count >= self.max_active_sessions {
             return Err(anyhow!(
@@ -1351,11 +1514,12 @@ impl PaperEngineManager {
         }
 
         let venue = spec.execution_venue;
-        let effective_feed = resolve_effective_feed(
-            venue,
-            spec.feed_source,
-            spec.feed_source != MarketFeedSource::SimulatedTick,
-        )?;
+        let explicit_feed = spec.feed_source != MarketFeedSource::SimulatedTick
+            || (!venue.is_live()
+                && self.allow_loopback_overrides
+                && (spec.broker_endpoint_override.is_some()
+                    || spec.ws_endpoint_override.is_some()));
+        let effective_feed = resolve_effective_feed(venue, spec.feed_source, explicit_feed)?;
 
         let mut ibkr_cfg = spec.ibkr.clone();
         if venue.is_ibkr() {
@@ -1392,64 +1556,84 @@ impl PaperEngineManager {
             }
         }
 
-        let mut connected_broker: Option<(
-            Box<dyn BrokerAdapter>,
-            crate::brokers::BrokerAccountSnapshot,
-        )> = None;
-        let mut alpaca_creds: Option<BrokerCredentials> = None;
-        if venue.is_ibkr() {
-            let mut adapter = crate::brokers::IbkrTwsAdapter::new(venue, ibkr_cfg.clone());
-            let mut acct = adapter.connect().await?;
-            // Attempt an initial best-effort balance/position sync; continue cleanly if single-socket mock TWS declines a second connection.
-            if let Ok(rec) = adapter.reconcile().await {
-                acct = rec.account;
-            }
-            adapter
-                .subscribe_market_data(&unique_symbols_pre, false)
-                .await?;
-            connected_broker = Some((Box::new(adapter), acct));
-        } else if venue.requires_credentials() {
-            if matches!(
-                venue,
-                ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive
-            ) {
-                if let Some(pid) = spec
-                    .credential_profile
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    alpaca_creds = self.vault.load_broker_credentials(pid).ok();
-                }
-            }
-            let mut adapter = build_api_broker_adapter_with_ws(
-                venue,
-                spec.credential_profile.as_deref(),
-                spec.arm_live_trading,
-                spec.broker_endpoint_override.as_deref(),
-                spec.ws_endpoint_override.as_deref(),
-                self.allow_loopback_overrides,
-                &self.vault,
-            )?;
-            let acct = adapter.connect().await?;
-            connected_broker = Some((adapter, acct));
-        }
-
-        let id = Uuid::new_v4().to_string();
         let mut exec_cfg = spec.execution.normalized();
         exec_cfg.initial_cash = spec.initial_capital.max(100.0);
-        if let Some((_, ref acct)) = connected_broker {
-            if acct.equity > 0.0 {
-                exec_cfg.initial_cash = acct.equity;
-            }
-        }
         let risk_cfg = spec.risk.clone().unwrap_or(default_risk);
-        let mut unique_symbols: Vec<String> = Vec::new();
-        let mut children: Vec<MetaChildRuntime> = Vec::with_capacity(components.len());
+        let symbol_specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
         let default_cal = match venue {
             ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive => ExchangeCalendar::Nyse,
             _ => ExchangeCalendar::Crypto24x7,
         };
+
+        let mut alpaca_creds: Option<BrokerCredentials> = None;
+        let (mut adapter, broker_connected, broker_account, broker_endpoint, acct_opt) =
+            if venue.is_ibkr() {
+                let mut ib = crate::brokers::IbkrTwsAdapter::new(venue, ibkr_cfg.clone());
+                let mut acct = ib.connect().await?;
+                if let Ok(rec) = ib.reconcile().await {
+                    acct = rec.account;
+                }
+                ib.subscribe_market_data(&unique_symbols_pre, false).await?;
+                let ep = ib.endpoint();
+                let aid = acct.account_id.clone();
+                (
+                    Box::new(ib) as Box<dyn BrokerAdapter>,
+                    true,
+                    Some(aid),
+                    Some(ep),
+                    Some(acct),
+                )
+            } else if venue.requires_credentials() {
+                if matches!(
+                    venue,
+                    ExecutionVenue::AlpacaPaper | ExecutionVenue::AlpacaLive
+                ) {
+                    if let Some(pid) = spec
+                        .credential_profile
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        alpaca_creds = self.vault.load_broker_credentials(pid).ok();
+                    }
+                }
+                let mut api = build_api_broker_adapter_with_ws(
+                    venue,
+                    spec.credential_profile.as_deref(),
+                    spec.arm_live_trading,
+                    spec.broker_endpoint_override.as_deref(),
+                    spec.ws_endpoint_override.as_deref(),
+                    self.allow_loopback_overrides,
+                    &self.vault,
+                )?;
+                let acct = api.connect().await?;
+                let ep = api.endpoint();
+                let aid = acct.account_id.clone();
+                (api, true, Some(aid), Some(ep), Some(acct))
+            } else {
+                let local = crate::brokers::LocalPaperAdapter::with_symbol_properties(
+                    exec_cfg.clone(),
+                    risk_cfg.clone(),
+                    symbol_specs.clone(),
+                );
+                (
+                    Box::new(local) as Box<dyn BrokerAdapter>,
+                    false,
+                    Some(format!("META-{}", &spec.id[..spec.id.len().min(8)])),
+                    None,
+                    None,
+                )
+            };
+
+        if let Some(ref acct) = acct_opt {
+            if acct.equity > 0.0 {
+                exec_cfg.initial_cash = acct.equity;
+            }
+        }
+
+        let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut unique_symbols: Vec<String> = Vec::new();
+        let mut sleeves: Vec<MetaSleeveRuntime> = Vec::with_capacity(components.len());
 
         for (comp_spec, (project, project_dir)) in spec.components.iter().zip(components) {
             let mut merged_params: HashMap<String, Value> = project
@@ -1470,6 +1654,9 @@ impl PaperEngineManager {
             if !unique_symbols.contains(&sym) {
                 unique_symbols.push(sym.clone());
             }
+            merged_params
+                .entry("symbol".into())
+                .or_insert_with(|| Value::String(sym.clone()));
             let mut runtime =
                 build_runtime(&project, &project_dir, &runtime_dir, merged_params.clone())?;
             let mut indicators = IndicatorRegistry::new();
@@ -1493,7 +1680,7 @@ impl PaperEngineManager {
             }
             consolidators.set_calendar(primitives.active_calendar);
             indicators.set_calendar(primitives.active_calendar);
-            children.push(MetaChildRuntime {
+            sleeves.push(MetaSleeveRuntime {
                 name: project.manifest.name.clone(),
                 symbol: sym,
                 weight: comp_spec.weight.max(0.0),
@@ -1508,46 +1695,116 @@ impl PaperEngineManager {
             });
         }
 
-        let symbol_label = unique_symbols.join(",");
-        let (broker_connected, broker_account, broker_endpoint) =
-            if let Some((ref adapter, ref acct)) = connected_broker {
-                (
-                    true,
-                    Some(acct.account_id.clone()),
-                    Some(adapter.endpoint()),
-                )
-            } else {
-                (
-                    false,
-                    Some(format!("META-{}", &spec.id[..spec.id.len().min(8)])),
-                    None,
-                )
-            };
-        let init_cash = connected_broker
-            .as_ref()
-            .map(|(_, a)| a.cash)
-            .unwrap_or(exec_cfg.initial_cash);
-        let init_positions = connected_broker
-            .as_ref()
-            .map(|(_, a)| a.positions.clone())
-            .unwrap_or_default();
-        let init_portfolio = PortfolioSnapshot {
+        let mut portfolio = PortfolioAccountant::with_config(
+            exec_cfg.initial_cash,
+            exec_cfg.account_type,
+            symbol_specs,
+        )
+        .with_fx_options(
+            exec_cfg.auto_fx_sweep,
+            exec_cfg.fx_spread_bps,
+            exec_cfg.fx_borrow_apr_bps,
+        )
+        .with_tax_and_dividend_options(
+            exec_cfg.tax_lot_method,
+            exec_cfg.enable_wash_sale_tracking,
+            exec_cfg.enable_drip,
+            exec_cfg.dividend_withholding_tax_rate,
+        )
+        .with_equity_rules(
+            default_cal,
+            exec_cfg.enforce_t1_settlement,
+            exec_cfg.allow_unsettled_buys,
+            exec_cfg.enforce_gfv_block,
+            exec_cfg.enforce_pdt,
+        );
+        if let Some(ref acct) = acct_opt {
+            if !acct.cash_balances.is_empty() {
+                portfolio.reset_cash_balances(acct.cash_balances.clone());
+            } else if acct.cash.is_finite() {
+                portfolio.set_base_cash(acct.cash);
+            }
+            portfolio.positions = acct.positions.clone();
+        }
+
+        let mut logs = vec![LogEntry {
             ts_ns: now_ns(),
-            cash: init_cash,
-            equity: exec_cfg.initial_cash,
-            holdings_value: 0.0,
-            unrealized_pnl: 0.0,
-            realized_pnl: 0.0,
-            total_fees: 0.0,
-            positions: init_positions.clone(),
-            ..Default::default()
-        };
+            level: "INFO".into(),
+            message: format!(
+                "Deployed Meta-Portfolio '{}' with {} sleeve(s) on {:?} ({:?}), capital=${:.2}",
+                spec.name,
+                sleeves.len(),
+                venue,
+                effective_feed,
+                exec_cfg.initial_cash
+            ),
+        }];
+        let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
+        let mut initial_risk_state = None;
+        let mut initial_open_orders = Vec::new();
+        let mut initial_session_start_ts_ns = None;
+        let mut initial_seen_fill_ids = HashSet::new();
+        let mut initial_seen_fallback_keys = HashSet::new();
+        let mut started_at = chrono::Utc::now().to_rfc3339();
+
+        if let Some((ref rec, ref j)) = recovery {
+            started_at = rec.started_at.clone();
+            let rec_st = load_recovered_state(j.as_ref(), rec);
+            if let Some(ref ps) = rec_st.portfolio_snapshot {
+                if !ps.cash_balances.is_empty() {
+                    portfolio.reset_cash_balances(ps.cash_balances.clone());
+                } else {
+                    portfolio.set_base_cash(ps.cash);
+                }
+                portfolio.positions = ps.positions.clone();
+            }
+            if let Some(ref acct) = rec_st.account_snapshot {
+                adapter.restore_account_state(acct, &rec_st.open_orders);
+            }
+            if !rec_st.deferred_brackets.is_empty() {
+                let _ = adapter.restore_deferred_brackets(&rec_st.deferred_brackets);
+            }
+            initial_risk_state = rec_st.risk_state;
+            initial_open_orders = rec_st.open_orders;
+            initial_session_start_ts_ns =
+                (rec_st.session_start_ts_ns > 0).then_some(rec_st.session_start_ts_ns);
+            initial_seen_fill_ids = rec_st.seen_fill_ids;
+            initial_seen_fallback_keys = rec_st.seen_fallback_keys;
+            algo_scheduler.restore_state(rec_st.algo_state);
+            logs.push(LogEntry {
+                ts_ns: now_ns(),
+                level: "INFO".into(),
+                message: format!(
+                    "Recovered Meta-Portfolio {id} from WAL ({} open order(s), {} algo schedule(s), {} seen fill(s)).",
+                    initial_open_orders.len(),
+                    algo_scheduler.snapshot().len(),
+                    initial_seen_fill_ids.len()
+                ),
+            });
+        }
+
+        let persisted_cfg = PersistedLiveConfig::MetaPortfolio(PersistedMetaPortfolioConfig {
+            spec: spec.clone(),
+            effective_execution: exec_cfg.clone(),
+            effective_risk: risk_cfg.clone(),
+            venue,
+        });
+        let journal_config_json =
+            serde_json::to_string(&persisted_cfg).unwrap_or_else(|_| "{}".into());
+
+        let symbol_label = unique_symbols.join(",");
+        let primary_symbol = unique_symbols
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "SPY".into());
+        let extra_symbols: Vec<String> = unique_symbols.into_iter().skip(1).collect();
+
         let init_snap = PaperSessionSnapshot {
             id: id.clone(),
             project_id: spec.id.clone(),
             project_name: format!("Meta: {}", spec.name),
             language: StrategyLanguage::Rhai,
-            symbol: symbol_label.clone(),
+            symbol: symbol_label,
             execution_venue: venue,
             feed_source: effective_feed,
             resolution: Resolution::Minute,
@@ -1558,38 +1815,27 @@ impl PaperEngineManager {
             broker_account,
             broker_endpoint,
             broker_server_version: None,
-            recovered_from_crash: false,
+            recovered_from_crash: is_recovery,
             persisted_status: Some(LiveSessionStatus::Running),
             risk_config: risk_cfg.clone(),
-            portfolio: init_portfolio,
+            portfolio: portfolio.snapshot(now_ns()),
             last_tick: None,
             orderbook: None,
             microstructure: None,
-            open_orders: Vec::new(),
+            open_orders: initial_open_orders.clone(),
             recent_orders: Vec::new(),
             recent_fills: Vec::new(),
-            algo_orders: Vec::new(),
-            logs: vec![LogEntry {
-                ts_ns: now_ns(),
-                level: "INFO".into(),
-                message: format!(
-                    "Deployed Meta-Portfolio '{}' with {} sleeve(s) on {} [feed={:?}, capital=${:.2}, symbols={symbol_label}]",
-                    spec.name,
-                    children.len(),
-                    venue.label(),
-                    effective_feed,
-                    exec_cfg.initial_cash
-                ),
-            }],
+            algo_orders: algo_scheduler.snapshot(),
+            logs: logs.clone(),
             latency: LatencyReport::default(),
             ticks_processed: 0,
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: started_at.clone(),
         };
 
         let snap_arc = Arc::new(RwLock::new(init_snap.clone()));
         let archived_ticks = Arc::new(RwLock::new(Vec::new()));
         let (ws_tx, _) = broadcast::channel::<PaperWsEvent>(256);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(128);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(128);
         let (stop_tx, stop_rx) = watch::channel(false);
 
         self.sessions.insert(
@@ -1609,942 +1855,58 @@ impl PaperEngineManager {
         let alerts = self.alert_dispatcher.clone();
         let journal = self.journal.clone();
         let reconcile_interval = self.reconcile_interval;
-        let sid = id.clone();
-        let meta_started_at = init_snap.created_at.clone();
-        let meta_cfg_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+        let allow_loopback_overrides = self.allow_loopback_overrides;
 
-        tokio::spawn(async move {
-            let (pkt_tx, mut pkt_rx) = mpsc::channel::<LiveMarketPacket>(512);
-            let ibkr_pkt_tx = if venue.is_ibkr() {
-                Some(pkt_tx.clone())
-            } else {
-                for (i, sym) in unique_symbols.iter().enumerate() {
-                    let start_px = 100.0 + (i as f64) * 50.0;
-                    spawn_public_market_feed(
-                        effective_feed,
-                        venue,
-                        sym.clone(),
-                        start_px,
-                        150,
-                        alpaca_creds.clone(),
-                        pkt_tx.clone(),
-                        stop_rx.clone(),
-                    );
-                }
-                None
-            };
-            drop(pkt_tx);
-
-            let symbol_specs = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
-            let mut portfolio = PortfolioAccountant::with_config(
-                exec_cfg.initial_cash,
-                exec_cfg.account_type,
-                symbol_specs.clone(),
-            )
-            .with_fx_options(
-                exec_cfg.auto_fx_sweep,
-                exec_cfg.fx_spread_bps,
-                exec_cfg.fx_borrow_apr_bps,
-            )
-            .with_equity_rules(
-                ExchangeCalendar::Nyse,
-                exec_cfg.enforce_t1_settlement,
-                exec_cfg.allow_unsettled_buys,
-                exec_cfg.enforce_gfv_block,
-                exec_cfg.enforce_pdt,
-            );
-            if let Some((_, ref acct)) = connected_broker {
-                if !acct.cash_balances.is_empty() {
-                    portfolio.reset_cash_balances(acct.cash_balances.clone());
-                } else if acct.cash.is_finite() {
-                    portfolio.set_base_cash(acct.cash);
-                }
-                portfolio.positions = acct.positions.clone();
-            }
-            let mut risk = RiskGate::new(risk_cfg, exec_cfg.initial_cash);
-            let mut kill_switch_active = risk.config.kill_switch_active;
-            let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
-            let mut broker_opt = connected_broker.map(|(a, _)| a);
-            let has_broker = broker_opt.is_some();
-            let mut broker_open_orders: BTreeMap<String, Order> = BTreeMap::new();
-            let mut broker_recent_orders: Vec<Order> = Vec::new();
-            let mut broker_recent_fills: Vec<Fill> = Vec::new();
-            let mut seen_fill_ids: HashSet<String> = HashSet::new();
-            let mut seen_fallback_keys: HashSet<FallbackFillKey> = HashSet::new();
-            let mut seen_all_fill_keys: HashSet<FallbackFillKey> = HashSet::new();
-            let session_start_ts_ns = now_ns().saturating_sub(SESSION_CLOCK_SKEW_NS);
-            let mut microstructure = MicrostructureRegistry::new();
-            let mut object_store = initial_object_store;
-            let mut last_prices: HashMap<String, f64> = HashMap::new();
-            let bid_asks: HashMap<String, (f64, f64)> = HashMap::new();
-            let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
-            let mut tracker = LatencyTracker::new(50_000);
-            let mut ticks_done = 0u64;
-            let mut last_broadcast = Instant::now();
-            let mut last_checkpoint = Instant::now();
-            let mut stop_rx = stop_rx;
-
-            if let Some(ref j) = journal {
-                let empty_b = BTreeMap::new();
-                checkpoint_session_with_dedup(
-                    j.as_ref(),
-                    &sid,
-                    &meta_cfg_json,
-                    &meta_started_at,
-                    LiveSessionStatus::Running,
-                    &portfolio,
-                    &risk,
-                    &broker_open_orders,
-                    &empty_b,
-                    &algo_scheduler,
-                    session_start_ts_ns,
-                    &seen_fill_ids,
-                    &seen_fallback_keys,
-                    now_ns(),
-                );
-            }
-
-            let mut event_poll_timer = tokio::time::interval(Duration::from_millis(25));
-            event_poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            event_poll_timer.tick().await;
-
-            let mut reconcile_timer =
-                tokio::time::interval(reconcile_interval.max(Duration::from_millis(20)));
-            reconcile_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            reconcile_timer.tick().await;
-
-            loop {
-                let mut new_logs: Vec<LogEntry> = Vec::new();
-                let mut last_tick: Option<Tick> = None;
-                let mut force_broadcast = false;
-                let mut do_reconcile = false;
-
-                tokio::select! {
-                    _ = event_poll_timer.tick(), if has_broker => {
-                        // Wake up on quiet markets to drain private WS / TWS events.
-                    }
-                    _ = reconcile_timer.tick(), if has_broker => {
-                        do_reconcile = true;
-                    }
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    Some(cmd) = cmd_rx.recv() => {
-                        force_broadcast = true;
-                        let ts_ns = now_ns();
-                        match cmd {
-                            SessionCommand::Stop => break,
-                            SessionCommand::CancelAll => {
-                                if let Some(ref mut adapter) = broker_opt {
-                                    if let Ok(n) = adapter.cancel_all(None).await {
-                                        for _ in 0..n {
-                                            risk.record_cancel();
-                                        }
-                                        broker_open_orders.clear();
-                                    }
-                                } else {
-                                    let _ = matcher.cancel_all_tracked(None, ts_ns, &risk);
-                                }
-                            }
-                            SessionCommand::CancelOrder(oid) => {
-                                if let Some(ref mut adapter) = broker_opt {
-                                    if adapter.cancel_order(&oid).await.is_ok() {
-                                        risk.record_cancel();
-                                        broker_open_orders.remove(&oid);
-                                    }
-                                } else {
-                                    let _ = matcher.cancel_order_tracked(&oid, ts_ns, &risk);
-                                }
-                            }
-                            SessionCommand::CancelAlgo(pid) => {
-                                for cid in algo_scheduler.cancel_algo(&pid, ts_ns) {
-                                    if let Some(ref mut adapter) = broker_opt {
-                                        if adapter.cancel_order(&cid).await.is_ok() {
-                                            risk.record_cancel();
-                                            broker_open_orders.remove(&cid);
-                                        }
-                                    } else {
-                                        let _ = matcher.cancel_order_tracked(&cid, ts_ns, &risk);
-                                    }
-                                }
-                            }
-                            SessionCommand::UpdateRisk(cfg) => {
-                                risk.config = cfg.clone();
-                                snap_arc.write().risk_config = cfg;
-                            }
-                            SessionCommand::SetKillSwitch(active) => {
-                                kill_switch_active = active;
-                                risk.config.kill_switch_active = active;
-                                snap_arc.write().kill_switch_active = active;
-                                if active {
-                                    for cid in algo_scheduler.abort_all(ts_ns, "Kill switch activated") {
-                                        if let Some(ref mut adapter) = broker_opt {
-                                            if adapter.cancel_order(&cid).await.is_ok() {
-                                                risk.record_cancel();
-                                                broker_open_orders.remove(&cid);
-                                            }
-                                        } else {
-                                            let _ = matcher.cancel_order_tracked(&cid, ts_ns, &risk);
-                                        }
-                                    }
-                                    flatten_all_meta_positions(
-                                        &sid,
-                                        ts_ns,
-                                        "kill-switch-flatten",
-                                        &mut broker_opt,
-                                        &mut matcher,
-                                        &mut portfolio,
-                                        &mut risk,
-                                        &last_prices,
-                                        &mut broker_open_orders,
-                                        &mut broker_recent_orders,
-                                        &mut new_logs,
-                                        alerts.as_ref(),
-                                    )
-                                    .await;
-                                    new_logs.push(LogEntry {
-                                        ts_ns,
-                                        level: "ERROR".into(),
-                                        message: "META-PORTFOLIO KILL SWITCH ACTIVATED — cancelled open orders and flattened all positions!".into(),
-                                    });
-                                }
-                            }
-                            SessionCommand::ManualOrder(mreq) => {
-                                let sym = mreq.symbol.to_uppercase();
-                                let rpx = last_prices.get(&sym).copied().unwrap_or(100.0);
-                                let req = OrderRequest {
-                                    client_order_id: None,
-                                    symbol: sym,
-                                    side: mreq.side,
-                                    order_type: mreq.order_type,
-                                    quantity: mreq.quantity,
-                                    limit_price: mreq.limit_price,
-                                    stop_price: mreq.stop_price,
-                                    trailing_amount: None,
-                                    trailing_pct: mreq.trailing_pct,
-                                    take_profit: mreq.take_profit,
-                                    stop_loss: mreq.stop_loss,
-                                    oco_group: None,
-                                    time_in_force: TimeInForce::Gtc,
-                                    post_only: false,
-                                    td_mode: None,
-                                    display_qty: None,
-                                    parent_algo_id: None,
-                                    extended_hours: false,
-                                    venue: None,
-                                    tag: "meta_manual".into(),
-                                };
-                                submit_meta_order(
-                                    &sid,
-                                    req,
-                                    ts_ns,
-                                    rpx,
-                                    None,
-                                    &mut broker_opt,
-                                    &mut matcher,
-                                    &mut portfolio,
-                                    &exec_cfg,
-                                    &risk,
-                                    &mut broker_open_orders,
-                                    &mut broker_recent_orders,
-                                    &mut new_logs,
-                                    alerts.as_ref(),
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                    Some(pkt) = pkt_rx.recv() => {
-                        let t0 = Instant::now();
-                        let tick = pkt.tick;
-                        let ts_ns = tick.ts_ns;
-                        let sym = tick.symbol.to_uppercase();
-                        last_prices.insert(sym.clone(), tick.price);
-                        if let Some(ref book) = pkt.orderbook {
-                            microstructure.update_orderbook(book);
-                        }
-                        microstructure.update_tick(&tick);
-                        if broker_opt.is_none() {
-                            let resting = matcher.match_resting_orders(
-                                &MarketEvent::Tick(tick.clone()),
-                                &risk,
-                                &mut portfolio,
-                            );
-                            for (_, fill) in resting {
-                                check_fill_slippage_guard(
-                                    &risk,
-                                    &fill,
-                                    tick.price,
-                                    &sid,
-                                    &mut new_logs,
-                                    alerts.as_ref(),
-                                );
-                            }
-                        }
-                        portfolio.mark_to_market(&last_prices);
-                        let snap = portfolio.snapshot(ts_ns);
-                        risk.update_equity_at(snap.equity, ts_ns);
-                        if !risk.daily_loss_triggered {
-                            if let Some(msg) = risk.check_daily_loss_breach(snap.equity) {
-                                if let Some(disp) = &alerts {
-                                    disp.emit(AlertEvent::new(
-                                        format!("meta_dll:{sid}"),
-                                        "daily_loss_limit",
-                                        AlertSeverity::Critical,
-                                        "Meta-Portfolio Daily Loss Limit Breached",
-                                        msg.clone(),
-                                        Some(sid.clone()),
-                                    ));
-                                }
-                                new_logs.push(LogEntry {
-                                    ts_ns,
-                                    level: "ERROR".into(),
-                                    message: msg,
-                                });
-                                if risk.config.auto_flatten_on_daily_loss {
-                                    kill_switch_active = true;
-                                    risk.config.kill_switch_active = true;
-                                    flatten_all_meta_positions(
-                                        &sid,
-                                        ts_ns,
-                                        "daily-loss-flatten",
-                                        &mut broker_opt,
-                                        &mut matcher,
-                                        &mut portfolio,
-                                        &mut risk,
-                                        &last_prices,
-                                        &mut broker_open_orders,
-                                        &mut broker_recent_orders,
-                                        &mut new_logs,
-                                        alerts.as_ref(),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-
-                        for child in &mut children {
-                            if child.symbol != sym && !child.symbol.contains(',') {
-                                continue;
-                            }
-                            child
-                                .primitives
-                                .push_event(&MarketEvent::Tick(tick.clone()));
-                            let sc_acts = child
-                                .primitives
-                                .maybe_run_universe_selection(
-                                    ts_ns,
-                                    false,
-                                    &snap,
-                                    &mut child.indicators,
-                                    &microstructure,
-                                    &mut child.consolidators,
-                                    &last_prices,
-                                    &object_store,
-                                    child.runtime.as_mut(),
-                                    Some(&mut new_logs),
-                                )
-                                .unwrap_or_default();
-                            child.primitives.evaluate_onnx_bindings(
-                                &sym,
-                                tick.price,
-                                &microstructure,
-                                &mut child.indicators,
-                            );
-                            let mut actions = sc_acts;
-                            actions.extend(evaluate_strategy_on_tick(
-                                child.runtime.as_mut(),
-                                child.resolution,
-                                &tick,
-                                &snap,
-                                &mut child.indicators,
-                                &microstructure,
-                                &mut child.consolidators,
-                                &mut child.primary_consolidators,
-                                &child.schedules,
-                                &mut child.primitives,
-                                &mut child.primary_event_count,
-                                &last_prices,
-                                &object_store,
-                                &mut new_logs,
-                            ));
-                            child.runtime.flush_dynamic_indicators(&mut child.indicators);
-                            let allow = !kill_switch_active && !risk.daily_loss_triggered;
-                            for act in actions {
-                                if child.primitives.apply_config_action(
-                                    &act,
-                                    &mut child.indicators,
-                                    &mut child.consolidators,
-                                    &object_store,
-                                ) {
-                                    continue;
-                                }
-                                match act.kind {
-                                    StrategyActionKind::SetHoldings {
-                                        symbol: s,
-                                        target_weight,
-                                        tag,
-                                    } if allow => {
-                                        if let Some(oreq) =
-                                            MatchingEngine::build_target_weight_order(
-                                                &s,
-                                                target_weight * child.weight,
-                                                format!("meta:{}:{tag}", child.name),
-                                                &portfolio,
-                                                &last_prices,
-                                            )
-                                        {
-                                            let rpx = last_prices
-                                                .get(&oreq.symbol.to_uppercase())
-                                                .copied()
-                                                .unwrap_or(tick.price);
-                                            submit_meta_order(
-                                                &sid,
-                                                oreq,
-                                                ts_ns,
-                                                rpx,
-                                                Some((tick.bid, tick.ask)),
-                                                &mut broker_opt,
-                                                &mut matcher,
-                                                &mut portfolio,
-                                                &exec_cfg,
-                                                &risk,
-                                                &mut broker_open_orders,
-                                                &mut broker_recent_orders,
-                                                &mut new_logs,
-                                                alerts.as_ref(),
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    StrategyActionKind::SubmitOrder { mut request } if allow => {
-                                        request.quantity *= child.weight.max(0.0);
-                                        if !request.tag.starts_with("meta:") {
-                                            request.tag =
-                                                format!("meta:{}:{}", child.name, request.tag);
-                                        }
-                                        if request.quantity > 1e-6 {
-                                            let rpx = last_prices
-                                                .get(&request.symbol.to_uppercase())
-                                                .copied()
-                                                .unwrap_or(tick.price);
-                                            submit_meta_order(
-                                                &sid,
-                                                request,
-                                                ts_ns,
-                                                rpx,
-                                                Some((tick.bid, tick.ask)),
-                                                &mut broker_opt,
-                                                &mut matcher,
-                                                &mut portfolio,
-                                                &exec_cfg,
-                                                &risk,
-                                                &mut broker_open_orders,
-                                                &mut broker_recent_orders,
-                                                &mut new_logs,
-                                                alerts.as_ref(),
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    StrategyActionKind::RebalancePortfolio { targets, tag }
-                                        if allow =>
-                                    {
-                                        let scaled: BTreeMap<String, f64> = targets
-                                            .into_iter()
-                                            .map(|(k, v)| (k, v * child.weight))
-                                            .collect();
-                                        for oreq in MatchingEngine::build_portfolio_rebalance_orders(
-                                            &scaled,
-                                            &format!("meta:{}:{tag}", child.name),
-                                            &portfolio,
-                                            &last_prices,
-                                        ) {
-                                            let rpx = last_prices
-                                                .get(&oreq.symbol.to_uppercase())
-                                                .copied()
-                                                .unwrap_or(tick.price);
-                                            submit_meta_order(
-                                                &sid,
-                                                oreq,
-                                                ts_ns,
-                                                rpx,
-                                                Some((tick.bid, tick.ask)),
-                                                &mut broker_opt,
-                                                &mut matcher,
-                                                &mut portfolio,
-                                                &exec_cfg,
-                                                &risk,
-                                                &mut broker_open_orders,
-                                                &mut broker_recent_orders,
-                                                &mut new_logs,
-                                                alerts.as_ref(),
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    StrategyActionKind::StoreSet { key, value } => {
-                                        if let Some(sink) = &persist_store {
-                                            sink(&key, &value);
-                                        }
-                                        object_store.insert(key, value);
-                                    }
-                                    StrategyActionKind::Log { level, message } => {
-                                        new_logs.push(LogEntry {
-                                            ts_ns,
-                                            level,
-                                            message: format!("[{}] {message}", child.name),
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        last_tick = Some(tick);
-                        ticks_done += 1;
-                        tracker.record_ns(t0.elapsed().as_nanos() as u64);
-                    }
-                    else => break,
-                }
-
-                if broker_opt.is_some() {
-                    let mut pending_evs = Vec::new();
-                    if let Some(ref mut adapter) = broker_opt {
-                        while let Ok(Some(ev)) = adapter.poll_event(Duration::ZERO).await {
-                            pending_evs.push(ev);
-                        }
-                    }
-                    let mut pending_cb_orders: Vec<Order> = Vec::new();
-                    for ev in pending_evs {
-                        match ev {
-                            crate::brokers::BrokerEvent::Tick(tick) => {
-                                if let Some(ref tx) = ibkr_pkt_tx {
-                                    let _ = tx.try_send(LiveMarketPacket {
-                                        tick,
-                                        orderbook: None,
-                                        seq_id: None,
-                                        book_update_id: None,
-                                        funding_rate_bps: None,
-                                        next_funding_ts_ns: None,
-                                        option_chain: None,
-                                    });
-                                }
-                            }
-                            crate::brokers::BrokerEvent::Account(acct) => {
-                                if !acct.cash_balances.is_empty() {
-                                    portfolio.reset_cash_balances(acct.cash_balances);
-                                } else if acct.cash.is_finite() {
-                                    portfolio.set_base_cash(acct.cash);
-                                }
-                                if !acct.positions.is_empty() {
-                                    portfolio.positions = acct.positions;
-                                }
-                                force_broadcast = true;
-                            }
-                            crate::brokers::BrokerEvent::OrderUpdate(ord) => {
-                                let prev_status = broker_open_orders
-                                    .get(&ord.id)
-                                    .map(|o| o.status)
-                                    .or_else(|| {
-                                        broker_recent_orders
-                                            .iter()
-                                            .rev()
-                                            .find(|o| o.id == ord.id)
-                                            .map(|o| o.status)
-                                    });
-                                let ord_cb = ord.clone();
-                                push_broker_order_ring(
-                                    ord,
-                                    &mut broker_open_orders,
-                                    &mut broker_recent_orders,
-                                );
-                                force_broadcast = true;
-                                if prev_status != Some(ord_cb.status)
-                                    && matches!(
-                                        ord_cb.status,
-                                        OrderStatus::Filled
-                                            | OrderStatus::PartiallyFilled
-                                            | OrderStatus::Cancelled
-                                            | OrderStatus::RiskRejected
-                                    )
-                                {
-                                    pending_cb_orders.push(ord_cb);
-                                }
-                            }
-                            crate::brokers::BrokerEvent::Fill(mut fill) => {
-                                if is_new_broker_fill(
-                                    &fill,
-                                    &mut seen_fill_ids,
-                                    &mut seen_fallback_keys,
-                                    &mut seen_all_fill_keys,
-                                ) {
-                                    let arrival_px = last_prices
-                                        .get(&fill.symbol)
-                                        .copied()
-                                        .unwrap_or(fill.price);
-                                    risk.record_fill();
-                                    check_fill_slippage_guard(
-                                        &risk,
-                                        &fill,
-                                        arrival_px,
-                                        &sid,
-                                        &mut new_logs,
-                                        alerts.as_ref(),
-                                    );
-                                    portfolio.apply_fill(&mut fill);
-                                    let ord_snap = synthesize_or_update_order_from_fill(
-                                        &fill,
-                                        &mut broker_open_orders,
-                                        &mut broker_recent_orders,
-                                    );
-                                    broker_recent_fills.push(fill);
-                                    if broker_recent_fills.len() > 200 {
-                                        broker_recent_fills.remove(0);
-                                    }
-                                    force_broadcast = true;
-                                    pending_cb_orders.push(ord_snap);
-                                }
-                            }
-                            crate::brokers::BrokerEvent::Warning(msg) => {
-                                new_logs.push(LogEntry {
-                                    ts_ns: now_ns(),
-                                    level: "WARN".into(),
-                                    message: msg,
-                                });
-                            }
-                            crate::brokers::BrokerEvent::Disconnected(reason) => {
-                                new_logs.push(LogEntry {
-                                    ts_ns: now_ns(),
-                                    level: "ERROR".into(),
-                                    message: format!(
-                                        "Meta-Portfolio broker disconnected: {reason}"
-                                    ),
-                                });
-                                force_broadcast = true;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if do_reconcile {
-                        if let Some(ref mut adapter) = broker_opt {
-                            match adapter.reconcile().await {
-                                Ok(rec) => {
-                                    for w in rec.warnings {
-                                        new_logs.push(LogEntry {
-                                            ts_ns: now_ns(),
-                                            level: "WARN".into(),
-                                            message: w,
-                                        });
-                                    }
-                                    // Overwrite authoritative remote cash and positions first; do NOT
-                                    // call `portfolio.apply_fill` again on top of `rec.account`.
-                                    if !rec.account.cash_balances.is_empty() {
-                                        portfolio
-                                            .reset_cash_balances(rec.account.cash_balances.clone());
-                                    } else if rec.account.cash.is_finite() {
-                                        portfolio.set_base_cash(rec.account.cash);
-                                    }
-                                    portfolio.positions = rec.account.positions;
-                                    for o in rec.open_orders {
-                                        broker_open_orders.insert(o.id.clone(), o);
-                                    }
-                                    portfolio.mark_to_market(&last_prices);
-                                    for fill in rec.recent_fills {
-                                        if fill.ts_ns < session_start_ts_ns {
-                                            continue;
-                                        }
-                                        if is_new_broker_fill(
-                                            &fill,
-                                            &mut seen_fill_ids,
-                                            &mut seen_fallback_keys,
-                                            &mut seen_all_fill_keys,
-                                        ) {
-                                            let arrival_px = last_prices
-                                                .get(&fill.symbol)
-                                                .copied()
-                                                .unwrap_or(fill.price);
-                                            risk.record_fill();
-                                            check_fill_slippage_guard(
-                                                &risk,
-                                                &fill,
-                                                arrival_px,
-                                                &sid,
-                                                &mut new_logs,
-                                                alerts.as_ref(),
-                                            );
-                                            let ord_snap = synthesize_or_update_order_from_fill(
-                                                &fill,
-                                                &mut broker_open_orders,
-                                                &mut broker_recent_orders,
-                                            );
-                                            broker_recent_fills.push(fill);
-                                            if broker_recent_fills.len() > 200 {
-                                                broker_recent_fills.remove(0);
-                                            }
-                                            force_broadcast = true;
-                                            pending_cb_orders.push(ord_snap);
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    new_logs.push(LogEntry {
-                                        ts_ns: now_ns(),
-                                        level: "WARN".into(),
-                                        message: format!("Reconciliation warning: {err}"),
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    for cb_ord in pending_cb_orders {
-                        let cb_ts = if cb_ord.updated_ts_ns > 0 {
-                            cb_ord.updated_ts_ns
-                        } else {
-                            now_ns()
-                        };
-                        let tag_matches: Vec<usize> = children
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| cb_ord.tag.starts_with(&format!("meta:{}:", c.name)))
-                            .map(|(i, _)| i)
-                            .collect();
-                        let target_indices: Vec<usize> = if !tag_matches.is_empty() {
-                            tag_matches
-                        } else {
-                            children
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| {
-                                    c.symbol
-                                        .split(',')
-                                        .any(|s| s.trim().eq_ignore_ascii_case(&cb_ord.symbol))
-                                })
-                                .map(|(i, _)| i)
-                                .collect()
-                        };
-                        portfolio.mark_to_market(&last_prices);
-                        let cb_snap = portfolio.snapshot(cb_ts);
-                        let allow_follow_up = !kill_switch_active
-                            && !risk.daily_loss_triggered
-                            && 1 <= MAX_LIVE_EVENT_CHAIN_DEPTH;
-                        for ci in target_indices {
-                            let child = &mut children[ci];
-                            let follow_acts = dispatch_live_order_event(
-                                child.runtime.as_mut(),
-                                &cb_ord,
-                                cb_ts,
-                                &cb_snap,
-                                &child.indicators,
-                                &microstructure,
-                                &last_prices,
-                                &mut object_store,
-                                persist_store.as_ref(),
-                                &child.primitives.shared_history,
-                                &mut new_logs,
-                            );
-                            child
-                                .runtime
-                                .flush_dynamic_indicators(&mut child.indicators);
-                            let scaled_acts: Vec<StrategyAction> = follow_acts
-                                .into_iter()
-                                .map(|mut a| {
-                                    match &mut a.kind {
-                                        StrategyActionKind::SubmitOrder { request } => {
-                                            request.quantity *= child.weight.max(0.0);
-                                            if !request.tag.starts_with("meta:") {
-                                                request.tag =
-                                                    format!("meta:{}:{}", child.name, request.tag);
-                                            }
-                                        }
-                                        StrategyActionKind::SetHoldings {
-                                            target_weight,
-                                            tag,
-                                            ..
-                                        } => {
-                                            *target_weight *= child.weight;
-                                            if !tag.starts_with("meta:") {
-                                                *tag = format!("meta:{}:{tag}", child.name);
-                                            }
-                                        }
-                                        StrategyActionKind::RebalancePortfolio { targets, tag } => {
-                                            for v in targets.values_mut() {
-                                                *v *= child.weight;
-                                            }
-                                            if !tag.starts_with("meta:") {
-                                                *tag = format!("meta:{}:{tag}", child.name);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                    a
-                                })
-                                .collect();
-                            if let Some(ref mut adapter) = broker_opt {
-                                let default_px = last_prices
-                                    .get(&cb_ord.symbol.to_uppercase())
-                                    .copied()
-                                    .unwrap_or(cb_ord.avg_fill_price.max(0.01));
-                                execute_broker_action_queue(
-                                    &sid,
-                                    scaled_acts,
-                                    default_px,
-                                    cb_ts,
-                                    allow_follow_up,
-                                    adapter.as_mut(),
-                                    &risk,
-                                    &portfolio,
-                                    &exec_cfg,
-                                    &last_prices,
-                                    &bid_asks,
-                                    &mut algo_scheduler,
-                                    &mut child.indicators,
-                                    &mut child.consolidators,
-                                    &mut child.primary_consolidators,
-                                    &mut child.schedules,
-                                    &mut child.primitives,
-                                    &mut object_store,
-                                    persist_store.as_ref(),
-                                    &mut broker_open_orders,
-                                    &mut broker_recent_orders,
-                                    &mut new_logs,
-                                    alerts.as_ref(),
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                }
-
-                if force_broadcast || last_broadcast.elapsed() >= Duration::from_millis(150) {
-                    last_broadcast = Instant::now();
-                    let ts_ns = now_ns();
-                    portfolio.settle_due_cash(ts_ns);
-                    portfolio.mark_to_market(&last_prices);
-                    let end_snap = portfolio.snapshot(ts_ns);
-                    let snapshot_copy = {
-                        let mut s = snap_arc.write();
-                        s.portfolio = end_snap;
-                        if last_tick.is_some() {
-                            s.last_tick = last_tick;
-                        }
-                        if broker_opt.is_some() {
-                            s.open_orders = broker_open_orders.values().cloned().collect();
-                            s.recent_orders = broker_recent_orders
-                                .iter()
-                                .rev()
-                                .take(120)
-                                .cloned()
-                                .collect();
-                            s.recent_fills = broker_recent_fills
-                                .iter()
-                                .rev()
-                                .take(120)
-                                .cloned()
-                                .collect();
-                        } else {
-                            s.open_orders = matcher.open_orders.clone();
-                            s.recent_orders =
-                                matcher.all_orders.iter().rev().take(120).cloned().collect();
-                            s.recent_fills =
-                                matcher.fills.iter().rev().take(120).cloned().collect();
-                        }
-                        s.latency = tracker.report();
-                        s.ticks_processed = ticks_done;
-                        s.kill_switch_active = kill_switch_active;
-                        if !new_logs.is_empty() {
-                            s.logs.extend(new_logs);
-                            if s.logs.len() > 200 {
-                                let drain = s.logs.len() - 200;
-                                s.logs.drain(0..drain);
-                            }
-                        }
-                        s.clone()
-                    };
-                    let _ = ws_tx.send(PaperWsEvent::Snapshot {
-                        snapshot: snapshot_copy,
-                    });
-                }
-                if last_checkpoint.elapsed() >= Duration::from_secs(2) {
-                    if let Some(ref j) = journal {
-                        last_checkpoint = Instant::now();
-                        let deferred = broker_opt
-                            .as_ref()
-                            .map(|a| a.export_deferred_brackets())
-                            .unwrap_or_default();
-                        let open_map: BTreeMap<String, Order> = if broker_opt.is_some() {
-                            broker_open_orders.clone()
-                        } else {
-                            matcher
-                                .open_orders
-                                .iter()
-                                .map(|o| (o.id.clone(), o.clone()))
-                                .collect()
-                        };
-                        checkpoint_session_with_dedup(
-                            j.as_ref(),
-                            &sid,
-                            &meta_cfg_json,
-                            &meta_started_at,
-                            LiveSessionStatus::Running,
-                            &portfolio,
-                            &risk,
-                            &open_map,
-                            &deferred,
-                            &algo_scheduler,
-                            session_start_ts_ns,
-                            &seen_fill_ids,
-                            &seen_fallback_keys,
-                            now_ns(),
-                        );
-                    }
-                }
-            }
-            if let Some(ref j) = journal {
-                let deferred = broker_opt
-                    .as_ref()
-                    .map(|a| a.export_deferred_brackets())
-                    .unwrap_or_default();
-                let open_map: BTreeMap<String, Order> = if broker_opt.is_some() {
-                    broker_open_orders.clone()
-                } else {
-                    matcher
-                        .open_orders
-                        .iter()
-                        .map(|o| (o.id.clone(), o.clone()))
-                        .collect()
-                };
-                checkpoint_session_with_dedup(
-                    j.as_ref(),
-                    &sid,
-                    &meta_cfg_json,
-                    &meta_started_at,
-                    LiveSessionStatus::Stopped,
-                    &portfolio,
-                    &risk,
-                    &open_map,
-                    &deferred,
-                    &algo_scheduler,
-                    session_start_ts_ns,
-                    &seen_fill_ids,
-                    &seen_fallback_keys,
-                    now_ns(),
-                );
-            }
-            if let Some(ref mut adapter) = broker_opt {
-                let _ = adapter.disconnect().await;
-            }
-            let _ = stop_tx.send(true);
-            for child in &mut children {
-                let _ = child.runtime.shutdown();
-            }
-            let mut s = snap_arc.write();
-            s.running = false;
-            s.broker_connected = false;
-        });
+        tokio::spawn(run_unified_session(UnifiedSessionInputs {
+            session_id: id,
+            symbol: primary_symbol,
+            extra_symbols,
+            primary_alias: None,
+            extra_feed_specs: Vec::new(),
+            feed_source: effective_feed,
+            resolution: Resolution::Minute,
+            schedules: Vec::new(),
+            tick_interval_ms: 150,
+            start_price: 100.0,
+            adapter,
+            alpaca_creds,
+            ibkr_opt_cfg: None,
+            capture_option_chain: false,
+            option_chain_provider: None,
+            option_chain_interval_secs: 5,
+            option_chain_endpoint_override: None,
+            allow_loopback_overrides,
+            runtime: Box::new(NoopMetaRuntime),
+            meta_sleeves: sleeves,
+            indicators: IndicatorRegistry::new(),
+            consolidators: ConsolidatorRegistry::new(),
+            primitives: SessionPrimitives::new(None, default_cal),
+            object_store: initial_object_store,
+            persist_store,
+            portfolio,
+            exec_cfg,
+            risk_cfg,
+            initial_risk_state,
+            initial_open_orders,
+            initial_session_start_ts_ns,
+            initial_seen_fill_ids,
+            initial_seen_fallback_keys,
+            algo_scheduler,
+            logs,
+            shared_snap: snap_arc,
+            archived_ticks,
+            alerts,
+            journal,
+            journal_config_json,
+            started_at,
+            cmd_rx,
+            stop_tx,
+            stop_rx,
+            ws_tx,
+            reconcile_interval,
+            run_startup_reconcile: is_recovery,
+            extra_pkt_rx: None,
+        }));
 
         Ok(init_snap)
     }
@@ -2681,158 +2043,12 @@ impl PaperEngineManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flatten_all_meta_positions(
-    session_id: &str,
-    ts_ns: i64,
-    tag: &str,
-    broker_opt: &mut Option<Box<dyn BrokerAdapter>>,
-    matcher: &mut MatchingEngine,
-    portfolio: &mut PortfolioAccountant,
-    risk: &mut RiskGate,
-    last_prices: &HashMap<String, f64>,
-    broker_open_orders: &mut BTreeMap<String, Order>,
-    broker_recent_orders: &mut Vec<Order>,
-    logs: &mut Vec<LogEntry>,
-    alerts: Option<&AlertDispatcher>,
-) {
-    if let Some(ref mut adapter) = broker_opt {
-        let prev_open = broker_open_orders.len();
-        match adapter.flatten_all(None).await {
-            Ok(ords) => {
-                for _ in 0..prev_open {
-                    risk.record_cancel();
-                }
-                broker_open_orders.clear();
-                for o in ords {
-                    push_broker_order_ring(o, broker_open_orders, broker_recent_orders);
-                }
-            }
-            Err(err) => {
-                logs.push(LogEntry {
-                    ts_ns,
-                    level: "ERROR".into(),
-                    message: format!(
-                        "Meta-portfolio broker flatten_all failed on {}: {err}",
-                        adapter.venue().label()
-                    ),
-                });
-            }
-        }
-    } else {
-        matcher.cancel_all_tracked(None, ts_ns, risk);
-        let targets: Vec<(String, f64)> = portfolio
-            .positions
-            .iter()
-            .filter(|(_, p)| p.quantity.abs() > 1e-12)
-            .map(|(s, p)| (s.clone(), p.quantity))
-            .collect();
-        let orig_ks = risk.config.kill_switch_active;
-        risk.config.kill_switch_active = false;
-        for (psym, qty) in targets {
-            let rpx = last_prices.get(&psym).copied().unwrap_or(100.0);
-            let mut req = OrderRequest::simple(
-                psym,
-                if qty > 0.0 {
-                    OrderSide::Sell
-                } else {
-                    OrderSide::Buy
-                },
-                OrderType::Market,
-                qty.abs(),
-            );
-            req.time_in_force = TimeInForce::Ioc;
-            req.tag = tag.to_string();
-            let (_, fill_opt) = matcher.submit_order(req, ts_ns, rpx, None, false, risk, portfolio);
-            if let Some(fill) = fill_opt {
-                check_fill_slippage_guard(risk, &fill, rpx, session_id, logs, alerts);
-            }
-        }
-        risk.config.kill_switch_active = orig_ks;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn submit_meta_order(
-    session_id: &str,
-    mut req: OrderRequest,
-    ts_ns: i64,
-    ref_px: f64,
-    bid_ask: Option<(f64, f64)>,
-    broker_opt: &mut Option<Box<dyn BrokerAdapter>>,
-    matcher: &mut MatchingEngine,
-    portfolio: &mut PortfolioAccountant,
-    exec_cfg: &ExecutionConfig,
-    risk: &RiskGate,
-    broker_open_orders: &mut BTreeMap<String, Order>,
-    broker_recent_orders: &mut Vec<Order>,
-    logs: &mut Vec<LogEntry>,
-    alerts: Option<&AlertDispatcher>,
-) {
-    if let Some(ref mut adapter) = broker_opt {
-        let props = portfolio.symbols.resolve(&req.symbol);
-        if let Some(lp) = req.limit_price {
-            req.limit_price = Some(props.quantize_passive_quote_price(lp, req.side));
-        }
-        req.quantity = props.quantize_qty_toward_zero(req.quantity);
-        let snap = portfolio.snapshot(ts_ns);
-        let open_vec: Vec<Order> = broker_open_orders.values().cloned().collect();
-        let dec = risk.check_order_with_specs_at(
-            &req,
-            ref_px,
-            &snap,
-            exec_cfg,
-            &open_vec,
-            &portfolio.symbols,
-            ts_ns,
-        );
-        if !dec.approved {
-            let reason = dec.reason.unwrap_or_else(|| "rejected".into());
-            emit_throttle_alert(alerts, session_id, &reason);
-            logs.push(LogEntry {
-                ts_ns,
-                level: "RISK".into(),
-                message: format!(
-                    "Blocked {} {:?} {:.4}: {}",
-                    req.symbol, req.side, req.quantity, reason
-                ),
-            });
-            return;
-        }
-        match adapter.submit_order(&req, ref_px).await {
-            Ok(ord) => push_broker_order_ring(ord, broker_open_orders, broker_recent_orders),
-            Err(err) => logs.push(LogEntry {
-                ts_ns,
-                level: "ERROR".into(),
-                message: format!(
-                    "Meta-portfolio broker submit failed ({}): {err}",
-                    adapter.venue().label()
-                ),
-            }),
-        }
-    } else {
-        let (ord, fill_opt) =
-            matcher.submit_order(req, ts_ns, ref_px, bid_ask, false, risk, portfolio);
-        if let Some(reason) = &ord.reject_reason {
-            emit_throttle_alert(alerts, session_id, reason);
-            logs.push(LogEntry {
-                ts_ns,
-                level: "WARN".into(),
-                message: format!("Risk rejected {}: {}", ord.symbol, reason),
-            });
-        }
-        if let Some(fill) = fill_opt {
-            check_fill_slippage_guard(risk, &fill, ref_px, session_id, logs, alerts);
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use quantlab_core::Bar;
-    use quantlab_runtime::RuntimeContextView;
+    use crate::risk::RiskGate;
+    use quantlab_core::{MicrostructureRegistry, OrderStatus};
 
     struct CountingRuntime {
         bar_count: usize,

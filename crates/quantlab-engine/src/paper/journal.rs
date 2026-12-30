@@ -63,6 +63,51 @@ pub struct PersistedSessionConfig {
     pub language: String,
 }
 
+/// Serializable persisted configuration header for resuming a crashed/paused Meta-Portfolio session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedMetaPortfolioConfig {
+    pub spec: crate::portfolio_lab::MetaPortfolioSpec,
+    pub effective_execution: ExecutionConfig,
+    pub effective_risk: RiskConfig,
+    #[serde(default)]
+    pub venue: ExecutionVenue,
+}
+
+/// Unified persisted live session configuration covering both single-strategy and Meta-Portfolio runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum PersistedLiveConfig {
+    Single(PersistedSessionConfig),
+    MetaPortfolio(PersistedMetaPortfolioConfig),
+}
+
+impl PersistedLiveConfig {
+    /// Parses new tagged `v3.5` rows as well as legacy `v3.4` single-session `PersistedSessionConfig`
+    /// and legacy untagged `MetaPortfolioSpec` rows.
+    pub fn from_json_compat(raw: &str) -> Result<Self> {
+        if let Ok(tagged) = serde_json::from_str::<PersistedLiveConfig>(raw) {
+            return Ok(tagged);
+        }
+        if let Ok(single) = serde_json::from_str::<PersistedSessionConfig>(raw) {
+            return Ok(PersistedLiveConfig::Single(single));
+        }
+        let spec = serde_json::from_str::<crate::portfolio_lab::MetaPortfolioSpec>(raw)?;
+        let mut effective_execution = spec.execution.normalized();
+        effective_execution.initial_cash = spec.initial_capital.max(100.0);
+        let effective_risk = spec.risk.clone().unwrap_or_default();
+        let venue = spec.execution_venue;
+        Ok(PersistedLiveConfig::MetaPortfolio(
+            PersistedMetaPortfolioConfig {
+                spec,
+                effective_execution,
+                effective_risk,
+                venue,
+            },
+        ))
+    }
+}
+
 /// Durable header row matching SQLite WAL `live_sessions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSessionRecord {

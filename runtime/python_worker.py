@@ -1271,6 +1271,21 @@ class QCAlgorithm:
             }
         )
 
+    def amend_order(
+        self,
+        order_id: str,
+        new_limit_price: float | None = None,
+        new_quantity: float | None = None,
+    ) -> None:
+        self._actions.append(
+            {
+                "action": "amend_order",
+                "order_id": str(order_id),
+                "new_limit_price": float(new_limit_price) if new_limit_price is not None else None,
+                "new_quantity": float(new_quantity) if new_quantity is not None else None,
+            }
+        )
+
     def stop_order(self, symbol: str, quantity: float, stop_price: float, tag: str = "") -> None:
         self._submit(symbol, quantity, "stop", stop_price=float(stop_price), tag=tag)
 

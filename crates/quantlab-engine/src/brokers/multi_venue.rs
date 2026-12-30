@@ -30,6 +30,184 @@ pub struct VenueBinding {
     pub ws_endpoint_override: Option<String>,
 }
 
+/// Fee- & L2-depth-aware planned child slice emitted by `SmartOrderRouter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmartRouteSlice {
+    pub alias: String,
+    pub quantity: f64,
+    pub limit_price: Option<f64>,
+    pub effective_price: f64,
+}
+
+/// Per-venue liquidity & fee descriptor fed into `plan_smart_order_slices`.
+pub struct SmartVenueCandidate<'a> {
+    pub alias: String,
+    pub taker_fee_bps: f64,
+    pub lot_size: f64,
+    pub min_qty: f64,
+    pub orderbook: Option<&'a OrderBookSnapshot>,
+    pub tick: Option<&'a Tick>,
+}
+
+/// Computes fee-adjusted L2 depth sweep slices across venues.
+pub fn plan_smart_order_slices(
+    side: quantlab_core::OrderSide,
+    order_type: quantlab_core::OrderType,
+    total_qty: f64,
+    limit_price: Option<f64>,
+    venue_books: &[SmartVenueCandidate<'_>],
+) -> Vec<SmartRouteSlice> {
+    if total_qty <= 1e-12 || venue_books.is_empty() {
+        return Vec::new();
+    }
+    struct Level<'a> {
+        alias: &'a str,
+        raw_px: f64,
+        eff_px: f64,
+        avail_qty: f64,
+        lot_size: f64,
+        min_qty: f64,
+    }
+    let mut levels: Vec<Level<'_>> = Vec::new();
+    for cand in venue_books {
+        let alias = &cand.alias;
+        let fee_bps = cand.taker_fee_bps;
+        let lot_sz = cand.lot_size;
+        let min_q = cand.min_qty;
+        let ob_opt = cand.orderbook;
+        let tick_opt = cand.tick;
+        let fee_mult = match side {
+            quantlab_core::OrderSide::Buy => 1.0 + fee_bps * 1e-4,
+            quantlab_core::OrderSide::Sell => 1.0 - fee_bps * 1e-4,
+        };
+        if let Some(ob) = ob_opt {
+            let book_side = match side {
+                quantlab_core::OrderSide::Buy => &ob.asks,
+                quantlab_core::OrderSide::Sell => &ob.bids,
+            };
+            for lvl in book_side {
+                if lvl.price <= 0.0 || lvl.size <= 0.0 {
+                    continue;
+                }
+                if matches!(order_type, quantlab_core::OrderType::Limit) {
+                    if let Some(lp) = limit_price {
+                        if (side == quantlab_core::OrderSide::Buy && lvl.price > lp + 1e-12)
+                            || (side == quantlab_core::OrderSide::Sell && lvl.price < lp - 1e-12)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                levels.push(Level {
+                    alias: alias.as_str(),
+                    raw_px: lvl.price,
+                    eff_px: lvl.price * fee_mult,
+                    avail_qty: lvl.size,
+                    lot_size: lot_sz,
+                    min_qty: min_q,
+                });
+            }
+        } else if let Some(tick) = tick_opt {
+            let (px, sz) = match side {
+                quantlab_core::OrderSide::Buy => (
+                    if tick.ask > 0.0 { tick.ask } else { tick.price },
+                    if tick.ask_size > 0.0 {
+                        tick.ask_size
+                    } else {
+                        total_qty
+                    },
+                ),
+                quantlab_core::OrderSide::Sell => (
+                    if tick.bid > 0.0 { tick.bid } else { tick.price },
+                    if tick.bid_size > 0.0 {
+                        tick.bid_size
+                    } else {
+                        total_qty
+                    },
+                ),
+            };
+            if px > 0.0 && sz > 0.0 {
+                if matches!(order_type, quantlab_core::OrderType::Limit) {
+                    if let Some(lp) = limit_price {
+                        if (side == quantlab_core::OrderSide::Buy && px > lp + 1e-12)
+                            || (side == quantlab_core::OrderSide::Sell && px < lp - 1e-12)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                levels.push(Level {
+                    alias: alias.as_str(),
+                    raw_px: px,
+                    eff_px: px * fee_mult,
+                    avail_qty: sz,
+                    lot_size: lot_sz,
+                    min_qty: min_q,
+                });
+            }
+        }
+    }
+    levels.sort_by(|a, b| match side {
+        quantlab_core::OrderSide::Buy => a
+            .eff_px
+            .partial_cmp(&b.eff_px)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        quantlab_core::OrderSide::Sell => b
+            .eff_px
+            .partial_cmp(&a.eff_px)
+            .unwrap_or(std::cmp::Ordering::Equal),
+    });
+
+    let mut remaining = total_qty;
+    let mut agg: BTreeMap<String, (f64, f64, f64, f64, f64)> = BTreeMap::new();
+    for lvl in levels {
+        if remaining <= 1e-12 {
+            break;
+        }
+        let mut take = remaining.min(lvl.avail_qty);
+        if lvl.lot_size > 0.0 {
+            take = (take / lvl.lot_size).floor() * lvl.lot_size;
+        }
+        if take <= 1e-12 || (lvl.min_qty > 0.0 && take + 1e-12 < lvl.min_qty) {
+            continue;
+        }
+        let entry = agg.entry(lvl.alias.to_string()).or_insert((
+            0.0,
+            0.0,
+            lvl.raw_px,
+            lvl.lot_size,
+            lvl.min_qty,
+        ));
+        entry.0 += take;
+        entry.1 += take * lvl.eff_px;
+        entry.2 = match side {
+            quantlab_core::OrderSide::Buy => entry.2.max(lvl.raw_px),
+            quantlab_core::OrderSide::Sell => entry.2.min(lvl.raw_px),
+        };
+        remaining -= take;
+    }
+
+    agg.into_iter()
+        .filter_map(|(alias, (qty, eff_notional, worst_px, lot_sz, min_q))| {
+            let final_qty = if lot_sz > 0.0 {
+                (qty / lot_sz).floor() * lot_sz
+            } else {
+                qty
+            };
+            if final_qty <= 1e-12 || (min_q > 0.0 && final_qty + 1e-12 < min_q) {
+                return None;
+            }
+            Some(SmartRouteSlice {
+                alias,
+                quantity: final_qty,
+                limit_price: matches!(order_type, quantlab_core::OrderType::Limit)
+                    .then_some(limit_price.unwrap_or(worst_px)),
+                effective_price: eff_notional / qty.max(1e-12),
+            })
+        })
+        .collect()
+}
+
 /// Unified multi-venue execution router implementing `BrokerAdapter` over `2+` concurrent venues
 /// (`primary` + named `extra_venues`) under one shared `PortfolioAccountant` and `RiskGate`.
 pub struct MultiVenueAdapter {
@@ -37,6 +215,10 @@ pub struct MultiVenueAdapter {
     adapters: BTreeMap<String, Box<dyn BrokerAdapter>>,
     order_to_venue: HashMap<String, String>,
     event_queue: VecDeque<BrokerEvent>,
+    last_books: HashMap<String, OrderBookSnapshot>,
+    last_ticks: HashMap<String, Tick>,
+    venue_lot_sizes: HashMap<String, f64>,
+    venue_min_qtys: HashMap<String, f64>,
 }
 
 impl MultiVenueAdapter {
@@ -49,6 +231,10 @@ impl MultiVenueAdapter {
             adapters,
             order_to_venue: HashMap::new(),
             event_queue: VecDeque::new(),
+            last_books: HashMap::new(),
+            last_ticks: HashMap::new(),
+            venue_lot_sizes: HashMap::new(),
+            venue_min_qtys: HashMap::new(),
         }
     }
 
@@ -57,8 +243,20 @@ impl MultiVenueAdapter {
         self.adapters.insert(key, adapter);
     }
 
+    pub fn set_venue_lot_constraints(&mut self, alias: &str, lot_size: f64, min_order_qty: f64) {
+        let key = alias.trim().to_lowercase();
+        self.venue_lot_sizes.insert(key.clone(), lot_size.max(0.0));
+        self.venue_min_qtys.insert(key, min_order_qty.max(0.0));
+    }
+
     pub fn venue_aliases(&self) -> Vec<String> {
         self.adapters.keys().cloned().collect()
+    }
+
+    fn is_smart_venue(requested: Option<&str>) -> bool {
+        requested
+            .map(|v| v.trim().eq_ignore_ascii_case("SMART"))
+            .unwrap_or(false)
     }
 
     fn resolve_alias(&self, requested: Option<&str>, symbol: &str) -> Result<String> {
@@ -119,6 +317,43 @@ impl MultiVenueAdapter {
         } else {
             (None, order_id.to_string())
         }
+    }
+
+    fn plan_smart_slices(&self, req: &OrderRequest) -> Vec<SmartRouteSlice> {
+        let (clean_sym, _) = parse_qualified_symbol(&req.symbol);
+        let mut venue_books = Vec::with_capacity(self.adapters.len());
+        for (alias, adapter) in &self.adapters {
+            let key = format!("{clean_sym}@{}", alias.trim().to_uppercase());
+            let ob = self.last_books.get(&key);
+            let tick = self.last_ticks.get(&key);
+            let lot = self.venue_lot_sizes.get(alias).copied().unwrap_or(0.0);
+            let min_q = self.venue_min_qtys.get(alias).copied().unwrap_or(0.0);
+            venue_books.push(SmartVenueCandidate {
+                alias: alias.clone(),
+                taker_fee_bps: adapter.effective_taker_fee_bps(),
+                lot_size: lot,
+                min_qty: min_q,
+                orderbook: ob,
+                tick,
+            });
+        }
+        let slices = plan_smart_order_slices(
+            req.side,
+            req.order_type,
+            req.quantity,
+            req.limit_price,
+            &venue_books,
+        );
+        if !slices.is_empty() {
+            return slices;
+        }
+        // Fallback to primary venue when no L2/tick snapshots are cached yet
+        vec![SmartRouteSlice {
+            alias: self.primary_alias.clone(),
+            quantity: req.quantity,
+            limit_price: req.limit_price,
+            effective_price: 0.0,
+        }]
     }
 }
 
@@ -218,7 +453,68 @@ impl BrokerAdapter for MultiVenueAdapter {
         Ok(())
     }
 
+    fn effective_taker_fee_bps(&self) -> f64 {
+        self.adapters
+            .get(&self.primary_alias)
+            .map(|a| a.effective_taker_fee_bps())
+            .unwrap_or(5.0)
+    }
+
+    fn effective_maker_fee_bps(&self) -> f64 {
+        self.adapters
+            .get(&self.primary_alias)
+            .map(|a| a.effective_maker_fee_bps())
+            .unwrap_or(1.0)
+    }
+
+    async fn submit_smart_order(
+        &mut self,
+        req: &OrderRequest,
+        ref_price: f64,
+    ) -> Result<Vec<Order>> {
+        let (clean_sym, _) = parse_qualified_symbol(&req.symbol);
+        let slices = self.plan_smart_slices(req);
+        let mut placed = Vec::with_capacity(slices.len());
+        let mut errs = Vec::new();
+        for slice in slices {
+            let mut child = req.clone();
+            child.symbol = clean_sym.clone();
+            child.quantity = slice.quantity;
+            child.venue = Some(slice.alias.clone());
+            if matches!(child.order_type, quantlab_core::OrderType::Limit) {
+                child.limit_price = slice.limit_price;
+            }
+            let res = {
+                let adapter = self
+                    .adapters
+                    .get_mut(&slice.alias)
+                    .ok_or_else(|| anyhow!("Missing venue adapter '{}'", slice.alias))?;
+                adapter.submit_order(&child, ref_price).await
+            };
+            match res {
+                Ok(raw_ord) => {
+                    let ord = self.prefix_order(&slice.alias, raw_ord);
+                    self.order_to_venue.insert(ord.id.clone(), slice.alias);
+                    placed.push(ord);
+                }
+                Err(e) => errs.push(format!("{}: {e}", slice.alias)),
+            }
+        }
+        if placed.is_empty() {
+            bail!("SmartOrderRouter failed on all venues: {}", errs.join("; "));
+        }
+        Ok(placed)
+    }
+
     async fn submit_order(&mut self, req: &OrderRequest, ref_price: f64) -> Result<Order> {
+        if Self::is_smart_venue(req.venue.as_deref()) {
+            let mut ords = self.submit_smart_order(req, ref_price).await?;
+            let first = ords.remove(0);
+            for extra in ords {
+                self.event_queue.push_back(BrokerEvent::OrderUpdate(extra));
+            }
+            return Ok(first);
+        }
         let alias = self.resolve_alias(req.venue.as_deref(), &req.symbol)?;
         let (clean_sym, _) = parse_qualified_symbol(&req.symbol);
         let mut routed = req.clone();
@@ -229,6 +525,30 @@ impl BrokerAdapter for MultiVenueAdapter {
                 .get_mut(&alias)
                 .ok_or_else(|| anyhow!("Missing venue adapter '{alias}'"))?;
             adapter.submit_order(&routed, ref_price).await?
+        };
+        let ord = self.prefix_order(&alias, raw_ord);
+        self.order_to_venue.insert(ord.id.clone(), alias);
+        Ok(ord)
+    }
+
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let (alias_hint, raw_id) = Self::strip_alias(order_id);
+        let alias = alias_hint
+            .or_else(|| self.order_to_venue.get(order_id).cloned())
+            .unwrap_or_else(|| self.primary_alias.clone());
+        let raw_ord = {
+            let adapter = self
+                .adapters
+                .get_mut(&alias)
+                .ok_or_else(|| anyhow!("Missing venue adapter '{alias}' for amend_order"))?;
+            adapter
+                .amend_order(&raw_id, new_limit_price, new_quantity)
+                .await?
         };
         let ord = self.prefix_order(&alias, raw_ord);
         self.order_to_venue.insert(ord.id.clone(), alias);
@@ -515,12 +835,22 @@ impl BrokerAdapter for MultiVenueAdapter {
             c
         });
         if let Some(alias) = target {
+            let qkey = format!("{clean}@{}", alias.trim().to_uppercase());
+            self.last_ticks.insert(qkey.clone(), clean_tick.clone());
+            if let Some(ref ob) = clean_ob {
+                self.last_books.insert(qkey, ob.clone());
+            }
             if let Some(adapter) = self.adapters.get_mut(&alias) {
                 adapter.on_market_packet(&clean_tick, clean_ob.as_ref());
                 return;
             }
         }
-        for adapter in self.adapters.values_mut() {
+        for (alias, adapter) in &mut self.adapters {
+            let qkey = format!("{clean}@{}", alias.trim().to_uppercase());
+            self.last_ticks.insert(qkey.clone(), clean_tick.clone());
+            if let Some(ref ob) = clean_ob {
+                self.last_books.insert(qkey, ob.clone());
+            }
             adapter.on_market_packet(&clean_tick, clean_ob.as_ref());
         }
     }

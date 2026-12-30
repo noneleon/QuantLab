@@ -16,7 +16,7 @@ use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
 };
-use crate::http::http_request;
+use crate::http::http_request_with_retry;
 use crate::ibkr::ExecutionVenue;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -476,8 +476,16 @@ impl OkxAdapter {
         } else {
             Some(body_str.into_bytes())
         };
-        let resp =
-            http_request(method, &url, &headers, bytes, Some(Duration::from_secs(10))).await?;
+        let resp = http_request_with_retry(
+            self.venue.provider_id(),
+            method,
+            &url,
+            &headers,
+            bytes,
+            Some(Duration::from_secs(10)),
+            2,
+        )
+        .await?;
         let parsed: Value = serde_json::from_slice(&resp.body)
             .unwrap_or_else(|_| json!({ "msg": resp.text_lossy() }));
         if !resp.is_success() || parsed.get("code").and_then(|c| c.as_str()).unwrap_or("-1") != "0"
@@ -725,6 +733,51 @@ impl BrokerAdapter for OkxAdapter {
         };
         self.open_orders.insert(ord.id.clone(), ord.clone());
         Ok(ord)
+    }
+
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let ex_id = order_id.strip_prefix("okx-").unwrap_or(order_id);
+        let existing = self
+            .open_orders
+            .get(order_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("OKX order not found in open orders cache: {order_id}"))?;
+        let mut payload = json!({
+            "instId": existing.symbol,
+            "ordId": ex_id,
+        });
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            payload["newPx"] = json!(lp.to_string());
+        }
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            payload["newSz"] = json!(qty.to_string());
+        }
+        let val = self
+            .signed_call("POST", "/api/v5/trade/amend-order", Some(payload))
+            .await?;
+        let new_ex = val
+            .pointer("/data/0/ordId")
+            .and_then(|x| x.as_str())
+            .unwrap_or(ex_id);
+        let mut updated = existing;
+        updated.id = format!("okx-{new_ex}");
+        if let Some(lp) = new_limit_price.filter(|p| *p > 0.0) {
+            updated.limit_price = Some(lp);
+        }
+        if let Some(qty) = new_quantity.filter(|q| *q > 0.0) {
+            updated.quantity = qty;
+        }
+        updated.updated_ts_ns = now_ns();
+        if updated.id != order_id {
+            self.open_orders.remove(order_id);
+        }
+        self.open_orders.insert(updated.id.clone(), updated.clone());
+        Ok(updated)
     }
 
     async fn replace_quotes(

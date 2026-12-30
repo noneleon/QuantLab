@@ -50,7 +50,7 @@ pub use paper::{
     AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
     LiveSessionStatus, ManualOrderRequest, ObjectStorePersistFn, OmsOrderJournalEntry,
     PaperDeployRequest, PaperEngineManager, PaperSessionSnapshot, PaperWsEvent,
-    PersistedSessionConfig,
+    PersistedLiveConfig, PersistedMetaPortfolioConfig, PersistedSessionConfig,
 };
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,

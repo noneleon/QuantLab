@@ -13,7 +13,7 @@ use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
 };
-use crate::http::http_request;
+use crate::http::http_request_with_retry;
 use crate::ibkr::ExecutionVenue;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -635,8 +635,16 @@ impl BinanceRestCore {
         };
         let url = format!("{}{}?{}", self.base_url, path, full_query);
         let headers = [("X-MBX-APIKEY", self.creds.api_key.as_str())];
-        let resp =
-            http_request(method, &url, &headers, None, Some(Duration::from_secs(10))).await?;
+        let resp = http_request_with_retry(
+            self.venue.provider_id(),
+            method,
+            &url,
+            &headers,
+            None,
+            Some(Duration::from_secs(10)),
+            2,
+        )
+        .await?;
         let parsed: Value = serde_json::from_slice(&resp.body)
             .unwrap_or_else(|_| serde_json::json!({ "msg": resp.text_lossy() }));
         if !resp.is_success() {
@@ -782,8 +790,16 @@ impl BinanceRestCore {
     async fn create_listen_key(&mut self) {
         let url = format!("{}{}", self.base_url, self.listen_key_path());
         let headers = [("X-MBX-APIKEY", self.creds.api_key.as_str())];
-        if let Ok(resp) =
-            http_request("POST", &url, &headers, None, Some(Duration::from_secs(5))).await
+        if let Ok(resp) = http_request_with_retry(
+            self.venue.provider_id(),
+            "POST",
+            &url,
+            &headers,
+            None,
+            Some(Duration::from_secs(5)),
+            1,
+        )
+        .await
         {
             if resp.is_success() {
                 if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
@@ -817,6 +833,7 @@ impl BinanceRestCore {
         let ka_tx = ev_tx.clone();
         let mut ka_stop = stop_rx.clone();
         let venue_label = self.venue.label().to_string();
+        let venue_key = self.venue.provider_id().to_string();
         self.keepalive_task = Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(ka_interval);
             ticker.tick().await; // skip immediate first tick
@@ -830,7 +847,7 @@ impl BinanceRestCore {
                     _ = ticker.tick() => {
                         let url = format!("{ka_base}{ka_path}?listenKey={ka_lk}");
                         let headers = [("X-MBX-APIKEY", ka_key.as_str())];
-                        match http_request("PUT", &url, &headers, None, Some(Duration::from_secs(10))).await {
+                        match http_request_with_retry(&venue_key, "PUT", &url, &headers, None, Some(Duration::from_secs(10)), 1).await {
                             Ok(resp) if resp.is_success() => {}
                             Ok(resp) => {
                                 let _ = ka_tx.try_send(BrokerEvent::Warning(format!(
@@ -1220,6 +1237,77 @@ impl BinanceRestCore {
                 self.dispatch_pending_bracket(&pending).await;
             } else {
                 self.pending_brackets.insert(ord.id.clone(), pending);
+            }
+        }
+        Ok(ord)
+    }
+
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        let existing = self
+            .open_orders
+            .get(order_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Unknown open Binance order '{order_id}' for amend"))?;
+        let sym_u = existing.symbol.to_uppercase();
+        let target_px = new_limit_price.or(existing.limit_price);
+        let target_qty = new_quantity.unwrap_or(existing.quantity);
+        let clean_id = strip_binance_prefix(order_id).to_string();
+        self.seq += 1;
+        let cid = format!("ql-a-{}-{}", timestamp_ms(), self.seq);
+        let mut req = OrderRequest::simple(
+            sym_u.clone(),
+            existing.side,
+            existing.order_type,
+            target_qty,
+        );
+        req.limit_price = target_px;
+        req.post_only = existing.post_only;
+        req.time_in_force = existing.time_in_force;
+        req.tag = existing.tag.clone();
+
+        let val = if self.is_futures {
+            let mut params = vec![
+                ("symbol".to_string(), sym_u.clone()),
+                ("orderId".to_string(), clean_id),
+                ("side".to_string(), side_key(existing.side).to_string()),
+                ("quantity".to_string(), fmt_num(target_qty)),
+                ("timestamp".to_string(), timestamp_ms().to_string()),
+            ];
+            if let Some(px) = target_px {
+                params.push(("price".to_string(), fmt_num(px)));
+            }
+            self.signed_request("PUT", "/fapi/v1/order", &params)
+                .await?
+        } else {
+            let mut params = build_binance_order_params(&req, false, timestamp_ms(), &cid);
+            params.push((
+                "cancelReplaceMode".to_string(),
+                "STOP_ON_FAILURE".to_string(),
+            ));
+            params.push(("cancelOrderId".to_string(), clean_id));
+            let resp = self
+                .signed_request("POST", "/api/v3/order/cancelReplace", &params)
+                .await?;
+            resp.get("newOrderResponse").cloned().unwrap_or(resp)
+        };
+
+        let ord = self.parse_order_response(&req, &cid, &val);
+        if ord.id != order_id {
+            self.open_orders.remove(order_id);
+        }
+        if ord.status.is_open() {
+            self.open_orders.insert(ord.id.clone(), ord.clone());
+        } else {
+            self.open_orders.remove(&ord.id);
+        }
+        for v in self.active_quotes.values_mut() {
+            if v == order_id {
+                *v = ord.id.clone();
             }
         }
         Ok(ord)
@@ -1679,6 +1767,22 @@ impl BrokerAdapter for BinanceSpotAdapter {
     async fn submit_order(&mut self, req: &OrderRequest, _ref_price: f64) -> Result<Order> {
         self.core.submit_order(req).await
     }
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        self.core
+            .amend_order(order_id, new_limit_price, new_quantity)
+            .await
+    }
+    fn effective_taker_fee_bps(&self) -> f64 {
+        10.0
+    }
+    fn effective_maker_fee_bps(&self) -> f64 {
+        10.0
+    }
     async fn replace_quotes(
         &mut self,
         symbol: &str,
@@ -1770,6 +1874,22 @@ impl BrokerAdapter for BinanceUsdmFuturesAdapter {
     }
     async fn submit_order(&mut self, req: &OrderRequest, _ref_price: f64) -> Result<Order> {
         self.core.submit_order(req).await
+    }
+    async fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<Order> {
+        self.core
+            .amend_order(order_id, new_limit_price, new_quantity)
+            .await
+    }
+    fn effective_taker_fee_bps(&self) -> f64 {
+        5.0
+    }
+    fn effective_maker_fee_bps(&self) -> f64 {
+        2.0
     }
     async fn replace_quotes(
         &mut self,

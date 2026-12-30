@@ -95,6 +95,9 @@ pub struct SymbolProperties {
     /// Optional daily price-limit band fraction relative to prior RTH close (e.g. `0.10` = ±10%, `0.20` = ±20%).
     #[serde(default)]
     pub daily_price_limit_pct: Option<f64>,
+    /// Optional per-symbol/venue taker fee rate override (in bps) used by `SmartOrderRouter`.
+    #[serde(default)]
+    pub taker_fee_bps: Option<f64>,
 }
 
 /// Official HKEX Part A dynamic spread table (minimum price fluctuation in HKD).
@@ -149,6 +152,7 @@ impl Default for SymbolProperties {
             board_lot_size: None,
             use_hkex_tick_table: false,
             daily_price_limit_pct: None,
+            taker_fee_bps: None,
         }
     }
 }

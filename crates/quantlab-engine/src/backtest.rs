@@ -1840,6 +1840,68 @@ fn process_actions(
             } => {
                 matcher.update_order(order_id, *quantity, *limit_price, *stop_price, ts_ns);
             }
+            StrategyActionKind::AmendOrder {
+                order_id,
+                new_limit_price,
+                new_quantity,
+            } => {
+                let existing = matcher
+                    .open_orders
+                    .iter()
+                    .find(|o| o.id == *order_id || o.client_order_id == *order_id)
+                    .cloned();
+                let mut approved = true;
+                if let Some(ref ord) = existing {
+                    let eff_qty = new_quantity.unwrap_or(ord.quantity);
+                    let eff_px = (*new_limit_price).or(ord.limit_price);
+                    let mut check_req = quantlab_core::OrderRequest::simple(
+                        ord.symbol.clone(),
+                        ord.side,
+                        ord.order_type,
+                        eff_qty,
+                    );
+                    check_req.limit_price = eff_px;
+                    check_req.post_only = ord.post_only;
+                    check_req.time_in_force = ord.time_in_force;
+                    let rpx = eff_px
+                        .or_else(|| last_prices.get(&ord.symbol).copied())
+                        .unwrap_or(cur_px);
+                    let other_open: Vec<quantlab_core::Order> = matcher
+                        .open_orders
+                        .iter()
+                        .filter(|o| o.id != ord.id)
+                        .cloned()
+                        .collect();
+                    let snap_now = portfolio.snapshot(ts_ns);
+                    let dec = risk.check_order_with_specs_at(
+                        &check_req,
+                        rpx,
+                        &snap_now,
+                        &matcher.config,
+                        &other_open,
+                        &portfolio.symbols,
+                        ts_ns,
+                    );
+                    if !dec.approved {
+                        approved = false;
+                        push_log(
+                            logs,
+                            ts_ns,
+                            "WARN",
+                            format!(
+                                "Risk rejected amend {}: {}",
+                                order_id,
+                                dec.reason.as_deref().unwrap_or("rejected")
+                            ),
+                            stream_tx,
+                            run_id,
+                        );
+                    }
+                }
+                if approved {
+                    let _ = matcher.amend_order(order_id, *new_limit_price, *new_quantity, ts_ns);
+                }
+            }
             StrategyActionKind::CancelAll { symbol } => {
                 if symbol.is_none() {
                     for cid in algo_scheduler.abort_all(ts_ns, "CancelAll invoked") {
@@ -1903,7 +1965,143 @@ fn submit_and_notify(
     run_id: &str,
 ) -> Result<Option<String>> {
     let mut order_req = order_req;
-    if !order_req.symbol.contains('@') {
+    let is_smart = order_req
+        .venue
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("SMART"))
+        .unwrap_or(false);
+    if is_smart && !order_req.symbol.contains('@') {
+        let (base_sym, _) = quantlab_core::parse_qualified_symbol(&order_req.symbol);
+        let mut candidates: Vec<crate::brokers::multi_venue::SmartVenueCandidate<'_>> = Vec::new();
+        let mut synth_ticks: Vec<(String, quantlab_core::Tick)> = Vec::new();
+        let mut seen_aliases = std::collections::BTreeSet::new();
+        let books = matcher.last_books();
+        for key in books.keys().chain(last_prices.keys()) {
+            let (kb, ka_opt) = quantlab_core::parse_qualified_symbol(key);
+            if kb != base_sym {
+                continue;
+            }
+            if let Some(ka) = ka_opt {
+                if seen_aliases.insert(ka.clone()) {
+                    let qkey = format!("{base_sym}@{}", ka.to_uppercase());
+                    let px = last_prices.get(&qkey).copied().unwrap_or(cur_px);
+                    synth_ticks.push((
+                        ka,
+                        quantlab_core::Tick {
+                            symbol: qkey,
+                            ts_ns,
+                            price: px,
+                            size: 0.0,
+                            bid: px,
+                            ask: px,
+                            bid_size: order_req.quantity,
+                            ask_size: order_req.quantity,
+                        },
+                    ));
+                }
+            }
+        }
+        for (alias, tick) in &synth_ticks {
+            let qkey = &tick.symbol;
+            let props = portfolio.symbols.resolve(qkey);
+            let fee_bps = props
+                .taker_fee_bps
+                .or(matcher.config.taker_fee_bps)
+                .unwrap_or(matcher.config.fee_bps);
+            let ob = books.get(qkey);
+            candidates.push(crate::brokers::multi_venue::SmartVenueCandidate {
+                alias: alias.clone(),
+                taker_fee_bps: fee_bps,
+                lot_size: props.lot_size,
+                min_qty: props.min_order_qty,
+                orderbook: ob,
+                tick: Some(tick),
+            });
+        }
+        if !candidates.is_empty() {
+            let slices = crate::brokers::multi_venue::plan_smart_order_slices(
+                order_req.side,
+                order_req.order_type,
+                order_req.quantity,
+                order_req.limit_price,
+                &candidates,
+            );
+            if !slices.is_empty() {
+                let ref_px_parent = last_prices
+                    .get(&synth_ticks[0].1.symbol)
+                    .copied()
+                    .unwrap_or(cur_px);
+                let snap_now = portfolio.snapshot(ts_ns);
+                let parent_dec = risk.check_order_with_specs_at(
+                    &order_req,
+                    ref_px_parent,
+                    &snap_now,
+                    &matcher.config,
+                    &matcher.open_orders,
+                    &portfolio.symbols,
+                    ts_ns,
+                );
+                if !parent_dec.approved {
+                    push_log(
+                        logs,
+                        ts_ns,
+                        "WARN",
+                        format!(
+                            "Risk rejected SMART {} {}: {}",
+                            order_req.symbol,
+                            order_req.quantity,
+                            parent_dec.reason.as_deref().unwrap_or("rejected")
+                        ),
+                        stream_tx,
+                        run_id,
+                    );
+                    return Ok(None);
+                }
+                let mut first_id = None;
+                for sl in slices {
+                    let mut child = order_req.clone();
+                    child.symbol = format!("{base_sym}@{}", sl.alias.to_uppercase());
+                    child.venue = Some(sl.alias);
+                    child.quantity = sl.quantity;
+                    if matches!(child.order_type, quantlab_core::OrderType::Limit) {
+                        child.limit_price = sl.limit_price;
+                    }
+                    let cid = submit_and_notify(
+                        child,
+                        is_warming_up,
+                        is_bar_event,
+                        depth,
+                        ts_ns,
+                        cur_sym,
+                        cur_px,
+                        bid_ask,
+                        runtime,
+                        indicators,
+                        microstructure,
+                        consolidators,
+                        schedules,
+                        risk,
+                        matcher,
+                        algo_scheduler,
+                        portfolio,
+                        last_prices,
+                        object_store,
+                        shared_history,
+                        dirty_store_keys,
+                        logs,
+                        plots,
+                        stream_tx,
+                        run_id,
+                    )?;
+                    if first_id.is_none() {
+                        first_id = cid;
+                    }
+                }
+                return Ok(first_id);
+            }
+        }
+    }
+    if !order_req.symbol.contains('@') && !is_smart {
         if let Some(ref v) = order_req.venue {
             let trimmed_v = v.trim();
             if !trimmed_v.is_empty() {

@@ -1643,6 +1643,66 @@ impl MatchingEngine {
         false
     }
 
+    pub fn last_books(&self) -> &HashMap<String, OrderBookSnapshot> {
+        &self.last_books
+    }
+
+    /// Queue-preserving atomic amendment checking Post-Only crossing against the latest L2 book.
+    /// Keeps `queue_ahead_qty` intact when price is unchanged and quantity does not increase.
+    pub fn amend_order(
+        &mut self,
+        order_id: &str,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+        ts_ns: TimestampNs,
+    ) -> Option<Order> {
+        if !self.update_order(order_id, new_quantity, new_limit_price, None, ts_ns) {
+            return None;
+        }
+        let mut cancel_crossing = false;
+        let mut sym_key = String::new();
+        let mut post_only = false;
+        let mut side = OrderSide::Buy;
+        let mut lim_opt = None;
+        if let Some(ord) = self
+            .open_orders
+            .iter()
+            .find(|o| o.id == order_id || o.client_order_id == order_id)
+        {
+            sym_key = ord.symbol.to_uppercase();
+            post_only = ord.post_only;
+            side = ord.side;
+            lim_opt = ord.limit_price;
+        }
+        if post_only {
+            if let (Some(lp), Some(ob)) = (lim_opt, self.last_books.get(&sym_key)) {
+                match side {
+                    OrderSide::Buy => {
+                        if let Some(best_ask) = ob.asks.first().map(|l| l.price) {
+                            if lp >= best_ask - 1e-12 {
+                                cancel_crossing = true;
+                            }
+                        }
+                    }
+                    OrderSide::Sell => {
+                        if let Some(best_bid) = ob.bids.first().map(|l| l.price) {
+                            if lp <= best_bid + 1e-12 {
+                                cancel_crossing = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cancel_crossing {
+            return self.cancel_order(order_id, ts_ns);
+        }
+        self.open_orders
+            .iter()
+            .find(|o| o.id == order_id || o.client_order_id == order_id)
+            .cloned()
+    }
+
     pub fn cancel_all_tracked(
         &mut self,
         symbol: Option<&str>,

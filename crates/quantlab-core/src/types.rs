@@ -1204,6 +1204,12 @@ pub enum StrategyActionKind {
         limit_price: Option<f64>,
         stop_price: Option<f64>,
     },
+    /// Queue-preserving atomic order amendment routed through `RiskGate`.
+    AmendOrder {
+        order_id: String,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    },
     SetHoldings {
         symbol: String,
         target_weight: f64,
