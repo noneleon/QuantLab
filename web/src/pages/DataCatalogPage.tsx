@@ -9,6 +9,7 @@ import {
   fmtTimeShort,
   wsUrl,
   type AssetClass,
+  type ContinuousAdjustmentMethod,
   type CorporateAction,
   type DataProvenance,
   type DatasetInfo,
@@ -25,7 +26,18 @@ import { IconTrash, IconZap } from "../components/Icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { useToast } from "../components/Toast";
 
-type PublicProvider = "binance" | "binance_futures" | "bybit" | "okx" | "yahoo" | "coinbase" | "ibkr";
+type PublicProvider =
+  | "binance"
+  | "binance_futures"
+  | "bybit"
+  | "okx"
+  | "yahoo"
+  | "coinbase"
+  | "ibkr"
+  | "bybit_options"
+  | "okx_options"
+  | "deribit_options"
+  | "alpaca_options";
 
 const PUBLIC_PRESETS: {
   label: string;
@@ -39,6 +51,7 @@ const PUBLIC_PRESETS: {
   { label: "NVDA 1d", provider: "yahoo", symbol: "NVDA", interval: "1d" },
   { label: "ES=F 1h", provider: "yahoo", symbol: "ES=F", interval: "1h" },
   { label: "BTC-USD 1h", provider: "coinbase", symbol: "BTC-USD", interval: "1h" },
+  { label: "BTC Options (Deribit)", provider: "deribit_options", symbol: "BTC", interval: "1d" },
 ];
 
 interface BackfillProgressState {
@@ -109,6 +122,18 @@ export function DataCatalogPage() {
   const [recPrefix, setRecPrefix] = useState("");
   const [recRotateDaily, setRecRotateDaily] = useState(true);
   const [recCaptureL2, setRecCaptureL2] = useState(true);
+  const [recCaptureOptions, setRecCaptureOptions] = useState(false);
+  const [dlCredProfile, setDlCredProfile] = useState("");
+  const [stitchOpen, setStitchOpen] = useState(false);
+  const [stitchOutput, setStitchOutput] = useState("es-continuous");
+  const [stitchSymbol, setStitchSymbol] = useState("ES");
+  const [stitchAdj, setStitchAdj] = useState<ContinuousAdjustmentMethod>("panama_additive");
+  const [stitchRollMode, setStitchRollMode] = useState<
+    "calendar_days_before_expiry" | "volume_crossover" | "open_interest_crossover"
+  >("calendar_days_before_expiry");
+  const [stitchRollDays, setStitchRollDays] = useState(5);
+  const [stitchContractsText, setStitchContractsText] = useState("");
+  const [stitchBusy, setStitchBusy] = useState(false);
   const [recCredentials, setRecCredentials] = useState<
     { id: string; label: string; provider: string }[]
   >([]);
@@ -317,6 +342,8 @@ export function DataCatalogPage() {
               end_ts: endTs,
               append_to_existing: appendFlag,
               include_actions: dlIncludeActions,
+              credential_profile:
+                provider === "alpaca_options" && dlCredProfile ? dlCredProfile : undefined,
               run_id: runId,
             });
       notify(
@@ -334,6 +361,54 @@ export function DataCatalogPage() {
     }
   };
 
+  const handleStitchFutures = async () => {
+    const lines = stitchContractsText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!stitchOutput.trim() || !stitchSymbol.trim() || lines.length < 2) {
+      notify("Provide output name, continuous symbol, and at least 2 contract lines (SYMBOL,DATASET,YYYY-MM-DD).", "err");
+      return;
+    }
+    const contracts = lines.map((line) => {
+      const [sym = "", ds = "", expStr = ""] = line.split(",").map((p) => p.trim());
+      const ms = Date.parse(expStr.includes("T") ? expStr : `${expStr}T21:00:00Z`);
+      return {
+        symbol: sym.toUpperCase(),
+        dataset: ds,
+        expiry_ts_ns: Number.isFinite(ms) ? Math.round(ms * 1_000_000) : 0,
+      };
+    });
+    if (contracts.some((c) => !c.symbol || !c.dataset || c.expiry_ts_ns <= 0)) {
+      notify("Each line must follow SYMBOL,DATASET,YYYY-MM-DD format.", "err");
+      return;
+    }
+    setStitchBusy(true);
+    try {
+      const res = await api.stitchContinuousFutures({
+        output_dataset: stitchOutput.trim(),
+        continuous_symbol: stitchSymbol.trim().toUpperCase(),
+        contracts,
+        adjustment: stitchAdj,
+        roll_rule:
+          stitchRollMode === "calendar_days_before_expiry"
+            ? { mode: "calendar_days_before_expiry", days: Math.max(0, stitchRollDays) }
+            : { mode: stitchRollMode, consecutive_bars: 1 },
+      });
+      notify(
+        `Built continuous futures '${res.dataset.name}' (${res.rolls.length} roll(s), ${res.dataset.row_count} bars)`,
+        "ok"
+      );
+      setStitchOpen(false);
+      await load();
+      setSelected(await api.getDatasetSummary(res.dataset.name));
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setStitchBusy(false);
+    }
+  };
+
   const handleStartRecorder = async () => {
     setRecStarting(true);
     try {
@@ -343,6 +418,8 @@ export function DataCatalogPage() {
         dataset_prefix: recPrefix.trim() || undefined,
         rotate_daily: recRotateDaily,
         capture_l2: recCaptureL2,
+        capture_option_chain: recCaptureOptions,
+        option_chain_interval_secs: 15,
         credential_profile:
           recFeed === "alpaca_ws" && recCredProfile ? recCredProfile : undefined,
       });
@@ -583,9 +660,16 @@ export function DataCatalogPage() {
         <div>
           <h1>Multi-Market Data Center (L2 Parquet / Live Recorder / Paginated Backfill)</h1>
           <div className="muted">
-            Backed by Snappy Apache Parquet columnar storage &amp; SHA-256 content hashing — import OHLCV, Tick, or L2 OrderBook depth, record live Binance/IBKR streams, or run paginated historical backfills
+            Backed by Snappy Apache Parquet columnar storage &amp; SHA-256 content hashing — import OHLCV, Tick, L2 OrderBook, or Option Chains, stitch continuous futures, record live streams, or run paginated historical backfills
           </div>
         </div>
+        <button
+          type="button"
+          className="btn-accent"
+          onClick={() => setStitchOpen(true)}
+        >
+          Continuous Futures Stitcher
+        </button>
       </div>
 
       <div className="auto-card-grid" style={{ marginBottom: 14 }}>
@@ -700,7 +784,15 @@ export function DataCatalogPage() {
                   else if (p === "okx") setDlSymbol("BTC-USDT-SWAP");
                   else if (p === "coinbase") setDlSymbol("BTC-USD");
                   else if (p === "ibkr") setDlSymbol("AAPL");
-                  else {
+                  else if (
+                    p === "bybit_options" ||
+                    p === "okx_options" ||
+                    p === "deribit_options"
+                  ) {
+                    setDlSymbol("BTC");
+                  } else if (p === "alpaca_options") {
+                    setDlSymbol("SPY");
+                  } else {
                     setDlSymbol("SPY");
                     setDlInterval("1d");
                   }
@@ -712,9 +804,32 @@ export function DataCatalogPage() {
                 <option value="okx">OKX V5 Swaps (Candles + Funding)</option>
                 <option value="yahoo">Yahoo Finance (Equities + Div/Split)</option>
                 <option value="coinbase">Coinbase Exchange (Spot Candles)</option>
-                <option value="ibkr">IBKR TWS / Gateway (Socket Bars)</option>
+                <option value="ibkr">IBKR TWS / Gateway (Socket Bars / Options)</option>
+                <option value="bybit_options">Bybit V5 Option Chain (Snapshot)</option>
+                <option value="okx_options">OKX V5 Option Chain (Snapshot)</option>
+                <option value="deribit_options">Deribit Option Chain (Snapshot)</option>
+                <option value="alpaca_options">Alpaca US Option Chain (Snapshot)</option>
               </select>
             </div>
+            {dlProvider === "alpaca_options" && (
+              <div className="form-row">
+                <label>Alpaca Keyring Profile</label>
+                <select
+                  aria-label="Alpaca options credential profile"
+                  value={dlCredProfile}
+                  onChange={(e) => setDlCredProfile(e.target.value)}
+                >
+                  <option value="">Env fallback (APCA_API_KEY_ID)</option>
+                  {recCredentials
+                    .filter((c) => c.provider.toLowerCase().includes("alpaca"))
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label} ({c.provider})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
             <div className="form-row">
               <label>Symbol</label>
               <input
@@ -1054,6 +1169,23 @@ export function DataCatalogPage() {
                 onChange={(e) => setRecRotateDaily(e.target.checked)}
               />
               Daily UTC Rotation
+            </label>
+            <label
+              style={{
+                fontSize: 11.5,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                paddingBottom: 6,
+              }}
+              title="Record periodic OptionChain snapshots into Snappy Parquet partitions"
+            >
+              <input
+                type="checkbox"
+                checked={recCaptureOptions}
+                onChange={(e) => setRecCaptureOptions(e.target.checked)}
+              />
+              OptionChain
             </label>
             {recFeed === "simulated_tick" && (
               <label
@@ -1705,6 +1837,107 @@ export function DataCatalogPage() {
         }}
         onCancel={() => setPendingDeleteName(null)}
       />
+
+      {stitchOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Continuous Futures Stitcher"
+          onClick={() => !stitchBusy && setStitchOpen(false)}
+        >
+          <div
+            className="card modal-card"
+            style={{ width: 520, maxWidth: "95vw", display: "flex", flexDirection: "column", gap: 10 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-title">
+              <span>Continuous Futures Stitcher</span>
+              <button type="button" className="btn-sm btn-ghost" onClick={() => setStitchOpen(false)}>
+                Close
+              </button>
+            </div>
+            <div className="grid-2">
+              <div className="form-row">
+                <label>Output Dataset</label>
+                <input value={stitchOutput} onChange={(e) => setStitchOutput(e.target.value)} />
+              </div>
+              <div className="form-row">
+                <label>Continuous Symbol</label>
+                <input value={stitchSymbol} onChange={(e) => setStitchSymbol(e.target.value)} />
+              </div>
+            </div>
+            <div className="grid-3">
+              <div className="form-row">
+                <label>Roll Rule</label>
+                <select
+                  aria-label="Roll rule"
+                  value={stitchRollMode}
+                  onChange={(e) =>
+                    setStitchRollMode(
+                      e.target.value as
+                        | "calendar_days_before_expiry"
+                        | "volume_crossover"
+                        | "open_interest_crossover"
+                    )
+                  }
+                >
+                  <option value="calendar_days_before_expiry">Calendar Days Before Expiry</option>
+                  <option value="volume_crossover">Volume Crossover</option>
+                  <option value="open_interest_crossover">Open Interest Crossover</option>
+                </select>
+              </div>
+              <div className="form-row">
+                <label>Lead Days</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  disabled={stitchRollMode !== "calendar_days_before_expiry"}
+                  value={stitchRollDays}
+                  onChange={(e) => setStitchRollDays(Number(e.target.value))}
+                />
+              </div>
+              <div className="form-row">
+                <label>Adjustment</label>
+                <select
+                  aria-label="Adjustment method"
+                  value={stitchAdj}
+                  onChange={(e) => setStitchAdj(e.target.value as ContinuousAdjustmentMethod)}
+                >
+                  <option value="panama_additive">Panama Additive</option>
+                  <option value="ratio_multiplicative">Ratio Multiplicative</option>
+                  <option value="unadjusted">Unadjusted (+ Roll Events)</option>
+                </select>
+              </div>
+            </div>
+            <div className="form-row">
+              <label>Contracts (one per line: SYMBOL,DATASET,YYYY-MM-DD)</label>
+              <textarea
+                rows={4}
+                className="mono"
+                style={{ fontSize: 11 }}
+                placeholder={"ESH26,es-h26,2026-03-20\nESM26,es-m26,2026-06-19"}
+                value={stitchContractsText}
+                onChange={(e) => setStitchContractsText(e.target.value)}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn-ghost" onClick={() => setStitchOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-ok"
+                disabled={stitchBusy}
+                onClick={() => void handleStitchFutures()}
+              >
+                {stitchBusy ? "Stitching..." : "Build Continuous Dataset"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

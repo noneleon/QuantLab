@@ -574,6 +574,8 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -620,6 +622,8 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 trailing_pct: None,
                 take_profit: None,
                 stop_loss: None,
+                extended_hours: false,
+                time_in_force: Default::default(),
             },
         )
         .await
@@ -650,6 +654,8 @@ async fn ibkr_live_execution_session_streams_ticks_routes_orders_enforces_risk_a
                 trailing_pct: None,
                 take_profit: None,
                 stop_loss: None,
+                extended_hours: false,
+                time_in_force: Default::default(),
             },
         )
         .await
@@ -742,6 +748,8 @@ async fn python_qcalgorithm_runs_cleanly_on_ibkr_live_ticks_without_attribute_er
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -1000,6 +1008,8 @@ fn on_tick(ctx, tick) {
                 arm_live_trading: false,
                 broker_endpoint_override: None,
                 ws_endpoint_override: None,
+                extra_venues: Vec::new(),
+                ..Default::default()
             },
             HashMap::new(),
         )
@@ -1376,6 +1386,7 @@ async fn v320_ibkr_bag_combo_wire_encoding_e2e() {
             },
         ],
         net_limit_price: Some(-1.25),
+        venue: None,
         tag: "bag-test".into(),
     };
     let (orders, warnings) = adapter.submit_combo(&combo, 500.0).await.unwrap();
@@ -1452,6 +1463,7 @@ async fn v321_ibkr_bag_combo_rejects_missing_con_id_without_wire_frames() {
             },
         ],
         net_limit_price: Some(-1.25),
+        venue: None,
         tag: "bag-missing-test".into(),
     };
     let err = adapter

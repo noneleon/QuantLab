@@ -1,0 +1,558 @@
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use quantlab_core::{
+    parse_qualified_symbol, ComboOrderRequest, Order, OrderBookSnapshot, OrderRequest, Tick,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Duration;
+
+use crate::brokers::{
+    BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerEvent, BrokerReconciliation,
+};
+use crate::ibkr::{ExecutionVenue, IbkrConfig};
+
+/// Additional execution venue binding for Spot+Perp or Cross-Exchange multi-venue sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueBinding {
+    pub alias: String,
+    pub venue: ExecutionVenue,
+    #[serde(default)]
+    pub credential_profile: Option<String>,
+    #[serde(default)]
+    pub arm_live_trading: bool,
+    #[serde(default)]
+    pub ibkr: IbkrConfig,
+    #[serde(default)]
+    pub broker_endpoint_override: Option<String>,
+    #[serde(default)]
+    pub ws_endpoint_override: Option<String>,
+}
+
+/// Unified multi-venue execution router implementing `BrokerAdapter` over `2+` concurrent venues
+/// (`primary` + named `extra_venues`) under one shared `PortfolioAccountant` and `RiskGate`.
+pub struct MultiVenueAdapter {
+    primary_alias: String,
+    adapters: BTreeMap<String, Box<dyn BrokerAdapter>>,
+    order_to_venue: HashMap<String, String>,
+    event_queue: VecDeque<BrokerEvent>,
+}
+
+impl MultiVenueAdapter {
+    pub fn new(primary_alias: impl Into<String>, primary: Box<dyn BrokerAdapter>) -> Self {
+        let p_alias = primary_alias.into().trim().to_lowercase();
+        let mut adapters = BTreeMap::new();
+        adapters.insert(p_alias.clone(), primary);
+        Self {
+            primary_alias: p_alias,
+            adapters,
+            order_to_venue: HashMap::new(),
+            event_queue: VecDeque::new(),
+        }
+    }
+
+    pub fn add_venue(&mut self, alias: impl Into<String>, adapter: Box<dyn BrokerAdapter>) {
+        let key = alias.into().trim().to_lowercase();
+        self.adapters.insert(key, adapter);
+    }
+
+    pub fn venue_aliases(&self) -> Vec<String> {
+        self.adapters.keys().cloned().collect()
+    }
+
+    fn resolve_alias(&self, requested: Option<&str>, symbol: &str) -> Result<String> {
+        let (_, sym_venue) = parse_qualified_symbol(symbol);
+        let raw_opt = requested
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .or(sym_venue);
+        match raw_opt {
+            Some(target) => {
+                if self.adapters.contains_key(&target) {
+                    Ok(target)
+                } else {
+                    // Match by canonical ExecutionVenue provider_id or label substring
+                    self.adapters
+                        .iter()
+                        .find(|(alias, a)| {
+                            alias.eq_ignore_ascii_case(&target)
+                                || a.venue().provider_id().eq_ignore_ascii_case(&target)
+                                || a.venue()
+                                    .label()
+                                    .to_ascii_lowercase()
+                                    .contains(&target)
+                        })
+                        .map(|(alias, _)| alias.clone())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "MultiVenueRouter has no bound venue matching '{target}' (available: {:?})",
+                                self.venue_aliases()
+                            )
+                        })
+                }
+            }
+            None => Ok(self.primary_alias.clone()),
+        }
+    }
+
+    fn qualify_symbol(&self, alias: &str, symbol: &str) -> String {
+        let (base, existing) = parse_qualified_symbol(symbol);
+        if self.adapters.len() > 1 || existing.is_some() {
+            format!("{base}@{}", alias.trim().to_uppercase())
+        } else {
+            base
+        }
+    }
+
+    fn prefix_order(&self, alias: &str, mut ord: Order) -> Order {
+        if !ord.id.contains("::") {
+            ord.id = format!("{alias}::{}", ord.id);
+        }
+        ord.symbol = self.qualify_symbol(alias, &ord.symbol);
+        ord
+    }
+
+    fn strip_alias(order_id: &str) -> (Option<String>, String) {
+        if let Some((alias, raw_id)) = order_id.split_once("::") {
+            (Some(alias.to_lowercase()), raw_id.to_string())
+        } else {
+            (None, order_id.to_string())
+        }
+    }
+}
+
+#[async_trait]
+impl BrokerAdapter for MultiVenueAdapter {
+    fn venue(&self) -> ExecutionVenue {
+        self.adapters
+            .get(&self.primary_alias)
+            .map(|a| a.venue())
+            .unwrap_or(ExecutionVenue::LocalPaper)
+    }
+
+    fn capabilities(&self) -> BrokerCapabilities {
+        self.adapters
+            .get(&self.primary_alias)
+            .map(|a| a.capabilities())
+            .unwrap_or_else(crate::brokers::local_paper::capabilities)
+    }
+
+    fn account_id(&self) -> Option<String> {
+        let ids: Vec<String> = self
+            .adapters
+            .iter()
+            .filter_map(|(k, a)| a.account_id().map(|id| format!("{k}:{id}")))
+            .collect();
+        (!ids.is_empty()).then(|| ids.join(","))
+    }
+
+    fn endpoint(&self) -> String {
+        let eps: Vec<String> = self
+            .adapters
+            .iter()
+            .map(|(k, a)| format!("{k}={}", a.endpoint()))
+            .collect();
+        eps.join("|")
+    }
+
+    fn is_connected(&self) -> bool {
+        !self.adapters.is_empty() && self.adapters.values().all(|a| a.is_connected())
+    }
+
+    async fn connect(&mut self) -> Result<BrokerAccountSnapshot> {
+        let multi = self.adapters.len() > 1;
+        let mut merged = BrokerAccountSnapshot {
+            currency: "USD".into(),
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        let mut agg_pos: BTreeMap<String, quantlab_core::Position> = BTreeMap::new();
+        for (alias, adapter) in &mut self.adapters {
+            let snap = adapter.connect().await?;
+            ids.push(format!("{alias}:{}", snap.account_id));
+            merged.cash += snap.cash;
+            merged.equity += snap.equity;
+            if let Some(bp) = snap.buying_power {
+                *merged.buying_power.get_or_insert(0.0) += bp;
+            }
+            for (ccy, bal) in snap.cash_balances {
+                *merged.cash_balances.entry(ccy).or_insert(0.0) += bal;
+            }
+            for (sym, mut pos) in snap.positions {
+                let (base, existing) = parse_qualified_symbol(&sym);
+                let qsym = if multi || existing.is_some() {
+                    format!("{base}@{}", alias.trim().to_uppercase())
+                } else {
+                    base
+                };
+                pos.symbol = qsym.clone();
+                agg_pos.insert(qsym, pos);
+            }
+        }
+        merged.positions = agg_pos;
+        merged.account_id = ids.join(",");
+        Ok(merged)
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        for adapter in self.adapters.values_mut() {
+            let _ = adapter.disconnect().await;
+        }
+        Ok(())
+    }
+
+    async fn subscribe_market_data(&mut self, symbols: &[String], depth_l2: bool) -> Result<()> {
+        for (alias, adapter) in &mut self.adapters {
+            let mut clean_syms = Vec::new();
+            for s in symbols {
+                let (base, target) = parse_qualified_symbol(s);
+                if target.is_none() || target.as_deref() == Some(alias.as_str()) {
+                    clean_syms.push(base);
+                }
+            }
+            if !clean_syms.is_empty() {
+                let _ = adapter.subscribe_market_data(&clean_syms, depth_l2).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn submit_order(&mut self, req: &OrderRequest, ref_price: f64) -> Result<Order> {
+        let alias = self.resolve_alias(req.venue.as_deref(), &req.symbol)?;
+        let (clean_sym, _) = parse_qualified_symbol(&req.symbol);
+        let mut routed = req.clone();
+        routed.symbol = clean_sym;
+        let raw_ord = {
+            let adapter = self
+                .adapters
+                .get_mut(&alias)
+                .ok_or_else(|| anyhow!("Missing venue adapter '{alias}'"))?;
+            adapter.submit_order(&routed, ref_price).await?
+        };
+        let ord = self.prefix_order(&alias, raw_ord);
+        self.order_to_venue.insert(ord.id.clone(), alias);
+        Ok(ord)
+    }
+
+    async fn replace_quotes(
+        &mut self,
+        symbol: &str,
+        bid_price: Option<f64>,
+        bid_size: f64,
+        ask_price: Option<f64>,
+        ask_size: f64,
+        tag: &str,
+    ) -> Result<Vec<Order>> {
+        let alias = self.resolve_alias(None, symbol)?;
+        let (clean_sym, _) = parse_qualified_symbol(symbol);
+        let raw_ords = {
+            let adapter = self
+                .adapters
+                .get_mut(&alias)
+                .ok_or_else(|| anyhow!("Missing venue adapter '{alias}'"))?;
+            adapter
+                .replace_quotes(&clean_sym, bid_price, bid_size, ask_price, ask_size, tag)
+                .await?
+        };
+        let mut out = Vec::with_capacity(raw_ords.len());
+        for o in raw_ords {
+            let po = self.prefix_order(&alias, o);
+            self.order_to_venue.insert(po.id.clone(), alias.clone());
+            out.push(po);
+        }
+        Ok(out)
+    }
+
+    async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        let (alias_hint, raw_id) = Self::strip_alias(order_id);
+        let alias = alias_hint
+            .or_else(|| self.order_to_venue.get(order_id).cloned())
+            .unwrap_or_else(|| self.primary_alias.clone());
+        let adapter = self
+            .adapters
+            .get_mut(&alias)
+            .ok_or_else(|| anyhow!("Missing venue adapter '{alias}' for cancel_order"))?;
+        adapter.cancel_order(&raw_id).await
+    }
+
+    async fn cancel_all(&mut self, symbol: Option<&str>) -> Result<usize> {
+        if let Some(sym) = symbol {
+            let (clean, target) = parse_qualified_symbol(sym);
+            if let Some(raw_alias) = target {
+                let alias = self.resolve_alias(Some(&raw_alias), sym)?;
+                let adapter = self
+                    .adapters
+                    .get_mut(&alias)
+                    .ok_or_else(|| anyhow!("Missing venue adapter '{alias}' for cancel_all"))?;
+                return adapter.cancel_all(Some(&clean)).await;
+            }
+            let mut total = 0usize;
+            for adapter in self.adapters.values_mut() {
+                total += adapter.cancel_all(Some(&clean)).await.unwrap_or(0);
+            }
+            return Ok(total);
+        }
+        let mut total = 0usize;
+        for adapter in self.adapters.values_mut() {
+            total += adapter.cancel_all(None).await.unwrap_or(0);
+        }
+        Ok(total)
+    }
+
+    async fn flatten_all(&mut self, symbol: Option<&str>) -> Result<Vec<Order>> {
+        if let Some(sym) = symbol {
+            let (clean, target) = parse_qualified_symbol(sym);
+            if let Some(raw_alias) = target {
+                let alias = self.resolve_alias(Some(&raw_alias), sym)?;
+                let ords = {
+                    let adapter = self.adapters.get_mut(&alias).ok_or_else(|| {
+                        anyhow!("Missing venue adapter '{alias}' for flatten_all")
+                    })?;
+                    adapter.flatten_all(Some(&clean)).await?
+                };
+                return Ok(ords
+                    .into_iter()
+                    .map(|o| self.prefix_order(&alias, o))
+                    .collect());
+            }
+        }
+        let mut out = Vec::new();
+        let mut errs = Vec::new();
+        let multi = self.adapters.len() > 1;
+        let clean_opt = symbol.map(|s| parse_qualified_symbol(s).0);
+        for (alias, adapter) in &mut self.adapters {
+            match adapter.flatten_all(clean_opt.as_deref()).await {
+                Ok(ords) => {
+                    for mut o in ords {
+                        if !o.id.contains("::") {
+                            o.id = format!("{alias}::{}", o.id);
+                        }
+                        let (base, existing) = parse_qualified_symbol(&o.symbol);
+                        o.symbol = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        out.push(o);
+                    }
+                }
+                Err(e) => errs.push(format!("{alias}: {e}")),
+            }
+        }
+        if !errs.is_empty() && out.is_empty() {
+            bail!("Multi-venue flatten_all errors: {}", errs.join("; "));
+        }
+        Ok(out)
+    }
+
+    async fn reconcile(&mut self) -> Result<BrokerReconciliation> {
+        let multi = self.adapters.len() > 1;
+        let mut merged = BrokerReconciliation::default();
+        merged.account.currency = "USD".into();
+        let mut acct_ids = Vec::new();
+        let mut agg_pos: BTreeMap<String, quantlab_core::Position> = BTreeMap::new();
+        for (alias, adapter) in &mut self.adapters {
+            match adapter.reconcile().await {
+                Ok(rec) => {
+                    acct_ids.push(format!("{alias}:{}", rec.account.account_id));
+                    merged.account.cash += rec.account.cash;
+                    merged.account.equity += rec.account.equity;
+                    for (ccy, bal) in rec.account.cash_balances {
+                        *merged.account.cash_balances.entry(ccy).or_insert(0.0) += bal;
+                    }
+                    for (sym, mut pos) in rec.account.positions {
+                        let (base, existing) = parse_qualified_symbol(&sym);
+                        let qsym = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        pos.symbol = qsym.clone();
+                        agg_pos.insert(qsym, pos);
+                    }
+                    for mut o in rec.open_orders {
+                        if !o.id.contains("::") {
+                            o.id = format!("{alias}::{}", o.id);
+                        }
+                        let (base, existing) = parse_qualified_symbol(&o.symbol);
+                        o.symbol = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        merged.open_orders.push(o);
+                    }
+                    for mut f in rec.recent_fills {
+                        if !f.fill_id.contains("::") {
+                            f.fill_id = format!("{alias}::{}", f.fill_id);
+                        }
+                        if !f.order_id.contains("::") {
+                            f.order_id = format!("{alias}::{}", f.order_id);
+                        }
+                        let (base, existing) = parse_qualified_symbol(&f.symbol);
+                        f.symbol = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        merged.recent_fills.push(f);
+                    }
+                    for w in rec.warnings {
+                        merged.warnings.push(format!("[{alias}] {w}"));
+                    }
+                }
+                Err(e) => {
+                    merged
+                        .warnings
+                        .push(format!("[{alias}] reconcile error: {e}"));
+                }
+            }
+        }
+        merged.account.account_id = acct_ids.join(",");
+        merged.account.positions = agg_pos;
+        merged.recent_fills.sort_by_key(|f| f.ts_ns);
+        Ok(merged)
+    }
+
+    async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
+        if let Some(ev) = self.event_queue.pop_front() {
+            return Ok(Some(ev));
+        }
+        let multi = self.adapters.len() > 1;
+        for (alias, adapter) in &mut self.adapters {
+            while let Ok(Some(ev)) = adapter.poll_event(Duration::ZERO).await {
+                let tagged = match ev {
+                    BrokerEvent::OrderUpdate(mut o) => {
+                        if !o.id.contains("::") {
+                            o.id = format!("{alias}::{}", o.id);
+                        }
+                        let (base, existing) = parse_qualified_symbol(&o.symbol);
+                        o.symbol = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        BrokerEvent::OrderUpdate(o)
+                    }
+                    BrokerEvent::Fill(mut f) => {
+                        if !f.fill_id.contains("::") {
+                            f.fill_id = format!("{alias}::{}", f.fill_id);
+                        }
+                        if !f.order_id.contains("::") {
+                            f.order_id = format!("{alias}::{}", f.order_id);
+                        }
+                        let (base, existing) = parse_qualified_symbol(&f.symbol);
+                        f.symbol = if multi || existing.is_some() {
+                            format!("{base}@{}", alias.trim().to_uppercase())
+                        } else {
+                            base
+                        };
+                        BrokerEvent::Fill(f)
+                    }
+                    BrokerEvent::Warning(w) => BrokerEvent::Warning(format!("[{alias}] {w}")),
+                    BrokerEvent::Disconnected(m) => {
+                        BrokerEvent::Disconnected(format!("[{alias}] {m}"))
+                    }
+                    BrokerEvent::CommissionUpdate {
+                        fill_id,
+                        fee,
+                        realized_pnl,
+                    } => BrokerEvent::CommissionUpdate {
+                        fill_id: if fill_id.contains("::") {
+                            fill_id
+                        } else {
+                            format!("{alias}::{fill_id}")
+                        },
+                        fee,
+                        realized_pnl,
+                    },
+                    other => other,
+                };
+                self.event_queue.push_back(tagged);
+            }
+        }
+        if let Some(ev) = self.event_queue.pop_front() {
+            return Ok(Some(ev));
+        }
+        if !wait.is_zero() {
+            tokio::time::sleep(wait.min(Duration::from_millis(10))).await;
+        }
+        Ok(None)
+    }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &ComboOrderRequest,
+        ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        let alias = self.resolve_alias(combo.venue.as_deref(), &combo.underlying)?;
+        let (ords, warns) = {
+            let adapter = self
+                .adapters
+                .get_mut(&alias)
+                .ok_or_else(|| anyhow!("Missing venue adapter '{alias}'"))?;
+            adapter.submit_combo(combo, ref_price).await?
+        };
+        let prefixed = ords
+            .into_iter()
+            .map(|o| self.prefix_order(&alias, o))
+            .collect();
+        Ok((prefixed, warns))
+    }
+
+    fn is_local_sim(&self) -> bool {
+        self.adapters.values().all(|a| a.is_local_sim())
+    }
+
+    fn on_market_packet(&mut self, tick: &Tick, orderbook: Option<&OrderBookSnapshot>) {
+        let (clean, target) = parse_qualified_symbol(&tick.symbol);
+        let mut clean_tick = tick.clone();
+        clean_tick.symbol = clean.clone();
+        let clean_ob = orderbook.map(|ob| {
+            let mut c = ob.clone();
+            c.symbol = clean.clone();
+            c
+        });
+        if let Some(alias) = target {
+            if let Some(adapter) = self.adapters.get_mut(&alias) {
+                adapter.on_market_packet(&clean_tick, clean_ob.as_ref());
+                return;
+            }
+        }
+        for adapter in self.adapters.values_mut() {
+            adapter.on_market_packet(&clean_tick, clean_ob.as_ref());
+        }
+    }
+
+    fn set_risk_config(&mut self, cfg: &quantlab_core::RiskConfig) {
+        for adapter in self.adapters.values_mut() {
+            adapter.set_risk_config(cfg);
+        }
+    }
+
+    fn export_deferred_brackets(&self) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for (alias, adapter) in &self.adapters {
+            for (k, v) in adapter.export_deferred_brackets() {
+                out.insert(format!("{alias}::{k}"), v);
+            }
+        }
+        out
+    }
+
+    fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
+        let mut grouped: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        for (k, v) in brackets {
+            let (alias_opt, raw_k) = Self::strip_alias(k);
+            let alias = alias_opt.unwrap_or_else(|| self.primary_alias.clone());
+            grouped.entry(alias).or_default().insert(raw_k, v.clone());
+        }
+        for (alias, map) in grouped {
+            if let Some(adapter) = self.adapters.get_mut(&alias) {
+                adapter.restore_deferred_brackets(&map)?;
+            }
+        }
+        Ok(())
+    }
+}

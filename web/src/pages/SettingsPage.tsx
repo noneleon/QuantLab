@@ -47,6 +47,36 @@ export function SettingsPage() {
   const [alProfileId, setAlProfileId] = useState("");
   const [alSecretUrlOrToken, setAlSecretUrlOrToken] = useState("");
   const [alChatId, setAlChatId] = useState("");
+  const [execDefaults, setExecDefaults] = useState<{
+    exchange_calendar: string;
+    fee_model: string;
+    tax_lot_method: string;
+    enable_wash_sale_tracking: boolean;
+    enable_drip: boolean;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem("quantlab.v34.exec_defaults");
+      if (raw) return JSON.parse(raw);
+    } catch {
+      // ignore storage errors
+    }
+    return {
+      exchange_calendar: "",
+      fee_model: "standard",
+      tax_lot_method: "average_cost",
+      enable_wash_sale_tracking: false,
+      enable_drip: false,
+    };
+  });
+
+  const saveExecDefaults = () => {
+    try {
+      localStorage.setItem("quantlab.v34.exec_defaults", JSON.stringify(execDefaults));
+      notify("Saved global calendar, fee model, and tax-lot defaults for new IDE runs.", "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
 
   useEffect(() => {
     Promise.all([
@@ -929,6 +959,93 @@ export function SettingsPage() {
             </tbody>
           </table>
         )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="card-title">
+          <span>Global Market Calendar, Fee Model &amp; Tax-Lot Defaults</span>
+        </div>
+        <div className="muted" style={{ fontSize: 11.5 }}>
+          Seeds default settings for new IDE backtests (HKEX, SSE/SZSE, LSE, TSE, NYSE, CME, FX, Crypto, FIFO/LIFO/HIFO tax lots, Wash-Sale carryforward, and Pay-Date DRIP).
+        </div>
+        <div className="grid-3">
+          <div className="form-row">
+            <label>Exchange Calendar</label>
+            <select
+              aria-label="Default exchange calendar"
+              value={execDefaults.exchange_calendar}
+              onChange={(e) =>
+                setExecDefaults({ ...execDefaults, exchange_calendar: e.target.value })
+              }
+            >
+              <option value="">Auto (from Dataset Asset Class)</option>
+              <option value="nyse">NYSE / US Equities</option>
+              <option value="hkex">HKEX (Hong Kong · Lunch Break)</option>
+              <option value="sse_szse">SSE / SZSE (China A-Share · Lunch Break)</option>
+              <option value="lse">LSE (London)</option>
+              <option value="tse">TSE (Tokyo · Lunch Break)</option>
+              <option value="cme">CME Futures</option>
+              <option value="fx24x5">FX 24x5</option>
+              <option value="crypto24x7">Crypto 24x7</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Fee Model</label>
+            <select
+              aria-label="Default fee model"
+              value={execDefaults.fee_model}
+              onChange={(e) => setExecDefaults({ ...execDefaults, fee_model: e.target.value })}
+            >
+              <option value="standard">Standard (Bps / Preset)</option>
+              <option value="us_equity_reg">US Equity + SEC/TAF Reg Fees</option>
+              <option value="china_ashare">China A-Share (Stamp Duty + Transfer)</option>
+              <option value="hkex_equity">HKEX Equity (Stamp + SFC/AFR/Exchange)</option>
+            </select>
+          </div>
+          <div className="form-row">
+            <label>Tax-Lot Method</label>
+            <select
+              aria-label="Default tax-lot method"
+              value={execDefaults.tax_lot_method}
+              onChange={(e) =>
+                setExecDefaults({ ...execDefaults, tax_lot_method: e.target.value })
+              }
+            >
+              <option value="average_cost">Average Cost</option>
+              <option value="fifo">FIFO (First-In, First-Out)</option>
+              <option value="lifo">LIFO (Last-In, First-Out)</option>
+              <option value="hifo">HIFO (Highest-In, First-Out)</option>
+            </select>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
+          <label style={{ fontSize: 12, display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={execDefaults.enable_wash_sale_tracking}
+              onChange={(e) =>
+                setExecDefaults({ ...execDefaults, enable_wash_sale_tracking: e.target.checked })
+              }
+            />
+            IRS 30-Day Wash-Sale Tracking
+          </label>
+          <label style={{ fontSize: 12, display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={execDefaults.enable_drip}
+              onChange={(e) => setExecDefaults({ ...execDefaults, enable_drip: e.target.checked })}
+            />
+            Automatic DRIP on Dividend Pay-Date
+          </label>
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ marginLeft: "auto" }}
+            onClick={saveExecDefaults}
+          >
+            Save Equity &amp; Tax Defaults
+          </button>
+        </div>
       </div>
     </div>
   );

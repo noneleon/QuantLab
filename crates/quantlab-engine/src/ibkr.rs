@@ -858,6 +858,18 @@ pub enum IbkrInboundEvent {
     },
     NextValidId(i64),
     ManagedAccounts(Vec<String>),
+    SecurityDefinitionOptionParameter {
+        req_id: i32,
+        exchange: String,
+        underlying_con_id: i32,
+        trading_class: String,
+        multiplier: f64,
+        expirations: Vec<String>,
+        strikes: Vec<f64>,
+    },
+    SecurityDefinitionOptionParameterEnd {
+        req_id: i32,
+    },
     ExecutionData {
         req_id: i32,
         order_id: i64,
@@ -1147,6 +1159,26 @@ impl IbkrSocket {
 
     pub async fn cancel_positions(&mut self) -> Result<()> {
         self.send_fields(&["64".into(), "1".into()]).await
+    }
+
+    /// Requests option chain expirations & strikes via TWS `REQ_SEC_DEF_OPT_PARAMS` (msg_id 78).
+    pub async fn req_sec_def_opt_params(
+        &mut self,
+        req_id: i32,
+        underlying_symbol: &str,
+        fut_fop_exchange: &str,
+        underlying_sec_type: &str,
+        underlying_con_id: i32,
+    ) -> Result<()> {
+        self.send_fields(&[
+            "78".into(),
+            req_id.to_string(),
+            underlying_symbol.trim().to_uppercase(),
+            fut_fop_exchange.to_string(),
+            underlying_sec_type.trim().to_uppercase(),
+            underlying_con_id.to_string(),
+        ])
+        .await
     }
 
     pub async fn req_account_updates(&mut self, subscribe: bool, account: &str) -> Result<()> {
@@ -1814,6 +1846,205 @@ pub async fn check_ibkr_connection(cfg: &IbkrConfig) -> Result<IbkrConnectionSta
     })
 }
 
+/// Collects an OCC option chain snapshot directly from IBKR TWS / IB Gateway via
+/// `reqSecDefOptParams` (msg 78 -> 75/76) followed by bounded `reqMktData` snapshot quotes.
+pub async fn fetch_ibkr_option_chain(
+    cfg: &IbkrConfig,
+    underlying: &str,
+    underlying_con_id: i32,
+    max_expiries: usize,
+    max_strikes: usize,
+    spot_hint: f64,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let und = underlying.trim().to_uppercase();
+    validate_ibkr_symbol_spec(&und)?;
+    let mut opt_cfg = cfg.clone();
+    opt_cfg.client_id = opt_cfg.client_id.wrapping_add(47);
+    let mut sock = IbkrSocket::connect_and_handshake(&opt_cfg, Duration::from_secs(6)).await?;
+    sock.req_market_data_type(opt_cfg.market_data_type).await?;
+    sock.req_sec_def_opt_params(7801, &und, "", "STK", underlying_con_id)
+        .await?;
+
+    let mut expirations: Vec<String> = Vec::new();
+    let mut strikes: Vec<f64> = Vec::new();
+    let mut multiplier = 100.0_f64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match timeout(rem.min(Duration::from_millis(600)), sock.recv_event()).await {
+            Ok(Ok(IbkrInboundEvent::SecurityDefinitionOptionParameter {
+                expirations: exps,
+                strikes: strs,
+                multiplier: m,
+                ..
+            })) => {
+                if multiplier <= 0.0 || expirations.is_empty() {
+                    multiplier = m.max(1.0);
+                    expirations = exps;
+                    strikes = strs;
+                }
+            }
+            Ok(Ok(IbkrInboundEvent::SecurityDefinitionOptionParameterEnd { .. })) => break,
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+
+    expirations.sort();
+    expirations.dedup();
+    expirations.truncate(max_expiries.clamp(1, 6));
+    strikes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    strikes.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+    let spot = if spot_hint.is_finite() && spot_hint > 0.0 {
+        spot_hint
+    } else if !strikes.is_empty() {
+        strikes[strikes.len() / 2]
+    } else {
+        100.0
+    };
+    let strike_cap = max_strikes.clamp(1, 20);
+    strikes.sort_by(|a, b| {
+        (a - spot)
+            .abs()
+            .partial_cmp(&(b - spot).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    strikes.truncate(strike_cap);
+    strikes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut req_map: HashMap<i32, quantlab_core::OptionContractQuote> = HashMap::new();
+    let mut next_req = 8100i32;
+    for exp in &expirations {
+        let Ok(exp_ymd) = exp.parse::<u32>() else {
+            continue;
+        };
+        let exp_dt = chrono::NaiveDate::parse_from_str(exp, "%Y%m%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(21, 0, 0))
+            .map(|dt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc));
+        let expiry_ts_ns = exp_dt
+            .and_then(|d| d.timestamp_nanos_opt())
+            .unwrap_or_else(quantlab_core::now_ns);
+        for &strike in &strikes {
+            for right in [
+                quantlab_core::OptionRight::Call,
+                quantlab_core::OptionRight::Put,
+            ] {
+                let spec = quantlab_core::OptionSpec {
+                    underlying: und.clone(),
+                    expiry_ts_ns,
+                    expiry_ymd: exp_ymd,
+                    strike,
+                    right,
+                    exercise_style: quantlab_core::ExerciseStyle::American,
+                    settlement: quantlab_core::SettlementKind::Physical,
+                    multiplier,
+                };
+                let c = IbkrContractSpec {
+                    con_id: 0,
+                    symbol: und.clone(),
+                    sec_type: "OPT".into(),
+                    last_trade_date_or_contract_month: exp.clone(),
+                    strike,
+                    right: right.code().to_string(),
+                    multiplier: format!("{multiplier:.0}"),
+                    exchange: "SMART".into(),
+                    primary_exchange: String::new(),
+                    currency: if opt_cfg.currency.trim().is_empty() {
+                        "USD".into()
+                    } else {
+                        opt_cfg.currency.trim().to_uppercase()
+                    },
+                    local_symbol: String::new(),
+                    trading_class: String::new(),
+                };
+                let rid = next_req;
+                next_req += 1;
+                let _ = sock.req_mkt_data(rid, &c, true).await;
+                req_map.insert(
+                    rid,
+                    quantlab_core::OptionContractQuote {
+                        symbol: spec.format_compact_symbol(),
+                        underlying: und.clone(),
+                        expiry_ymd: exp_ymd,
+                        expiry_ts_ns,
+                        strike,
+                        right,
+                        exercise_style: spec.exercise_style,
+                        settlement: spec.settlement,
+                        multiplier,
+                        bid: 0.0,
+                        ask: 0.0,
+                        bid_size: 0.0,
+                        ask_size: 0.0,
+                        volume: 0.0,
+                        open_interest: 0.0,
+                        mark_iv: 0.0,
+                        greeks: None,
+                    },
+                );
+            }
+        }
+    }
+
+    let snap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < snap_deadline && !req_map.is_empty() {
+        let rem = snap_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match timeout(rem.min(Duration::from_millis(250)), sock.recv_event()).await {
+            Ok(Ok(IbkrInboundEvent::TickPrice {
+                req_id,
+                tick_type,
+                price,
+                size,
+            })) => {
+                if let Some(q) = req_map.get_mut(&req_id) {
+                    if price.is_finite() && price > 0.0 {
+                        match tick_type {
+                            1 => {
+                                q.bid = price;
+                                q.bid_size = size.max(q.bid_size);
+                            }
+                            2 => {
+                                q.ask = price;
+                                q.ask_size = size.max(q.ask_size);
+                            }
+                            4 | 9 if q.bid <= 0.0 && q.ask <= 0.0 => {
+                                q.bid = price;
+                                q.ask = price;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+
+    let mut contracts: Vec<quantlab_core::OptionContractQuote> = req_map.into_values().collect();
+    contracts.sort_by(|a, b| {
+        a.expiry_ymd
+            .cmp(&b.expiry_ymd)
+            .then_with(|| {
+                a.strike
+                    .partial_cmp(&b.strike)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| (a.right.code()).cmp(&b.right.code()))
+    });
+
+    Ok(quantlab_core::OptionChainSnapshot {
+        underlying: und,
+        ts_ns: quantlab_core::now_ns(),
+        underlying_price: spot,
+        risk_free_rate: 0.045,
+        dividend_yield: 0.0,
+        contracts,
+    })
+}
+
 /// Fetches real historical OHLCV bars directly from IBKR TWS / IB Gateway (`REQ_HISTORICAL_DATA` = 20).
 pub async fn fetch_ibkr_historical_bars(
     cfg: &IbkrConfig,
@@ -2048,6 +2279,7 @@ pub async fn stream_ibkr_recorder_packets(
                                     book_update_id: None,
                                     funding_rate_bps: None,
                                     next_funding_ts_ns: None,
+                                    option_chain: None,
                                 })
                                 .await
                                 .is_err()
@@ -2108,6 +2340,7 @@ pub async fn stream_ibkr_recorder_packets(
                                 book_update_id: None,
                                 funding_rate_bps: None,
                                 next_funding_ts_ns: None,
+                                option_chain: None,
                             })
                             .await
                             .is_err()
@@ -2434,6 +2667,46 @@ pub fn decode_ibkr_frame(fields: &[String], _server_version: i32) -> Option<Ibkr
                 IbkrInboundEvent::Unknown { msg_id }
             }
         }
+        75 => {
+            let req_id = get_i32(1);
+            let exchange = get(2).to_string();
+            let underlying_con_id = get_i32(3);
+            let trading_class = get(4).to_string();
+            let multiplier = get(5).parse::<f64>().unwrap_or(100.0).max(1.0);
+            let exp_count = get_i32(6).max(0) as usize;
+            let mut idx = 7usize;
+            let mut expirations = Vec::with_capacity(exp_count.min(64));
+            for _ in 0..exp_count {
+                if idx >= fields.len() {
+                    break;
+                }
+                expirations.push(get(idx).to_string());
+                idx += 1;
+            }
+            let strike_count = get_i32(idx).max(0) as usize;
+            idx += 1;
+            let mut strikes = Vec::with_capacity(strike_count.min(256));
+            for _ in 0..strike_count {
+                if idx >= fields.len() {
+                    break;
+                }
+                let sk = get_f64(idx);
+                if sk.is_finite() && sk > 0.0 {
+                    strikes.push(sk);
+                }
+                idx += 1;
+            }
+            IbkrInboundEvent::SecurityDefinitionOptionParameter {
+                req_id,
+                exchange,
+                underlying_con_id,
+                trading_class,
+                multiplier,
+                expirations,
+                strikes,
+            }
+        }
+        76 => IbkrInboundEvent::SecurityDefinitionOptionParameterEnd { req_id: get_i32(1) },
         _ => IbkrInboundEvent::Unknown { msg_id },
     })
 }

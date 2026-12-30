@@ -1,9 +1,20 @@
 use chrono::NaiveDate;
 use quantlab_core::{
     AccountType, AssetClass, CorporateAction, CorporateActionKind, ExchangeCalendar, Fill,
-    OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TimestampNs,
+    OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TaxLot, TaxLotMethod,
+    TimestampNs,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+const NS_PER_DAY_I64: i64 = 86_400_000_000_000;
+
+#[derive(Debug, Clone)]
+struct PendingDividend {
+    symbol: String,
+    quote_ccy: String,
+    pay_ts_ns: TimestampNs,
+    net_amount_quote: f64,
+}
 
 #[derive(Debug, Clone)]
 pub struct PortfolioAccountant {
@@ -39,7 +50,7 @@ pub struct PortfolioAccountant {
     pub spot_prices: HashMap<String, f64>,
     /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
     pub risk_free_rate: f64,
-    /// Exchange calendar used for US equity T+1 settlement, PDT 5-business-day windows, and Reg-T EOD checks.
+    /// Exchange calendar used for settlement, lunch breaks, PDT 5-business-day windows, and Reg-T EOD checks.
     pub exchange_calendar: ExchangeCalendar,
     pub enforce_t1_settlement: bool,
     pub allow_unsettled_buys: bool,
@@ -58,6 +69,24 @@ pub struct PortfolioAccountant {
     last_equity_date: Option<NaiveDate>,
     pub pdt_flagged: bool,
     pub reg_t_margin_call: bool,
+    /// Tax-lot cost-basis method (`AverageCost` default keeps existing blended behavior).
+    pub tax_lot_method: TaxLotMethod,
+    pub enable_wash_sale_tracking: bool,
+    pub enable_drip: bool,
+    pub dividend_withholding_tax_rate: f64,
+    pub tax_lots: HashMap<String, VecDeque<TaxLot>>,
+    next_lot_id: u64,
+    pub short_term_realized_gains: f64,
+    pub long_term_realized_gains: f64,
+    pub disallowed_wash_sale_loss: f64,
+    /// Recent realized tax losses eligible for 30-day Wash-Sale matching:
+    /// `(loss_ts_ns, remaining_qty, loss_per_unit_base, original_holding_start_ts_ns)`.
+    recent_loss_sales: HashMap<String, Vec<(TimestampNs, f64, f64, TimestampNs)>>,
+    /// China A-Share (`SseSzse`) same-day buy lock: `symbol -> (trade_date, locked_qty)`.
+    t1_locked_buy_qty: HashMap<String, (NaiveDate, f64)>,
+    /// Accrued net dividend receivables by quote currency pending Pay-Date settlement.
+    pub dividend_receivable: BTreeMap<String, f64>,
+    pending_dividends: Vec<PendingDividend>,
 }
 
 impl PortfolioAccountant {
@@ -118,6 +147,19 @@ impl PortfolioAccountant {
             last_equity_date: None,
             pdt_flagged: false,
             reg_t_margin_call: false,
+            tax_lot_method: TaxLotMethod::AverageCost,
+            enable_wash_sale_tracking: false,
+            enable_drip: false,
+            dividend_withholding_tax_rate: 0.0,
+            tax_lots: HashMap::new(),
+            next_lot_id: 1,
+            short_term_realized_gains: 0.0,
+            long_term_realized_gains: 0.0,
+            disallowed_wash_sale_loss: 0.0,
+            recent_loss_sales: HashMap::new(),
+            t1_locked_buy_qty: HashMap::new(),
+            dividend_receivable: BTreeMap::new(),
+            pending_dividends: Vec::new(),
         }
     }
 
@@ -134,6 +176,20 @@ impl PortfolioAccountant {
         self.allow_unsettled_buys = allow_unsettled_buys;
         self.enforce_gfv_block = enforce_gfv_block;
         self.enforce_pdt = enforce_pdt;
+        self
+    }
+
+    pub fn with_tax_and_dividend_options(
+        mut self,
+        tax_lot_method: TaxLotMethod,
+        enable_wash_sale_tracking: bool,
+        enable_drip: bool,
+        dividend_withholding_tax_rate: f64,
+    ) -> Self {
+        self.tax_lot_method = tax_lot_method;
+        self.enable_wash_sale_tracking = enable_wash_sale_tracking;
+        self.enable_drip = enable_drip;
+        self.dividend_withholding_tax_rate = dividend_withholding_tax_rate.clamp(0.0, 0.99);
         self
     }
 
@@ -161,8 +217,159 @@ impl PortfolioAccountant {
         self.unsettled_cash_queue.iter().map(|(_, amt)| *amt).sum()
     }
 
-    /// Rolls the NYSE trade date forward, settles matured T+1 cash proceeds, clears expired
-    /// unsettled-funded lots, and prunes the rolling 5-business-day PDT window.
+    pub fn total_dividend_receivable_in_base(&self) -> f64 {
+        let mut sum = 0.0;
+        for (ccy, &amt) in &self.dividend_receivable {
+            sum += amt * self.fx_rate_for_ccy(ccy);
+        }
+        sum
+    }
+
+    /// Returns shares of `symbol` locked by China A-Share (`SseSzse`) T+1 same-day buy rules.
+    pub fn a_share_t1_locked_qty(&self, symbol: &str, ts_ns: TimestampNs) -> f64 {
+        if self.exchange_calendar != ExchangeCalendar::SseSzse || ts_ns <= 0 {
+            return 0.0;
+        }
+        let today = self.exchange_calendar.session_date(ts_ns);
+        let sym = symbol.trim().to_uppercase();
+        self.t1_locked_buy_qty
+            .get(&sym)
+            .filter(|(d, q)| *d == today && *q > 1e-9)
+            .map(|(_, q)| *q)
+            .unwrap_or(0.0)
+    }
+
+    pub fn available_to_sell_qty(&self, symbol: &str, ts_ns: TimestampNs) -> f64 {
+        let sym = symbol.trim().to_uppercase();
+        let pos_qty = self
+            .positions
+            .get(&sym)
+            .map(|p| p.quantity.max(0.0))
+            .unwrap_or(0.0);
+        let locked = self.a_share_t1_locked_qty(&sym, ts_ns);
+        (pos_qty - locked).max(0.0)
+    }
+
+    fn execute_drip_reinvestment(
+        &mut self,
+        symbol: &str,
+        quote_ccy: &str,
+        net_amount_quote: f64,
+        mark_price: f64,
+        ts_ns: TimestampNs,
+    ) -> Option<String> {
+        if !self.enable_drip || net_amount_quote <= 1e-9 || mark_price <= 1e-9 {
+            self.apply_cash_delta_in_ccy(quote_ccy, net_amount_quote);
+            return None;
+        }
+        let props = self.symbols.resolve(symbol);
+        let mult = props.contract_multiplier.max(1e-12);
+        let raw_shares = net_amount_quote / (mark_price * mult);
+        let buy_shares = if props.allow_fractional {
+            ((raw_shares * 10_000.0).floor()) / 10_000.0
+        } else {
+            props.quantize_qty_toward_zero(raw_shares)
+        };
+        if buy_shares <= 1e-9 {
+            self.apply_cash_delta_in_ccy(quote_ccy, net_amount_quote);
+            return None;
+        }
+        let cost_quote = buy_shares * mark_price * mult;
+        let leftover_quote = (net_amount_quote - cost_quote).max(0.0);
+        let fx = self.fx_rate_for_ccy(quote_ccy).max(1e-12);
+        let cost_base = cost_quote * fx;
+        if leftover_quote > 1e-9 {
+            self.apply_cash_delta_in_ccy(quote_ccy, leftover_quote);
+        }
+        if let Some(pos) = self.positions.get_mut(symbol) {
+            let new_qty = pos.quantity + buy_shares;
+            let total_notional = pos.quantity * pos.avg_cost + buy_shares * mark_price;
+            pos.quantity = new_qty;
+            pos.avg_cost = total_notional / new_qty.max(1e-12);
+            pos.market_price = mark_price;
+            pos.market_value = new_qty * mark_price * mult * fx;
+            *self.open_base_cost.entry(symbol.to_string()).or_insert(0.0) += cost_base;
+            pos.unrealized_pnl = pos.market_value
+                - self
+                    .open_base_cost
+                    .get(symbol)
+                    .copied()
+                    .unwrap_or(cost_base);
+        }
+        if self.tax_lot_method != TaxLotMethod::AverageCost || self.enable_wash_sale_tracking {
+            let lot_id = self.next_lot_id;
+            self.next_lot_id += 1;
+            self.tax_lots
+                .entry(symbol.to_string())
+                .or_default()
+                .push_back(TaxLot {
+                    lot_id,
+                    open_ts_ns: ts_ns,
+                    holding_period_start_ts_ns: ts_ns,
+                    quantity: buy_shares,
+                    unit_cost: mark_price,
+                    unit_cost_base: mark_price * mult * fx,
+                    open_fee: 0.0,
+                    wash_sale_basis_adj: 0.0,
+                });
+        }
+        Some(format!(
+            "[DRIP] {symbol} reinvested {cost_quote:.2} {quote_ccy} -> +{buy_shares:.4} shares @ {mark_price:.4} (cash residual {leftover_quote:.2} {quote_ccy})"
+        ))
+    }
+
+    /// Settles matured Pay-Date dividends into cash balances or automatic `DRIP` shares.
+    pub fn settle_due_dividends(
+        &mut self,
+        ts_ns: TimestampNs,
+        prices: Option<&HashMap<String, f64>>,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        if self.pending_dividends.is_empty() {
+            return logs;
+        }
+        let mut remaining = Vec::new();
+        let mut due = Vec::new();
+        for pd in self.pending_dividends.drain(..) {
+            if pd.pay_ts_ns <= ts_ns {
+                due.push(pd);
+            } else {
+                remaining.push(pd);
+            }
+        }
+        self.pending_dividends = remaining;
+
+        for pd in due {
+            if let Some(entry) = self.dividend_receivable.get_mut(&pd.quote_ccy) {
+                *entry -= pd.net_amount_quote;
+                if entry.abs() <= 1e-9 {
+                    self.dividend_receivable.remove(&pd.quote_ccy);
+                }
+            }
+            let mark_px = prices
+                .and_then(|p| p.get(&pd.symbol).copied())
+                .or_else(|| self.positions.get(&pd.symbol).map(|p| p.market_price))
+                .unwrap_or(0.0);
+            if let Some(msg) = self.execute_drip_reinvestment(
+                &pd.symbol,
+                &pd.quote_ccy,
+                pd.net_amount_quote,
+                mark_px,
+                ts_ns,
+            ) {
+                logs.push(msg);
+            } else {
+                logs.push(format!(
+                    "[DIVIDEND_PAY] {} settled net {:.2} {} from receivable to cash",
+                    pd.symbol, pd.net_amount_quote, pd.quote_ccy
+                ));
+            }
+        }
+        logs
+    }
+
+    /// Rolls the exchange trade date forward, settles matured T+1 cash proceeds and Pay-Date
+    /// dividends, clears prior-day A-share T+1 sell locks, and prunes the rolling 5-day PDT window.
     pub fn settle_due_cash(&mut self, ts_ns: TimestampNs) {
         if ts_ns <= 0 {
             return;
@@ -172,9 +379,11 @@ impl PortfolioAccountant {
             if today > prev {
                 self.prior_close_equity = self.last_marked_equity;
                 self.intraday_opened_today.clear();
+                self.t1_locked_buy_qty.retain(|_, (d, _)| *d >= today);
             }
         }
         self.last_equity_date = Some(today);
+        let _ = self.settle_due_dividends(ts_ns, None);
         if !self.unsettled_cash_queue.is_empty() {
             self.unsettled_cash_queue
                 .retain(|(settle_dt, amt)| *settle_dt > today && *amt > 1e-9);
@@ -191,6 +400,14 @@ impl PortfolioAccountant {
                 cutoff = self.exchange_calendar.prev_trading_day(cutoff);
             }
             self.day_trade_dates.retain(|&d| d >= cutoff);
+        }
+        // Prune wash-sale loss records older than 30 calendar days.
+        if !self.recent_loss_sales.is_empty() {
+            let cutoff_ns = ts_ns.saturating_sub(30 * NS_PER_DAY_I64);
+            self.recent_loss_sales.retain(|_, v| {
+                v.retain(|(lts, q, _, _)| *lts >= cutoff_ns && *q > 1e-9);
+                !v.is_empty()
+            });
         }
     }
 
@@ -444,15 +661,86 @@ impl PortfolioAccountant {
                 market_value: 0.0,
             });
 
+        // Track China A-Share (SSE/SZSE) same-day buy lock (T+1 sellable starting next trading day).
+        if self.exchange_calendar == ExchangeCalendar::SseSzse
+            && props.asset_class == AssetClass::Equity
+            && fill.side == OrderSide::Buy
+            && fill.ts_ns > 0
+        {
+            let today = self.exchange_calendar.session_date(fill.ts_ns);
+            let entry = self
+                .t1_locked_buy_qty
+                .entry(sym.clone())
+                .or_insert((today, 0.0));
+            if entry.0 != today {
+                *entry = (today, fill.quantity);
+            } else {
+                entry.1 += fill.quantity;
+            }
+        }
+
         let old_qty = pos.quantity;
         let new_qty = old_qty + signed_qty;
         let mut trade_realized = 0.0;
+        let use_tax_lots =
+            self.tax_lot_method != TaxLotMethod::AverageCost || self.enable_wash_sale_tracking;
+
+        // Helper: allocate any recent 30-day realized loss into an incoming replacement lot.
+        let mut ws_adj_total = 0.0_f64;
+        let mut ws_holding_start = fill.ts_ns;
+        if self.enable_wash_sale_tracking
+            && fill.side == OrderSide::Buy
+            && fill.quantity > 1e-12
+            && fill.ts_ns > 0
+        {
+            let cutoff_ns = fill.ts_ns.saturating_sub(30 * NS_PER_DAY_I64);
+            let mut rem_buy = fill.quantity;
+            if let Some(losses) = self.recent_loss_sales.get_mut(&sym) {
+                for (loss_ts, rem_loss_qty, loss_per_unit, orig_hold_ts) in losses.iter_mut() {
+                    if *loss_ts < cutoff_ns || *rem_loss_qty <= 1e-12 || rem_buy <= 1e-12 {
+                        continue;
+                    }
+                    let matched = rem_buy.min(*rem_loss_qty);
+                    *rem_loss_qty -= matched;
+                    rem_buy -= matched;
+                    ws_adj_total += matched * (*loss_per_unit);
+                    if *orig_hold_ts < ws_holding_start {
+                        ws_holding_start = *orig_hold_ts;
+                    }
+                }
+                losses.retain(|(lts, q, _, _)| *lts >= cutoff_ns && *q > 1e-9);
+            }
+            if ws_adj_total > 1e-9 {
+                self.disallowed_wash_sale_loss += ws_adj_total;
+            }
+        }
 
         if old_qty.abs() < 1e-12 {
             pos.quantity = new_qty;
             pos.avg_cost = fill.price;
             self.open_fee_cost.insert(sym.clone(), fill.fee);
             self.open_base_cost.insert(sym.clone(), signed_fill_base);
+            if use_tax_lots {
+                let lot_id = self.next_lot_id;
+                self.next_lot_id += 1;
+                let ws_per_unit = if fill.quantity > 1e-12 {
+                    ws_adj_total / fill.quantity
+                } else {
+                    0.0
+                };
+                let q = self.tax_lots.entry(sym.clone()).or_default();
+                q.clear();
+                q.push_back(TaxLot {
+                    lot_id,
+                    open_ts_ns: fill.ts_ns,
+                    holding_period_start_ts_ns: ws_holding_start,
+                    quantity: fill.quantity,
+                    unit_cost: fill.price,
+                    unit_cost_base: fill.price * unit_scale,
+                    open_fee: fill.fee,
+                    wash_sale_basis_adj: ws_per_unit,
+                });
+            }
         } else if old_qty.signum() == signed_qty.signum() {
             // Adding to existing position
             let total_cost = old_qty.abs() * pos.avg_cost + fill.quantity * fill.price;
@@ -460,8 +748,209 @@ impl PortfolioAccountant {
             pos.avg_cost = total_cost / new_qty.abs();
             *self.open_fee_cost.entry(sym.clone()).or_insert(0.0) += fill.fee;
             *self.open_base_cost.entry(sym.clone()).or_insert(0.0) += signed_fill_base;
+            if use_tax_lots {
+                let lot_id = self.next_lot_id;
+                self.next_lot_id += 1;
+                let ws_per_unit = if fill.quantity > 1e-12 {
+                    ws_adj_total / fill.quantity
+                } else {
+                    0.0
+                };
+                self.tax_lots
+                    .entry(sym.clone())
+                    .or_default()
+                    .push_back(TaxLot {
+                        lot_id,
+                        open_ts_ns: fill.ts_ns,
+                        holding_period_start_ts_ns: ws_holding_start,
+                        quantity: fill.quantity,
+                        unit_cost: fill.price,
+                        unit_cost_base: fill.price * unit_scale,
+                        open_fee: fill.fee,
+                        wash_sale_basis_adj: ws_per_unit,
+                    });
+            }
+        } else if use_tax_lots {
+            // Lot-specific FIFO / LIFO / HIFO depletion with ST/LT classification and Wash-Sale tracking.
+            let closed = old_qty.abs().min(fill.quantity);
+            let close_fee_share = if fill.quantity > 1e-12 {
+                fill.fee * (closed / fill.quantity)
+            } else {
+                0.0
+            };
+            let mut rem_close = closed;
+            let mut total_closed_base_cost = 0.0;
+            let mut total_entry_fee = 0.0;
+            let lots = self.tax_lots.entry(sym.clone()).or_default();
+            while rem_close > 1e-12 && !lots.is_empty() {
+                let pick_idx = match self.tax_lot_method {
+                    TaxLotMethod::Lifo => lots.len() - 1,
+                    TaxLotMethod::Hifo => {
+                        let cmp = |a: &TaxLot, b: &TaxLot| {
+                            let ca = a.unit_cost_base + a.wash_sale_basis_adj;
+                            let cb = b.unit_cost_base + b.wash_sale_basis_adj;
+                            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+                        };
+                        if old_qty > 0.0 {
+                            lots.iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| cmp(a, b))
+                                .map(|(i, _)| i)
+                                .unwrap_or(0)
+                        } else {
+                            lots.iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| cmp(a, b))
+                                .map(|(i, _)| i)
+                                .unwrap_or(0)
+                        }
+                    }
+                    _ => 0, // Fifo
+                };
+                let (take, lot_cost_base, lot_fee_share, lot_ws_adj, hold_start, remove_lot) = {
+                    let lot = &mut lots[pick_idx];
+                    let take = rem_close.min(lot.quantity);
+                    let frac = if lot.quantity > 1e-12 {
+                        take / lot.quantity
+                    } else {
+                        1.0
+                    };
+                    let l_cost = if old_qty > 0.0 {
+                        take * lot.unit_cost_base
+                    } else {
+                        -take * lot.unit_cost_base
+                    };
+                    let l_fee = lot.open_fee * frac;
+                    let l_ws = take * lot.wash_sale_basis_adj;
+                    let h_start = lot.holding_period_start_ts_ns;
+                    lot.quantity -= take;
+                    lot.open_fee -= l_fee;
+                    let rem_empty = lot.quantity <= 1e-12;
+                    (take, l_cost, l_fee, l_ws, h_start, rem_empty)
+                };
+                if remove_lot {
+                    lots.remove(pick_idx);
+                }
+                rem_close -= take;
+                total_closed_base_cost += lot_cost_base;
+                total_entry_fee += lot_fee_share;
+                let lot_proceeds = if old_qty > 0.0 {
+                    take * fill.price * unit_scale
+                } else {
+                    -take * fill.price * unit_scale
+                };
+                let lot_close_fee = if closed > 1e-12 {
+                    close_fee_share * (take / closed)
+                } else {
+                    0.0
+                };
+                let lot_realized = (lot_proceeds - lot_cost_base) - lot_close_fee - lot_fee_share;
+                let lot_tax_gain = lot_realized - lot_ws_adj;
+                trade_realized += lot_realized;
+                if fill.ts_ns.saturating_sub(hold_start) > 365 * NS_PER_DAY_I64 {
+                    self.long_term_realized_gains += lot_tax_gain;
+                } else {
+                    self.short_term_realized_gains += lot_tax_gain;
+                }
+                if self.enable_wash_sale_tracking && old_qty > 0.0 && lot_tax_gain < -1e-9 {
+                    let loss_per_u = (-lot_tax_gain) / take.max(1e-12);
+                    // First match against any replacement lots opened within the preceding 30 days.
+                    let mut rem_loss_q = take;
+                    let back_cutoff = fill.ts_ns.saturating_sub(30 * NS_PER_DAY_I64);
+                    for rep_lot in lots.iter_mut() {
+                        if rem_loss_q <= 1e-12 {
+                            break;
+                        }
+                        if rep_lot.open_ts_ns >= back_cutoff && rep_lot.quantity > 1e-12 {
+                            let m = rem_loss_q.min(rep_lot.quantity);
+                            let dis = m * loss_per_u;
+                            rep_lot.wash_sale_basis_adj += dis / rep_lot.quantity;
+                            if hold_start < rep_lot.holding_period_start_ts_ns {
+                                rep_lot.holding_period_start_ts_ns = hold_start;
+                            }
+                            self.disallowed_wash_sale_loss += dis;
+                            rem_loss_q -= m;
+                        }
+                    }
+                    if rem_loss_q > 1e-9 {
+                        self.recent_loss_sales
+                            .entry(sym.clone())
+                            .or_default()
+                            .push((fill.ts_ns, rem_loss_q, loss_per_u, hold_start));
+                    }
+                }
+            }
+
+            // Fallback if any residual quantity existed before switching to tax-lot mode.
+            if rem_close > 1e-12 {
+                let rem_ratio = (rem_close / old_qty.abs()).clamp(0.0, 1.0);
+                let prev_bc = self
+                    .open_base_cost
+                    .get(&sym)
+                    .copied()
+                    .unwrap_or(old_qty * pos.avg_cost * unit_scale);
+                let fb_cost = prev_bc * rem_ratio;
+                let fb_proc = if old_qty > 0.0 {
+                    rem_close * fill.price * unit_scale
+                } else {
+                    -rem_close * fill.price * unit_scale
+                };
+                let fb_fee = if closed > 1e-12 {
+                    close_fee_share * (rem_close / closed)
+                } else {
+                    0.0
+                };
+                let fb_r = (fb_proc - fb_cost) - fb_fee;
+                trade_realized += fb_r;
+                self.short_term_realized_gains += fb_r;
+                total_closed_base_cost += fb_cost;
+            }
+
+            pos.realized_pnl += trade_realized;
+            self.realized_pnl += trade_realized;
+
+            if new_qty.abs() < 1e-12 {
+                pos.quantity = 0.0;
+                pos.avg_cost = 0.0;
+                self.open_fee_cost.remove(&sym);
+                self.open_base_cost.remove(&sym);
+                self.tax_lots.remove(&sym);
+            } else if new_qty.signum() == old_qty.signum() {
+                pos.quantity = new_qty;
+                let prev_open_fee = self.open_fee_cost.get(&sym).copied().unwrap_or(0.0);
+                self.open_fee_cost
+                    .insert(sym.clone(), (prev_open_fee - total_entry_fee).max(0.0));
+                let rem_bc =
+                    self.open_base_cost.get(&sym).copied().unwrap_or(0.0) - total_closed_base_cost;
+                self.open_base_cost.insert(sym.clone(), rem_bc);
+                let w_sum: f64 = lots.iter().map(|l| l.quantity * l.unit_cost).sum();
+                let q_sum: f64 = lots.iter().map(|l| l.quantity).sum();
+                if q_sum > 1e-12 {
+                    pos.avg_cost = w_sum / q_sum;
+                }
+            } else {
+                pos.quantity = new_qty;
+                pos.avg_cost = fill.price;
+                self.open_fee_cost
+                    .insert(sym.clone(), fill.fee - close_fee_share);
+                self.open_base_cost
+                    .insert(sym.clone(), new_qty * fill.price * unit_scale);
+                lots.clear();
+                let lot_id = self.next_lot_id;
+                self.next_lot_id += 1;
+                lots.push_back(TaxLot {
+                    lot_id,
+                    open_ts_ns: fill.ts_ns,
+                    holding_period_start_ts_ns: fill.ts_ns,
+                    quantity: new_qty.abs(),
+                    unit_cost: fill.price,
+                    unit_cost_base: fill.price * unit_scale,
+                    open_fee: fill.fee - close_fee_share,
+                    wash_sale_basis_adj: 0.0,
+                });
+            }
         } else {
-            // Reducing or flipping position: split fees and base cost proportionally by closed / old_qty.
+            // Reducing or flipping position (AverageCost): split fees and base cost proportionally.
             let closed = old_qty.abs().min(fill.quantity);
             let close_ratio = if old_qty.abs() > 1e-12 {
                 (closed / old_qty.abs()).clamp(0.0, 1.0)
@@ -595,7 +1084,8 @@ impl PortfolioAccountant {
             pos.unrealized_pnl = pos.market_value - cur_base_cost;
             holdings_val += pos.market_value;
         }
-        self.last_marked_equity = self.cash + holdings_val;
+        self.last_marked_equity =
+            self.cash + self.total_dividend_receivable_in_base() + holdings_val;
     }
 
     /// Reinvests cash dividend credited for `symbol` into additional shares at `ref_price`
@@ -653,8 +1143,8 @@ impl PortfolioAccountant {
         None
     }
 
-    /// Applies a chronological `CorporateAction` (`Split`, `Dividend`, `FundingRate`, `FuturesRoll`)
-    /// to any open position on `action.symbol` without introducing artificial equity/drawdown jumps.
+    /// Applies a chronological `CorporateAction` (`Split`, `Dividend`, `FundingRate`, `FuturesRoll`,
+    /// `Delisting`, `SymbolRename`) to any open position on `action.symbol`.
     pub fn apply_corporate_action(&mut self, action: &CorporateAction) -> Option<String> {
         let sym = action.symbol.trim().to_uppercase();
         let props = self.symbols.resolve(&sym);
@@ -676,6 +1166,17 @@ impl PortfolioAccountant {
                 if !ratio.is_finite() || *ratio <= 0.0 {
                     return None;
                 }
+                if let Some(lots) = self.tax_lots.get_mut(&sym) {
+                    for lot in lots.iter_mut() {
+                        lot.quantity *= *ratio;
+                        lot.unit_cost /= *ratio;
+                        lot.unit_cost_base /= *ratio;
+                        lot.wash_sale_basis_adj /= *ratio;
+                    }
+                }
+                if let Some((_, q)) = self.t1_locked_buy_qty.get_mut(&sym) {
+                    *q *= *ratio;
+                }
                 let pos = self.positions.get_mut(&sym)?;
                 pos.quantity *= *ratio;
                 pos.avg_cost /= *ratio;
@@ -692,22 +1193,69 @@ impl PortfolioAccountant {
                     pos.quantity, pos.avg_cost
                 ))
             }
-            CorporateActionKind::Dividend { cash_per_share } => {
+            CorporateActionKind::Dividend {
+                cash_per_share,
+                pay_ts_ns,
+                withholding_tax_rate,
+            } => {
                 if !cash_per_share.is_finite() || cash_per_share.abs() <= 1e-12 {
                     return None;
                 }
-                let div_quote = qty * (*cash_per_share) * mult;
-                let div_base = div_quote * fx;
-                self.apply_cash_delta_in_ccy(&quote_ccy, div_quote);
-                self.realized_pnl += div_base;
-                self.total_dividend_cash += div_base;
-                if let Some(pos) = self.positions.get_mut(&sym) {
-                    pos.realized_pnl += div_base;
+                let gross_quote = qty * (*cash_per_share) * mult;
+                let eff_wht = if *withholding_tax_rate > 0.0 {
+                    *withholding_tax_rate
+                } else {
+                    self.dividend_withholding_tax_rate
                 }
-                Some(format!(
-                    "CorporateAction Dividend ({sym} {cash_per_share:.4} {quote_ccy}/unit on qty {qty:.4}): cash {div_base:+.2} {}",
-                    self.base_currency
-                ))
+                .clamp(0.0, 0.99);
+                let net_quote = if qty > 0.0 {
+                    gross_quote * (1.0 - eff_wht)
+                } else {
+                    gross_quote
+                };
+                let net_base = net_quote * fx;
+                self.realized_pnl += net_base;
+                self.total_dividend_cash += net_base;
+                if let Some(pos) = self.positions.get_mut(&sym) {
+                    pos.realized_pnl += net_base;
+                }
+                if let Some(pay_ts) = pay_ts_ns.filter(|&pt| pt > action.ts_ns && net_quote > 0.0) {
+                    *self
+                        .dividend_receivable
+                        .entry(quote_ccy.clone())
+                        .or_insert(0.0) += net_quote;
+                    self.pending_dividends.push(PendingDividend {
+                        symbol: sym.clone(),
+                        quote_ccy: quote_ccy.clone(),
+                        pay_ts_ns: pay_ts,
+                        net_amount_quote: net_quote,
+                    });
+                    Some(format!(
+                        "[DIVIDEND_EX] {sym} accrued net {net_quote:.2} {quote_ccy} (wht={:.1}%, pay_ts={pay_ts}) into dividend_receivable",
+                        eff_wht * 100.0
+                    ))
+                } else if self.enable_drip && qty > 0.0 && mkt_px > 0.0 {
+                    let drip_msg = self.execute_drip_reinvestment(
+                        &sym,
+                        &quote_ccy,
+                        net_quote,
+                        mkt_px,
+                        action.ts_ns,
+                    );
+                    drip_msg.or_else(|| {
+                        Some(format!(
+                            "CorporateAction Dividend ({sym} {cash_per_share:.4} {quote_ccy}/unit net {net_base:+.2} {})",
+                            self.base_currency
+                        ))
+                    })
+                } else {
+                    self.apply_cash_delta_in_ccy(&quote_ccy, net_quote);
+                    Some(format!(
+                        "CorporateAction Dividend ({sym} {cash_per_share:.4} {quote_ccy}/unit on qty {qty:.4}, wht={:.1}%): cash {net_base:+.2} {}",
+                        eff_wht * 100.0,
+                        self.base_currency
+                    ))
+                }
             }
             CorporateActionKind::FundingRate { rate_bps } => {
                 if !rate_bps.is_finite() || rate_bps.abs() <= 1e-12 {
@@ -760,6 +1308,8 @@ impl PortfolioAccountant {
                     .filter(|p| p.is_finite() && *p >= 0.0)
                     .unwrap_or(mkt_px);
                 let _ = self.positions.remove(&sym)?;
+                self.tax_lots.remove(&sym);
+                self.t1_locked_buy_qty.remove(&sym);
                 let prev_base_cost = self
                     .open_base_cost
                     .remove(&sym)
@@ -798,6 +1348,15 @@ impl PortfolioAccountant {
                 }
                 if let Some(fc) = self.open_fee_cost.remove(&sym) {
                     *self.open_fee_cost.entry(new_sym.clone()).or_insert(0.0) += fc;
+                }
+                if let Some(lots) = self.tax_lots.remove(&sym) {
+                    self.tax_lots
+                        .entry(new_sym.clone())
+                        .or_default()
+                        .extend(lots);
+                }
+                if let Some(t1) = self.t1_locked_buy_qty.remove(&sym) {
+                    self.t1_locked_buy_qty.insert(new_sym.clone(), t1);
                 }
                 Some(format!(
                     "[SYMBOL_RENAME] Migrated position and cost basis from {sym} -> {new_sym}"
@@ -1099,7 +1658,8 @@ impl PortfolioAccountant {
         }
 
         let cash_base = self.total_cash_in_base();
-        let equity = cash_base + holdings_value;
+        let div_recv_base = self.total_dividend_receivable_in_base();
+        let equity = cash_base + div_recv_base + holdings_value;
         let free_margin = equity - initial_margin_req;
         let margin_call = self.account_type == AccountType::Margin
             && maintenance_margin_req > 0.0
@@ -1129,6 +1689,11 @@ impl PortfolioAccountant {
             day_trades_5d: self.day_trades_in_5d(ts_ns),
             pdt_flagged: self.pdt_flagged,
             reg_t_margin_call: self.reg_t_margin_call,
+            dividend_receivable: div_recv_base,
+            short_term_realized_gains: self.short_term_realized_gains,
+            long_term_realized_gains: self.long_term_realized_gains,
+            disallowed_wash_sale_loss: self.disallowed_wash_sale_loss,
+            tax_lot_method: self.tax_lot_method,
         }
     }
 
@@ -1523,6 +2088,8 @@ mod tests {
             ts_ns: 30_000,
             kind: CorporateActionKind::Dividend {
                 cash_per_share: 0.10,
+                pay_ts_ns: None,
+                withholding_tax_rate: 0.0,
             },
         });
         assert!((acct_eq.total_dividend_cash - 150.0).abs() < 1e-6);
@@ -1603,6 +2170,8 @@ mod tests {
             ts_ns: 2_000,
             kind: CorporateActionKind::Dividend {
                 cash_per_share: 2.0,
+                pay_ts_ns: None,
+                withholding_tax_rate: 0.0,
             },
         });
         assert!((acct.cash_balances["EUR"] - (-9_810.0)).abs() < 1e-6);
@@ -1812,5 +2381,280 @@ mod tests {
         assert!((aapl.avg_cost - 102.5).abs() < 1e-6);
         // Cash: 100,000 - 200 + 400 - 10,000 - 10,500 = 79,700
         assert!((acct_m.cash_balances["USD"] - 79_700.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn v340_tax_lots_fifo_lifo_hifo_and_wash_sale_and_st_lt_splits() {
+        let day = 86_400_000_000_000_i64;
+        let t0 = 1_704_067_200_000_000_000_i64;
+
+        let mk_fill = |id: &str, side: OrderSide, qty: f64, px: f64, ts_ns: i64| Fill {
+            fill_id: id.into(),
+            order_id: id.into(),
+            symbol: "AAPL".into(),
+            side,
+            quantity: qty,
+            price: px,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+
+        // Lot 1: 10 @ $100 (t=0, >365d old when sold at day 400), Lot 2: 10 @ $150 (t=day 380).
+        // Sell 10 @ $120 on day 400:
+        // - FIFO closes Lot 1 ($100) => +$200 LONG-TERM
+        // - LIFO closes Lot 2 ($150) => -$300 SHORT-TERM
+        // - HIFO closes Lot 2 ($150) => -$300 SHORT-TERM
+        for (method, exp_pnl, exp_st, exp_lt) in [
+            (TaxLotMethod::Fifo, 200.0, 0.0, 200.0),
+            (TaxLotMethod::Lifo, -300.0, -300.0, 0.0),
+            (TaxLotMethod::Hifo, -300.0, -300.0, 0.0),
+        ] {
+            let mut acct = PortfolioAccountant::with_config(
+                100_000.0,
+                AccountType::Margin,
+                SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+            )
+            .with_tax_and_dividend_options(method, false, false, 0.0);
+            acct.apply_fill(&mut mk_fill("b1", OrderSide::Buy, 10.0, 100.0, t0));
+            acct.apply_fill(&mut mk_fill(
+                "b2",
+                OrderSide::Buy,
+                10.0,
+                150.0,
+                t0 + 380 * day,
+            ));
+            let mut sell = mk_fill("s1", OrderSide::Sell, 10.0, 120.0, t0 + 400 * day);
+            acct.apply_fill(&mut sell);
+            assert!((sell.realized_pnl - exp_pnl).abs() < 1e-6, "{method:?}");
+            assert!(
+                (acct.short_term_realized_gains - exp_st).abs() < 1e-6,
+                "{method:?}"
+            );
+            assert!(
+                (acct.long_term_realized_gains - exp_lt).abs() < 1e-6,
+                "{method:?}"
+            );
+        }
+
+        // Wash-Sale: buy 10 @ $100, sell 10 @ $80 (-$200 loss on day 10), rebuy 10 @ $82 on day 20.
+        // Disallowed loss = $200 carried into replacement lot; selling replacement @ $110 yields
+        // economic gain +$280 minus $200 basis adj = +$80 taxable ST gain!
+        let mut ws = PortfolioAccountant::with_config(
+            100_000.0,
+            AccountType::Margin,
+            SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+        )
+        .with_tax_and_dividend_options(TaxLotMethod::Fifo, true, false, 0.0);
+        ws.apply_fill(&mut mk_fill("w1", OrderSide::Buy, 10.0, 100.0, t0));
+        ws.apply_fill(&mut mk_fill(
+            "w2",
+            OrderSide::Sell,
+            10.0,
+            80.0,
+            t0 + 10 * day,
+        ));
+        ws.apply_fill(&mut mk_fill(
+            "w3",
+            OrderSide::Buy,
+            10.0,
+            82.0,
+            t0 + 20 * day,
+        ));
+        assert!((ws.disallowed_wash_sale_loss - 200.0).abs() < 1e-6);
+        let lot = ws.tax_lots["AAPL"].front().unwrap();
+        assert!((lot.wash_sale_basis_adj - 20.0).abs() < 1e-6);
+        assert_eq!(lot.holding_period_start_ts_ns, t0);
+        ws.apply_fill(&mut mk_fill(
+            "w4",
+            OrderSide::Sell,
+            10.0,
+            110.0,
+            t0 + 30 * day,
+        ));
+        // Net ST tax gain = -200 (loss sale) + (280 - 200) (adjusted replacement sale) = -120
+        assert!((ws.short_term_realized_gains - (-120.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v340_ex_pay_date_dividend_receivable_withholding_tax_and_drip() {
+        let day = 86_400_000_000_000_i64;
+        let t_ex = 1_704_067_200_000_000_000_i64;
+        let t_pay = t_ex + 14 * day;
+
+        let mut reg = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        let mut aapl = SymbolProperties::preset_for("AAPL");
+        aapl.allow_fractional = true;
+        reg.upsert(aapl);
+
+        let mut acct = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, reg)
+            .with_tax_and_dividend_options(TaxLotMethod::Fifo, false, true, 0.15);
+        acct.apply_fill(&mut Fill {
+            fill_id: "d1".into(),
+            order_id: "od1".into(),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            quantity: 100.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t_ex - day,
+            realized_pnl: 0.0,
+            is_maker: false,
+        });
+
+        // Ex-Date: $2.00/sh * 100 = $200 gross; 15% WHT => $170 net accrued into dividend_receivable.
+        let msg_ex = acct
+            .apply_corporate_action(&CorporateAction {
+                symbol: "AAPL".into(),
+                ts_ns: t_ex,
+                kind: CorporateActionKind::Dividend {
+                    cash_per_share: 2.0,
+                    pay_ts_ns: Some(t_pay),
+                    withholding_tax_rate: 0.15,
+                },
+            })
+            .unwrap();
+        assert!(msg_ex.contains("[DIVIDEND_EX]"));
+        let snap_ex = acct.snapshot(t_ex);
+        assert!((snap_ex.cash - 90_000.0).abs() < 1e-6);
+        assert!((snap_ex.dividend_receivable - 170.0).abs() < 1e-6);
+        assert!((snap_ex.equity - 100_170.0).abs() < 1e-6);
+
+        // Pay-Date: DRIP reinvests $170 at $100/sh => +1.7 shares (zero residual cash).
+        let pay_logs =
+            acct.settle_due_dividends(t_pay, Some(&HashMap::from([("AAPL".into(), 100.0)])));
+        assert!(pay_logs.iter().any(|l| l.contains("[DRIP]")));
+        let snap_pay = acct.snapshot(t_pay);
+        assert!(snap_pay.dividend_receivable.abs() < 1e-9);
+        assert!((snap_pay.positions["AAPL"].quantity - 101.7).abs() < 1e-6);
+        assert!((snap_pay.equity - 100_170.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v340_wash_sale_under_average_cost_and_hifo_short_cover() {
+        let day = 86_400_000_000_000_i64;
+        let t0 = 1_735_689_600_000_000_000_i64;
+
+        // 1. Wash-sale tracking under default TaxLotMethod::AverageCost (uses FIFO lot depletion).
+        let mut ws_acct = PortfolioAccountant::with_config(
+            100_000.0,
+            AccountType::Margin,
+            SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+        )
+        .with_tax_and_dividend_options(TaxLotMethod::AverageCost, true, false, 0.0);
+
+        let mut f_buy1 = Fill {
+            fill_id: "b1".into(),
+            order_id: "ob1".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0,
+        };
+        ws_acct.apply_fill(&mut f_buy1);
+        let mut f_sell_loss = Fill {
+            fill_id: "s1".into(),
+            order_id: "os1".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 80.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 2 * day,
+        };
+        ws_acct.apply_fill(&mut f_sell_loss);
+        // Repurchase within 30 days triggers wash-sale loss disallowance & basis carryforward.
+        let mut f_repurchase = Fill {
+            fill_id: "b2".into(),
+            order_id: "ob2".into(),
+            symbol: "AMD".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 85.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 5 * day,
+        };
+        ws_acct.apply_fill(&mut f_repurchase);
+        assert!(
+            (ws_acct.disallowed_wash_sale_loss - 200.0).abs() < 1e-6,
+            "expected $200 wash-sale disallowance under AverageCost, got {}",
+            ws_acct.disallowed_wash_sale_loss
+        );
+        let repl_lot = ws_acct.tax_lots["AMD"].front().unwrap();
+        assert!((repl_lot.unit_cost_base + repl_lot.wash_sale_basis_adj - 105.0).abs() < 1e-6);
+
+        // 2. TaxLotMethod::Hifo short cover closes lowest-cost short lot first to minimize taxable gain.
+        let mut hifo_acct = PortfolioAccountant::with_config(
+            100_000.0,
+            AccountType::Margin,
+            SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity)),
+        )
+        .with_tax_and_dividend_options(TaxLotMethod::Hifo, false, false, 0.0);
+
+        let mut s_high = Fill {
+            fill_id: "sh".into(),
+            order_id: "osh".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 120.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0,
+        };
+        hifo_acct.apply_fill(&mut s_high);
+        let mut s_low = Fill {
+            fill_id: "sl".into(),
+            order_id: "osl".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 90.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + day,
+        };
+        hifo_acct.apply_fill(&mut s_low);
+        // Cover 10 shares at $80: covering the $90 short lot yields +$100 taxable gain
+        // instead of +$400 (from covering the $120 short lot).
+        let mut cover = Fill {
+            fill_id: "cv".into(),
+            order_id: "ocv".into(),
+            symbol: "NVDA".into(),
+            side: OrderSide::Buy,
+            quantity: 10.0,
+            price: 80.0,
+            fee: 0.0,
+            slippage: 0.0,
+            realized_pnl: 0.0,
+            is_maker: false,
+            ts_ns: t0 + 2 * day,
+        };
+        hifo_acct.apply_fill(&mut cover);
+        assert!(
+            (hifo_acct.short_term_realized_gains - 100.0).abs() < 1e-6,
+            "expected HIFO short cover to realize +$100 (lowest-entry lot), got {}",
+            hifo_acct.short_term_realized_gains
+        );
+        let rem = hifo_acct.tax_lots["NVDA"].front().unwrap();
+        assert!((rem.unit_cost_base - 120.0).abs() < 1e-6);
     }
 }

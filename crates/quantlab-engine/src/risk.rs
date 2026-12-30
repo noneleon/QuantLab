@@ -19,6 +19,26 @@ struct OrderRateState {
     consecutive_slippage_breaches: u32,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RiskGateState {
+    #[serde(default)]
+    pub peak_equity: f64,
+    #[serde(default)]
+    pub daily_start_equity: f64,
+    #[serde(default)]
+    pub current_utc_day: i64,
+    #[serde(default)]
+    pub daily_loss_triggered: bool,
+    #[serde(default)]
+    pub total_orders_submitted: u64,
+    #[serde(default)]
+    pub total_cancels: u64,
+    #[serde(default)]
+    pub total_fills: u64,
+    #[serde(default)]
+    pub consecutive_slippage_breaches: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct RiskDecision {
     pub approved: bool,
@@ -229,6 +249,40 @@ impl RiskGate {
     pub fn order_rate_stats(&self) -> (u64, u64, u64) {
         let st = self.rate_state.lock();
         (st.total_orders_submitted, st.total_cancels, st.total_fills)
+    }
+
+    /// Exports mutable runtime risk counters and intraday high-water marks for crash recovery.
+    pub fn export_state(&self) -> RiskGateState {
+        let st = self.rate_state.lock();
+        RiskGateState {
+            peak_equity: self.peak_equity,
+            daily_start_equity: self.daily_start_equity,
+            current_utc_day: self.current_utc_day,
+            daily_loss_triggered: self.daily_loss_triggered,
+            total_orders_submitted: st.total_orders_submitted,
+            total_cancels: st.total_cancels,
+            total_fills: st.total_fills,
+            consecutive_slippage_breaches: st.consecutive_slippage_breaches,
+        }
+    }
+
+    /// Restores persisted intraday risk state (high-water marks, daily loss flag, rate counters).
+    pub fn restore_state(&mut self, state: &RiskGateState) {
+        if state.peak_equity.is_finite() && state.peak_equity > 0.0 {
+            self.peak_equity = state.peak_equity;
+        }
+        if state.daily_start_equity.is_finite() && state.daily_start_equity > 0.0 {
+            self.daily_start_equity = state.daily_start_equity;
+        }
+        if state.current_utc_day > 0 {
+            self.current_utc_day = state.current_utc_day;
+        }
+        self.daily_loss_triggered = state.daily_loss_triggered;
+        let mut st = self.rate_state.lock();
+        st.total_orders_submitted = state.total_orders_submitted;
+        st.total_cancels = state.total_cancels;
+        st.total_fills = state.total_fills;
+        st.consecutive_slippage_breaches = state.consecutive_slippage_breaches;
     }
 
     /// Checks realized adverse arrival slippage (bps) on a fill and returns an anomaly message

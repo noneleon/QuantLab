@@ -103,6 +103,30 @@ pub trait StrategyRuntime: Send {
     }
     /// Flushes any indicators dynamically registered during runtime callbacks (outside `initialize`).
     fn flush_dynamic_indicators(&mut self, _indicators: &mut IndicatorRegistry) {}
+    /// Returns true when the runtime supports causal micro-batched event dispatch.
+    fn supports_batch_events(&self) -> bool {
+        false
+    }
+    /// Serializes a single `Bar`/`Tick`/`OrderBook` event into a micro-batch frame using
+    /// the runtime's delta sync state. Returns `None` if unsupported for this event variant.
+    fn build_event_frame(
+        &mut self,
+        _event: &quantlab_core::MarketEvent,
+        _view: &RuntimeContextView<'_>,
+    ) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    /// Sends a prepared micro-batch of event frames and returns `(actions, flushed_at)`.
+    /// When `flushed_at` is `Some(idx)`, the worker stopped after processing event `idx`,
+    /// and the caller must commit only `0..=idx` and replay any subsequent events causally.
+    /// Any dynamic indicators returned by the worker remain queued until
+    /// `flush_dynamic_indicators` is called after processing event `idx`.
+    fn send_batch_event_frames(
+        &mut self,
+        _events: &[Value],
+    ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
+        Ok((Vec::new(), None))
+    }
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
     }

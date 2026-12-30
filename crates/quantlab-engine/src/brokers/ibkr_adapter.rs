@@ -35,6 +35,7 @@ pub struct IbkrTwsAdapter {
     open_orders: BTreeMap<i64, Order>,
     ql_to_ib: HashMap<String, i64>,
     req_id_to_symbol: HashMap<i32, String>,
+    subscribed_symbols: Vec<String>,
     positions: BTreeMap<String, Position>,
     last_prices: HashMap<String, f64>,
     last_bids: HashMap<String, f64>,
@@ -55,6 +56,7 @@ impl IbkrTwsAdapter {
             open_orders: BTreeMap::new(),
             ql_to_ib: HashMap::new(),
             req_id_to_symbol: HashMap::new(),
+            subscribed_symbols: Vec::new(),
             positions: BTreeMap::new(),
             last_prices: HashMap::new(),
             last_bids: HashMap::new(),
@@ -69,6 +71,17 @@ impl IbkrTwsAdapter {
 
     pub fn into_socket(self) -> Option<IbkrSocket> {
         self.socket
+    }
+
+    pub fn server_version(&self) -> Option<i32> {
+        self.socket.as_ref().map(|s| s.server_version)
+    }
+
+    pub fn startup_warnings(&self) -> Vec<String> {
+        self.socket
+            .as_ref()
+            .map(|s| s.startup_warnings.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -120,13 +133,31 @@ impl BrokerAdapter for IbkrTwsAdapter {
             .socket
             .as_mut()
             .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
-        for (i, sym) in symbols.iter().enumerate() {
-            let norm = sym.trim().to_uppercase();
+        self.subscribed_symbols = symbols
+            .iter()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.req_id_to_symbol.clear();
+        let _ = sock.req_market_data_type(self.cfg.market_data_type).await;
+        for (i, norm) in self.subscribed_symbols.iter().enumerate() {
             let req_id = (i as i32) + 1001;
-            let contract = IbkrContractSpec::from_config(&norm, &self.cfg);
+            let contract = IbkrContractSpec::from_config(norm, &self.cfg);
             sock.req_mkt_data(req_id, &contract, false).await?;
-            self.req_id_to_symbol.insert(req_id, norm);
+            self.req_id_to_symbol.insert(req_id, norm.clone());
+            if self.cfg.tick_by_tick_hft && i < 3 {
+                let tbt_id = 3001 + (i as i32);
+                let _ = sock
+                    .req_tick_by_tick_data(tbt_id, &contract, "BidAsk")
+                    .await;
+                self.req_id_to_symbol.insert(tbt_id, norm.clone());
+            }
         }
+        let acct = sock.verified_account.clone();
+        let _ = sock.req_account_updates(true, &acct).await;
+        let _ = sock.req_positions().await;
+        let _ = sock.req_open_orders().await;
+        let _ = sock.req_executions(9001, &acct).await;
         Ok(())
     }
 
@@ -332,11 +363,38 @@ impl BrokerAdapter for IbkrTwsAdapter {
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
-        let sock = self
-            .socket
-            .as_mut()
-            .ok_or_else(|| anyhow!("IBKR TWS adapter is not connected"))?;
-        match tokio::time::timeout(wait, sock.recv_event()).await {
+        let effective_wait = if wait.is_zero() {
+            Duration::from_millis(3)
+        } else {
+            wait
+        };
+        let sock = match self.socket.as_mut() {
+            Some(s) => s,
+            None => {
+                if !self.cfg.auto_reconnect {
+                    return Err(anyhow!("IBKR TWS adapter is not connected"));
+                }
+                let syms = self.subscribed_symbols.clone();
+                let backoff = Duration::from_millis(self.cfg.reconnect_initial_backoff_ms.max(25));
+                tokio::time::sleep(backoff).await;
+                match IbkrSocket::connect_and_handshake(&self.cfg, Duration::from_secs(5)).await {
+                    Ok(s) => {
+                        self.account_id = Some(s.verified_account.clone());
+                        self.socket = Some(s);
+                        let _ = self.subscribe_market_data(&syms, false).await;
+                        return Ok(Some(BrokerEvent::Warning(
+                            "Reconnected to IBKR TWS/Gateway and re-subscribed streams.".into(),
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(Some(BrokerEvent::Warning(format!(
+                            "IBKR reconnect attempt failed: {e}"
+                        ))));
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(effective_wait, sock.recv_event()).await {
             Err(_) => Ok(None),
             Ok(Ok(IbkrInboundEvent::TickPrice {
                 req_id,
@@ -373,6 +431,47 @@ impl BrokerAdapter for IbkrTwsAdapter {
                                 ask_size: size.max(1.0),
                             })));
                         }
+                    }
+                }
+                Ok(None)
+            }
+            Ok(Ok(IbkrInboundEvent::TickByTickBidAsk {
+                req_id,
+                time_epoch,
+                bid_price,
+                ask_price,
+                bid_size,
+                ask_size,
+            })) => {
+                if let Some(sym) = self.req_id_to_symbol.get(&req_id).cloned() {
+                    if bid_price.is_finite() && bid_price > 0.0 {
+                        self.last_bids.insert(sym.clone(), bid_price);
+                    }
+                    if ask_price.is_finite() && ask_price > 0.0 {
+                        self.last_asks.insert(sym.clone(), ask_price);
+                    }
+                    let mid = if bid_price > 0.0 && ask_price > 0.0 {
+                        (bid_price + ask_price) * 0.5
+                    } else {
+                        bid_price.max(ask_price)
+                    };
+                    if mid.is_finite() && mid > 0.0 {
+                        self.last_prices.insert(sym.clone(), mid);
+                        let ts_ns = if time_epoch > 0 {
+                            time_epoch.saturating_mul(1_000_000_000)
+                        } else {
+                            now_ns()
+                        };
+                        return Ok(Some(BrokerEvent::Tick(Tick {
+                            symbol: sym.clone(),
+                            ts_ns,
+                            price: mid,
+                            size: (bid_size + ask_size).max(1.0),
+                            bid: self.last_bids.get(&sym).copied().unwrap_or(bid_price),
+                            ask: self.last_asks.get(&sym).copied().unwrap_or(ask_price),
+                            bid_size: bid_size.max(1.0),
+                            ask_size: ask_size.max(1.0),
+                        })));
                     }
                 }
                 Ok(None)
@@ -424,6 +523,24 @@ impl BrokerAdapter for IbkrTwsAdapter {
                     }
                     ord.updated_ts_ns = now_ns();
                 }
+                let signed_delta = match ord_side {
+                    OrderSide::Buy => shares,
+                    OrderSide::Sell => -shares,
+                };
+                let entry = self
+                    .positions
+                    .entry(sym.clone())
+                    .or_insert_with(|| make_ibkr_position(&sym, 0.0, price, price, None, 0.0));
+                let next_qty = entry.quantity + signed_delta;
+                if next_qty.abs() <= 1e-12 {
+                    self.positions.remove(&sym);
+                } else {
+                    entry.quantity = next_qty;
+                    if price > 0.0 {
+                        entry.market_price = price;
+                        entry.avg_cost = if avg_price > 0.0 { avg_price } else { price };
+                    }
+                }
                 let fill = Fill {
                     fill_id: format!("ib-e-{exec_id}"),
                     order_id: format!("ib-{order_id}"),
@@ -439,6 +556,24 @@ impl BrokerAdapter for IbkrTwsAdapter {
                 };
                 Ok(Some(BrokerEvent::Fill(fill)))
             }
+            Ok(Ok(IbkrInboundEvent::CommissionReport {
+                exec_id,
+                commission,
+                realized_pnl,
+                ..
+            })) => Ok(Some(BrokerEvent::CommissionUpdate {
+                fill_id: format!("ib-e-{exec_id}"),
+                fee: if commission.is_finite() {
+                    commission.max(0.0)
+                } else {
+                    0.0
+                },
+                realized_pnl: if realized_pnl.is_finite() {
+                    realized_pnl
+                } else {
+                    0.0
+                },
+            })),
             Ok(Ok(IbkrInboundEvent::AccountValue {
                 key,
                 value,
@@ -537,7 +672,16 @@ impl BrokerAdapter for IbkrTwsAdapter {
                 Ok(Some(BrokerEvent::Warning(message)))
             }
             Ok(Ok(_)) => Ok(None),
-            Ok(Err(e)) => Ok(Some(BrokerEvent::Disconnected(e.to_string()))),
+            Ok(Err(e)) => {
+                self.socket = None;
+                if self.cfg.auto_reconnect {
+                    Ok(Some(BrokerEvent::Warning(format!(
+                        "IBKR socket interrupted ({e}); scheduling auto-reconnect."
+                    ))))
+                } else {
+                    Ok(Some(BrokerEvent::Disconnected(e.to_string())))
+                }
+            }
         }
     }
 
@@ -676,5 +820,29 @@ impl BrokerAdapter for IbkrTwsAdapter {
         self.ql_to_ib.insert(ql_id, bag_id);
         self.open_orders.insert(bag_id, ord.clone());
         Ok((vec![ord], warnings))
+    }
+
+    fn restore_account_state(&mut self, acct: &BrokerAccountSnapshot, open_orders: &[Order]) {
+        self.positions = acct.positions.clone();
+        if !acct.cash_balances.is_empty() {
+            self.cash_balances = acct.cash_balances.clone();
+        }
+        if acct.equity.is_finite() && acct.equity > 0.0 {
+            self.equity = acct.equity;
+        }
+        for ord in open_orders {
+            if !ord.status.is_open() {
+                continue;
+            }
+            if let Some(ib_id) = ord
+                .id
+                .strip_prefix("ib-bag-")
+                .or_else(|| ord.id.strip_prefix("ib-"))
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                self.ql_to_ib.insert(ord.id.clone(), ib_id);
+                self.open_orders.insert(ib_id, ord.clone());
+            }
+        }
     }
 }

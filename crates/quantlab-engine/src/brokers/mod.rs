@@ -3,6 +3,7 @@ pub mod binance;
 pub mod bybit;
 pub mod ibkr_adapter;
 pub mod local_paper;
+pub mod multi_venue;
 pub mod okx;
 pub mod vault;
 
@@ -23,6 +24,7 @@ pub use binance::{BinanceSpotAdapter, BinanceUsdmFuturesAdapter};
 pub use bybit::BybitAdapter;
 pub use ibkr_adapter::IbkrTwsAdapter;
 pub use local_paper::LocalPaperAdapter;
+pub use multi_venue::{MultiVenueAdapter, VenueBinding};
 pub use okx::OkxAdapter;
 pub use vault::{
     validate_profile_id, BrokerCredentials, CredentialProfileMeta, InMemoryVault, OsKeyringVault,
@@ -79,8 +81,14 @@ pub struct BrokerReconciliation {
 pub enum BrokerEvent {
     Tick(Tick),
     OrderBook(OrderBookSnapshot),
+    OptionChain(Arc<quantlab_core::OptionChainSnapshot>),
     OrderUpdate(Order),
     Fill(Fill),
+    CommissionUpdate {
+        fill_id: String,
+        fee: f64,
+        realized_pnl: f64,
+    },
     Account(BrokerAccountSnapshot),
     Warning(String),
     Disconnected(String),
@@ -209,6 +217,61 @@ pub trait BrokerAdapter: Send + Sync {
             "Multi-leg combo routing is not supported on venue {}",
             self.venue().label()
         )
+    }
+
+    /// Returns true for in-process simulation adapters (`LocalPaperAdapter`) whose internal
+    /// matching engine & portfolio are the authoritative ledger (preventing double fill apply).
+    fn is_local_sim(&self) -> bool {
+        false
+    }
+
+    /// Feeds a market tick (and optional L2 order book) into local simulation matching engines.
+    fn on_market_packet(&mut self, _tick: &Tick, _orderbook: Option<&OrderBookSnapshot>) {}
+
+    /// Mirrors updated `RiskConfig` into adapters that run local pre-trade checks.
+    fn set_risk_config(&mut self, _cfg: &quantlab_core::RiskConfig) {}
+
+    /// Applies perpetual funding settlement directly to local simulation ledgers.
+    fn apply_local_funding(
+        &mut self,
+        _symbol: &str,
+        _rate_bps: f64,
+        _mark_price: f64,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Checks and settles expiring options on local simulation ledgers; returns `(warnings, infos)`.
+    fn settle_local_options(
+        &mut self,
+        _ts_ns: i64,
+        _last_prices: &std::collections::HashMap<String, f64>,
+    ) -> (Vec<String>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// Copies authoritative cash/positions/cumulative fields from local simulation into `target`.
+    fn sync_local_portfolio(&self, _target: &mut crate::portfolio::PortfolioAccountant) {}
+
+    /// Restores persisted account state and open orders during crash recovery.
+    fn restore_account_state(&mut self, _acct: &BrokerAccountSnapshot, _open_orders: &[Order]) {}
+
+    /// Exports deferred exchange exit brackets (e.g., `PendingBinanceBracket`) for WAL recovery.
+    fn export_deferred_brackets(&self) -> BTreeMap<String, serde_json::Value> {
+        BTreeMap::new()
+    }
+
+    /// Restores deferred exchange exit brackets after process restart.
+    fn restore_deferred_brackets(
+        &mut self,
+        _brackets: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optionally returns a reference to the latest local synthesized/recorded L2 book.
+    fn local_last_orderbook(&self) -> Option<OrderBookSnapshot> {
+        None
     }
 }
 

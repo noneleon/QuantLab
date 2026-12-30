@@ -426,6 +426,7 @@ pub fn run_hft_latency_sweep(
                 run_id: None,
                 project_id: req.project_id.clone(),
                 dataset: req.dataset.clone(),
+                auxiliary_datasets: Vec::new(),
                 parameters: req.parameters.clone(),
                 execution: exec,
                 risk: req.risk.clone(),

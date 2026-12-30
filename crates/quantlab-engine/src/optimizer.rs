@@ -28,7 +28,7 @@ pub struct OptimizationProgress {
 }
 
 use crate::analytics::{compute_metrics, resample_equity_for_returns};
-use crate::backtest::{run_backtest, BacktestRequest};
+use crate::backtest::{run_backtest, run_backtest_with_pooled_python, BacktestRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,6 +327,7 @@ fn evaluate_combo(
     is_events: &[MarketEvent],
     oos_plan: Option<(&[MarketEvent], usize)>,
     req: &OptimizationRequest,
+    py_pool: Option<&quantlab_runtime::PythonWorkerPool>,
 ) -> Option<(OptimizationTrial, f64, f64, usize)> {
     let mut params = req.base_parameters.clone();
     for (k, v) in combo {
@@ -336,40 +337,76 @@ fn evaluate_combo(
         run_id: None,
         project_id: project.id.clone(),
         dataset: dataset_info.name.clone(),
+        auxiliary_datasets: Vec::new(),
         parameters: params.clone(),
         execution: req.execution.clone(),
         risk: req.risk.clone(),
         benchmark_symbol: None,
     };
     let mut store = HashMap::new();
-    let rec = run_backtest(
-        None,
-        project,
-        project_dir,
-        runtime_dir,
-        dataset_info,
-        is_events,
-        &bt_req,
-        &mut store,
-        None,
-    )
-    .ok()?;
-
-    let (oos_ret, oos_sh) = if let Some((oos_slice, oos_warmup)) = oos_plan {
-        let mut oos_req = bt_req.clone();
-        oos_req.execution.warmup_bars = oos_warmup;
-        let mut oos_store = HashMap::new();
-        match run_backtest(
+    let rec = if let Some(pool) = py_pool {
+        let mut leased = pool.acquire().ok()?;
+        run_backtest_with_pooled_python(
             None,
             project,
             project_dir,
             runtime_dir,
             dataset_info,
-            oos_slice,
-            &oos_req,
-            &mut oos_store,
+            is_events,
+            &mut leased,
+            &bt_req,
+            &mut store,
             None,
-        ) {
+        )
+        .ok()?
+    } else {
+        run_backtest(
+            None,
+            project,
+            project_dir,
+            runtime_dir,
+            dataset_info,
+            is_events,
+            &bt_req,
+            &mut store,
+            None,
+        )
+        .ok()?
+    };
+
+    let (oos_ret, oos_sh) = if let Some((oos_slice, oos_warmup)) = oos_plan {
+        let mut oos_req = bt_req.clone();
+        oos_req.execution.warmup_bars = oos_warmup;
+        let mut oos_store = HashMap::new();
+        let oos_res = if let Some(pool) = py_pool {
+            pool.acquire().and_then(|mut leased| {
+                run_backtest_with_pooled_python(
+                    None,
+                    project,
+                    project_dir,
+                    runtime_dir,
+                    dataset_info,
+                    oos_slice,
+                    &mut leased,
+                    &oos_req,
+                    &mut oos_store,
+                    None,
+                )
+            })
+        } else {
+            run_backtest(
+                None,
+                project,
+                project_dir,
+                runtime_dir,
+                dataset_info,
+                oos_slice,
+                &oos_req,
+                &mut oos_store,
+                None,
+            )
+        };
+        match oos_res {
             Ok(r) => (
                 Some(r.metrics.total_return_pct),
                 Some(r.metrics.sharpe_ratio),
@@ -630,6 +667,7 @@ struct TrialControl<'a> {
     total_units: usize,
     best_obj: &'a Mutex<Option<f64>>,
     started: Instant,
+    py_pool: Option<&'a quantlab_runtime::PythonWorkerPool>,
 }
 
 impl<'a> TrialControl<'a> {
@@ -711,6 +749,7 @@ fn run_single_pass_trials(
                     is_events,
                     oos_plan,
                     req,
+                    ctrl.py_pool,
                 );
                 if let Some(ref item) = out {
                     ctrl.record_trial(item.0.objective_value);
@@ -770,6 +809,7 @@ fn run_single_pass_trials(
                         is_events,
                         oos_plan,
                         req,
+                        ctrl.py_pool,
                     );
                     if let Some(ref item) = out {
                         ctrl.record_trial(item.0.objective_value);
@@ -818,6 +858,7 @@ fn run_single_pass_trials(
                 is_events,
                 oos_plan,
                 req,
+                ctrl.py_pool,
             );
             if let Some(ref item) = out {
                 ctrl.record_trial(item.0.objective_value);
@@ -899,6 +940,18 @@ pub fn run_optimization_with_control(
     let fold_trial_budget = req.max_trials.clamp(1, eff_cap).min(24);
     let total_units = planned_main + folds_planned.len() * fold_trial_budget;
 
+    let py_pool: Option<quantlab_runtime::PythonWorkerPool> =
+        if project.manifest.language == quantlab_core::StrategyLanguage::Python {
+            Some(quantlab_runtime::PythonWorkerPool::new(
+                project_dir.to_path_buf(),
+                project.manifest.entry_file.clone(),
+                runtime_dir.to_path_buf(),
+                rayon::current_num_threads().max(1),
+            ))
+        } else {
+            None
+        };
+
     let completed = AtomicUsize::new(0);
     let best_obj = Mutex::new(None);
     let ctrl = TrialControl {
@@ -909,6 +962,7 @@ pub fn run_optimization_with_control(
         total_units,
         best_obj: &best_obj,
         started,
+        py_pool: py_pool.as_ref(),
     };
 
     if let Some(cb) = progress_cb {
@@ -1008,23 +1062,42 @@ pub fn run_optimization_with_control(
                 run_id: None,
                 project_id: project.id.clone(),
                 dataset: dataset_info.name.clone(),
+                auxiliary_datasets: Vec::new(),
                 parameters: winner.parameters.clone(),
                 execution: oos_exec,
                 risk: req.risk.clone(),
                 benchmark_symbol: None,
             };
             let mut store = HashMap::new();
-            if let Ok(oos_rec) = run_backtest(
-                None,
-                project,
-                project_dir,
-                runtime_dir,
-                dataset_info,
-                f_oos,
-                &oos_bt_req,
-                &mut store,
-                None,
-            ) {
+            let oos_res = if let Some(pool) = py_pool.as_ref() {
+                pool.acquire().and_then(|mut leased| {
+                    run_backtest_with_pooled_python(
+                        None,
+                        project,
+                        project_dir,
+                        runtime_dir,
+                        dataset_info,
+                        f_oos,
+                        &mut leased,
+                        &oos_bt_req,
+                        &mut store,
+                        None,
+                    )
+                })
+            } else {
+                run_backtest(
+                    None,
+                    project,
+                    project_dir,
+                    runtime_dir,
+                    dataset_info,
+                    f_oos,
+                    &oos_bt_req,
+                    &mut store,
+                    None,
+                )
+            };
+            if let Ok(oos_rec) = oos_res {
                 if oos_rec.metrics.sharpe_ratio <= 0.0 {
                     negative_oos_folds += 1;
                 }

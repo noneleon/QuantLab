@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use quantlab_core::{
-    now_ns, ExecutionConfig, Order, OrderRequest, OrderSide, OrderType, RiskConfig,
+    now_ns, ExecutionConfig, MarketEvent, Order, OrderBookSnapshot, OrderRequest, OrderSide,
+    OrderType, RiskConfig, SymbolPropertiesRegistry, Tick, TimeInForce,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use crate::brokers::{
@@ -34,14 +35,24 @@ pub struct LocalPaperAdapter {
     pub portfolio: PortfolioAccountant,
     pub risk: RiskGate,
     pub last_prices: HashMap<String, f64>,
+    pub last_book: Option<OrderBookSnapshot>,
+    pending_events: VecDeque<BrokerEvent>,
     connected: bool,
     account: String,
 }
 
 impl LocalPaperAdapter {
     pub fn new(exec_cfg: ExecutionConfig, risk_cfg: RiskConfig) -> Self {
+        let symbols = SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
+        Self::with_symbol_properties(exec_cfg, risk_cfg, symbols)
+    }
+
+    pub fn with_symbol_properties(
+        exec_cfg: ExecutionConfig,
+        risk_cfg: RiskConfig,
+        symbols: SymbolPropertiesRegistry,
+    ) -> Self {
         let initial_cash = exec_cfg.initial_cash;
-        let symbols = quantlab_core::SymbolPropertiesRegistry::new(&exec_cfg.base_currency, None);
         let portfolio =
             PortfolioAccountant::with_config(initial_cash, exec_cfg.account_type, symbols)
                 .with_fx_options(
@@ -54,6 +65,8 @@ impl LocalPaperAdapter {
             portfolio,
             risk: RiskGate::new(risk_cfg, initial_cash),
             last_prices: HashMap::new(),
+            last_book: None,
+            pending_events: VecDeque::new(),
             connected: true,
             account: "LOCAL-PAPER".to_string(),
         }
@@ -111,19 +124,27 @@ impl BrokerAdapter for LocalPaperAdapter {
 
     async fn submit_order(&mut self, req: &OrderRequest, ref_price: f64) -> Result<Order> {
         let ts_ns = now_ns();
+        let sym = req.symbol.to_uppercase();
         if ref_price > 0.0 {
-            self.last_prices
-                .insert(req.symbol.to_uppercase(), ref_price);
+            self.last_prices.insert(sym.clone(), ref_price);
         }
-        let (ord, _fill) = self.matching.submit_order(
+        let bid_ask = self.last_book.as_ref().and_then(|ob| {
+            let b = ob.bids.first().map(|l| l.price).unwrap_or(0.0);
+            let a = ob.asks.first().map(|l| l.price).unwrap_or(0.0);
+            (b > 0.0 && a > 0.0 && ob.symbol.eq_ignore_ascii_case(&sym)).then_some((b, a))
+        });
+        let (ord, fill_opt) = self.matching.submit_order(
             req.clone(),
             ts_ns,
             ref_price,
-            None,
+            bid_ask,
             false,
             &self.risk,
             &mut self.portfolio,
         );
+        if let Some(fill) = fill_opt {
+            self.pending_events.push_back(BrokerEvent::Fill(fill));
+        }
         Ok(ord)
     }
 
@@ -145,6 +166,12 @@ impl BrokerAdapter for LocalPaperAdapter {
             .or(bid_price)
             .or(ask_price)
             .unwrap_or(1.0);
+        let bid_ask = self.last_book.as_ref().and_then(|ob| {
+            let b = ob.bids.first().map(|l| l.price).unwrap_or(0.0);
+            let a = ob.asks.first().map(|l| l.price).unwrap_or(0.0);
+            (b > 0.0 && a > 0.0 && ob.symbol.eq_ignore_ascii_case(&sym)).then_some((b, a))
+        });
+        let prev_fills = self.matching.fills.len();
         self.matching.sync_two_sided_quotes(
             &sym,
             bid_price,
@@ -155,11 +182,15 @@ impl BrokerAdapter for LocalPaperAdapter {
             tag,
             ts_ns,
             ref_px,
-            None,
+            bid_ask,
             false,
             &self.risk,
             &mut self.portfolio,
         );
+        for fill in self.matching.fills.iter().skip(prev_fills) {
+            self.pending_events
+                .push_back(BrokerEvent::Fill(fill.clone()));
+        }
         Ok(self
             .matching
             .open_orders
@@ -170,11 +201,11 @@ impl BrokerAdapter for LocalPaperAdapter {
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
-        if self
+        if let Some(ord) = self
             .matching
             .cancel_order_tracked(order_id, now_ns(), &self.risk)
-            .is_some()
         {
+            self.pending_events.push_back(BrokerEvent::OrderUpdate(ord));
             Ok(())
         } else {
             Err(anyhow!("Open order not found: {order_id}"))
@@ -182,15 +213,22 @@ impl BrokerAdapter for LocalPaperAdapter {
     }
 
     async fn cancel_all(&mut self, symbol: Option<&str>) -> Result<usize> {
-        Ok(self
+        let cancelled = self
             .matching
-            .cancel_all_tracked(symbol, now_ns(), &self.risk)
-            .len())
+            .cancel_all_tracked(symbol, now_ns(), &self.risk);
+        let n = cancelled.len();
+        for ord in cancelled {
+            self.pending_events.push_back(BrokerEvent::OrderUpdate(ord));
+        }
+        Ok(n)
     }
 
     async fn flatten_all(&mut self, symbol: Option<&str>) -> Result<Vec<Order>> {
         let ts_ns = now_ns();
-        let _ = self.matching.cancel_all(symbol, ts_ns);
+        let cancelled = self.matching.cancel_all(symbol, ts_ns);
+        for ord in cancelled {
+            self.pending_events.push_back(BrokerEvent::OrderUpdate(ord));
+        }
         let filter = symbol.map(|s| s.to_uppercase());
         let targets: Vec<(String, f64, f64)> = self
             .portfolio
@@ -204,6 +242,8 @@ impl BrokerAdapter for LocalPaperAdapter {
                 (s.clone(), p.quantity, px)
             })
             .collect();
+        let orig_kill = self.risk.config.kill_switch_active;
+        self.risk.config.kill_switch_active = false;
         let mut out = Vec::new();
         for (sym, qty, px) in targets {
             let side = if qty > 0.0 {
@@ -211,8 +251,10 @@ impl BrokerAdapter for LocalPaperAdapter {
             } else {
                 OrderSide::Buy
             };
-            let req = OrderRequest::simple(sym, side, OrderType::Market, qty.abs());
-            let (ord, _fill) = self.matching.submit_order(
+            let mut req = OrderRequest::simple(sym, side, OrderType::Market, qty.abs());
+            req.time_in_force = TimeInForce::Ioc;
+            req.tag = "kill-switch-flatten".into();
+            let (ord, fill_opt) = self.matching.submit_order(
                 req,
                 ts_ns,
                 px,
@@ -221,8 +263,12 @@ impl BrokerAdapter for LocalPaperAdapter {
                 &self.risk,
                 &mut self.portfolio,
             );
+            if let Some(fill) = fill_opt {
+                self.pending_events.push_back(BrokerEvent::Fill(fill));
+            }
             out.push(ord);
         }
+        self.risk.config.kill_switch_active = orig_kill;
         Ok(out)
     }
 
@@ -237,9 +283,122 @@ impl BrokerAdapter for LocalPaperAdapter {
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(ev));
+        }
         if !wait.is_zero() {
             tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
         }
         Ok(None)
+    }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &quantlab_core::ComboOrderRequest,
+        _ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        let ts_ns = now_ns();
+        let (orders, fills, warn_opt) = self.matching.submit_combo(
+            combo,
+            ts_ns,
+            &self.last_prices,
+            &self.risk,
+            &mut self.portfolio,
+        );
+        for fill in fills {
+            self.pending_events.push_back(BrokerEvent::Fill(fill));
+        }
+        let warnings = warn_opt.into_iter().collect();
+        Ok((orders, warnings))
+    }
+
+    fn is_local_sim(&self) -> bool {
+        true
+    }
+
+    fn on_market_packet(&mut self, tick: &Tick, orderbook: Option<&OrderBookSnapshot>) {
+        self.last_prices.insert(tick.symbol.clone(), tick.price);
+        if let Some(ob) = orderbook {
+            self.last_book = Some(ob.clone());
+            let ob_evt = MarketEvent::OrderBook(ob.clone());
+            let ob_fills =
+                self.matching
+                    .match_resting_orders(&ob_evt, &self.risk, &mut self.portfolio);
+            for (ord, fill) in ob_fills {
+                self.pending_events.push_back(BrokerEvent::OrderUpdate(ord));
+                self.pending_events.push_back(BrokerEvent::Fill(fill));
+            }
+        }
+        let tick_evt = MarketEvent::Tick(tick.clone());
+        let fills = self
+            .matching
+            .match_resting_orders(&tick_evt, &self.risk, &mut self.portfolio);
+        for (ord, fill) in fills {
+            self.pending_events.push_back(BrokerEvent::OrderUpdate(ord));
+            self.pending_events.push_back(BrokerEvent::Fill(fill));
+        }
+        self.portfolio.mark_to_market(&self.last_prices);
+    }
+
+    fn set_risk_config(&mut self, cfg: &RiskConfig) {
+        self.risk.config = cfg.clone();
+    }
+
+    fn apply_local_funding(
+        &mut self,
+        symbol: &str,
+        rate_bps: f64,
+        mark_price: f64,
+    ) -> Option<String> {
+        self.portfolio
+            .settle_live_funding(symbol, rate_bps, mark_price, true)
+    }
+
+    fn settle_local_options(
+        &mut self,
+        ts_ns: i64,
+        last_prices: &HashMap<String, f64>,
+    ) -> (Vec<String>, Vec<String>) {
+        let warns = self
+            .portfolio
+            .check_expiring_option_buying_power(ts_ns, last_prices, 0.01);
+        let infos = self
+            .portfolio
+            .settle_expiring_options(ts_ns, last_prices, 0.01);
+        (warns, infos)
+    }
+
+    fn sync_local_portfolio(&self, target: &mut PortfolioAccountant) {
+        if !self.portfolio.cash_balances.is_empty() {
+            target.reset_cash_balances(self.portfolio.cash_balances.clone());
+        } else {
+            target.set_base_cash(self.portfolio.cash);
+        }
+        target.positions = self.portfolio.positions.clone();
+        target.total_fees = self.portfolio.total_fees;
+        target.total_slippage = self.portfolio.total_slippage;
+        target.total_funding_cash = self.portfolio.total_funding_cash;
+        target.total_dividend_cash = self.portfolio.total_dividend_cash;
+        target.total_carry_cost = self.portfolio.total_carry_cost;
+        target.realized_pnl = self.portfolio.realized_pnl;
+    }
+
+    fn restore_account_state(&mut self, acct: &BrokerAccountSnapshot, open_orders: &[Order]) {
+        if !acct.cash_balances.is_empty() {
+            self.portfolio
+                .reset_cash_balances(acct.cash_balances.clone());
+        } else if acct.cash.is_finite() {
+            self.portfolio.set_base_cash(acct.cash);
+        }
+        self.portfolio.positions = acct.positions.clone();
+        self.matching.open_orders = open_orders
+            .iter()
+            .filter(|o| o.status.is_open())
+            .cloned()
+            .collect();
+    }
+
+    fn local_last_orderbook(&self) -> Option<OrderBookSnapshot> {
+        self.last_book.clone()
     }
 }

@@ -18,7 +18,7 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.3.0";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuantLab/3.4.0";
 
 /// Rejects private, link-local, multicast, unspecified, documentation, and (unless explicitly
 /// opted in for validated loopback tests) loopback IP addresses to block outbound SSRF.
@@ -121,6 +121,15 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
 /// SSRF-guarded async HTTP/HTTPS GET client resolving and verifying every target/redirect IP
 /// against `validate_outbound_ip`.
 pub async fn http_get_public_bytes(url: &str, allow_loopback: bool) -> Result<Vec<u8>> {
+    http_get_public_bytes_with_headers(url, &[], allow_loopback).await
+}
+
+/// SSRF-guarded async HTTP/HTTPS GET client with optional custom request headers (e.g. Alpaca API keys).
+pub async fn http_get_public_bytes_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    allow_loopback: bool,
+) -> Result<Vec<u8>> {
     let mut current_url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let uri: Uri = current_url
@@ -146,14 +155,18 @@ pub async fn http_get_public_bytes(url: &str, allow_loopback: bool) -> Result<Ve
             format!("{host}:{port}")
         };
 
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method("GET")
             .uri(path_and_query)
             .header("Host", &host_header)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
-            .header("Connection", "close")
+            .header("Connection", "close");
+        for &(hk, hv) in extra_headers {
+            builder = builder.header(hk, hv);
+        }
+        let req = builder
             .body(Empty::<Bytes>::new())
             .context("Failed to construct HTTP GET request")?;
 
@@ -458,6 +471,8 @@ pub fn parse_yahoo_corporate_actions(symbol: &str, body: &[u8]) -> Result<Vec<Co
                     ts_ns: date_sec.saturating_mul(1_000_000_000),
                     kind: CorporateActionKind::Dividend {
                         cash_per_share: amount,
+                        pay_ts_ns: None,
+                        withholding_tax_rate: 0.0,
                     },
                 });
             }
@@ -853,6 +868,82 @@ pub async fn fetch_perp_funding_history(
     Ok(all)
 }
 
+pub use quantlab_engine::option_chain_feed::{
+    parse_alpaca_options_snapshot, parse_bybit_options_snapshot, parse_deribit_options_snapshot,
+    parse_okx_options_snapshot,
+};
+
+/// Fetches a live option-chain snapshot from Bybit, OKX, Deribit, or authenticated Alpaca.
+pub async fn fetch_option_chain_snapshot(
+    provider: &str,
+    symbol: &str,
+    alpaca_creds: Option<(&str, &str)>,
+    loopback_base: Option<&str>,
+) -> Result<quantlab_core::OptionChainSnapshot> {
+    let allow_loopback = loopback_base.is_some();
+    let ts_ns = quantlab_core::now_ns();
+    let prov = provider.to_ascii_lowercase();
+    let sym_clean = symbol.trim().to_uppercase();
+    match prov.as_str() {
+        "bybit_options" => {
+            let base_coin = sym_clean
+                .strip_suffix("USDT")
+                .or_else(|| sym_clean.strip_suffix("USD"))
+                .unwrap_or(&sym_clean);
+            let coin_enc = percent_encode_component(base_coin);
+            let base = loopback_base.unwrap_or("https://api.bybit.com");
+            let url = format!("{base}/v5/market/tickers?category=option&baseCoin={coin_enc}");
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            parse_bybit_options_snapshot(base_coin, &body, ts_ns)
+        }
+        "okx_options" => {
+            let uly = if sym_clean.contains('-') {
+                sym_clean.clone()
+            } else {
+                let root = sym_clean
+                    .strip_suffix("USDT")
+                    .or_else(|| sym_clean.strip_suffix("USD"))
+                    .unwrap_or(&sym_clean);
+                format!("{root}-USD")
+            };
+            let uly_enc = percent_encode_component(&uly);
+            let base = loopback_base.unwrap_or("https://www.okx.com");
+            let sum_url = format!("{base}/api/v5/public/opt-summary?uly={uly_enc}");
+            let tik_url = format!("{base}/api/v5/market/tickers?instType=OPTION&uly={uly_enc}");
+            let sum_body = http_get_public_bytes(&sum_url, allow_loopback).await?;
+            let tik_body = http_get_public_bytes(&tik_url, allow_loopback).await?;
+            parse_okx_options_snapshot(&uly, &sum_body, &tik_body, ts_ns)
+        }
+        "deribit_options" => {
+            let cur = sym_clean
+                .strip_suffix("USDT")
+                .or_else(|| sym_clean.strip_suffix("USD"))
+                .unwrap_or(&sym_clean);
+            let cur_enc = percent_encode_component(cur);
+            let base = loopback_base.unwrap_or("https://www.deribit.com");
+            let url = format!(
+                "{base}/api/v2/public/get_book_summary_by_currency?currency={cur_enc}&kind=option"
+            );
+            let body = http_get_public_bytes(&url, allow_loopback).await?;
+            parse_deribit_options_snapshot(cur, &body, ts_ns)
+        }
+        "alpaca_options" => {
+            let (api_key, api_secret) = alpaca_creds
+                .ok_or_else(|| anyhow!("alpaca_options requires SecretVault credential_profile or APCA_API_KEY_ID / APCA_API_SECRET_KEY"))?;
+            let sym_enc = percent_encode_component(&sym_clean);
+            let base = loopback_base.unwrap_or("https://data.alpaca.markets");
+            let url = format!("{base}/v1beta1/options/snapshots/{sym_enc}?limit=200");
+            let headers = [
+                ("APCA-API-KEY-ID", api_key),
+                ("APCA-API-SECRET-KEY", api_secret),
+            ];
+            let body = http_get_public_bytes_with_headers(&url, &headers, allow_loopback).await?;
+            parse_alpaca_options_snapshot(&sym_clean, &body, ts_ns)
+        }
+        other => bail!("Unsupported option chain provider: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,7 +1019,7 @@ mod tests {
         assert_eq!(yh.len(), 3);
         assert!(matches!(
             yh[0].kind,
-            CorporateActionKind::Dividend { cash_per_share } if (cash_per_share - 0.24).abs() < 1e-9
+            CorporateActionKind::Dividend { cash_per_share, .. } if (cash_per_share - 0.24).abs() < 1e-9
         ));
         assert!(matches!(
             yh[1].kind,
@@ -1037,6 +1128,35 @@ mod tests {
         assert_eq!(earns.len(), 2);
         assert!((earns[0].surprise_pct.unwrap() - 15.0).abs() < 1e-9);
         assert!(earns[1].eps_actual.is_none());
+    }
+
+    #[test]
+    fn option_chain_snapshot_parsers_handle_bybit_okx_deribit_and_alpaca() {
+        let ts = 1_700_000_000_000_000_000_i64;
+        let bybit = br#"{"result":{"list":[{"symbol":"BTC-26DEC26-95000-C","underlyingPrice":"96000","bid1Price":"2500","ask1Price":"2600","bid1Size":"1.5","ask1Size":"2.0","volume24h":"10","openInterest":"120","markIv":"0.52","delta":"0.55","gamma":"0.0001","vega":"85","theta":"-42"}]}}"#;
+        let by_snap = parse_bybit_options_snapshot("BTC", bybit, ts).unwrap();
+        assert_eq!(by_snap.underlying, "BTC");
+        assert_eq!(by_snap.contracts.len(), 1);
+        assert!((by_snap.contracts[0].strike - 95_000.0).abs() < 1e-6);
+        assert!((by_snap.contracts[0].mark_iv - 0.52).abs() < 1e-6);
+
+        let okx_sum = br#"{"data":[{"instId":"BTC-USD-261226-95000-C","fwdPx":"96100","markVol":"0.51","delta":"0.54","gamma":"0.0001","vega":"82","theta":"-40","openInterest":"75"}]}"#;
+        let okx_tik = br#"{"data":[{"instId":"BTC-USD-261226-95000-C","bidPx":"2400","askPx":"2550","bidSz":"3","askSz":"2","vol24h":"12"}]}"#;
+        let okx_snap = parse_okx_options_snapshot("BTC-USD", okx_sum, okx_tik, ts).unwrap();
+        assert_eq!(okx_snap.contracts.len(), 1);
+        assert!((okx_snap.contracts[0].bid - 2400.0).abs() < 1e-6);
+
+        let deribit = br#"{"result":[{"instrument_name":"BTC-26DEC26-95000-C","underlying_price":96000.0,"bid_price":0.025,"ask_price":0.027,"volume":5.0,"open_interest":400.0,"mark_iv":53.0}]}"#;
+        let dr_snap = parse_deribit_options_snapshot("BTC", deribit, ts).unwrap();
+        assert_eq!(dr_snap.contracts.len(), 1);
+        assert!((dr_snap.contracts[0].bid - 2400.0).abs() < 1e-3);
+        assert!((dr_snap.contracts[0].mark_iv - 0.53).abs() < 1e-6);
+
+        let alpaca = br#"{"snapshots":{"SPY261218C00580000":{"latestQuote":{"bp":12.5,"ap":12.8,"bs":10,"as":8},"latestTrade":{"s":4},"impliedVolatility":0.21,"greeks":{"delta":0.52,"gamma":0.03,"theta":-0.11,"vega":0.28,"rho":0.09}}}}"#;
+        let al_snap = parse_alpaca_options_snapshot("SPY", alpaca, ts).unwrap();
+        assert_eq!(al_snap.contracts.len(), 1);
+        assert!((al_snap.contracts[0].bid - 12.5).abs() < 1e-6);
+        assert!((al_snap.contracts[0].mark_iv - 0.21).abs() < 1e-6);
     }
 
     #[tokio::test]

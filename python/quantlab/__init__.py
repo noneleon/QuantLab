@@ -1,4 +1,4 @@
-"""QuantLab v3.3.0 Programmable Quantitative Research SDK."""
+"""QuantLab v3.4.0 Programmable Quantitative Research SDK."""
 
 from .cv import CombinatorialPurgedCV, PurgedKFold
 from .factors import (
@@ -34,4 +34,4 @@ __all__ = [
     "batch_zscore",
 ]
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"

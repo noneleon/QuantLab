@@ -9,7 +9,7 @@ pub use project_store::{
     FileDiagnostic, ProjectFileContent, ProjectFileInfo, ProjectManifest, StrategyProject,
     StrategyProjectStore, ValidationOutcome,
 };
-pub use python_runtime::PythonStrategyRuntime;
+pub use python_runtime::{PooledPythonWorker, PythonStrategyRuntime, PythonWorkerPool};
 pub use rhai_runtime::RhaiStrategyRuntime;
 pub use traits::{
     build_runtime, RuntimeContextView, SharedHistory, StrategyInitContext, StrategyRuntime,

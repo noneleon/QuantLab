@@ -10,6 +10,7 @@ pub mod ibkr;
 pub mod matching;
 pub mod montecarlo;
 pub mod optimizer;
+pub mod option_chain_feed;
 pub mod paper;
 pub mod portfolio;
 pub mod portfolio_lab;
@@ -25,7 +26,8 @@ pub use analytics::{
     compute_brinson_fachler, compute_equity_attribution, compute_equity_attribution_with_open,
 };
 pub use backtest::{
-    run_backtest, BacktestRequest, BacktestRunRecord, BacktestStatus, EngineStreamEvent,
+    run_backtest, run_backtest_stream, run_backtest_with_pooled_python, BacktestRequest,
+    BacktestRunRecord, BacktestStatus, EngineStreamEvent,
 };
 pub use hft_lab::{
     analyze_hft_microstructure, run_hft_latency_sweep, HftAnalyzeRequest, HftLatencySweepRequest,
@@ -34,8 +36,8 @@ pub use hft_lab::{
 };
 pub use ibkr::{
     check_ibkr_connection, fetch_ibkr_historical_bars, fetch_ibkr_historical_bars_paginated,
-    ExecutionVenue, IbkrConfig, IbkrConnectionStatus, IbkrContractOverride, IbkrHistoricalRequest,
-    IbkrTradingMode,
+    fetch_ibkr_option_chain, ExecutionVenue, IbkrConfig, IbkrConnectionStatus,
+    IbkrContractOverride, IbkrHistoricalRequest, IbkrTradingMode,
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
@@ -45,8 +47,10 @@ pub use optimizer::{
     MAX_SYNC_OPTIMIZATION_TRIALS,
 };
 pub use paper::{
-    ManualOrderRequest, ObjectStorePersistFn, PaperDeployRequest, PaperEngineManager,
-    PaperSessionSnapshot, PaperWsEvent,
+    AlgoParentSnapshotEntry, InMemorySessionJournal, LiveSessionJournal, LiveSessionRecord,
+    LiveSessionStatus, ManualOrderRequest, ObjectStorePersistFn, OmsOrderJournalEntry,
+    PaperDeployRequest, PaperEngineManager, PaperSessionSnapshot, PaperWsEvent,
+    PersistedSessionConfig,
 };
 pub use portfolio_lab::{
     combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,

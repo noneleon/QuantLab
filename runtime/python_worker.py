@@ -850,33 +850,39 @@ class QCAlgorithm:
         post_only: bool = False,
         extended_hours: bool = False,
         tag: str = "",
+        venue: str | None = None,
     ) -> None:
         qty = float(quantity)
         if abs(qty) <= 1e-12:
             return
+        req: dict[str, Any] = {
+            "symbol": str(symbol).upper(),
+            "side": "buy" if qty > 0 else "sell",
+            "order_type": order_type,
+            "quantity": abs(qty),
+            "limit_price": limit_price,
+            "stop_price": stop_price,
+            "trailing_pct": trailing_pct,
+            "take_profit": take_profit,
+            "stop_loss": stop_loss,
+            "time_in_force": time_in_force,
+            "post_only": bool(post_only),
+            "extended_hours": bool(extended_hours),
+            "tag": str(tag),
+        }
+        if venue is not None and str(venue).strip():
+            req["venue"] = str(venue).strip()
         self._actions.append(
             {
                 "action": "submit_order",
-                "request": {
-                    "symbol": str(symbol).upper(),
-                    "side": "buy" if qty > 0 else "sell",
-                    "order_type": order_type,
-                    "quantity": abs(qty),
-                    "limit_price": limit_price,
-                    "stop_price": stop_price,
-                    "trailing_pct": trailing_pct,
-                    "take_profit": take_profit,
-                    "stop_loss": stop_loss,
-                    "time_in_force": time_in_force,
-                    "post_only": bool(post_only),
-                    "extended_hours": bool(extended_hours),
-                    "tag": str(tag),
-                },
+                "request": req,
             }
         )
 
-    def market_order(self, symbol: str, quantity: float, tag: str = "") -> None:
-        self._submit(symbol, quantity, "market", tag=tag)
+    def market_order(
+        self, symbol: str, quantity: float, tag: str = "", venue: str | None = None
+    ) -> None:
+        self._submit(symbol, quantity, "market", tag=tag, venue=venue)
 
     def market_on_open(self, symbol: str, quantity: float, tag: str = "moo") -> None:
         self._submit(symbol, quantity, "market", time_in_force="opg", tag=tag)
@@ -915,6 +921,7 @@ class QCAlgorithm:
         limit_price: float,
         tag: str = "",
         extended_hours: bool = False,
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -923,17 +930,34 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             extended_hours=extended_hours,
             tag=tag,
+            venue=venue,
         )
 
     def post_only_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "post-only"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "post-only",
+        venue: str | None = None,
     ) -> None:
         self._submit(
-            symbol, quantity, "limit", limit_price=float(limit_price), post_only=True, tag=tag
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price),
+            post_only=True,
+            tag=tag,
+            venue=venue,
         )
 
     def ioc_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "ioc"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "ioc",
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -942,10 +966,16 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             time_in_force="ioc",
             tag=tag,
+            venue=venue,
         )
 
     def fok_limit(
-        self, symbol: str, quantity: float, limit_price: float, tag: str = "fok"
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        tag: str = "fok",
+        venue: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -954,6 +984,7 @@ class QCAlgorithm:
             limit_price=float(limit_price),
             time_in_force="fok",
             tag=tag,
+            venue=venue,
         )
 
     def quote_two_sided(
@@ -1446,6 +1477,65 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
         algo._pit_earnings = list(msg["pit_earnings"])
 
 
+def _dispatch_event(
+    algo: QCAlgorithm,
+    msg: dict[str, Any],
+    has_custom_on_bar: bool,
+    has_custom_on_tick: bool,
+    has_custom_on_data: bool,
+) -> list[str] | None:
+    op = msg.get("op")
+    selected_symbols: list[str] | None = None
+    if op == "on_bar":
+        _sync(algo, msg)
+        bar = BarData(msg["bar"])
+        if has_custom_on_bar:
+            algo.on_bar(bar)
+        elif has_custom_on_data:
+            algo.on_data(SliceData(bar=bar))
+    elif op == "on_tick":
+        _sync(algo, msg)
+        tick = TickData(msg["tick"])
+        if has_custom_on_tick:
+            algo.on_tick(tick)
+        elif has_custom_on_data:
+            algo.on_data(SliceData(tick=tick))
+    elif op == "on_orderbook":
+        _sync(algo, msg)
+        algo.on_orderbook(msg.get("orderbook") or {})
+    elif op == "on_option_chain":
+        _sync(algo, msg)
+        algo.on_option_chain(msg.get("chain") or {})
+    elif op == "on_consolidated_bar":
+        _sync(algo, msg)
+        algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
+    elif op == "on_schedule":
+        _sync(algo, msg)
+        sname = str(msg.get("name", ""))
+        cb = algo._schedule_callbacks.get(sname)
+        if callable(cb):
+            cb()
+        else:
+            algo.on_schedule(sname)
+    elif op == "on_universe_selection":
+        _sync(algo, msg)
+        res = algo.on_universe_selection(list(msg.get("candidates") or []))
+        if res is not None:
+            selected_symbols = [str(s).upper() for s in res if str(s).strip()]
+    elif op == "on_securities_changed":
+        _sync(algo, msg)
+        algo.on_securities_changed(
+            list(msg.get("added") or []), list(msg.get("removed") or [])
+        )
+    elif op == "on_order_event":
+        _sync(algo, msg)
+        algo.on_order_event(msg.get("order") or {})
+    elif op == "on_end":
+        _sync(algo, msg)
+        algo.on_end_of_algorithm()
+    return selected_symbols
+
+
 def main() -> None:
     if len(sys.argv) < 3:
         sys.stderr.write("Usage: python_worker.py <project_dir> <entry_file>\n")
@@ -1479,6 +1569,7 @@ def main() -> None:
         if not line:
             continue
         selected_symbols: list[str] | None = None
+        flushed_at: int | None = None
         try:
             msg = json.loads(line)
             op = msg.get("op")
@@ -1490,7 +1581,12 @@ def main() -> None:
                 proto_out.flush()
                 break
 
-            if op == "initialize":
+            if op == "reset":
+                # Re-instantiate the strategy subclass cleanly without process spawn/import overhead.
+                algo = algo_cls()
+                stdout_catcher.attach(algo)
+                algo._actions = []
+                algo._pending_indicators = []
                 algo._parameters = msg.get("parameters") or {}
                 algo._object_store = dict(msg.get("object_store") or {})
                 algo.initialize()
@@ -1502,53 +1598,46 @@ def main() -> None:
                         "QuantLab dispatches only the specific handler to prevent duplicate execution.",
                         level="INFO",
                     )
-            elif op == "on_bar":
-                _sync(algo, msg)
-                bar = BarData(msg["bar"])
-                if has_custom_on_bar:
-                    algo.on_bar(bar)
-                elif has_custom_on_data:
-                    algo.on_data(SliceData(bar=bar))
-            elif op == "on_tick":
-                _sync(algo, msg)
-                tick = TickData(msg["tick"])
-                if has_custom_on_tick:
-                    algo.on_tick(tick)
-                elif has_custom_on_data:
-                    algo.on_data(SliceData(tick=tick))
-            elif op == "on_orderbook":
-                _sync(algo, msg)
-                algo.on_orderbook(msg.get("orderbook") or {})
-            elif op == "on_option_chain":
-                _sync(algo, msg)
-                algo.on_option_chain(msg.get("chain") or {})
-            elif op == "on_consolidated_bar":
-                _sync(algo, msg)
-                algo.on_consolidated_bar(int(msg.get("period_secs", 60)), BarData(msg["bar"]))
-            elif op == "on_schedule":
-                _sync(algo, msg)
-                sname = str(msg.get("name", ""))
-                cb = algo._schedule_callbacks.get(sname)
-                if callable(cb):
-                    cb()
-                else:
-                    algo.on_schedule(sname)
-            elif op == "on_universe_selection":
-                _sync(algo, msg)
-                res = algo.on_universe_selection(list(msg.get("candidates") or []))
-                if res is not None:
-                    selected_symbols = [str(s).upper() for s in res if str(s).strip()]
-            elif op == "on_securities_changed":
-                _sync(algo, msg)
-                algo.on_securities_changed(
-                    list(msg.get("added") or []), list(msg.get("removed") or [])
+            elif op == "initialize":
+                algo._parameters = msg.get("parameters") or {}
+                algo._object_store = dict(msg.get("object_store") or {})
+                algo.initialize()
+                if (has_custom_on_bar and has_custom_on_data) or (
+                    has_custom_on_tick and has_custom_on_data
+                ):
+                    algo.log(
+                        "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
+                        "QuantLab dispatches only the specific handler to prevent duplicate execution.",
+                        level="INFO",
+                    )
+            elif op == "batch_events":
+                # Process events sequentially and flush immediately on any emitted action,
+                # indicator registration, or universe selection to preserve exact causal parity.
+                for idx, sub_msg in enumerate(msg.get("events") or []):
+                    sel = _dispatch_event(
+                        algo,
+                        sub_msg,
+                        has_custom_on_bar,
+                        has_custom_on_tick,
+                        has_custom_on_data,
+                    )
+                    if sel is not None:
+                        selected_symbols = sel
+                    if (
+                        algo._actions
+                        or algo._pending_indicators
+                        or selected_symbols is not None
+                    ):
+                        flushed_at = idx
+                        break
+            else:
+                selected_symbols = _dispatch_event(
+                    algo,
+                    msg,
+                    has_custom_on_bar,
+                    has_custom_on_tick,
+                    has_custom_on_data,
                 )
-            elif op == "on_order_event":
-                _sync(algo, msg)
-                algo.on_order_event(msg.get("order") or {})
-            elif op == "on_end":
-                _sync(algo, msg)
-                algo.on_end_of_algorithm()
 
             stdout_catcher.flush()
             resp: dict[str, Any] = {
@@ -1558,6 +1647,8 @@ def main() -> None:
             }
             if selected_symbols is not None:
                 resp["selected_symbols"] = selected_symbols
+            if flushed_at is not None:
+                resp["flushed_at"] = flushed_at
         except Exception as exc:
             stdout_catcher.flush()
             resp = {

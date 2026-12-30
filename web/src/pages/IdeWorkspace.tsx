@@ -18,7 +18,9 @@ import {
   type BacktestRunRecord,
   type BrokeragePreset,
   type DatasetInfo,
+  type ExchangeCalendar,
   type ExecutionConfig,
+  type FeeModel,
   type IndicatorDescriptor,
   type LogEntry,
   type MonteCarloResult,
@@ -26,6 +28,7 @@ import {
   type RiskConfig,
   type StrategyLanguage,
   type StrategyProject,
+  type TaxLotMethod,
   type ValidationOutcome,
 } from "../api";
 import {
@@ -172,13 +175,32 @@ export function IdeWorkspace() {
   const [cacheEpoch, setCacheEpoch] = useState(0);
 
   const [selectedDataset, setSelectedDataset] = useState<string>("synth-spy-1m");
+  const [auxiliaryDatasets, setAuxiliaryDatasets] = useState<string[]>([]);
   const [benchmarkSymbol, setBenchmarkSymbol] = useState<string>("");
   const [overrideRisk, setOverrideRisk] = useState<boolean>(false);
   const [riskCfg, setRiskCfg] = useState<RiskConfig>(FALLBACK_RISK);
   const [params, setParams] = useState<Record<string, string>>({});
   const [newParamKey, setNewParamKey] = useState("");
   const [newParamVal, setNewParamVal] = useState("");
-  const [execCfg, setExecCfg] = useState<ExecutionConfig>(DEFAULT_EXECUTION);
+  const [execCfg, setExecCfg] = useState<ExecutionConfig>(() => {
+    try {
+      const raw = localStorage.getItem("quantlab.v34.exec_defaults");
+      if (raw) {
+        const d = JSON.parse(raw);
+        return {
+          ...DEFAULT_EXECUTION,
+          exchange_calendar: d.exchange_calendar || null,
+          fee_model: d.fee_model || "standard",
+          tax_lot_method: d.tax_lot_method || "average_cost",
+          enable_wash_sale_tracking: Boolean(d.enable_wash_sale_tracking),
+          enable_drip: Boolean(d.enable_drip),
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_EXECUTION;
+  });
   const [startDateInput, setStartDateInput] = useState<string>("");
   const [endDateInput, setEndDateInput] = useState<string>("");
   const [maxEventsInput, setMaxEventsInput] = useState<string>("");
@@ -595,6 +617,8 @@ export function IdeWorkspace() {
         run_id: runId,
         project_id: activeProject.id,
         dataset: selectedDataset,
+        auxiliary_datasets:
+          auxiliaryDatasets.length > 0 ? auxiliaryDatasets : undefined,
         parameters: parsedParams(),
         execution: buildEffectiveExecCfg(),
         risk: overrideRisk ? riskCfg : undefined,
@@ -619,6 +643,7 @@ export function IdeWorkspace() {
     }
   }, [
     activeProject,
+    auxiliaryDatasets,
     benchmarkSymbol,
     buildEffectiveExecCfg,
     execCfg.initial_cash,
@@ -1536,6 +1561,108 @@ export function IdeWorkspace() {
                   }
                 />
                 SEC/TAF
+              </label>
+              <label
+                style={{ fontSize: 11 }}
+                title="Exchange trading hours & lunch-break calendar override"
+              >
+                Calendar
+                <select
+                  aria-label="Exchange calendar"
+                  value={execCfg.exchange_calendar ?? ""}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      exchange_calendar: (e.target.value || null) as ExchangeCalendar | null,
+                    })
+                  }
+                  style={{ marginLeft: 4 }}
+                >
+                  <option value="">Auto</option>
+                  <option value="nyse">NYSE</option>
+                  <option value="hkex">HKEX</option>
+                  <option value="sse_szse">SSE/SZSE</option>
+                  <option value="lse">LSE</option>
+                  <option value="tse">TSE</option>
+                  <option value="cme">CME</option>
+                  <option value="fx24x5">FX 24x5</option>
+                  <option value="crypto24x7">Crypto 24x7</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }} title="Fee model preset">
+                Fees
+                <select
+                  aria-label="Fee model"
+                  value={execCfg.fee_model ?? "standard"}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, fee_model: e.target.value as FeeModel })
+                  }
+                  style={{ marginLeft: 4 }}
+                >
+                  <option value="standard">Standard</option>
+                  <option value="us_equity_reg">US Reg</option>
+                  <option value="china_ashare">A-Share</option>
+                  <option value="hkex_equity">HKEX</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }} title="Tax-lot cost-basis accounting method">
+                TaxLot
+                <select
+                  aria-label="Tax lot method"
+                  value={execCfg.tax_lot_method ?? "average_cost"}
+                  onChange={(e) =>
+                    setExecCfg({
+                      ...execCfg,
+                      tax_lot_method: e.target.value as TaxLotMethod,
+                    })
+                  }
+                  style={{ marginLeft: 4 }}
+                >
+                  <option value="average_cost">Avg Cost</option>
+                  <option value="fifo">FIFO</option>
+                  <option value="lifo">LIFO</option>
+                  <option value="hifo">HIFO</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enable_wash_sale_tracking)}
+                  onChange={(e) =>
+                    setExecCfg({ ...execCfg, enable_wash_sale_tracking: e.target.checked })
+                  }
+                />
+                Wash-Sale
+              </label>
+              <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(execCfg.enable_drip)}
+                  onChange={(e) => setExecCfg({ ...execCfg, enable_drip: e.target.checked })}
+                />
+                DRIP
+              </label>
+              <label style={{ fontSize: 11 }} title="Synchronized auxiliary datasets merged via K-way timestamp min-heap">
+                Aux Data
+                <select
+                  aria-label="Auxiliary datasets"
+                  multiple
+                  size={2}
+                  value={auxiliaryDatasets}
+                  onChange={(e) => {
+                    const picked = Array.from(e.target.selectedOptions).map((o) => o.value);
+                    setAuxiliaryDatasets(picked);
+                  }}
+                  style={{ marginLeft: 4, verticalAlign: "middle", minWidth: 110, fontSize: 10 }}
+                >
+                  {datasets
+                    .filter((d) => d.name !== selectedDataset)
+                    .map((d) => (
+                      <option key={d.name} value={d.name}>
+                        {d.name}
+                      </option>
+                    ))}
+                </select>
               </label>
               <label style={{ fontSize: 11 }}>
                 Benchmark

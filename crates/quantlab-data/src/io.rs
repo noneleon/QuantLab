@@ -7,13 +7,71 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use quantlab_core::{
-    parse_timestamp_ns, Bar, MarketEvent, OrderBookLevel, OrderBookSnapshot, Tick,
+    parse_timestamp_ns, Bar, DatasetSchemaKind, MarketEvent, OrderBookLevel, OrderBookSnapshot,
+    Tick,
 };
 use serde_json::{json, Value};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 use std::sync::Arc;
+
+use crate::DatasetInfo;
+
+fn market_event_priority(ev: &MarketEvent) -> u8 {
+    match ev {
+        MarketEvent::TradingHalt { .. } => 0,
+        MarketEvent::Bar(_) => 1,
+        MarketEvent::Tick(_) => 2,
+        MarketEvent::OrderBook(_) => 3,
+        MarketEvent::OptionChain(_) => 4,
+    }
+}
+
+/// Deterministically merges heterogeneous `MarketEvent` streams (`Bar`, `Tick`, `OrderBook`,
+/// `OptionChain`) using a K-way min-heap ordered by `(ts_ns, event_priority, dataset_rank, row_seq)`.
+pub fn merge_event_streams_kway(streams: Vec<Vec<MarketEvent>>) -> Vec<MarketEvent> {
+    if streams.is_empty() {
+        return Vec::new();
+    }
+    if streams.len() == 1 {
+        return streams.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = streams.iter().map(Vec::len).sum();
+    let mut iters: Vec<std::vec::IntoIter<MarketEvent>> =
+        streams.into_iter().map(IntoIterator::into_iter).collect();
+    let mut heap: BinaryHeap<Reverse<(i64, u8, usize, usize)>> =
+        BinaryHeap::with_capacity(iters.len());
+    let mut heads: Vec<Option<MarketEvent>> = vec![None; iters.len()];
+    let mut seqs: Vec<usize> = vec![0; iters.len()];
+
+    for (rank, iter) in iters.iter_mut().enumerate() {
+        if let Some(ev) = iter.next() {
+            heap.push(Reverse((ev.ts_ns(), market_event_priority(&ev), rank, 0)));
+            heads[rank] = Some(ev);
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    while let Some(Reverse((_, _, rank, _))) = heap.pop() {
+        if let Some(ev) = heads[rank].take() {
+            out.push(ev);
+        }
+        if let Some(next_ev) = iters[rank].next() {
+            seqs[rank] += 1;
+            heap.push(Reverse((
+                next_ev.ts_ns(),
+                market_event_priority(&next_ev),
+                rank,
+                seqs[rank],
+            )));
+            heads[rank] = Some(next_ev);
+        }
+    }
+    out
+}
 
 fn bar_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -1374,6 +1432,759 @@ pub fn read_option_chains_parquet(path: &Path) -> Result<Vec<quantlab_core::Opti
     Ok(out)
 }
 
+/// Default Arrow `RecordBatch` size for out-of-core Parquet streaming replay.
+/// Combined with a 2-batch prefetch buffer, peak decoded memory stays well under 256 MB.
+pub const DEFAULT_STREAMING_BATCH_SIZE: usize = 16_384;
+
+fn decode_bars_batch(batch: &RecordBatch, out: &mut Vec<MarketEvent>) -> Result<()> {
+    let sym_col = batch
+        .column_by_name("symbol")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let ts_col = batch
+        .column_by_name("ts_ns")
+        .or_else(|| batch.column_by_name("timestamp"))
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Int64 ts_ns/timestamp column"))?;
+    let open_col = batch
+        .column_by_name("open")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Float64 open column"))?;
+    let high_col = batch
+        .column_by_name("high")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Float64 high column"))?;
+    let low_col = batch
+        .column_by_name("low")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Float64 low column"))?;
+    let close_col = batch
+        .column_by_name("close")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Float64 close column"))?;
+    let vol_col = batch
+        .column_by_name("volume")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+    out.reserve(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        out.push(MarketEvent::Bar(Bar {
+            symbol: sym_col
+                .map(|c| c.value(i).to_string())
+                .unwrap_or_else(|| "UNKNOWN".to_string()),
+            ts_ns: ts_col.value(i),
+            open: open_col.value(i),
+            high: high_col.value(i),
+            low: low_col.value(i),
+            close: close_col.value(i),
+            volume: vol_col.map(|c| c.value(i)).unwrap_or(0.0),
+        }));
+    }
+    Ok(())
+}
+
+fn decode_ticks_batch(batch: &RecordBatch, out: &mut Vec<MarketEvent>) -> Result<()> {
+    let sym_col = batch
+        .column_by_name("symbol")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let ts_col = batch
+        .column_by_name("ts_ns")
+        .or_else(|| batch.column_by_name("timestamp"))
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Int64 ts_ns column"))?;
+    let price_col = batch
+        .column_by_name("price")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("Parquet missing Float64 price column"))?;
+    let size_col = batch
+        .column_by_name("size")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let bid_col = batch
+        .column_by_name("bid")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let ask_col = batch
+        .column_by_name("ask")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let bid_size_col = batch
+        .column_by_name("bid_size")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let ask_size_col = batch
+        .column_by_name("ask_size")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+    out.reserve(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        let p = price_col.value(i);
+        out.push(MarketEvent::Tick(Tick {
+            symbol: sym_col
+                .map(|c| c.value(i).to_string())
+                .unwrap_or_else(|| "UNKNOWN".to_string()),
+            ts_ns: ts_col.value(i),
+            price: p,
+            size: size_col.map(|c| c.value(i)).unwrap_or(1.0),
+            bid: bid_col.map(|c| c.value(i)).unwrap_or(p * 0.9999),
+            ask: ask_col.map(|c| c.value(i)).unwrap_or(p * 1.0001),
+            bid_size: bid_size_col.map(|c| c.value(i)).unwrap_or(10.0),
+            ask_size: ask_size_col.map(|c| c.value(i)).unwrap_or(10.0),
+        }));
+    }
+    Ok(())
+}
+
+fn decode_l2_batch(batch: &RecordBatch, out: &mut Vec<MarketEvent>) -> Result<()> {
+    let sym_col = batch
+        .column_by_name("symbol")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let ts_col = batch
+        .column_by_name("ts_ns")
+        .or_else(|| batch.column_by_name("timestamp"))
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("L2 Parquet missing Int64 ts_ns/timestamp column"))?;
+    let kind_col = batch
+        .column_by_name("event_kind")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let tr_px_col = batch
+        .column_by_name("trade_price")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let tr_sz_col = batch
+        .column_by_name("trade_size")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let tr_bid_col = batch
+        .column_by_name("trade_bid")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let tr_ask_col = batch
+        .column_by_name("trade_ask")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+    let bid_px_list = batch
+        .column_by_name("bid_prices")
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>());
+    let bid_sz_list = batch
+        .column_by_name("bid_sizes")
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>());
+    let ask_px_list = batch
+        .column_by_name("ask_prices")
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>());
+    let ask_sz_list = batch
+        .column_by_name("ask_sizes")
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>());
+
+    let has_lists = bid_px_list.is_some() || ask_px_list.is_some();
+    let mut flat_levels = Vec::new();
+    if !has_lists {
+        for idx in 0..=25 {
+            let bp = batch
+                .column_by_name(&format!("bid_px_{idx}"))
+                .or_else(|| batch.column_by_name(&format!("bid_price_{idx}")))
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            let bs = batch
+                .column_by_name(&format!("bid_sz_{idx}"))
+                .or_else(|| batch.column_by_name(&format!("bid_size_{idx}")))
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            let ap = batch
+                .column_by_name(&format!("ask_px_{idx}"))
+                .or_else(|| batch.column_by_name(&format!("ask_price_{idx}")))
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            let asz = batch
+                .column_by_name(&format!("ask_sz_{idx}"))
+                .or_else(|| batch.column_by_name(&format!("ask_size_{idx}")))
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            if bp.is_some() || ap.is_some() {
+                flat_levels.push((bp, bs, ap, asz));
+            }
+        }
+        if flat_levels.is_empty() {
+            return Err(anyhow!(
+                "L2 Parquet missing bid_prices/ask_prices list columns or bid_px_N/ask_px_N columns"
+            ));
+        }
+    }
+
+    for row in 0..batch.num_rows() {
+        let symbol = sym_col
+            .filter(|c| !c.is_null(row))
+            .map(|c| c.value(row).to_string())
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        let ts_ns = ts_col.value(row);
+        let kind = kind_col
+            .filter(|c| !c.is_null(row))
+            .map(|c| c.value(row))
+            .unwrap_or("book");
+
+        let (bids, asks) = if has_lists {
+            let bps = decode_f64_list_row(bid_px_list, row);
+            let bss = decode_f64_list_row(bid_sz_list, row);
+            let aps = decode_f64_list_row(ask_px_list, row);
+            let ass = decode_f64_list_row(ask_sz_list, row);
+            let bids: Vec<OrderBookLevel> = bps
+                .into_iter()
+                .enumerate()
+                .filter_map(|(j, px)| {
+                    let sz = bss.get(j).copied().unwrap_or(0.0);
+                    if px > 0.0 && sz > 0.0 {
+                        Some(OrderBookLevel {
+                            price: px,
+                            size: sz,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let asks: Vec<OrderBookLevel> = aps
+                .into_iter()
+                .enumerate()
+                .filter_map(|(j, px)| {
+                    let sz = ass.get(j).copied().unwrap_or(0.0);
+                    if px > 0.0 && sz > 0.0 {
+                        Some(OrderBookLevel {
+                            price: px,
+                            size: sz,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (bids, asks)
+        } else {
+            let mut bids = Vec::new();
+            let mut asks = Vec::new();
+            for &(bp, bs, ap, asz) in &flat_levels {
+                if let (Some(p_col), Some(s_col)) = (bp, bs) {
+                    if !p_col.is_null(row) && !s_col.is_null(row) {
+                        let px = p_col.value(row);
+                        let sz = s_col.value(row);
+                        if px > 0.0 && sz > 0.0 {
+                            bids.push(OrderBookLevel {
+                                price: px,
+                                size: sz,
+                            });
+                        }
+                    }
+                }
+                if let (Some(p_col), Some(s_col)) = (ap, asz) {
+                    if !p_col.is_null(row) && !s_col.is_null(row) {
+                        let px = p_col.value(row);
+                        let sz = s_col.value(row);
+                        if px > 0.0 && sz > 0.0 {
+                            asks.push(OrderBookLevel {
+                                price: px,
+                                size: sz,
+                            });
+                        }
+                    }
+                }
+            }
+            (bids, asks)
+        };
+
+        if kind.eq_ignore_ascii_case("trade") {
+            let px = tr_px_col
+                .filter(|c| !c.is_null(row))
+                .map(|c| c.value(row))
+                .unwrap_or(0.0);
+            let sz = tr_sz_col
+                .filter(|c| !c.is_null(row))
+                .map(|c| c.value(row))
+                .unwrap_or(0.0);
+            if px > 0.0 {
+                let bid = tr_bid_col
+                    .filter(|c| !c.is_null(row))
+                    .map(|c| c.value(row))
+                    .or_else(|| bids.first().map(|l| l.price))
+                    .unwrap_or(px * 0.9999);
+                let ask = tr_ask_col
+                    .filter(|c| !c.is_null(row))
+                    .map(|c| c.value(row))
+                    .or_else(|| asks.first().map(|l| l.price))
+                    .unwrap_or(px * 1.0001);
+                let bid_size = bids.first().map(|l| l.size).unwrap_or(1.0);
+                let ask_size = asks.first().map(|l| l.size).unwrap_or(1.0);
+                out.push(MarketEvent::Tick(Tick {
+                    symbol,
+                    ts_ns,
+                    price: px,
+                    size: sz.max(0.0),
+                    bid,
+                    ask,
+                    bid_size,
+                    ask_size,
+                }));
+            }
+        } else if !bids.is_empty() || !asks.is_empty() {
+            out.push(MarketEvent::OrderBook(OrderBookSnapshot {
+                symbol,
+                ts_ns,
+                bids,
+                asks,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn finalize_option_snapshot(mut ch: quantlab_core::OptionChainSnapshot) -> MarketEvent {
+    ch.contracts.sort_by(|a, b| {
+        a.expiry_ymd
+            .cmp(&b.expiry_ymd)
+            .then_with(|| a.strike.total_cmp(&b.strike))
+            .then_with(|| a.right.is_call().cmp(&b.right.is_call()))
+    });
+    MarketEvent::OptionChain(Arc::new(ch))
+}
+
+fn decode_option_chain_batch_streaming(
+    batch: &RecordBatch,
+    current: &mut Option<quantlab_core::OptionChainSnapshot>,
+    out: &mut Vec<MarketEvent>,
+) -> Result<()> {
+    let ts_col = batch
+        .column_by_name("ts_ns")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing ts_ns"))?;
+    let und_col = batch
+        .column_by_name("underlying")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing underlying"))?;
+    let und_px_col = batch
+        .column_by_name("underlying_px")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing underlying_px"))?;
+    let exp_col = batch
+        .column_by_name("expiry_ymd")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing expiry_ymd"))?;
+    let strike_col = batch
+        .column_by_name("strike")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing strike"))?;
+    let is_call_col = batch
+        .column_by_name("is_call")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing is_call"))?;
+    let bid_col = batch
+        .column_by_name("bid")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing bid"))?;
+    let ask_col = batch
+        .column_by_name("ask")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| anyhow!("OptionChain parquet missing ask"))?;
+    let bid_sz_col = batch
+        .column_by_name("bid_sz")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let ask_sz_col = batch
+        .column_by_name("ask_sz")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let vol_col = batch
+        .column_by_name("volume")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let oi_col = batch
+        .column_by_name("open_interest")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    let iv_col = batch
+        .column_by_name("mark_iv")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+    for i in 0..batch.num_rows() {
+        let ts_ns = ts_col.value(i);
+        let underlying = und_col.value(i).trim().to_uppercase();
+        let underlying_price = und_px_col.value(i);
+        let expiry_ymd = exp_col.value(i).max(0) as u32;
+        let strike = strike_col.value(i);
+        let right = if is_call_col.value(i) != 0 {
+            quantlab_core::OptionRight::Call
+        } else {
+            quantlab_core::OptionRight::Put
+        };
+        let is_crypto = matches!(underlying.as_str(), "BTC" | "ETH" | "SOL");
+        let is_index = matches!(
+            underlying.as_str(),
+            "SPX" | "SPXW" | "NDX" | "RUT" | "VIX" | "XSP"
+        );
+        let spec = quantlab_core::OptionSpec {
+            underlying: underlying.clone(),
+            expiry_ts_ns: quantlab_core::ymd_to_expiry_ts_ns(
+                expiry_ymd,
+                if is_crypto { 8 } else { 21 },
+                0,
+            )
+            .unwrap_or(ts_ns),
+            expiry_ymd,
+            strike,
+            right,
+            exercise_style: if is_crypto || is_index {
+                quantlab_core::ExerciseStyle::European
+            } else {
+                quantlab_core::ExerciseStyle::American
+            },
+            settlement: if is_crypto || is_index {
+                quantlab_core::SettlementKind::Cash
+            } else {
+                quantlab_core::SettlementKind::Physical
+            },
+            multiplier: if is_crypto { 1.0 } else { 100.0 },
+        };
+
+        let boundary = match current.as_ref() {
+            Some(c) => c.ts_ns != ts_ns || c.underlying != underlying,
+            None => true,
+        };
+        if boundary {
+            if let Some(prev) = current.take() {
+                out.push(finalize_option_snapshot(prev));
+            }
+            *current = Some(quantlab_core::OptionChainSnapshot {
+                underlying: underlying.clone(),
+                ts_ns,
+                underlying_price,
+                risk_free_rate: 0.045,
+                dividend_yield: 0.0,
+                contracts: Vec::new(),
+            });
+        }
+        if let Some(entry) = current.as_mut() {
+            entry.contracts.push(quantlab_core::OptionContractQuote {
+                symbol: spec.format_compact_symbol(),
+                underlying,
+                expiry_ymd,
+                expiry_ts_ns: spec.expiry_ts_ns,
+                strike,
+                right,
+                exercise_style: spec.exercise_style,
+                settlement: spec.settlement,
+                multiplier: spec.multiplier,
+                bid: bid_col.value(i),
+                ask: ask_col.value(i),
+                bid_size: bid_sz_col.map(|c| c.value(i)).unwrap_or(0.0),
+                ask_size: ask_sz_col.map(|c| c.value(i)).unwrap_or(0.0),
+                volume: vol_col.map(|c| c.value(i)).unwrap_or(0.0),
+                open_interest: oi_col.map(|c| c.value(i)).unwrap_or(0.0),
+                mark_iv: iv_col.map(|c| c.value(i)).unwrap_or(0.0),
+                greeks: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-core bounded-memory Parquet iterator backed by a dedicated prefetch thread
+/// and a 2-batch bounded channel (`sync_channel(2)`), keeping peak decoded memory bounded
+/// regardless of total file row count across `Bars`, `Ticks`, `OrderBookL2`, and `OptionChain`.
+pub struct StreamingParquetEventIter {
+    rx: std::sync::mpsc::Receiver<Result<Vec<MarketEvent>>>,
+    buf: std::vec::IntoIter<MarketEvent>,
+    done: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamingParquetEventIter {
+    pub fn open(path: &Path, kind: DatasetSchemaKind, batch_size: usize) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open parquet {}", path.display()))?;
+        let eff_batch = batch_size.max(1);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+            .with_batch_size(eff_batch)
+            .build()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<MarketEvent>>>(2);
+        let worker = std::thread::Builder::new()
+            .name("ql-parquet-stream".to_string())
+            .spawn(move || {
+                let mut current_chain: Option<quantlab_core::OptionChainSnapshot> = None;
+                for batch_res in reader {
+                    let batch = match batch_res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = tx.send(Err(anyhow!("parquet batch read error: {e}")));
+                            return;
+                        }
+                    };
+                    let mut events = Vec::new();
+                    let res = match kind {
+                        DatasetSchemaKind::Bars => decode_bars_batch(&batch, &mut events),
+                        DatasetSchemaKind::Ticks => decode_ticks_batch(&batch, &mut events),
+                        DatasetSchemaKind::OrderBookL2 => decode_l2_batch(&batch, &mut events),
+                        DatasetSchemaKind::OptionChain => decode_option_chain_batch_streaming(
+                            &batch,
+                            &mut current_chain,
+                            &mut events,
+                        ),
+                    };
+                    if let Err(e) = res {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    if !events.is_empty() && tx.send(Ok(events)).is_err() {
+                        return;
+                    }
+                }
+                if let Some(last_ch) = current_chain.take() {
+                    let _ = tx.send(Ok(vec![finalize_option_snapshot(last_ch)]));
+                }
+            })
+            .context("spawn parquet streaming prefetch thread")?;
+
+        Ok(Self {
+            rx,
+            buf: Vec::new().into_iter(),
+            done: false,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Iterator for StreamingParquetEventIter {
+    type Item = Result<MarketEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(ev) = self.buf.next() {
+                return Some(Ok(ev));
+            }
+            if self.done {
+                return None;
+            }
+            match self.rx.recv() {
+                Ok(Ok(batch)) => {
+                    self.buf = batch.into_iter();
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+                Err(_) => {
+                    self.done = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StreamingParquetEventIter {
+    fn drop(&mut self) {
+        self.done = true;
+        // Drop receiver first so the prefetch thread wakes up and exits promptly if blocked on send.
+        let (_, dummy_rx) = std::sync::mpsc::sync_channel(0);
+        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
+        drop(old_rx);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Out-of-core K-way timestamp min-heap merger over multiple `StreamingParquetEventIter` streams.
+/// Matches `merge_event_streams_kway` ordering `(ts_ns, event_priority, dataset_rank, row_seq)`
+/// while keeping at most one head event per stream in memory.
+pub struct KWayStreamingEventIter {
+    streams: Vec<StreamingParquetEventIter>,
+    aliases: Vec<Option<String>>,
+    heads: Vec<Option<MarketEvent>>,
+    seqs: Vec<usize>,
+    heap: BinaryHeap<Reverse<(i64, u8, usize, usize)>>,
+    pending_err: Option<anyhow::Error>,
+    initialized: bool,
+}
+
+impl KWayStreamingEventIter {
+    pub fn new(streams: Vec<StreamingParquetEventIter>) -> Self {
+        let n = streams.len();
+        Self::new_with_aliases(streams, vec![None; n])
+    }
+
+    pub fn new_with_aliases(
+        streams: Vec<StreamingParquetEventIter>,
+        mut aliases: Vec<Option<String>>,
+    ) -> Self {
+        let n = streams.len();
+        aliases.resize(n, None);
+        Self {
+            streams,
+            aliases,
+            heads: vec![None; n],
+            seqs: vec![0; n],
+            heap: BinaryHeap::with_capacity(n),
+            pending_err: None,
+            initialized: false,
+        }
+    }
+
+    fn init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        for rank in 0..self.streams.len() {
+            match self.streams[rank].next() {
+                Some(Ok(ev)) => {
+                    let ev = match self.aliases[rank].as_deref() {
+                        Some(a) => qualify_event(ev, a),
+                        None => ev,
+                    };
+                    self.heap
+                        .push(Reverse((ev.ts_ns(), market_event_priority(&ev), rank, 0)));
+                    self.heads[rank] = Some(ev);
+                }
+                Some(Err(e)) => {
+                    self.pending_err = Some(e);
+                    break;
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+impl Iterator for KWayStreamingEventIter {
+    type Item = Result<MarketEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.initialized {
+            self.init();
+        }
+        if let Some(e) = self.pending_err.take() {
+            return Some(Err(e));
+        }
+        let Reverse((_, _, rank, _)) = self.heap.pop()?;
+        let ev = self.heads[rank].take()?;
+        match self.streams[rank].next() {
+            Some(Ok(next_ev)) => {
+                let next_ev = match self.aliases[rank].as_deref() {
+                    Some(a) => qualify_event(next_ev, a),
+                    None => next_ev,
+                };
+                self.seqs[rank] += 1;
+                self.heap.push(Reverse((
+                    next_ev.ts_ns(),
+                    market_event_priority(&next_ev),
+                    rank,
+                    self.seqs[rank],
+                )));
+                self.heads[rank] = Some(next_ev);
+            }
+            Some(Err(e)) => {
+                self.pending_err = Some(e);
+            }
+            None => {}
+        }
+        Some(Ok(ev))
+    }
+}
+
+/// Parses `"dataset_name@ALIAS"` into `("dataset_name", Some("ALIAS"))` (or `("dataset_name", None)`).
+pub fn parse_dataset_spec(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some((name, alias)) = trimmed.split_once('@') {
+        let n = name.trim();
+        let a = alias.trim();
+        if !n.is_empty() && !a.is_empty() {
+            return (n, Some(a));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Qualifies `symbol` as uppercase `BASE@ALIAS`, stripping any pre-existing `@` suffix first.
+pub fn qualify_symbol_with_alias(symbol: &str, alias: &str) -> String {
+    let (base, _) = quantlab_core::parse_qualified_symbol(symbol);
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        base
+    } else {
+        format!("{base}@{a}")
+    }
+}
+
+/// Tags a single `MarketEvent`'s symbol/underlying with `@ALIAS` for collision-free multi-dataset replay.
+pub fn qualify_event(ev: MarketEvent, alias: &str) -> MarketEvent {
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        return ev;
+    }
+    match ev {
+        MarketEvent::Bar(mut b) => {
+            b.symbol = qualify_symbol_with_alias(&b.symbol, &a);
+            MarketEvent::Bar(b)
+        }
+        MarketEvent::Tick(mut t) => {
+            t.symbol = qualify_symbol_with_alias(&t.symbol, &a);
+            MarketEvent::Tick(t)
+        }
+        MarketEvent::OrderBook(mut ob) => {
+            ob.symbol = qualify_symbol_with_alias(&ob.symbol, &a);
+            MarketEvent::OrderBook(ob)
+        }
+        MarketEvent::OptionChain(ch) => {
+            let mut cloned = (*ch).clone();
+            cloned.underlying = qualify_symbol_with_alias(&cloned.underlying, &a);
+            MarketEvent::OptionChain(std::sync::Arc::new(cloned))
+        }
+        MarketEvent::TradingHalt {
+            symbol,
+            ts_ns,
+            halted,
+            reason,
+        } => MarketEvent::TradingHalt {
+            symbol: qualify_symbol_with_alias(&symbol, &a),
+            ts_ns,
+            halted,
+            reason,
+        },
+    }
+}
+
+/// Qualifies a `DatasetInfo`'s symbols, `symbol_properties`, `corporate_actions`, `fundamentals`,
+/// `earnings_events`, and `constituent_windows` with `@ALIAS`.
+pub fn qualify_dataset_meta(mut info: DatasetInfo, alias: &str) -> DatasetInfo {
+    let a = alias.trim().to_uppercase();
+    if a.is_empty() {
+        return info;
+    }
+    info.symbols = info
+        .symbols
+        .into_iter()
+        .map(|s| qualify_symbol_with_alias(&s, &a))
+        .collect();
+    info.symbol_properties = info
+        .symbol_properties
+        .into_iter()
+        .map(|(k, mut p)| {
+            let qk = qualify_symbol_with_alias(&k, &a);
+            p.symbol = qk.clone();
+            (qk, p)
+        })
+        .collect();
+    for ca in &mut info.corporate_actions {
+        ca.symbol = qualify_symbol_with_alias(&ca.symbol, &a);
+    }
+    for f in &mut info.fundamentals {
+        f.symbol = qualify_symbol_with_alias(&f.symbol, &a);
+    }
+    for e in &mut info.earnings_events {
+        e.symbol = qualify_symbol_with_alias(&e.symbol, &a);
+    }
+    info.constituent_windows = info
+        .constituent_windows
+        .into_iter()
+        .map(|(k, w)| (qualify_symbol_with_alias(&k, &a), w))
+        .collect();
+    info
+}
+
+/// Qualifies both metadata and in-memory events of a dataset with `@ALIAS`.
+pub fn qualify_dataset_events_and_meta(
+    info: DatasetInfo,
+    events: Vec<MarketEvent>,
+    alias: &str,
+) -> (DatasetInfo, Vec<MarketEvent>) {
+    let q_info = qualify_dataset_meta(info, alias);
+    let q_events = events
+        .into_iter()
+        .map(|ev| qualify_event(ev, alias))
+        .collect();
+    (q_info, q_events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1578,5 +2389,278 @@ mod tests {
         assert!((back[0].contracts[1].strike - 505.0).abs() < 1e-6);
         assert_eq!(back[0].contracts[1].right, quantlab_core::OptionRight::Put);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn kway_merger_orders_heterogeneous_events_deterministically() {
+        let s_bar = vec![MarketEvent::Bar(Bar {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: 200,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 10.0,
+        })];
+        let s_tick = vec![
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT@PERP".into(),
+                ts_ns: 100,
+                price: 100.0,
+                size: 1.0,
+                bid: 99.9,
+                ask: 100.1,
+                bid_size: 5.0,
+                ask_size: 5.0,
+            }),
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT@PERP".into(),
+                ts_ns: 200,
+                price: 100.6,
+                size: 2.0,
+                bid: 100.5,
+                ask: 100.7,
+                bid_size: 5.0,
+                ask_size: 5.0,
+            }),
+        ];
+        let s_book = vec![MarketEvent::OrderBook(OrderBookSnapshot {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: 200,
+            bids: vec![OrderBookLevel {
+                price: 100.4,
+                size: 10.0,
+            }],
+            asks: vec![OrderBookLevel {
+                price: 100.6,
+                size: 10.0,
+            }],
+        })];
+        let merged = merge_event_streams_kway(vec![s_tick, s_bar, s_book]);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].ts_ns(), 100);
+        // At ts=200: Bar (priority 1) < Tick (priority 2) < OrderBook (priority 3)
+        assert!(matches!(merged[1], MarketEvent::Bar(_)));
+        assert!(matches!(merged[2], MarketEvent::Tick(_)));
+        assert!(matches!(merged[3], MarketEvent::OrderBook(_)));
+    }
+
+    #[test]
+    fn streaming_parquet_and_kway_match_in_memory_loaders() {
+        let uid = uuid::Uuid::new_v4();
+        let bars_p = std::env::temp_dir().join(format!("ql_stream_bars_{uid}.parquet"));
+        let ticks_p = std::env::temp_dir().join(format!("ql_stream_ticks_{uid}.parquet"));
+        let l2_p = std::env::temp_dir().join(format!("ql_stream_l2_{uid}.parquet"));
+        let opt_p = std::env::temp_dir().join(format!("ql_stream_opt_{uid}.parquet"));
+
+        let bars: Vec<Bar> = (0..7)
+            .map(|i| Bar {
+                symbol: "SPY".into(),
+                ts_ns: 1_000 + i * 100,
+                open: 500.0 + i as f64,
+                high: 501.0 + i as f64,
+                low: 499.0 + i as f64,
+                close: 500.5 + i as f64,
+                volume: 100.0 + i as f64,
+            })
+            .collect();
+        write_bars_parquet(&bars_p, &bars).unwrap();
+
+        let ticks: Vec<Tick> = (0..6)
+            .map(|i| Tick {
+                symbol: "QQQ".into(),
+                ts_ns: 1_000 + i * 100,
+                price: 400.0 + i as f64,
+                size: 5.0,
+                bid: 399.9 + i as f64,
+                ask: 400.1 + i as f64,
+                bid_size: 10.0,
+                ask_size: 10.0,
+            })
+            .collect();
+        write_ticks_parquet(&ticks_p, &ticks).unwrap();
+
+        let l2_events = vec![
+            MarketEvent::OrderBook(OrderBookSnapshot {
+                symbol: "BTCUSDT".into(),
+                ts_ns: 1_050,
+                bids: vec![OrderBookLevel {
+                    price: 60_000.0,
+                    size: 2.0,
+                }],
+                asks: vec![OrderBookLevel {
+                    price: 60_001.0,
+                    size: 1.5,
+                }],
+            }),
+            MarketEvent::OrderBook(OrderBookSnapshot {
+                symbol: "BTCUSDT".into(),
+                ts_ns: 1_250,
+                bids: vec![OrderBookLevel {
+                    price: 60_002.0,
+                    size: 3.0,
+                }],
+                asks: vec![OrderBookLevel {
+                    price: 60_003.0,
+                    size: 2.5,
+                }],
+            }),
+        ];
+        write_l2_events_parquet(&l2_p, &l2_events, None).unwrap();
+
+        let exp_ts = quantlab_core::ymd_to_expiry_ts_ns(20261218, 21, 0).unwrap();
+        let chains = vec![
+            quantlab_core::OptionChainSnapshot {
+                underlying: "SPY".into(),
+                ts_ns: 1_000,
+                underlying_price: 500.0,
+                risk_free_rate: 0.045,
+                dividend_yield: 0.0,
+                contracts: vec![
+                    quantlab_core::OptionContractQuote {
+                        symbol: "SPY-20261218-500-C".into(),
+                        underlying: "SPY".into(),
+                        expiry_ymd: 20261218,
+                        expiry_ts_ns: exp_ts,
+                        strike: 500.0,
+                        right: quantlab_core::OptionRight::Call,
+                        exercise_style: quantlab_core::ExerciseStyle::American,
+                        settlement: quantlab_core::SettlementKind::Physical,
+                        multiplier: 100.0,
+                        bid: 10.0,
+                        ask: 10.5,
+                        bid_size: 10.0,
+                        ask_size: 10.0,
+                        volume: 50.0,
+                        open_interest: 500.0,
+                        mark_iv: 0.2,
+                        greeks: None,
+                    },
+                    quantlab_core::OptionContractQuote {
+                        symbol: "SPY-20261218-500-P".into(),
+                        underlying: "SPY".into(),
+                        expiry_ymd: 20261218,
+                        expiry_ts_ns: exp_ts,
+                        strike: 500.0,
+                        right: quantlab_core::OptionRight::Put,
+                        exercise_style: quantlab_core::ExerciseStyle::American,
+                        settlement: quantlab_core::SettlementKind::Physical,
+                        multiplier: 100.0,
+                        bid: 9.0,
+                        ask: 9.5,
+                        bid_size: 10.0,
+                        ask_size: 10.0,
+                        volume: 40.0,
+                        open_interest: 400.0,
+                        mark_iv: 0.21,
+                        greeks: None,
+                    },
+                ],
+            },
+            quantlab_core::OptionChainSnapshot {
+                underlying: "SPY".into(),
+                ts_ns: 1_300,
+                underlying_price: 503.0,
+                risk_free_rate: 0.045,
+                dividend_yield: 0.0,
+                contracts: vec![quantlab_core::OptionContractQuote {
+                    symbol: "SPY-20261218-505-C".into(),
+                    underlying: "SPY".into(),
+                    expiry_ymd: 20261218,
+                    expiry_ts_ns: exp_ts,
+                    strike: 505.0,
+                    right: quantlab_core::OptionRight::Call,
+                    exercise_style: quantlab_core::ExerciseStyle::American,
+                    settlement: quantlab_core::SettlementKind::Physical,
+                    multiplier: 100.0,
+                    bid: 8.0,
+                    ask: 8.4,
+                    bid_size: 15.0,
+                    ask_size: 15.0,
+                    volume: 60.0,
+                    open_interest: 600.0,
+                    mark_iv: 0.19,
+                    greeks: None,
+                }],
+            },
+        ];
+        write_option_chains_parquet(&opt_p, &chains).unwrap();
+
+        // Use tiny batch_size = 2 to exercise multi-batch prefetching and cross-batch option snapshots.
+        let s_bars: Vec<MarketEvent> =
+            StreamingParquetEventIter::open(&bars_p, DatasetSchemaKind::Bars, 2)
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+        let mem_bars: Vec<MarketEvent> = read_bars_parquet(&bars_p)
+            .unwrap()
+            .into_iter()
+            .map(MarketEvent::Bar)
+            .collect();
+        assert_eq!(s_bars.len(), mem_bars.len());
+        assert_eq!(
+            serde_json::to_string(&s_bars).unwrap(),
+            serde_json::to_string(&mem_bars).unwrap()
+        );
+
+        let s_ticks: Vec<MarketEvent> =
+            StreamingParquetEventIter::open(&ticks_p, DatasetSchemaKind::Ticks, 2)
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+        let mem_ticks: Vec<MarketEvent> = read_ticks_parquet(&ticks_p)
+            .unwrap()
+            .into_iter()
+            .map(MarketEvent::Tick)
+            .collect();
+        assert_eq!(
+            serde_json::to_string(&s_ticks).unwrap(),
+            serde_json::to_string(&mem_ticks).unwrap()
+        );
+
+        let s_l2: Vec<MarketEvent> =
+            StreamingParquetEventIter::open(&l2_p, DatasetSchemaKind::OrderBookL2, 1)
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+        let mem_l2 = read_l2_events_parquet(&l2_p).unwrap();
+        assert_eq!(
+            serde_json::to_string(&s_l2).unwrap(),
+            serde_json::to_string(&mem_l2).unwrap()
+        );
+
+        let s_opt: Vec<MarketEvent> =
+            StreamingParquetEventIter::open(&opt_p, DatasetSchemaKind::OptionChain, 1)
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+        let mem_opt: Vec<MarketEvent> = read_option_chains_parquet(&opt_p)
+            .unwrap()
+            .into_iter()
+            .map(|c| MarketEvent::OptionChain(Arc::new(c)))
+            .collect();
+        assert_eq!(s_opt.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&s_opt).unwrap(),
+            serde_json::to_string(&mem_opt).unwrap()
+        );
+
+        let kway_stream: Vec<MarketEvent> = KWayStreamingEventIter::new(vec![
+            StreamingParquetEventIter::open(&bars_p, DatasetSchemaKind::Bars, 2).unwrap(),
+            StreamingParquetEventIter::open(&ticks_p, DatasetSchemaKind::Ticks, 2).unwrap(),
+            StreamingParquetEventIter::open(&l2_p, DatasetSchemaKind::OrderBookL2, 1).unwrap(),
+            StreamingParquetEventIter::open(&opt_p, DatasetSchemaKind::OptionChain, 1).unwrap(),
+        ])
+        .collect::<Result<_>>()
+        .unwrap();
+        let kway_mem = merge_event_streams_kway(vec![mem_bars, mem_ticks, mem_l2, mem_opt]);
+        assert_eq!(
+            serde_json::to_string(&kway_stream).unwrap(),
+            serde_json::to_string(&kway_mem).unwrap()
+        );
+
+        for p in [bars_p, ticks_p, l2_p, opt_p] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

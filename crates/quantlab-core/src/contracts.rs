@@ -86,6 +86,45 @@ pub struct SymbolProperties {
     /// Allows sub-share fractional US equity orders (e.g. Alpaca fractional trading).
     #[serde(default)]
     pub allow_fractional: bool,
+    /// Optional exchange board lot size (e.g. `100` for China A-shares, `100/200/400/500/1000` for HKEX).
+    #[serde(default)]
+    pub board_lot_size: Option<f64>,
+    /// Uses HKEX Part A dynamic price-tiered minimum tick-size table instead of fixed `tick_size`.
+    #[serde(default)]
+    pub use_hkex_tick_table: bool,
+    /// Optional daily price-limit band fraction relative to prior RTH close (e.g. `0.10` = ±10%, `0.20` = ±20%).
+    #[serde(default)]
+    pub daily_price_limit_pct: Option<f64>,
+}
+
+/// Official HKEX Part A dynamic spread table (minimum price fluctuation in HKD).
+pub fn hkex_part_a_tick_size(price: f64) -> f64 {
+    if !price.is_finite() || price <= 0.0 {
+        return 0.01;
+    }
+    if price < 0.25 {
+        0.001
+    } else if price < 0.50 {
+        0.005
+    } else if price < 10.0 {
+        0.01
+    } else if price < 20.0 {
+        0.02
+    } else if price < 100.0 {
+        0.05
+    } else if price < 200.0 {
+        0.10
+    } else if price < 500.0 {
+        0.20
+    } else if price < 1_000.0 {
+        0.50
+    } else if price < 2_000.0 {
+        1.00
+    } else if price < 5_000.0 {
+        2.00
+    } else {
+        5.00
+    }
 }
 
 impl Default for SymbolProperties {
@@ -107,6 +146,9 @@ impl Default for SymbolProperties {
             locate_max_qty: None,
             short_borrow_apr: None,
             allow_fractional: false,
+            board_lot_size: None,
+            use_hkex_tick_table: false,
+            daily_price_limit_pct: None,
         }
     }
 }
@@ -158,10 +200,33 @@ impl SymbolProperties {
                 out.short_borrow_apr = None;
             }
         }
+        if let Some(bl) = out.board_lot_size {
+            if !bl.is_finite() || bl <= 0.0 {
+                out.board_lot_size = None;
+            }
+        }
+        if let Some(lim) = out.daily_price_limit_pct {
+            if !lim.is_finite() || lim <= 0.0 {
+                out.daily_price_limit_pct = None;
+            }
+        }
         out
     }
 
+    pub fn effective_tick_size(&self, price: f64) -> f64 {
+        if self.use_hkex_tick_table {
+            hkex_part_a_tick_size(price)
+        } else {
+            self.tick_size
+        }
+    }
+
     pub fn effective_lot_size(&self) -> f64 {
+        if let Some(bl) = self.board_lot_size {
+            if bl.is_finite() && bl > 0.0 {
+                return bl;
+            }
+        }
         if self.allow_fractional && self.asset_class == AssetClass::Equity && self.lot_size >= 1.0 {
             0.0001
         } else {
@@ -185,33 +250,27 @@ impl SymbolProperties {
 
     /// Rounds a trigger/stop price to the nearest valid `tick_size` increment.
     pub fn quantize_price_nearest(&self, price: f64) -> f64 {
-        if !price.is_finite()
-            || price <= 0.0
-            || self.tick_size <= 0.0
-            || !self.tick_size.is_finite()
-        {
+        let tick = self.effective_tick_size(price);
+        if !price.is_finite() || price <= 0.0 || tick <= 0.0 || !tick.is_finite() {
             return price;
         }
-        let steps = (price / self.tick_size).round().max(1.0);
-        round_decimal(steps * self.tick_size)
+        let steps = (price / tick).round().max(1.0);
+        round_decimal(steps * tick)
     }
 
     /// Side-conservative tick quantization for passive maker quotes and limit prices:
     /// - `OrderSide::Buy` (Bid): floors to `tick_size` so rounding never pays above limit or crosses ask.
     /// - `OrderSide::Sell` (Ask): ceils to `tick_size` so rounding never sells below limit or crosses bid.
     pub fn quantize_passive_quote_price(&self, price: f64, side: OrderSide) -> f64 {
-        if !price.is_finite()
-            || price <= 0.0
-            || self.tick_size <= 0.0
-            || !self.tick_size.is_finite()
-        {
+        let tick = self.effective_tick_size(price);
+        if !price.is_finite() || price <= 0.0 || tick <= 0.0 || !tick.is_finite() {
             return price;
         }
         let steps = match side {
-            OrderSide::Buy => ((price / self.tick_size) + 1e-9).floor().max(1.0),
-            OrderSide::Sell => ((price / self.tick_size) - 1e-9).ceil().max(1.0),
+            OrderSide::Buy => ((price / tick) + 1e-9).floor().max(1.0),
+            OrderSide::Sell => ((price / tick) - 1e-9).ceil().max(1.0),
         };
-        round_decimal(steps * self.tick_size)
+        round_decimal(steps * tick)
     }
 
     pub fn unit_scale(&self, fx_override: Option<f64>) -> f64 {
@@ -324,6 +383,112 @@ impl SymbolProperties {
             fx("USDCAD", "CAD", 1.0 / 1.36, 0.00001),
             fx("USDCHF", "CHF", 1.12, 0.00001),
             fx("EURGBP", "GBP", 1.27, 0.00001),
+            fx("USDCNY", "CNY", 1.0 / 7.20, 0.0001),
+            fx("USDCNH", "CNH", 1.0 / 7.20, 0.0001),
+            fx("USDHKD", "HKD", 1.0 / 7.78, 0.0001),
+            // HKEX Equities (dynamic Part A tick table + variable board lots)
+            Self {
+                symbol: "0700.HK".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "HKD".to_string(),
+                fx_rate_to_base: 1.0 / 7.78,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                use_hkex_tick_table: true,
+                ..Self::default()
+            },
+            Self {
+                symbol: "9988.HK".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "HKD".to_string(),
+                fx_rate_to_base: 1.0 / 7.78,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                use_hkex_tick_table: true,
+                ..Self::default()
+            },
+            Self {
+                symbol: "0005.HK".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "HKD".to_string(),
+                fx_rate_to_base: 1.0 / 7.78,
+                lot_size: 400.0,
+                min_order_qty: 400.0,
+                board_lot_size: Some(400.0),
+                use_hkex_tick_table: true,
+                ..Self::default()
+            },
+            // China A-Shares (SSE/SZSE: 100-share board lot, ±10%/±20% daily price limits)
+            Self {
+                symbol: "600519.SS".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "CNY".to_string(),
+                fx_rate_to_base: 1.0 / 7.20,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                daily_price_limit_pct: Some(0.10),
+                shortable: false,
+                ..Self::default()
+            },
+            Self {
+                symbol: "000001.SZ".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "CNY".to_string(),
+                fx_rate_to_base: 1.0 / 7.20,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                daily_price_limit_pct: Some(0.10),
+                shortable: false,
+                ..Self::default()
+            },
+            Self {
+                symbol: "688981.SS".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "CNY".to_string(),
+                fx_rate_to_base: 1.0 / 7.20,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                daily_price_limit_pct: Some(0.20),
+                shortable: false,
+                ..Self::default()
+            },
+            Self {
+                symbol: "300750.SZ".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "CNY".to_string(),
+                fx_rate_to_base: 1.0 / 7.20,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                daily_price_limit_pct: Some(0.20),
+                shortable: false,
+                ..Self::default()
+            },
+            // LSE & TSE Representative Equities
+            Self {
+                symbol: "AZN.L".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "GBP".to_string(),
+                fx_rate_to_base: 1.27,
+                lot_size: 1.0,
+                ..Self::default()
+            },
+            Self {
+                symbol: "7203.T".to_string(),
+                asset_class: AssetClass::Equity,
+                quote_currency: "JPY".to_string(),
+                fx_rate_to_base: 1.0 / 150.0,
+                tick_size: 1.0,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                ..Self::default()
+            },
             // Crypto Spot & Perpetual Pairs
             crypto("BTCUSDT", "USDT", 0.01, 0.0001),
             crypto("BTCUSD", "USD", 0.01, 0.0001),
@@ -415,6 +580,66 @@ impl SymbolProperties {
                 min_notional: 100.0,
                 initial_margin_rate: 0.02,
                 maintenance_margin_rate: 0.01,
+                ..Self::default()
+            };
+        }
+
+        if raw_upper.ends_with(".HK") {
+            return Self {
+                symbol: raw_upper,
+                asset_class: AssetClass::Equity,
+                quote_currency: "HKD".to_string(),
+                fx_rate_to_base: 1.0 / 7.78,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                use_hkex_tick_table: true,
+                ..Self::default()
+            };
+        }
+        if raw_upper.ends_with(".SS") || raw_upper.ends_with(".SZ") {
+            let is_growth = raw_upper.starts_with("688") || raw_upper.starts_with("300");
+            let is_st = raw_upper.starts_with("ST") || raw_upper.starts_with("*ST");
+            let limit = if is_st {
+                0.05
+            } else if is_growth {
+                0.20
+            } else {
+                0.10
+            };
+            return Self {
+                symbol: raw_upper,
+                asset_class: AssetClass::Equity,
+                quote_currency: "CNY".to_string(),
+                fx_rate_to_base: 1.0 / 7.20,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
+                daily_price_limit_pct: Some(limit),
+                shortable: false,
+                ..Self::default()
+            };
+        }
+        if raw_upper.ends_with(".L") {
+            return Self {
+                symbol: raw_upper,
+                asset_class: AssetClass::Equity,
+                quote_currency: "GBP".to_string(),
+                fx_rate_to_base: 1.27,
+                lot_size: 1.0,
+                ..Self::default()
+            };
+        }
+        if raw_upper.ends_with(".T") {
+            return Self {
+                symbol: raw_upper,
+                asset_class: AssetClass::Equity,
+                quote_currency: "JPY".to_string(),
+                fx_rate_to_base: 1.0 / 150.0,
+                tick_size: 1.0,
+                lot_size: 100.0,
+                min_order_qty: 100.0,
+                board_lot_size: Some(100.0),
                 ..Self::default()
             };
         }
@@ -532,14 +757,15 @@ impl SymbolPropertiesRegistry {
     }
 
     /// Updates live FX conversion table whenever a direct FX pair involving `base_currency`
-    /// prints a market price (e.g. `USDJPY = 152.0` -> `JPY -> 1/152`, `EURUSD = 1.08` -> `EUR -> 1.08`).
+    /// prints a market price (e.g. `USDJPY = 152.0` -> `JPY -> 1/152`, `EURUSD = 1.08` -> `EUR -> 1.08`,
+    /// Yahoo `EURUSD=X` supported).
     pub fn update_fx_from_market_price(&mut self, symbol: &str, price: f64) {
         if !price.is_finite() || price <= 0.0 {
             return;
         }
-        let compact: String = symbol
-            .trim()
-            .to_uppercase()
+        let upper = symbol.trim().to_uppercase();
+        let trimmed = upper.strip_suffix("=X").unwrap_or(&upper);
+        let compact: String = trimmed
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .collect();
@@ -563,7 +789,16 @@ impl SymbolPropertiesRegistry {
             p.fx_rate_to_base = self.fx_rate_for(&p);
             return p;
         }
-        if let Some(spec) = crate::options::parse_option_symbol(&key) {
+        let (base_key, _) = crate::parse_qualified_symbol(&key);
+        if base_key != key {
+            if let Some(ov) = self.overrides.get(&base_key) {
+                let mut p = ov.clone();
+                p.symbol = key;
+                p.fx_rate_to_base = self.fx_rate_for(&p);
+                return p;
+            }
+        }
+        if let Some(spec) = crate::options::parse_option_symbol(&base_key) {
             let mut opt_props = SymbolProperties {
                 symbol: key,
                 asset_class: AssetClass::OptionContract,
@@ -582,7 +817,8 @@ impl SymbolPropertiesRegistry {
             return opt_props;
         }
         let mut preset =
-            SymbolProperties::preset_for_with_asset_hint(&key, self.default_asset_class);
+            SymbolProperties::preset_for_with_asset_hint(&base_key, self.default_asset_class);
+        preset.symbol = key;
         preset.fx_rate_to_base = self.fx_rate_for(&preset);
         preset
     }
@@ -631,8 +867,16 @@ pub struct CorporateAction {
 pub enum CorporateActionKind {
     /// Stock/token split (`ratio = 10.0` for 10-for-1 forward split; `ratio = 0.1` for 1-for-10 reverse split).
     Split { ratio: f64 },
-    /// Cash dividend per unit held on ex-date (`longs` receive cash; `shorts` pay dividend in lieu).
-    Dividend { cash_per_share: f64 },
+    /// Cash dividend per unit held on ex-date (`longs` receive net dividend; `shorts` pay dividend in lieu).
+    /// When `pay_ts_ns` is set strictly after `ts_ns`, accrues into `dividend_receivable` on ex-date
+    /// and settles into cash (or DRIP shares) on `pay_ts_ns`.
+    Dividend {
+        cash_per_share: f64,
+        #[serde(default)]
+        pay_ts_ns: Option<TimestampNs>,
+        #[serde(default)]
+        withholding_tax_rate: f64,
+    },
     /// Perpetual swap funding settlement in basis points (`rate_bps > 0` => longs pay shorts).
     FundingRate { rate_bps: f64 },
     /// Continuous futures contract roll (`price_offset = next_contract_price - expiring_contract_price`).
@@ -913,5 +1157,45 @@ mod tests {
         assert_eq!(usdjpy.quote_currency, "JPY");
         // 100,000 USD/JPY units at 150.0 JPY/USD => 15,000,000 JPY * (1/150) = $100,000 USD notional
         assert!((reg.notional_in_base("USDJPY", 100_000.0, 150.0) - 100_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v340_hkex_tick_table_global_presets_and_fx_oracle() {
+        assert!((hkex_part_a_tick_size(0.20) - 0.001).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(0.35) - 0.005).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(5.0) - 0.01).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(15.0) - 0.02).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(50.0) - 0.05).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(150.0) - 0.10).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(380.0) - 0.20).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(700.0) - 0.50).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(1500.0) - 1.00).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(3000.0) - 2.00).abs() < 1e-9);
+        assert!((hkex_part_a_tick_size(6000.0) - 5.00).abs() < 1e-9);
+
+        let tencent = SymbolProperties::preset_for("0700.HK");
+        assert!(tencent.use_hkex_tick_table);
+        assert_eq!(tencent.quote_currency, "HKD");
+        assert_eq!(tencent.board_lot_size, Some(100.0));
+        // At 380.15 HKD (tick 0.20): buy floors to 380.00, sell ceils to 380.20
+        assert!(
+            (tencent.quantize_passive_quote_price(380.15, OrderSide::Buy) - 380.00).abs() < 1e-9
+        );
+        assert!(
+            (tencent.quantize_passive_quote_price(380.15, OrderSide::Sell) - 380.20).abs() < 1e-9
+        );
+
+        let star = SymbolProperties::preset_for("688123.SS");
+        assert_eq!(star.daily_price_limit_pct, Some(0.20));
+        assert_eq!(star.board_lot_size, Some(100.0));
+        assert!(!star.shortable);
+
+        let mut reg = SymbolPropertiesRegistry::new("USD", None);
+        reg.update_fx_from_market_price("EURUSD=X", 1.12);
+        reg.update_fx_from_market_price("USDHKD", 7.80);
+        reg.update_fx_from_market_price("USDCNH", 7.25);
+        assert!((reg.fx_rates_to_base["EUR"] - 1.12).abs() < 1e-9);
+        assert!((reg.fx_rates_to_base["HKD"] - 1.0 / 7.80).abs() < 1e-9);
+        assert!((reg.fx_rates_to_base["CNH"] - 1.0 / 7.25).abs() < 1e-9);
     }
 }

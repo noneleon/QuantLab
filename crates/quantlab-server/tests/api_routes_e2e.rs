@@ -1815,12 +1815,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.3.0
+    // 1. Verify /api/health advertises v3.4.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.3.0"),
-        "expected v3.3.0 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.4.0"),
+        "expected v3.4.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -2673,4 +2673,245 @@ async fn v330_round2_yahoo_quotesummary_fundamentals_and_fallback_warning_e2e() 
         .as_str()
         .unwrap_or("")
         .contains("quoteSummary unavailable")));
+}
+
+#[tokio::test]
+async fn v340_option_chain_fetcher_and_wal_crash_recovery_e2e() {
+    use axum::{routing::get, Json as AxumJson, Router as AxumRouter};
+    use tokio::net::TcpListener;
+
+    let mock_app = AxumRouter::new().route(
+        "/api/v2/public/get_book_summary_by_currency",
+        get(|| async {
+            AxumJson(json!({
+                "result": [{
+                    "instrument_name": "BTC-26DEC26-95000-C",
+                    "underlying_price": 96000.0,
+                    "bid_price": 0.025,
+                    "ask_price": 0.027,
+                    "volume": 12.0,
+                    "open_interest": 300.0,
+                    "mark_iv": 52.0
+                }]
+            }))
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let srv = TestServer::spawn_with_options(true).await;
+    let (st_fetch, fetched) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/fetch",
+            Some(json!({
+                "provider": "deribit_options",
+                "symbol": "BTC",
+                "dataset_name": "deribit-btc-options-e2e",
+                "loopback_base_url": base
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_fetch,
+        StatusCode::OK,
+        "deribit options fetch failed: {fetched}"
+    );
+    assert_eq!(fetched["dataset"]["schema_kind"], "option_chain");
+    assert_eq!(fetched["dataset"]["provenance"], "real_historical");
+
+    // Verify durable live_sessions endpoint is wired on SQLite WAL
+    let (st_ps, persisted) = srv
+        .json_request(Method::GET, "/api/paper/persisted", None)
+        .await;
+    assert_eq!(
+        st_ps,
+        StatusCode::OK,
+        "persisted sessions failed: {persisted}"
+    );
+    assert!(persisted.is_array());
+}
+
+#[tokio::test]
+async fn v340_continuous_futures_and_auxiliary_datasets_backtest_e2e() {
+    let srv = TestServer::spawn().await;
+    let ns_day = 86_400_000_000_000_i64;
+    let t0 = 1_704_067_200_000_000_000_i64;
+
+    // Upload two dated futures contracts with contango spread (+40 points).
+    let mut csv_h = String::from("timestamp,symbol,open,high,low,close,volume\n");
+    let mut csv_m = String::from("timestamp,symbol,open,high,low,close,volume\n");
+    for d in 0..10 {
+        let ts_s = (t0 + d * ns_day) / 1_000_000_000;
+        let vh = if d < 6 { 1000.0 } else { 200.0 };
+        let vm = if d < 6 { 300.0 } else { 1500.0 };
+        csv_h.push_str(&format!(
+            "{ts_s},ESH26,{:.2},{:.2},{:.2},{:.2},{:.1}\n",
+            5000.0 + d as f64,
+            5002.0 + d as f64,
+            4999.0 + d as f64,
+            5000.0 + d as f64,
+            vh
+        ));
+        csv_m.push_str(&format!(
+            "{ts_s},ESM26,{:.2},{:.2},{:.2},{:.2},{:.1}\n",
+            5040.0 + d as f64,
+            5042.0 + d as f64,
+            5039.0 + d as f64,
+            5040.0 + d as f64,
+            vm
+        ));
+    }
+
+    let boundary = "----QuantLabContFutE2E";
+    for (name, sym, body) in [
+        ("es-h26-e2e", "ESH26", csv_h),
+        ("es-m26-e2e", "ESM26", csv_m),
+    ] {
+        let mp = build_multipart_body(
+            boundary,
+            &[
+                ("name", name),
+                ("symbol", sym),
+                ("asset_class", "futures"),
+                ("resolution", "daily"),
+                ("provenance", "real_historical"),
+                ("is_tick", "false"),
+            ],
+            &format!("{name}.csv"),
+            body.as_bytes(),
+        );
+        let (st, _, res_bytes) = srv
+            .raw_request(
+                Method::POST,
+                "/api/datasets/upload",
+                Some(&format!("multipart/form-data; boundary={boundary}")),
+                mp,
+                true,
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "upload {name} failed: {}",
+            String::from_utf8_lossy(&res_bytes)
+        );
+    }
+
+    let (st_stitch, stitched) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/futures/continuous",
+            Some(json!({
+                "output_dataset": "es-cont-e2e",
+                "continuous_symbol": "ES1!",
+                "contracts": [
+                    { "symbol": "ESH26", "dataset": "es-h26-e2e", "expiry_ts_ns": t0 + 15 * ns_day },
+                    { "symbol": "ESM26", "dataset": "es-m26-e2e", "expiry_ts_ns": t0 + 100 * ns_day }
+                ],
+                "roll_rule": { "mode": "volume_crossover", "consecutive_bars": 1 },
+                "adjustment": "panama_additive"
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_stitch,
+        StatusCode::OK,
+        "continuous futures stitch failed: {stitched}"
+    );
+    assert_eq!(stitched["dataset"]["row_count"], 10);
+    assert_eq!(stitched["rolls"].as_array().unwrap().len(), 1);
+    assert_eq!(stitched["rolls"][0]["from_contract"], "ESH26");
+    assert_eq!(stitched["rolls"][0]["to_contract"], "ESM26");
+
+    // Run a backtest co-replaying primary + auxiliary dataset cleanly.
+    let (st_p, proj) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Aux Dataset E2E",
+                "language": "rhai",
+                "template_id": "spot_perp_funding_arb_rhai"
+            })),
+        )
+        .await;
+    assert_eq!(st_p, StatusCode::OK, "create project failed: {proj}");
+    let pid = proj["id"].as_str().unwrap();
+
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "es-h26-e2e",
+                "auxiliary_datasets": ["es-m26-e2e"],
+                "parameters": {
+                    "spot_symbol": "ESH26",
+                    "perp_symbol": "ESM26",
+                    "entry_basis_bps": 10.0,
+                    "exit_basis_bps": 1.0,
+                    "trade_qty": 1.0
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "aux backtest failed: {bt}");
+    assert_eq!(bt["status"], "completed");
+
+    // Verify primary `dataset@ALIAS` + auxiliary `dataset@ALIAS` qualify both legs end-to-end.
+    let (st_bt_alias, bt_alias) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": "es-h26-e2e@BINANCE_SPOT",
+                "auxiliary_datasets": ["es-m26-e2e@BINANCE_USDM_FUTURES"],
+                "execution": {
+                    "initial_cash": 1_000_000.0
+                },
+                "risk": {
+                    "max_order_notional": 500_000.0,
+                    "max_position_weight": 2.0,
+                    "max_leverage": 4.0
+                },
+                "parameters": {
+                    "spot_symbol": "ESH26",
+                    "perp_symbol": "ESM26",
+                    "entry_basis_bps": 10.0,
+                    "exit_basis_bps": 1.0,
+                    "trade_qty": 1.0
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_bt_alias,
+        StatusCode::OK,
+        "aliased primary+aux backtest failed: {bt_alias}"
+    );
+    assert_eq!(bt_alias["status"], "completed");
+    let fills = bt_alias["fills"]
+        .as_array()
+        .expect("expected fills array on aliased backtest");
+    let logs = &bt_alias["logs"];
+    assert!(
+        fills
+            .iter()
+            .any(|f| f["symbol"].as_str() == Some("ESH26@BINANCE_SPOT")),
+        "expected fill on ESH26@BINANCE_SPOT, got fills: {fills:?}, logs: {logs}"
+    );
+    assert!(
+        fills
+            .iter()
+            .any(|f| f["symbol"].as_str() == Some("ESM26@BINANCE_USDM_FUTURES")),
+        "expected fill on ESM26@BINANCE_USDM_FUTURES, got fills: {fills:?}, logs: {logs}"
+    );
 }

@@ -23,9 +23,9 @@ use quantlab_engine::{
     run_backtest, run_factor_tearsheet_with_pit, run_hft_latency_sweep, run_monte_carlo,
     run_optimization, run_quantbook_research, BacktestRequest, BacktestStatus, EngineStreamEvent,
     FactorTearsheetRequest, HftAnalyzeRequest, HftLatencySweepRequest, IbkrConfig,
-    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, ManualOrderRequest,
-    OptimizationRequest, PaperDeployRequest, PaperEngineManager, PortfolioCombineRequest,
-    RecorderStartRequest, ResearchRequest,
+    IbkrConnectionStatus, IbkrHistoricalRequest, LiveFeedRecorderManager, LiveSessionJournal,
+    ManualOrderRequest, OptimizationRequest, PaperDeployRequest, PaperEngineManager,
+    PortfolioCombineRequest, RecorderStartRequest, ResearchRequest,
 };
 use quantlab_runtime::{
     python_runtime::find_python_executable, ProjectManifest, StrategyProjectStore,
@@ -167,6 +167,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             post(generate_synth_options),
         )
         .route(
+            "/api/datasets/futures/continuous",
+            post(stitch_continuous_futures),
+        )
+        .route(
             "/api/datasets/{name}",
             get(get_dataset_summary).delete(delete_dataset),
         )
@@ -242,9 +246,15 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         // Real-Time Paper Trading Console + Risk Gate + Kill Switch
         .route("/api/paper", get(list_paper_sessions).post(deploy_paper))
+        .route("/api/paper/persisted", get(list_persisted_paper_sessions))
         .route(
             "/api/paper/{id}",
             get(get_paper_session).delete(delete_paper_session),
+        )
+        .route("/api/paper/{id}/resume", post(resume_paper_session))
+        .route(
+            "/api/paper/{id}/flatten-orphans",
+            post(flatten_orphan_paper_session),
         )
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
@@ -286,7 +296,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.3.0 (Institutional US Equity Auctions/T+1/PDT/SSR + PIT Fundamentals + Barra Multi-Factor + L/S & 130/30 Optimizer + Brinson Attribution)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.4.0 (WAL Recovery + Multi-Venue Router + Global Calendars/Tax-Lots/DRIP + Out-of-Core Parquet Streaming + PythonWorkerPool)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },
@@ -1030,6 +1040,9 @@ struct FetchPublicDatasetReq {
     /// Automatically ingest splits, dividends, or perpetual 8h funding-rate schedules.
     #[serde(default = "default_true_flag")]
     pub include_actions: bool,
+    /// Optional OS Keyring credential profile ID for authenticated providers (e.g. `alpaca_options`).
+    #[serde(default)]
+    pub credential_profile: Option<String>,
     /// Optional loopback-only (`http://127.0.0.1:<port>`) base URL override for deterministic local/CI pagination tests.
     #[serde(default)]
     pub loopback_base_url: Option<String>,
@@ -1257,6 +1270,83 @@ async fn fetch_public_dataset(
     let append_to_existing = req.append_to_existing;
 
     match req.provider.to_ascii_lowercase().as_str() {
+        prov @ ("bybit_options" | "okx_options" | "deribit_options" | "alpaca_options") => {
+            let alpaca_creds: Option<(String, String)> = if prov == "alpaca_options" {
+                if let Some(pid) = req
+                    .credential_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let c = st.vault.load_broker_credentials(pid)?;
+                    Some((c.api_key, c.api_secret))
+                } else {
+                    let k = std::env::var("APCA_API_KEY_ID").unwrap_or_default();
+                    let s = std::env::var("APCA_API_SECRET_KEY").unwrap_or_default();
+                    if !k.is_empty() && !s.is_empty() {
+                        Some((k, s))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let creds_ref = alpaca_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str()));
+            let snapshot = crate::http_client::fetch_option_chain_snapshot(
+                prov,
+                &raw_sym,
+                creds_ref,
+                loopback_base.as_deref(),
+            )
+            .await?;
+            let ds_name = req
+                .dataset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}-{}-options",
+                        prov.trim_end_matches("_options"),
+                        raw_sym.to_lowercase().replace(['/', '-'], "_")
+                    )
+                });
+            let cat = st.catalog.clone();
+            let desc = format!(
+                "Real option chain snapshot fetched from {prov} for {} ({} contracts)",
+                snapshot.underlying,
+                snapshot.contracts.len()
+            );
+            let mut chains = vec![snapshot];
+            if append_to_existing {
+                let ds_lookup = ds_name.clone();
+                if let Ok(existing) = tokio::task::spawn_blocking({
+                    let c = cat.clone();
+                    move || c.get(&ds_lookup)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                {
+                    if let Ok(mut prev) = quantlab_data::io::read_option_chains_parquet(
+                        std::path::Path::new(&existing.file_path),
+                    ) {
+                        prev.extend(chains);
+                        chains = prev;
+                    }
+                }
+            }
+            let info = tokio::task::spawn_blocking(move || {
+                cat.save_option_chains_dataset(
+                    &ds_name,
+                    &desc,
+                    quantlab_core::DataProvenance::RealHistorical,
+                    chains,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("option chain save failed: {e}"))??;
+            Ok(Json(serde_json::json!({ "dataset": info })))
+        }
         "binance" | "binance_vision" | "binance_futures" => {
             let is_futures = req.provider.eq_ignore_ascii_case("binance_futures");
             let mut sym = raw_sym.replace(['-', '/', '_'], "");
@@ -2215,6 +2305,16 @@ struct FetchIbkrDatasetReq {
     pub max_pages: Option<usize>,
     #[serde(default)]
     pub pacing_ms: Option<u64>,
+    #[serde(default)]
+    pub fetch_option_chain: bool,
+    #[serde(default)]
+    pub underlying_con_id: Option<i32>,
+    #[serde(default)]
+    pub max_expiries: Option<usize>,
+    #[serde(default)]
+    pub max_strikes: Option<usize>,
+    #[serde(default)]
+    pub spot_hint: Option<f64>,
 }
 
 fn default_ibkr_duration() -> String {
@@ -2246,6 +2346,38 @@ async fn fetch_ibkr_dataset(
                 .unwrap_or_default()
         }
     };
+    if req.fetch_option_chain {
+        let snapshot = quantlab_engine::fetch_ibkr_option_chain(
+            &cfg,
+            &raw_sym,
+            req.underlying_con_id.unwrap_or(0),
+            req.max_expiries.unwrap_or(2),
+            req.max_strikes.unwrap_or(8),
+            req.spot_hint.unwrap_or(0.0),
+        )
+        .await?;
+        let ds_name = req
+            .dataset_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ibkr-{}-options", raw_sym.to_lowercase()));
+        let desc = format!(
+            "IBKR TWS OCC option chain snapshot for {raw_sym} ({} contracts)",
+            snapshot.contracts.len()
+        );
+        let cat = st.catalog.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            cat.save_option_chains_dataset(
+                &ds_name,
+                &desc,
+                quantlab_core::DataProvenance::RealHistorical,
+                vec![snapshot],
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("IBKR option chain save failed: {e}"))??;
+        return Ok(Json(serde_json::json!({ "dataset": info })));
+    }
     let bar_lower = req.bar_size.to_ascii_lowercase();
     let tag_bar = bar_lower.replace(' ', "");
     let ds_name = req
@@ -2536,6 +2668,19 @@ async fn generate_synth_options(
     Ok(Json(json!(info)))
 }
 
+async fn stitch_continuous_futures(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<quantlab_data::ContinuousFuturesRequest>,
+) -> ApiResult<Value> {
+    let cat = st.catalog.clone();
+    let (info, rolls) =
+        run_blocking(move || quantlab_data::build_continuous_futures_dataset(&cat, &req)).await?;
+    Ok(Json(json!({
+        "dataset": info,
+        "rolls": rolls,
+    })))
+}
+
 #[derive(Deserialize)]
 struct OptionChainQuery {
     #[serde(default = "default_last_snap")]
@@ -2649,21 +2794,132 @@ async fn execute_backtest(
         let project = st_bg.projects.get_project(&req.project_id)?;
         let project_dir = st_bg.projects.project_dir(&req.project_id)?;
         let runtime_dir = st_bg.runtime_dir.clone();
-        let (dataset_info, events) = st_bg.catalog.load_events(&req.dataset)?;
+        let (primary_name, primary_alias) = quantlab_data::parse_dataset_spec(&req.dataset);
+        let primary_meta = st_bg.catalog.get(primary_name)?;
+        let mut aux_specs: Vec<(String, Option<String>)> =
+            Vec::with_capacity(req.auxiliary_datasets.len());
+        let mut aux_metas = Vec::with_capacity(req.auxiliary_datasets.len());
+        let mut total_rows = primary_meta.row_count;
+        for aux_raw in &req.auxiliary_datasets {
+            let (aux_name, alias_opt) = quantlab_data::parse_dataset_spec(aux_raw);
+            let m = st_bg.catalog.get(aux_name)?;
+            total_rows = total_rows.saturating_add(m.row_count);
+            let m = if let Some(alias) = alias_opt {
+                quantlab_data::qualify_dataset_meta(m, alias)
+            } else {
+                m
+            };
+            aux_specs.push((aux_name.to_string(), alias_opt.map(|s| s.to_string())));
+            aux_metas.push(m);
+        }
         let mut object_store = st_bg.db.load_object_store_map()?;
         let tx = st_bg.stream_tx.clone();
+        let use_streaming = total_rows > req.execution.streaming_threshold_rows;
 
-        let rec = run_backtest(
-            req.run_id.clone(),
-            &project,
-            &project_dir,
-            &runtime_dir,
-            &dataset_info,
-            &events,
-            &req,
-            &mut object_store,
-            Some(&tx),
-        )?;
+        let rec = if use_streaming {
+            let (p_info, p_stream) = st_bg.catalog.open_event_stream(primary_name)?;
+            let p_info = if let Some(alias) = primary_alias {
+                quantlab_data::qualify_dataset_meta(p_info, alias)
+            } else {
+                p_info
+            };
+            if aux_specs.is_empty() {
+                if let Some(alias) = primary_alias {
+                    let aliased_stream = quantlab_data::KWayStreamingEventIter::new_with_aliases(
+                        vec![p_stream],
+                        vec![Some(alias.to_string())],
+                    );
+                    quantlab_engine::run_backtest_stream(
+                        req.run_id.clone(),
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &p_info,
+                        aliased_stream,
+                        Some(total_rows),
+                        &req,
+                        &mut object_store,
+                        Some(&tx),
+                    )?
+                } else {
+                    quantlab_engine::run_backtest_stream(
+                        req.run_id.clone(),
+                        &project,
+                        &project_dir,
+                        &runtime_dir,
+                        &p_info,
+                        p_stream,
+                        Some(total_rows),
+                        &req,
+                        &mut object_store,
+                        Some(&tx),
+                    )?
+                }
+            } else {
+                let mut streams = Vec::with_capacity(aux_specs.len() + 1);
+                let mut aliases = Vec::with_capacity(aux_specs.len() + 1);
+                streams.push(p_stream);
+                aliases.push(primary_alias.map(str::to_string));
+                for (aux_name, alias_opt) in &aux_specs {
+                    let (_, s) = st_bg.catalog.open_event_stream(aux_name)?;
+                    streams.push(s);
+                    aliases.push(alias_opt.clone());
+                }
+                let merged_info = quantlab_data::merge_dataset_metadata(&p_info, &aux_metas);
+                let merged_stream =
+                    quantlab_data::KWayStreamingEventIter::new_with_aliases(streams, aliases);
+                quantlab_engine::run_backtest_stream(
+                    req.run_id.clone(),
+                    &project,
+                    &project_dir,
+                    &runtime_dir,
+                    &merged_info,
+                    merged_stream,
+                    Some(total_rows),
+                    &req,
+                    &mut object_store,
+                    Some(&tx),
+                )?
+            }
+        } else {
+            let (primary_info, primary_events) = st_bg.catalog.load_events(primary_name)?;
+            let (primary_info, primary_events) = if let Some(alias) = primary_alias {
+                quantlab_data::qualify_dataset_events_and_meta(primary_info, primary_events, alias)
+            } else {
+                (primary_info, primary_events)
+            };
+            let (dataset_info, events) = if aux_specs.is_empty() {
+                (primary_info, primary_events)
+            } else {
+                let mut aux_infos = Vec::with_capacity(aux_specs.len());
+                let mut streams = Vec::with_capacity(aux_specs.len() + 1);
+                streams.push(primary_events);
+                for (aux_name, alias_opt) in &aux_specs {
+                    let (a_info, a_events) = st_bg.catalog.load_events(aux_name)?;
+                    let (a_info, a_events) = if let Some(alias) = alias_opt {
+                        quantlab_data::qualify_dataset_events_and_meta(a_info, a_events, alias)
+                    } else {
+                        (a_info, a_events)
+                    };
+                    aux_infos.push(a_info);
+                    streams.push(a_events);
+                }
+                let merged_info = quantlab_data::merge_dataset_metadata(&primary_info, &aux_infos);
+                let merged_events = quantlab_data::merge_event_streams_kway(streams);
+                (merged_info, merged_events)
+            };
+            run_backtest(
+                req.run_id.clone(),
+                &project,
+                &project_dir,
+                &runtime_dir,
+                &dataset_info,
+                &events,
+                &req,
+                &mut object_store,
+                Some(&tx),
+            )?
+        };
 
         // Atomically UPSERT only dirty keys mutated via StoreSet during this run,
         // preventing Lost Updates when multiple backtests or live sessions run concurrently.
@@ -2985,6 +3241,43 @@ async fn list_paper_sessions(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(st.paper.list()))
 }
 
+async fn list_persisted_paper_sessions(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(st.paper.list_persisted_sessions()))
+}
+
+async fn resume_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let st_bg = st.clone();
+    let sid = id.clone();
+    let (project, project_dir, store_map) = run_blocking(move || {
+        let rec = st_bg
+            .db
+            .get_session(&sid)?
+            .ok_or_else(|| anyhow::anyhow!("Persisted session not found: {sid}"))?;
+        let cfg: quantlab_engine::PersistedSessionConfig = serde_json::from_str(&rec.config_json)?;
+        let project = st_bg.projects.get_project(&cfg.deploy.project_id)?;
+        let project_dir = st_bg.projects.project_dir(&cfg.deploy.project_id)?;
+        let store_map = st_bg.db.load_object_store_map()?;
+        Ok((project, project_dir, store_map))
+    })
+    .await?;
+    let snap = st
+        .paper
+        .resume_session(&id, project, project_dir, st.runtime_dir.clone(), store_map)
+        .await?;
+    Ok(Json(json!(snap)))
+}
+
+async fn flatten_orphan_paper_session(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let snap = st.paper.flatten_orphan_session(&id).await?;
+    Ok(Json(json!(snap)))
+}
+
 async fn get_paper_session(
     State(st): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -3006,16 +3299,36 @@ async fn deploy_paper(
 ) -> ApiResult<Value> {
     let st_bg = st.clone();
     let proj_id = req.project_id.clone();
-    let (project, project_dir, store_map, default_risk) = run_blocking(move || {
+    let (project, project_dir, store_map, default_risk, ds_pit) = run_blocking(move || {
         let project = st_bg.projects.get_project(&proj_id)?;
         let project_dir = st_bg.projects.project_dir(&proj_id)?;
         let store_map = st_bg.db.load_object_store_map()?;
         let default_risk = st_bg.db.get_default_risk();
-        Ok((project, project_dir, store_map, default_risk))
+        let ds_pit = if !project.manifest.default_dataset.trim().is_empty() {
+            st_bg
+                .catalog
+                .get(&project.manifest.default_dataset)
+                .ok()
+                .map(|m| (m.fundamentals, m.earnings_events, m.constituent_windows))
+        } else {
+            None
+        };
+        Ok((project, project_dir, store_map, default_risk, ds_pit))
     })
     .await?;
     if req.risk.is_none() {
         req.risk = Some(default_risk);
+    }
+    if let Some((funds, earns, wins)) = ds_pit {
+        if req.pit_fundamentals.is_empty() {
+            req.pit_fundamentals = funds;
+        }
+        if req.pit_earnings.is_empty() {
+            req.pit_earnings = earns;
+        }
+        if req.pit_constituent_windows.is_empty() {
+            req.pit_constituent_windows = wins;
+        }
     }
     let snap = st
         .paper

@@ -1082,6 +1082,34 @@ impl ScriptContext {
         });
     }
 
+    fn market_order_on(&mut self, venue: ImmutableString, symbol: ImmutableString, qty: f64) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), side, OrderType::Market, qty.abs());
+        let v = venue.trim().to_lowercase();
+        if !v.is_empty() {
+            req.venue = Some(v);
+        }
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn buy_on(&mut self, venue: ImmutableString, symbol: ImmutableString, qty: f64) {
+        self.market_order_on(venue, symbol, qty.abs());
+    }
+
+    fn sell_on(&mut self, venue: ImmutableString, symbol: ImmutableString, qty: f64) {
+        self.market_order_on(venue, symbol, -qty.abs());
+    }
+
     fn limit_order(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
         if qty.abs() <= 1e-12 {
             return;
@@ -1233,6 +1261,7 @@ impl ScriptContext {
                         urgency: quantlab_core::ChildUrgency::parse(&urgency),
                     },
                     seed: None,
+                    venue: None,
                     tag: "rhai-twap".into(),
                 },
             },
@@ -1271,6 +1300,7 @@ impl ScriptContext {
                         max_lag_pct: 0.20,
                     },
                     seed: None,
+                    venue: None,
                     tag: "rhai-vwap".into(),
                 },
             },
@@ -1307,6 +1337,7 @@ impl ScriptContext {
                         max_child_qty: max_child_qty.max(0.0),
                     },
                     seed: None,
+                    venue: None,
                     tag: "rhai-pov".into(),
                 },
             },
@@ -1350,6 +1381,7 @@ impl ScriptContext {
                         prefer_venue_native,
                     },
                     seed: None,
+                    venue: None,
                     tag: "rhai-iceberg".into(),
                 },
             },
@@ -1514,6 +1546,7 @@ impl ScriptContext {
                     } else {
                         None
                     },
+                    venue: None,
                     tag: tag.to_string(),
                 },
             },
@@ -1571,6 +1604,7 @@ impl ScriptContext {
                     } else {
                         None
                     },
+                    venue: None,
                     tag: tag.to_string(),
                 },
             },
@@ -1614,6 +1648,7 @@ impl ScriptContext {
                     } else {
                         None
                     },
+                    venue: None,
                     tag: tag.to_string(),
                 },
             },
@@ -1955,6 +1990,9 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("limit_on_open", ScriptContext::limit_on_open)
         .register_fn("limit_on_close", ScriptContext::limit_on_close)
         .register_fn("extended_hours_limit", ScriptContext::extended_hours_limit)
+        .register_fn("market_order_on", ScriptContext::market_order_on)
+        .register_fn("buy_on", ScriptContext::buy_on)
+        .register_fn("sell_on", ScriptContext::sell_on)
         .register_fn("limit_order", ScriptContext::limit_order)
         .register_fn("post_only_limit", ScriptContext::post_only_limit)
         .register_fn("ioc_limit", ScriptContext::ioc_limit)

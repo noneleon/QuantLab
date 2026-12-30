@@ -1,11 +1,14 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Utc, Weekday};
 use chrono_tz::America::{Chicago, New_York};
+use chrono_tz::Asia::{Hong_Kong, Shanghai, Tokyo};
+use chrono_tz::Europe::London;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{AssetClass, TimestampNs};
 
-/// Supported exchange market-hours calendars with timezone-aware DST, holidays, and early closes.
+/// Supported exchange market-hours calendars with timezone-aware DST, holidays, lunch breaks,
+/// and early closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -15,6 +18,10 @@ pub enum ExchangeCalendar {
     Fx24x5,
     #[default]
     Crypto24x7,
+    Hkex,
+    SseSzse,
+    Lse,
+    Tse,
 }
 
 /// Intra-day US/multi-asset trading session classification.
@@ -44,6 +51,12 @@ impl ExchangeCalendar {
             "cme" | "globex" | "cbot" | "nymex" | "comex" | "futures" => Some(Self::Cme),
             "fx" | "forex" | "fx_24x5" | "fx24x5" => Some(Self::Fx24x5),
             "crypto" | "crypto_24x7" | "crypto24x7" | "24x7" | "utc" => Some(Self::Crypto24x7),
+            "hkex" | "hk" | "hke" | "hong_kong" => Some(Self::Hkex),
+            "sse" | "szse" | "sse_szse" | "ashare" | "a_share" | "cn" | "china" => {
+                Some(Self::SseSzse)
+            }
+            "lse" | "uk" | "london" => Some(Self::Lse),
+            "tse" | "jpx" | "tokyo" | "jp" | "japan" => Some(Self::Tse),
             _ => None,
         }
     }
@@ -53,6 +66,10 @@ impl ExchangeCalendar {
             Self::Nyse | Self::Fx24x5 => New_York,
             Self::Cme => Chicago,
             Self::Crypto24x7 => chrono_tz::UTC,
+            Self::Hkex => Hong_Kong,
+            Self::SseSzse => Shanghai,
+            Self::Lse => London,
+            Self::Tse => Tokyo,
         }
     }
 
@@ -62,6 +79,30 @@ impl ExchangeCalendar {
             Self::Cme => "cme",
             Self::Fx24x5 => "fx_24x5",
             Self::Crypto24x7 => "crypto_24x7",
+            Self::Hkex => "hkex",
+            Self::SseSzse => "sse_szse",
+            Self::Lse => "lse",
+            Self::Tse => "tse",
+        }
+    }
+
+    /// Returns the intraday lunch break window `(start_local, end_local)` for exchanges with
+    /// split morning/afternoon sessions (`Hkex`, `SseSzse`, `Tse`).
+    pub fn lunch_break_local(self) -> Option<(NaiveTime, NaiveTime)> {
+        match self {
+            Self::Hkex => Some((
+                NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+                NaiveTime::from_hms_opt(13, 0, 0).unwrap(),
+            )),
+            Self::SseSzse => Some((
+                NaiveTime::from_hms_opt(11, 30, 0).unwrap(),
+                NaiveTime::from_hms_opt(13, 0, 0).unwrap(),
+            )),
+            Self::Tse => Some((
+                NaiveTime::from_hms_opt(11, 30, 0).unwrap(),
+                NaiveTime::from_hms_opt(12, 30, 0).unwrap(),
+            )),
+            _ => None,
         }
     }
 
@@ -72,6 +113,10 @@ impl ExchangeCalendar {
         match self {
             Self::Crypto24x7 => dt_utc.date_naive(),
             Self::Nyse => dt_utc.with_timezone(&New_York).date_naive(),
+            Self::Hkex => dt_utc.with_timezone(&Hong_Kong).date_naive(),
+            Self::SseSzse => dt_utc.with_timezone(&Shanghai).date_naive(),
+            Self::Lse => dt_utc.with_timezone(&London).date_naive(),
+            Self::Tse => dt_utc.with_timezone(&Tokyo).date_naive(),
             Self::Cme => {
                 let local = dt_utc.with_timezone(&Chicago);
                 if local.hour() >= 17 {
@@ -106,6 +151,47 @@ impl ExchangeCalendar {
                 matches!((date.month(), date.day()), (1, 1) | (12, 25))
             }
             Self::Crypto24x7 => false,
+            Self::Hkex => {
+                let y = date.year();
+                let gf = easter_sunday(y) - Duration::days(2);
+                let em = easter_sunday(y) + Duration::days(1);
+                date == gf
+                    || date == em
+                    || matches!(
+                        (date.month(), date.day()),
+                        (1, 1) | (5, 1) | (7, 1) | (10, 1) | (12, 25) | (12, 26)
+                    )
+            }
+            Self::SseSzse => {
+                matches!(
+                    (date.month(), date.day()),
+                    (1, 1) | (5, 1) | (10, 1) | (10, 2) | (10, 3)
+                )
+            }
+            Self::Lse => {
+                let y = date.year();
+                let gf = easter_sunday(y) - Duration::days(2);
+                let em = easter_sunday(y) + Duration::days(1);
+                date == gf
+                    || date == em
+                    || matches!((date.month(), date.day()), (1, 1) | (12, 25) | (12, 26))
+            }
+            Self::Tse => {
+                matches!(
+                    (date.month(), date.day()),
+                    (1, 1)
+                        | (1, 2)
+                        | (1, 3)
+                        | (2, 11)
+                        | (2, 23)
+                        | (4, 29)
+                        | (5, 3)
+                        | (5, 4)
+                        | (5, 5)
+                        | (11, 3)
+                        | (11, 23)
+                )
+            }
         }
     }
 
@@ -115,20 +201,27 @@ impl ExchangeCalendar {
         }
         match self {
             Self::Nyse | Self::Cme => is_us_early_close(date),
-            Self::Fx24x5 | Self::Crypto24x7 => false,
+            Self::Hkex | Self::Lse => matches!((date.month(), date.day()), (12, 24) | (12, 31)),
+            Self::Fx24x5 | Self::Crypto24x7 | Self::SseSzse | Self::Tse => false,
         }
     }
 
     pub fn is_trading_day(self, date: NaiveDate) -> bool {
         match self {
             Self::Crypto24x7 => true,
-            Self::Nyse | Self::Cme | Self::Fx24x5 => {
+            Self::Nyse
+            | Self::Cme
+            | Self::Fx24x5
+            | Self::Hkex
+            | Self::SseSzse
+            | Self::Lse
+            | Self::Tse => {
                 !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) && !self.is_holiday(date)
             }
         }
     }
 
-    /// Next valid exchange trading day strictly after `date` (used for US equity T+1 settlement).
+    /// Next valid exchange trading day strictly after `date` (used for T+1 settlement).
     pub fn next_trading_day(self, date: NaiveDate) -> NaiveDate {
         let mut d = date + Duration::days(1);
         for _ in 0..14 {
@@ -183,6 +276,56 @@ impl ExchangeCalendar {
                 let close = local_to_utc_ns(&New_York, date, close_t)?;
                 Some((open, close))
             }
+            Self::Hkex => {
+                let open_t = if extended {
+                    NaiveTime::from_hms_opt(9, 0, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(9, 30, 0)?
+                };
+                let close_t = if early {
+                    NaiveTime::from_hms_opt(12, 0, 0)?
+                } else if extended {
+                    NaiveTime::from_hms_opt(16, 10, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(16, 0, 0)?
+                };
+                Some((
+                    local_to_utc_ns(&Hong_Kong, date, open_t)?,
+                    local_to_utc_ns(&Hong_Kong, date, close_t)?,
+                ))
+            }
+            Self::SseSzse => {
+                let open_t = if extended {
+                    NaiveTime::from_hms_opt(9, 15, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(9, 30, 0)?
+                };
+                let close_t = NaiveTime::from_hms_opt(15, 0, 0)?;
+                Some((
+                    local_to_utc_ns(&Shanghai, date, open_t)?,
+                    local_to_utc_ns(&Shanghai, date, close_t)?,
+                ))
+            }
+            Self::Lse => {
+                let open_t = NaiveTime::from_hms_opt(8, 0, 0)?;
+                let close_t = if early {
+                    NaiveTime::from_hms_opt(12, 30, 0)?
+                } else {
+                    NaiveTime::from_hms_opt(16, 30, 0)?
+                };
+                Some((
+                    local_to_utc_ns(&London, date, open_t)?,
+                    local_to_utc_ns(&London, date, close_t)?,
+                ))
+            }
+            Self::Tse => {
+                let open_t = NaiveTime::from_hms_opt(9, 0, 0)?;
+                let close_t = NaiveTime::from_hms_opt(15, 30, 0)?;
+                Some((
+                    local_to_utc_ns(&Tokyo, date, open_t)?,
+                    local_to_utc_ns(&Tokyo, date, close_t)?,
+                ))
+            }
             Self::Cme => {
                 let open_date = date - Duration::days(1);
                 let open_t = NaiveTime::from_hms_opt(17, 0, 0)?;
@@ -218,9 +361,7 @@ impl ExchangeCalendar {
     }
 
     /// Classifies a UTC nanosecond timestamp into `PreMarket`, `Regular`, `PostMarket`, or `Closed`.
-    /// For `ExchangeCalendar::Nyse`, supports `04:00-09:30 ET` pre-market, `09:30-16:00 ET`
-    /// (`13:00 ET` early close) regular hours, and `16:00-20:00 ET` (`13:00-17:00 ET` early close)
-    /// post-market sessions.
+    /// Accurately models `Hkex`, `SseSzse`, and `Tse` intraday lunch breaks as `Closed`.
     pub fn classify_session(self, ts_ns: TimestampNs) -> TradingSessionKind {
         let sdate = self.session_date(ts_ns);
         if !self.is_trading_day(sdate) {
@@ -252,6 +393,73 @@ impl ExchangeCalendar {
                     TradingSessionKind::Closed
                 }
             }
+            Self::Hkex => {
+                let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&Hong_Kong).time();
+                let early = self.is_early_close(sdate);
+                let pre_open = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+                let rth_open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+                let lunch_start = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+                let lunch_end = NaiveTime::from_hms_opt(13, 0, 0).unwrap();
+                let rth_close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
+                let cas_end = NaiveTime::from_hms_opt(16, 10, 0).unwrap();
+                if local_t >= pre_open && local_t < rth_open {
+                    TradingSessionKind::PreMarket
+                } else if (local_t >= rth_open && local_t < lunch_start)
+                    || (!early && local_t >= lunch_end && local_t < rth_close)
+                {
+                    TradingSessionKind::Regular
+                } else if !early && local_t >= rth_close && local_t < cas_end {
+                    TradingSessionKind::PostMarket
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
+            Self::SseSzse => {
+                let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&Shanghai).time();
+                let pre_open = NaiveTime::from_hms_opt(9, 15, 0).unwrap();
+                let pre_close = NaiveTime::from_hms_opt(9, 25, 0).unwrap();
+                let rth_open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+                let lunch_start = NaiveTime::from_hms_opt(11, 30, 0).unwrap();
+                let lunch_end = NaiveTime::from_hms_opt(13, 0, 0).unwrap();
+                let rth_close = NaiveTime::from_hms_opt(15, 0, 0).unwrap();
+                if local_t >= pre_open && local_t < pre_close {
+                    TradingSessionKind::PreMarket
+                } else if (local_t >= rth_open && local_t < lunch_start)
+                    || (local_t >= lunch_end && local_t < rth_close)
+                {
+                    TradingSessionKind::Regular
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
+            Self::Tse => {
+                let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&Tokyo).time();
+                let am_open = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+                let lunch_start = NaiveTime::from_hms_opt(11, 30, 0).unwrap();
+                let lunch_end = NaiveTime::from_hms_opt(12, 30, 0).unwrap();
+                let pm_close = NaiveTime::from_hms_opt(15, 30, 0).unwrap();
+                if (local_t >= am_open && local_t < lunch_start)
+                    || (local_t >= lunch_end && local_t < pm_close)
+                {
+                    TradingSessionKind::Regular
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
+            Self::Lse => {
+                let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&London).time();
+                let open_t = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+                let close_t = if self.is_early_close(sdate) {
+                    NaiveTime::from_hms_opt(12, 30, 0).unwrap()
+                } else {
+                    NaiveTime::from_hms_opt(16, 30, 0).unwrap()
+                };
+                if local_t >= open_t && local_t < close_t {
+                    TradingSessionKind::Regular
+                } else {
+                    TradingSessionKind::Closed
+                }
+            }
             _ => {
                 if self.is_market_open(ts_ns, false) {
                     TradingSessionKind::Regular
@@ -265,36 +473,72 @@ impl ExchangeCalendar {
     }
 
     /// Checks whether an intraday `Opg` (`09:28 ET`) or `Cls` (`15:50 ET`, or `12:50 ET` on early close)
-    /// auction order submission is before the NYSE/NASDAQ imbalance cutoff deadline.
+    /// auction order submission is before the exchange imbalance cutoff deadline.
     pub fn is_before_auction_cutoff(self, ts_ns: TimestampNs, is_opening: bool) -> bool {
-        if self != Self::Nyse {
-            return true;
-        }
-        let local = Utc.timestamp_nanos(ts_ns).with_timezone(&New_York);
-        let date = local.date_naive();
+        let local_dt = Utc.timestamp_nanos(ts_ns).with_timezone(&self.tz());
+        let date = local_dt.date_naive();
         if !self.is_trading_day(date) {
             return true;
         }
-        let t = local.time();
-        if is_opening {
-            let cutoff = NaiveTime::from_hms_opt(9, 28, 0).unwrap();
-            t <= cutoff
-        } else {
-            let cutoff = if self.is_early_close(date) {
-                NaiveTime::from_hms_opt(12, 50, 0).unwrap()
-            } else {
-                NaiveTime::from_hms_opt(15, 50, 0).unwrap()
-            };
-            t <= cutoff
+        let t = local_dt.time();
+        match self {
+            Self::Nyse => {
+                if is_opening {
+                    t <= NaiveTime::from_hms_opt(9, 28, 0).unwrap()
+                } else {
+                    let cutoff = if self.is_early_close(date) {
+                        NaiveTime::from_hms_opt(12, 50, 0).unwrap()
+                    } else {
+                        NaiveTime::from_hms_opt(15, 50, 0).unwrap()
+                    };
+                    t <= cutoff
+                }
+            }
+            Self::Hkex => {
+                if is_opening {
+                    t <= NaiveTime::from_hms_opt(9, 20, 0).unwrap()
+                } else {
+                    t <= NaiveTime::from_hms_opt(16, 6, 0).unwrap()
+                }
+            }
+            Self::SseSzse => {
+                if is_opening {
+                    t <= NaiveTime::from_hms_opt(9, 25, 0).unwrap()
+                } else {
+                    t <= NaiveTime::from_hms_opt(14, 57, 0).unwrap()
+                }
+            }
+            _ => true,
         }
     }
 
     pub fn is_market_open(self, ts_ns: TimestampNs, extended: bool) -> bool {
         let sdate = self.session_date(ts_ns);
-        match self.session_bounds_utc(sdate, extended) {
-            Some((open, close)) => ts_ns >= open && ts_ns < close,
-            None => false,
+        let Some((open, close)) = self.session_bounds_utc(sdate, extended) else {
+            return false;
+        };
+        if ts_ns < open || ts_ns >= close {
+            return false;
         }
+        if let Some((ls, le)) = self.lunch_break_local() {
+            let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&self.tz()).time();
+            if local_t >= ls && local_t < le {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_in_lunch_break(self, ts_ns: TimestampNs) -> bool {
+        let Some((ls, le)) = self.lunch_break_local() else {
+            return false;
+        };
+        let sdate = self.session_date(ts_ns);
+        if !self.is_trading_day(sdate) {
+            return false;
+        }
+        let local_t = Utc.timestamp_nanos(ts_ns).with_timezone(&self.tz()).time();
+        local_t >= ls && local_t < le
     }
 
     pub fn is_week_start(self, date: NaiveDate) -> bool {
@@ -741,5 +985,83 @@ mod tests {
             .unwrap();
         assert!(cal.is_before_auction_cutoff(bf_cls_ok, false));
         assert!(!cal.is_before_auction_cutoff(bf_cls_late, false));
+    }
+
+    #[test]
+    fn v340_global_exchange_calendars_and_lunch_breaks() {
+        // HKEX: 09:30-12:00 & 13:00-16:00 HKT (UTC+8)
+        let hk = ExchangeCalendar::Hkex;
+        let hk_am = Utc
+            .with_ymd_and_hms(2026, 7, 6, 2, 0, 0) // 10:00 HKT
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let hk_lunch = Utc
+            .with_ymd_and_hms(2026, 7, 6, 4, 30, 0) // 12:30 HKT
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let hk_pm = Utc
+            .with_ymd_and_hms(2026, 7, 6, 6, 0, 0) // 14:00 HKT
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let hk_cas = Utc
+            .with_ymd_and_hms(2026, 7, 6, 8, 5, 0) // 16:05 HKT
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(hk.is_market_open(hk_am, false));
+        assert!(!hk.is_market_open(hk_lunch, false));
+        assert!(hk.is_in_lunch_break(hk_lunch));
+        assert_eq!(hk.classify_session(hk_lunch), TradingSessionKind::Closed);
+        assert!(hk.is_market_open(hk_pm, false));
+        assert_eq!(hk.classify_session(hk_cas), TradingSessionKind::PostMarket);
+
+        // SSE/SZSE: 09:30-11:30 & 13:00-15:00 CST (UTC+8)
+        let cn = ExchangeCalendar::SseSzse;
+        let cn_lunch = Utc
+            .with_ymd_and_hms(2026, 7, 6, 4, 0, 0) // 12:00 CST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(cn.is_in_lunch_break(cn_lunch));
+        assert!(!cn.is_market_open(cn_lunch, false));
+
+        // TSE: 09:00-11:30 & 12:30-15:30 JST (UTC+9)
+        let jp = ExchangeCalendar::Tse;
+        let jp_am = Utc
+            .with_ymd_and_hms(2026, 7, 6, 1, 0, 0) // 10:00 JST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let jp_lunch = Utc
+            .with_ymd_and_hms(2026, 7, 6, 3, 0, 0) // 12:00 JST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let jp_pm = Utc
+            .with_ymd_and_hms(2026, 7, 6, 6, 0, 0) // 15:00 JST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(jp.is_market_open(jp_am, false));
+        assert!(jp.is_in_lunch_break(jp_lunch));
+        assert!(jp.is_market_open(jp_pm, false));
+
+        // LSE: 08:00-16:30 Europe/London (BST UTC+1 in July)
+        let lse = ExchangeCalendar::Lse;
+        let lse_open = Utc
+            .with_ymd_and_hms(2026, 7, 6, 7, 30, 0) // 08:30 BST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let lse_closed = Utc
+            .with_ymd_and_hms(2026, 7, 6, 16, 0, 0) // 17:00 BST
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert!(lse.is_market_open(lse_open, false));
+        assert!(!lse.is_market_open(lse_closed, false));
     }
 }

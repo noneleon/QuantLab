@@ -19,6 +19,7 @@ use crate::io::{
     read_l2_events_parquet, read_option_chains_parquet, read_orderbooks_parquet,
     read_ticks_parquet, sanitize_csv_cell, write_bars_parquet, write_l2_events_parquet,
     write_option_chains_parquet, write_orderbooks_parquet, write_ticks_parquet,
+    StreamingParquetEventIter, DEFAULT_STREAMING_BATCH_SIZE,
 };
 use crate::synthetic::{
     generate_synthetic_bars, generate_synthetic_ticks, SyntheticBarSpec, SyntheticTickSpec,
@@ -1357,6 +1358,26 @@ impl DataCatalog {
         Ok((info, events))
     }
 
+    /// Opens an out-of-core bounded-memory Parquet event stream backed by a 2-batch prefetch buffer.
+    pub fn open_event_stream(
+        &self,
+        id_or_name: &str,
+    ) -> Result<(DatasetInfo, StreamingParquetEventIter)> {
+        self.open_event_stream_with_batch_size(id_or_name, DEFAULT_STREAMING_BATCH_SIZE)
+    }
+
+    /// Opens an out-of-core Parquet event stream with an explicit Arrow `RecordBatch` row size.
+    pub fn open_event_stream_with_batch_size(
+        &self,
+        id_or_name: &str,
+        batch_size: usize,
+    ) -> Result<(DatasetInfo, StreamingParquetEventIter)> {
+        let info = self.get(id_or_name)?;
+        let path = PathBuf::from(&info.file_path);
+        let iter = StreamingParquetEventIter::open(&path, info.schema_kind, batch_size)?;
+        Ok((info, iter))
+    }
+
     pub fn save_option_chains_dataset(
         &self,
         name: &str,
@@ -1671,6 +1692,75 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Merges metadata from primary + auxiliary datasets for synchronized K-way replay:
+/// unions symbols, deduplicates & sorts `corporate_actions` chronologically, merges
+/// `symbol_properties` (primary wins on conflicts), and concatenates PIT equity metadata.
+pub fn merge_dataset_metadata(primary: &DatasetInfo, aux: &[DatasetInfo]) -> DatasetInfo {
+    let mut merged = primary.clone();
+    if aux.is_empty() {
+        return merged;
+    }
+    let mut row_count = merged.row_count;
+    let mut seen_syms: std::collections::BTreeSet<String> =
+        merged.symbols.iter().cloned().collect();
+    let mut action_keys: std::collections::HashSet<String> = merged
+        .corporate_actions
+        .iter()
+        .filter_map(|a| serde_json::to_string(a).ok())
+        .collect();
+    for ds in aux {
+        row_count = row_count.saturating_add(ds.row_count);
+        for s in &ds.symbols {
+            if seen_syms.insert(s.clone()) {
+                merged.symbols.push(s.clone());
+            }
+        }
+        if let Some(st) = ds.start_ts_ns {
+            merged.start_ts_ns = Some(merged.start_ts_ns.map_or(st, |cur| cur.min(st)));
+        }
+        if let Some(et) = ds.end_ts_ns {
+            merged.end_ts_ns = Some(merged.end_ts_ns.map_or(et, |cur| cur.max(et)));
+        }
+        for (k, v) in &ds.symbol_properties {
+            merged
+                .symbol_properties
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for act in &ds.corporate_actions {
+            if let Ok(key) = serde_json::to_string(act) {
+                if action_keys.insert(key) {
+                    merged.corporate_actions.push(act.clone());
+                }
+            }
+        }
+        merged.fundamentals.extend(ds.fundamentals.iter().cloned());
+        merged
+            .earnings_events
+            .extend(ds.earnings_events.iter().cloned());
+        for (sym, win) in &ds.constituent_windows {
+            merged
+                .constituent_windows
+                .entry(sym.clone())
+                .or_insert_with(|| win.clone());
+        }
+        if ds.provenance == DataProvenance::Synthetic {
+            merged.provenance = DataProvenance::Synthetic;
+        }
+    }
+    merged.row_count = row_count;
+    merged
+        .corporate_actions
+        .sort_by(|a, b| a.ts_ns.cmp(&b.ts_ns).then_with(|| a.symbol.cmp(&b.symbol)));
+    merged.fundamentals.sort_by(|a, b| {
+        a.filing_ts_ns
+            .cmp(&b.filing_ts_ns)
+            .then_with(|| a.report_period.cmp(&b.report_period))
+    });
+    merged.earnings_events.sort_by_key(|e| e.announce_ts_ns);
+    merged
+}
+
 pub fn sanitize_dataset_filename(name: &str) -> String {
     sanitize_name(name)
 }
@@ -1822,6 +1912,8 @@ mod tests {
                     ts_ns: 2_500,
                     kind: CorporateActionKind::Dividend {
                         cash_per_share: 1.50,
+                        pay_ts_ns: None,
+                        withholding_tax_rate: 0.0,
                     },
                 }],
             )

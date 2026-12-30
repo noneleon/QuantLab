@@ -94,17 +94,49 @@ export function PaperTradingPage() {
   const [bracketSl, setBracketSl] = useState("");
 
   const [riskDraft, setRiskDraft] = useState<RiskConfig | null>(null);
+  const [persistedSessions, setPersistedSessions] = useState<
+    import("../api").LiveSessionRecord[]
+  >([]);
+  const [extraVenues, setExtraVenues] = useState<import("../api").VenueBinding[]>([]);
+  const [evAlias, setEvAlias] = useState("perp");
+  const [evVenue, setEvVenue] = useState<ExecutionVenue>("binance_futures_testnet");
+  const [evProfile, setEvProfile] = useState("");
+  const [recordOptionChain, setRecordOptionChain] = useState(false);
+
+  const handleResumePersisted = async (sessionId: string) => {
+    try {
+      const snap = await api.resumePaperSession(sessionId);
+      setActiveId(snap.id);
+      setLive(snap);
+      await refreshSessions();
+      notify(`Resumed session ${snap.project_name} from SQLite WAL journal.`, "ok");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
+
+  const handleFlattenOrphans = async (sessionId: string) => {
+    try {
+      await api.flattenOrphansPaperSession(sessionId);
+      await refreshSessions();
+      notify(`Flattened orphan state for session ${sessionId.slice(0, 8)}.`, "info");
+    } catch (e) {
+      notify((e as Error).message, "err");
+    }
+  };
 
   const refreshSessions = async () => {
-    const [projs, sess, savedIbkr, credResp] = await Promise.all([
+    const [projs, sess, savedIbkr, credResp, persisted] = await Promise.all([
       api.listProjects(),
       api.listPaperSessions(),
       api.getIbkrDefaults().catch(() => DEFAULT_IBKR_CONFIG),
       api.listCredentials().catch(() => ({ profiles: [] })),
+      api.listPersistedPaperSessions().catch(() => []),
     ]);
     setProjects(projs);
     setSessions(sess);
     setCredentials(credResp.profiles);
+    setPersistedSessions(persisted);
     setIbkrCfg((prev) =>
       prev === DEFAULT_IBKR_CONFIG ? { ...savedIbkr, arm_live_trading: false } : prev
     );
@@ -305,6 +337,7 @@ export function PaperTradingPage() {
             : isApiLiveVenue
               ? apiArmLive
               : false,
+        extra_venues: extraVenues.length > 0 ? extraVenues : undefined,
       });
       setActiveId(snap.id);
       setLive(snap);
@@ -596,6 +629,36 @@ export function PaperTradingPage() {
         </div>
       )}
 
+      {persistedSessions
+        .filter((p) => (p.status === "crashed" || p.status === "paused") && !sessions.some((s) => s.id === p.session_id && s.running))
+        .map((p) => (
+          <div
+            key={p.session_id}
+            className="kill-banner"
+            style={{ marginBottom: 10, borderColor: "var(--warn)", background: "rgba(245, 158, 11, 0.12)" }}
+          >
+            <span>
+              RECOVERABLE {p.status.toUpperCase()} SESSION: <span className="mono">{p.session_id.slice(0, 8)}</span> (updated {p.updated_at})
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn-sm btn-ok"
+                onClick={() => void handleResumePersisted(p.session_id)}
+              >
+                Recover &amp; Resume
+              </button>
+              <button
+                type="button"
+                className="btn-sm btn-danger"
+                onClick={() => void handleFlattenOrphans(p.session_id)}
+              >
+                Flatten Orphans
+              </button>
+            </div>
+          </div>
+        ))}
+
       {live?.kill_switch_active && (
         <div className="kill-banner" style={{ marginBottom: 12 }}>
           <span>
@@ -608,6 +671,96 @@ export function PaperTradingPage() {
       )}
 
       <div className="card" style={{ marginBottom: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 11.5, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
+          <strong style={{ fontSize: 11.5 }}>Multi-Venue Routes (Spot + Perp / Cross-Exchange):</strong>
+          <input
+            aria-label="Extra venue alias"
+            style={{ width: 72 }}
+            value={evAlias}
+            onChange={(e) => setEvAlias(e.target.value)}
+            placeholder="alias"
+          />
+          <select
+            aria-label="Extra venue selector"
+            value={evVenue}
+            onChange={(e) => setEvVenue(e.target.value as ExecutionVenue)}
+          >
+            <option value="binance_futures_testnet">Binance Futures Testnet</option>
+            <option value="binance_spot_testnet">Binance Spot Testnet</option>
+            <option value="bybit_testnet">Bybit V5 Testnet</option>
+            <option value="okx_demo">OKX V5 Demo</option>
+            <option value="alpaca_paper">Alpaca Paper</option>
+          </select>
+          <select
+            aria-label="Extra venue profile"
+            value={evProfile}
+            onChange={(e) => setEvProfile(e.target.value)}
+          >
+            <option value="">Profile (optional)</option>
+            {credentials.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => {
+              const alias = evAlias.trim().toLowerCase();
+              if (!alias) return;
+              setExtraVenues((prev) => [
+                ...prev.filter((v) => v.alias !== alias),
+                {
+                  alias,
+                  venue: evVenue,
+                  credential_profile: evProfile || null,
+                  arm_live_trading: false,
+                },
+              ]);
+            }}
+          >
+            + Bind Venue
+          </button>
+          {extraVenues.map((ev) => (
+            <span key={ev.alias} className="badge badge-rhai" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+              {ev.alias} → {ev.venue}
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ padding: "0 2px", fontSize: 10 }}
+                onClick={() => setExtraVenues((prev) => prev.filter((x) => x.alias !== ev.alias))}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          <label style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
+            <input
+              type="checkbox"
+              checked={recordOptionChain}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setRecordOptionChain(checked);
+                if (checked && symbol.trim()) {
+                  void api
+                    .startRecorder({
+                      symbol: symbol.trim().toUpperCase(),
+                      feed_source: feedSource,
+                      capture_option_chain: true,
+                      option_chain_interval_secs: 15,
+                    })
+                    .then(() => notify(`Started live OptionChain recorder for ${symbol.toUpperCase()}`, "ok"))
+                    .catch((err: Error) => {
+                      setRecordOptionChain(false);
+                      notify(err.message, "err");
+                    });
+                }
+              }}
+            />
+            Record Live OptionChain
+          </label>
+        </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div className="form-row" style={{ minWidth: 235 }}>
             <label>Execution Venue</label>
