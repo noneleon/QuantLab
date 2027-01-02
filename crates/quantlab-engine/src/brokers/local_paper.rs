@@ -431,4 +431,8 @@ impl BrokerAdapter for LocalPaperAdapter {
     fn local_last_orderbook(&self) -> Option<OrderBookSnapshot> {
         self.last_book.clone()
     }
+
+    fn order_transport_mode(&self) -> &'static str {
+        "in_process"
+    }
 }

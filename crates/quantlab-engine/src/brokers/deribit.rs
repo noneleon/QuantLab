@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::brokers::vault::BrokerCredentials;
+use crate::brokers::ws_order::{
+    is_loopback_http_url, is_loopback_ws_url, WsOrderChannel, WsRpcError,
+};
 use crate::brokers::{
     poll_event_from_rx, BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerEvent,
     BrokerReconciliation,
@@ -252,6 +255,8 @@ pub struct DeribitAdapter {
     active_quotes: HashMap<String, ActiveQuotePair>,
     event_rx: Option<mpsc::Receiver<BrokerEvent>>,
     ws_task: Option<JoinHandle<()>>,
+    ws_order: WsOrderChannel,
+    cancel_on_disconnect_timeout_secs: Option<u64>,
 }
 
 impl DeribitAdapter {
@@ -276,12 +281,23 @@ impl DeribitAdapter {
             active_quotes: HashMap::new(),
             event_rx: None,
             ws_task: None,
+            ws_order: WsOrderChannel::default(),
+            cancel_on_disconnect_timeout_secs: None,
         }
     }
 
     pub fn with_ws_url(mut self, ws_url: String) -> Self {
         self.ws_url = ws_url;
         self
+    }
+
+    pub fn with_cancel_on_disconnect(mut self, timeout_secs: Option<u64>) -> Self {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn ws_order_channel(&self) -> &WsOrderChannel {
+        &self.ws_order
     }
 
     async fn authenticate(&mut self) -> Result<String> {
@@ -357,16 +373,57 @@ impl DeribitAdapter {
         Ok(val)
     }
 
+    /// Multiplexes an order-entry RPC over the persistent Deribit JSON-RPC v2 WebSocket when
+    /// authenticated, falling back transparently to signed REST when disconnected.
+    async fn ws_or_rest_rpc(
+        &self,
+        method: &str,
+        mut params: Value,
+        rest_path_and_query: &str,
+    ) -> Result<Value> {
+        if self.ws_order.is_ready() {
+            if let Some(token) = self.access_token.as_deref() {
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("access_token".to_string(), json!(token));
+                }
+            }
+            let id = self.ws_order.next_numeric_id();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            match self.ws_order.request_json(id.to_string(), frame).await {
+                Ok(val) => return Ok(val),
+                Err(WsRpcError::Rejected(msg)) => bail!("{msg}"),
+                Err(WsRpcError::Transport(_)) => {
+                    self.ws_order.record_rest_fallback();
+                }
+            }
+        }
+        self.authed_get(rest_path_and_query).await
+    }
+
     fn spawn_private_ws(&mut self, token: String) {
         if let Some(h) = self.ws_task.take() {
             h.abort();
         }
         let (tx, rx) = mpsc::channel(256);
         self.event_rx = Some(rx);
+        if is_loopback_http_url(&self.base_url) && !is_loopback_ws_url(&self.ws_url) {
+            self.ws_order.mark_disconnected("loopback REST-only mode");
+            return;
+        }
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+        self.ws_order.attach_outbound(out_tx);
+        let ws_order = self.ws_order.clone();
+        let dms_secs = self.cancel_on_disconnect_timeout_secs;
         let ws_url = self.ws_url.clone();
         let currencies = self.tracked_currencies.clone();
         let task = tokio::spawn(async move {
             let Ok((ws, _)) = connect_async(&ws_url).await else {
+                ws_order.mark_disconnected("Deribit private WebSocket connect failed");
                 let _ = tx
                     .send(BrokerEvent::Warning(
                         "Deribit private WebSocket connect failed; relying on REST reconcile"
@@ -399,42 +456,109 @@ impl DeribitAdapter {
                 .await
                 .is_err()
             {
+                ws_order.mark_disconnected("Deribit private WebSocket subscribe send failed");
                 return;
             }
-            while let Some(msg_res) = read.next().await {
-                let Ok(msg) = msg_res else {
-                    break;
-                };
-                if let Message::Text(txt) = msg {
-                    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-                        continue;
-                    };
-                    if val.get("method").and_then(|m| m.as_str()) != Some("subscription") {
-                        continue;
+            loop {
+                tokio::select! {
+                    Some(out_txt) = out_rx.recv() => {
+                        if write.send(Message::Text(out_txt.into())).await.is_err() {
+                            break;
+                        }
                     }
-                    let ch = val
-                        .pointer("/params/channel")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    let Some(data) = val.pointer("/params/data") else {
-                        continue;
-                    };
-                    if ch.starts_with("user.trades.") {
-                        if let Some(arr) = data.as_array() {
-                            for item in arr {
-                                if let Some(fill) = parse_deribit_trade(item) {
-                                    let _ = tx.send(BrokerEvent::Fill(fill)).await;
+                    msg_res = read.next() => {
+                        let Some(Ok(msg)) = msg_res else {
+                            break;
+                        };
+                        if let Message::Text(txt) = msg {
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+                            if let Some(id_num) = val.get("id").and_then(|x| x.as_u64()) {
+                                if id_num == 42 && val.get("error").is_none() {
+                                    ws_order.mark_ready();
+                                    if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                                        let hb = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 43,
+                                            "method": "public/set_heartbeat",
+                                            "params": { "interval": secs.max(10) }
+                                        });
+                                        let dms = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 44,
+                                            "method": "private/enable_cancel_on_disconnect",
+                                            "params": {
+                                                "access_token": token,
+                                                "scope": "connection"
+                                            }
+                                        });
+                                        let _ = write.send(Message::Text(hb.to_string().into())).await;
+                                        let _ = write.send(Message::Text(dms.to_string().into())).await;
+                                    }
+                                    continue;
+                                } else if id_num == 44 && val.get("error").is_none() {
+                                    ws_order.set_dms_armed(true);
+                                    continue;
+                                } else if id_num == 43 || id_num == 45 {
+                                    continue;
                                 }
                             }
-                        } else if let Some(fill) = parse_deribit_trade(data) {
-                            let _ = tx.send(BrokerEvent::Fill(fill)).await;
+                            if ws_order.try_resolve_response(&val) {
+                                continue;
+                            }
+                            let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                            if method == "heartbeat" {
+                                if val.pointer("/params/type").and_then(|x| x.as_str())
+                                    == Some("test_request")
+                                {
+                                    let ack = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 45,
+                                        "method": "public/test",
+                                        "params": {}
+                                    });
+                                    if write
+                                        .send(Message::Text(ack.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            if method != "subscription" {
+                                continue;
+                            }
+                            let ch = val
+                                .pointer("/params/channel")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let Some(data) = val.pointer("/params/data") else {
+                                continue;
+                            };
+                            if ch.starts_with("user.trades.") {
+                                if let Some(arr) = data.as_array() {
+                                    for item in arr {
+                                        if let Some(fill) = parse_deribit_trade(item) {
+                                            let _ = tx.send(BrokerEvent::Fill(fill)).await;
+                                        }
+                                    }
+                                } else if let Some(fill) = parse_deribit_trade(data) {
+                                    let _ = tx.send(BrokerEvent::Fill(fill)).await;
+                                }
+                            } else if ch.starts_with("user.orders.") {
+                                let ord = parse_deribit_order(data, "", 0.0);
+                                let _ = tx.send(BrokerEvent::OrderUpdate(ord)).await;
+                            }
+                        } else if matches!(msg, Message::Close(_)) {
+                            break;
                         }
-                    } else if ch.starts_with("user.orders.") {
-                        let ord = parse_deribit_order(data, "", 0.0);
-                        let _ = tx.send(BrokerEvent::OrderUpdate(ord)).await;
                     }
                 }
             }
+            ws_order.mark_disconnected("Deribit private WebSocket closed");
             let _ = tx
                 .send(BrokerEvent::Disconnected(
                     "Deribit private WebSocket closed".into(),
@@ -569,6 +693,7 @@ impl BrokerAdapter for DeribitAdapter {
         if let Some(h) = self.ws_task.take() {
             h.abort();
         }
+        self.ws_order.mark_disconnected("adapter disconnected");
         self.event_rx = None;
         self.access_token = None;
         self.connected = false;
@@ -594,32 +719,44 @@ impl BrokerAdapter for DeribitAdapter {
         if !self.tracked_currencies.contains(&cur) {
             self.tracked_currencies.push(cur);
         }
-        let method_path = match req.side {
-            OrderSide::Buy => "/api/v2/private/buy",
-            OrderSide::Sell => "/api/v2/private/sell",
+        let (ws_method, method_path) = match req.side {
+            OrderSide::Buy => ("private/buy", "/api/v2/private/buy"),
+            OrderSide::Sell => ("private/sell", "/api/v2/private/sell"),
         };
+        let ord_type_str = map_deribit_order_type(req.order_type);
+        let tif_str = map_deribit_tif(req.time_in_force);
         let mut qs = format!(
-            "{method_path}?instrument_name={}&amount={}&type={}&time_in_force={}",
+            "{method_path}?instrument_name={}&amount={}&type={ord_type_str}&time_in_force={tif_str}",
             encode_qs(&sym),
             req.quantity,
-            map_deribit_order_type(req.order_type),
-            map_deribit_tif(req.time_in_force),
         );
+        let mut ws_params = json!({
+            "instrument_name": sym,
+            "amount": req.quantity,
+            "type": ord_type_str,
+            "time_in_force": tif_str,
+        });
         if let Some(lp) = req.limit_price.filter(|p| *p > 0.0) {
             qs.push_str(&format!("&price={lp}"));
+            ws_params["price"] = json!(lp);
         } else if req.order_type == OrderType::Limit && ref_price > 0.0 {
             qs.push_str(&format!("&price={ref_price}"));
+            ws_params["price"] = json!(ref_price);
         }
         if let Some(sp) = req.stop_price.filter(|p| *p > 0.0) {
             qs.push_str(&format!("&trigger_price={sp}&trigger=mark_price"));
+            ws_params["trigger_price"] = json!(sp);
+            ws_params["trigger"] = json!("mark_price");
         }
         if req.post_only {
             qs.push_str("&post_only=true");
+            ws_params["post_only"] = json!(true);
         }
         if !req.tag.trim().is_empty() {
             qs.push_str(&format!("&label={}", encode_qs(req.tag.trim())));
+            ws_params["label"] = json!(req.tag.trim());
         }
-        let val = self.authed_get(&qs).await?;
+        let val = self.ws_or_rest_rpc(ws_method, ws_params, &qs).await?;
         let ord_val = val.pointer("/result/order").unwrap_or(&Value::Null);
         let ord = parse_deribit_order(ord_val, &sym, req.quantity);
         if ord.status.is_open() {
@@ -645,19 +782,27 @@ impl BrokerAdapter for DeribitAdapter {
             "/api/v2/private/edit?order_id={}&amount={amount}",
             encode_qs(order_id)
         );
+        let mut ws_params = json!({
+            "order_id": order_id,
+            "amount": amount,
+        });
         if let Some(lp) = new_limit_price
             .filter(|p| *p > 0.0)
             .or_else(|| existing.as_ref().and_then(|o| o.limit_price))
         {
             qs.push_str(&format!("&price={lp}"));
+            ws_params["price"] = json!(lp);
         }
-        let val = self.authed_get(&qs).await?;
+        let val = self.ws_or_rest_rpc("private/edit", ws_params, &qs).await?;
         let ord_val = val.pointer("/result/order").unwrap_or(&Value::Null);
         let ord = parse_deribit_order(
             ord_val,
             existing.as_ref().map(|o| o.symbol.as_str()).unwrap_or(""),
             amount,
         );
+        if ord.status != OrderStatus::RiskRejected && ord.id != order_id {
+            self.open_orders.remove(order_id);
+        }
         if ord.status.is_open() {
             self.open_orders.insert(ord.id.clone(), ord.clone());
         } else {
@@ -753,11 +898,9 @@ impl BrokerAdapter for DeribitAdapter {
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        let qs = format!("/api/v2/private/cancel?order_id={}", encode_qs(order_id));
         let _ = self
-            .authed_get(&format!(
-                "/api/v2/private/cancel?order_id={}",
-                encode_qs(order_id)
-            ))
+            .ws_or_rest_rpc("private/cancel", json!({ "order_id": order_id }), &qs)
             .await?;
         self.open_orders.remove(order_id);
         Ok(())
@@ -770,11 +913,16 @@ impl BrokerAdapter for DeribitAdapter {
         };
         let mut total = 0usize;
         for cur in currencies {
+            let qs = format!(
+                "/api/v2/private/cancel_all_by_currency?currency={}",
+                encode_qs(&cur)
+            );
             let val = self
-                .authed_get(&format!(
-                    "/api/v2/private/cancel_all_by_currency?currency={}",
-                    encode_qs(&cur)
-                ))
+                .ws_or_rest_rpc(
+                    "private/cancel_all_by_currency",
+                    json!({ "currency": cur }),
+                    &qs,
+                )
                 .await?;
             total += val.get("result").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
         }
@@ -889,5 +1037,99 @@ impl BrokerAdapter for DeribitAdapter {
             }
         }
         Ok(ev)
+    }
+
+    async fn submit_combo(
+        &mut self,
+        combo: &quantlab_core::ComboOrderRequest,
+        ref_price: f64,
+    ) -> Result<(Vec<Order>, Vec<String>)> {
+        if combo.legs.len() < 2 || combo.legs.len() > 4 {
+            bail!(
+                "Deribit v2 combo requires 2 to 4 legs (got {})",
+                combo.legs.len()
+            );
+        }
+        let warnings = vec![
+            "Legged execution warning: Deribit v2 submits multi-leg option combos sequentially with atomic cancel/flatten rollback on leg failure".to_string(),
+        ];
+        let mut submitted: Vec<Order> = Vec::with_capacity(combo.legs.len());
+        for (idx, leg) in combo.legs.iter().enumerate() {
+            let leg_qty = combo.quantity * (leg.ratio.max(1) as f64);
+            let mut req = OrderRequest::simple(
+                leg.symbol.trim().to_uppercase(),
+                leg.side,
+                OrderType::Market,
+                leg_qty,
+            );
+            req.tag = if combo.tag.is_empty() {
+                format!("combo-drb-leg{}", idx + 1)
+            } else {
+                combo.tag.clone()
+            };
+            match self.submit_order(&req, ref_price).await {
+                Ok(ord) => submitted.push(ord),
+                Err(err) => {
+                    let mut rollback_errors = Vec::new();
+                    for prev in &submitted {
+                        if prev.status.is_open() {
+                            if let Err(ce) = self.cancel_order(&prev.id).await {
+                                rollback_errors
+                                    .push(format!("cancel {} ({}): {ce}", prev.symbol, prev.id));
+                            }
+                        }
+                        if prev.filled_qty > 1e-12 || prev.status == OrderStatus::Filled {
+                            let unwind_qty = if prev.filled_qty > 1e-12 {
+                                prev.filled_qty
+                            } else {
+                                prev.quantity
+                            };
+                            let rev_side = match prev.side {
+                                OrderSide::Buy => OrderSide::Sell,
+                                OrderSide::Sell => OrderSide::Buy,
+                            };
+                            let mut unwind = OrderRequest::simple(
+                                prev.symbol.clone(),
+                                rev_side,
+                                OrderType::Market,
+                                unwind_qty,
+                            );
+                            unwind.tag = "combo-drb-rollback".into();
+                            if let Err(ue) = self.submit_order(&unwind, ref_price).await {
+                                rollback_errors
+                                    .push(format!("flatten {} ({}): {ue}", prev.symbol, prev.id));
+                            }
+                        }
+                    }
+                    let rb_note = if rollback_errors.is_empty() {
+                        format!("rolled back {} prior legs", submitted.len())
+                    } else {
+                        format!(
+                            "rollback failures on {}: {}",
+                            submitted.len(),
+                            rollback_errors.join("; ")
+                        )
+                    };
+                    bail!(
+                        "Deribit combo aborted on leg {} ({}): {err} ({rb_note})",
+                        idx + 1,
+                        leg.symbol
+                    );
+                }
+            }
+        }
+        Ok((submitted, warnings))
+    }
+
+    fn order_transport_mode(&self) -> &'static str {
+        self.ws_order.order_transport_mode()
+    }
+
+    fn ws_order_rtt_us(&self) -> f64 {
+        self.ws_order.ewma_rtt_us()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
     }
 }

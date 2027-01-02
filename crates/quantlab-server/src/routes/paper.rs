@@ -384,6 +384,19 @@ pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl 
             s.id, s.latency.p99_us
         ));
     }
+    out.push_str("# HELP quantlab_ws_order_rtt_us Persistent WebSocket order-entry EWMA round-trip latency in microseconds.\n");
+    out.push_str("# TYPE quantlab_ws_order_rtt_us gauge\n");
+    for s in &sessions {
+        let transport = if s.order_transport.is_empty() {
+            "unknown"
+        } else {
+            s.order_transport.as_str()
+        };
+        out.push_str(&format!(
+            "quantlab_ws_order_rtt_us{{session_id=\"{}\",transport=\"{}\"}} {:.2}\n",
+            s.id, transport, s.ws_order_rtt_us
+        ));
+    }
     out.push_str("# HELP quantlab_ws_reconnects_total Total tracked broker reconnect events.\n");
     out.push_str("# TYPE quantlab_ws_reconnects_total counter\n");
     for s in &sessions {

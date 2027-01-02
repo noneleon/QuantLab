@@ -2222,10 +2222,15 @@ fn submit_and_notify(
                 .taker_fee_bps
                 .or(matcher.config.taker_fee_bps)
                 .unwrap_or(matcher.config.fee_bps);
+            let maker_bps = props
+                .maker_fee_bps
+                .or(matcher.config.maker_fee_bps)
+                .unwrap_or(matcher.config.fee_bps);
             let ob = books.get(qkey);
             candidates.push(crate::brokers::multi_venue::SmartVenueCandidate {
                 alias: alias.clone(),
                 taker_fee_bps: fee_bps,
+                maker_fee_bps: maker_bps,
                 lot_size: props.lot_size,
                 min_qty: props.min_order_qty,
                 orderbook: ob,
@@ -2233,13 +2238,24 @@ fn submit_and_notify(
             });
         }
         if !candidates.is_empty() {
-            let slices = crate::brokers::multi_venue::plan_smart_order_slices(
-                order_req.side,
-                order_req.order_type,
-                order_req.quantity,
-                order_req.limit_price,
-                &candidates,
-            );
+            let is_passive = order_req.smart_routing_style
+                == quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+            let slices = if is_passive {
+                crate::brokers::multi_venue::plan_smart_passive_maker_slices(
+                    order_req.side,
+                    order_req.quantity,
+                    order_req.limit_price,
+                    &candidates,
+                )
+            } else {
+                crate::brokers::multi_venue::plan_smart_order_slices(
+                    order_req.side,
+                    order_req.order_type,
+                    order_req.quantity,
+                    order_req.limit_price,
+                    &candidates,
+                )
+            };
             if !slices.is_empty() {
                 let ref_px_parent = last_prices
                     .get(&synth_ticks[0].1.symbol)
@@ -2277,7 +2293,11 @@ fn submit_and_notify(
                     child.symbol = format!("{base_sym}@{}", sl.alias.to_uppercase());
                     child.venue = Some(sl.alias);
                     child.quantity = sl.quantity;
-                    if matches!(child.order_type, quantlab_core::OrderType::Limit) {
+                    if sl.post_only || is_passive {
+                        child.order_type = quantlab_core::OrderType::Limit;
+                        child.limit_price = sl.limit_price.or(order_req.limit_price);
+                        child.post_only = true;
+                    } else if matches!(child.order_type, quantlab_core::OrderType::Limit) {
                         child.limit_price = sl.limit_price;
                     }
                     let cid = submit_and_notify(

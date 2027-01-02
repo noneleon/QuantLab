@@ -1293,6 +1293,54 @@ impl ScriptContext {
         });
     }
 
+    fn smart_maker_buy(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), OrderSide::Buy, OrderType::Limit, qty);
+        if limit_price.is_finite() && limit_price > 0.0 {
+            req.limit_price = Some(limit_price);
+        }
+        req.post_only = true;
+        req.venue = Some("SMART".into());
+        req.smart_routing_style = quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+        req.tag = "smart-maker".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_maker_sell(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req = OrderRequest::simple(
+            symbol.to_uppercase(),
+            OrderSide::Sell,
+            OrderType::Limit,
+            qty,
+        );
+        if limit_price.is_finite() && limit_price > 0.0 {
+            req.limit_price = Some(limit_price);
+        }
+        req.post_only = true;
+        req.venue = Some("SMART".into());
+        req.smart_routing_style = quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+        req.tag = "smart-maker".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_maker_limit_order(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty > 1e-12 {
+            self.smart_maker_buy(symbol, qty, limit_price);
+        } else if qty < -1e-12 {
+            self.smart_maker_sell(symbol, qty.abs(), limit_price);
+        }
+    }
+
     fn quote_two_sided(
         &mut self,
         symbol: ImmutableString,
@@ -1477,6 +1525,118 @@ impl ScriptContext {
                     seed: None,
                     venue: None,
                     tag: "rhai-iceberg".into(),
+                },
+            },
+        });
+    }
+
+    fn algo_is(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        slice_count: i64,
+        risk_aversion: f64,
+        temp_impact_bps: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::ImplementationShortfall {
+                        duration_secs: duration_secs.max(0) as u64,
+                        slice_count: slice_count.clamp(1, 500) as usize,
+                        risk_aversion: risk_aversion.max(0.0),
+                        temp_impact_bps: temp_impact_bps.max(0.01),
+                        perm_impact_bps: 0.0,
+                        volatility_ann: None,
+                        adaptive_recompute: true,
+                    },
+                    seed: None,
+                    venue: None,
+                    tag: "rhai-is".into(),
+                },
+            },
+        });
+    }
+
+    fn algo_is_opts(&mut self, symbol: ImmutableString, qty: f64, opts: rhai::Map) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let get_f64 = |k: &str| -> Option<f64> {
+            opts.get(k).and_then(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+            })
+        };
+        let duration_secs = opts
+            .get("duration_secs")
+            .and_then(|v| v.as_int().ok())
+            .unwrap_or(60)
+            .max(0) as u64;
+        let slice_count = opts
+            .get("slice_count")
+            .and_then(|v| v.as_int().ok())
+            .unwrap_or(6)
+            .clamp(1, 500) as usize;
+        let risk_aversion = get_f64("risk_aversion").unwrap_or(1.0).max(0.0);
+        let temp_impact_bps = get_f64("temp_impact_bps").unwrap_or(5.0).max(0.01);
+        let perm_impact_bps = get_f64("perm_impact_bps").unwrap_or(0.0).max(0.0);
+        let volatility_ann = get_f64("volatility_ann").filter(|v| v.is_finite() && *v > 0.0);
+        let adaptive_recompute = opts
+            .get("adaptive_recompute")
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or(true);
+        let limit_price = get_f64("limit_price").filter(|p| p.is_finite() && *p > 0.0);
+        let venue = opts
+            .get("venue")
+            .and_then(|v| v.clone().into_string().ok())
+            .filter(|s| !s.trim().is_empty());
+        let tag = opts
+            .get("tag")
+            .and_then(|v| v.clone().into_string().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "rhai-is".into());
+
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price,
+                    params: quantlab_core::AlgoParams::ImplementationShortfall {
+                        duration_secs,
+                        slice_count,
+                        risk_aversion,
+                        temp_impact_bps,
+                        perm_impact_bps,
+                        volatility_ann,
+                        adaptive_recompute,
+                    },
+                    seed: None,
+                    venue,
+                    tag,
                 },
             },
         });
@@ -2096,11 +2256,21 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("smart_buy", ScriptContext::smart_buy)
         .register_fn("smart_sell", ScriptContext::smart_sell)
         .register_fn("smart_limit_order", ScriptContext::smart_limit_order)
+        .register_fn("smart_maker_buy", ScriptContext::smart_maker_buy)
+        .register_fn("smart_maker_sell", ScriptContext::smart_maker_sell)
+        .register_fn(
+            "smart_maker_limit_order",
+            ScriptContext::smart_maker_limit_order,
+        )
         .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
         .register_fn("twap_order", ScriptContext::twap_order)
         .register_fn("vwap_order", ScriptContext::vwap_order)
         .register_fn("pov_order", ScriptContext::pov_order)
         .register_fn("iceberg_order", ScriptContext::iceberg_order)
+        .register_fn("algo_is", ScriptContext::algo_is)
+        .register_fn("algo_is", ScriptContext::algo_is_opts)
+        .register_fn("is_order", ScriptContext::algo_is)
+        .register_fn("is_order", ScriptContext::algo_is_opts)
         .register_fn("cancel_algo", ScriptContext::cancel_algo)
         .register_fn("set_option_filter", ScriptContext::set_option_filter)
         .register_fn("portfolio_delta", ScriptContext::portfolio_delta)

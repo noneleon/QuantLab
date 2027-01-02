@@ -283,6 +283,26 @@ impl OrderStatus {
     }
 }
 
+/// Execution style for cross-exchange `venue = "SMART"` order routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartRoutingStyle {
+    #[default]
+    AggressiveSweep,
+    PassiveMakerFirst,
+}
+
+impl SmartRoutingStyle {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "passive" | "passive_maker" | "passive_maker_first" | "maker" | "post_only" => {
+                Self::PassiveMakerFirst
+            }
+            _ => Self::AggressiveSweep,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderRequest {
     #[serde(default)]
@@ -320,6 +340,9 @@ pub struct OrderRequest {
     /// Optional venue alias/qualifier for multi-venue execution routing (e.g. `binance_futures`).
     #[serde(default)]
     pub venue: Option<String>,
+    /// Execution style when `venue` is `"SMART"` (`AggressiveSweep` vs `PassiveMakerFirst`).
+    #[serde(default)]
+    pub smart_routing_style: SmartRoutingStyle,
     #[serde(default)]
     pub tag: String,
 }
@@ -360,6 +383,7 @@ impl OrderRequest {
             parent_algo_id: None,
             extended_hours: false,
             venue: parsed_venue,
+            smart_routing_style: SmartRoutingStyle::AggressiveSweep,
             tag: String::new(),
         }
     }
@@ -731,6 +755,9 @@ pub struct ExecutionConfig {
     /// Autonomous engine-level Delta/Beta auto-hedger configuration.
     #[serde(default)]
     pub auto_hedge: AutoHedgeConfig,
+    /// Optional exchange-side Dead-Man's Switch (cancel-on-disconnect) timeout in seconds.
+    #[serde(default)]
+    pub cancel_on_disconnect_timeout_secs: Option<u64>,
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
@@ -887,6 +914,7 @@ impl Default for ExecutionConfig {
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             auto_hedge: AutoHedgeConfig::default(),
+            cancel_on_disconnect_timeout_secs: None,
             start_ts_ns: None,
             end_ts_ns: None,
             max_events: None,

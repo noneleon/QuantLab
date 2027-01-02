@@ -21,6 +21,10 @@ pub struct LatencyReport {
     pub p999_us: f64,
     pub max_us: f64,
     pub sub_ms_pct: f64,
+    #[serde(default)]
+    pub ws_order_rtt_us: f64,
+    #[serde(default)]
+    pub order_transport: String,
     pub buckets: Vec<LatencyBucket>,
 }
 
@@ -148,6 +152,8 @@ impl LatencyTracker {
                     count: self.bucket_counts[i],
                 })
                 .collect(),
+            ws_order_rtt_us: 0.0,
+            order_transport: String::new(),
         }
     }
 }

@@ -892,6 +892,7 @@ class QCAlgorithm:
         extended_hours: bool = False,
         tag: str = "",
         venue: str | None = None,
+        smart_style: str | None = None,
     ) -> None:
         qty = float(quantity)
         if abs(qty) <= 1e-12:
@@ -913,6 +914,8 @@ class QCAlgorithm:
         }
         if venue is not None and str(venue).strip():
             req["venue"] = str(venue).strip()
+        if smart_style is not None and str(smart_style).strip():
+            req["smart_routing_style"] = str(smart_style).strip()
         self._actions.append(
             {
                 "action": "submit_order",
@@ -963,6 +966,7 @@ class QCAlgorithm:
         tag: str = "",
         extended_hours: bool = False,
         venue: str | None = None,
+        smart_style: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -972,6 +976,25 @@ class QCAlgorithm:
             extended_hours=extended_hours,
             tag=tag,
             venue=venue,
+            smart_style=smart_style,
+        )
+
+    def smart_maker_order(
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float | None = None,
+        tag: str = "smart-maker",
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price) if limit_price is not None else None,
+            post_only=True,
+            tag=tag,
+            venue="SMART",
+            smart_style="passive_maker_first",
         )
 
     def post_only_limit(
@@ -1188,6 +1211,50 @@ class QCAlgorithm:
                 },
             }
         )
+
+    def is_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 120,
+        slice_count: int = 8,
+        risk_aversion: float = 1.0,
+        temp_impact_bps: float = 5.0,
+        perm_impact_bps: float = 0.0,
+        volatility_ann: float | None = None,
+        adaptive_recompute: bool = True,
+        limit_price: float | None = None,
+        venue: str | None = None,
+        seed: int | None = None,
+        tag: str = "py-is",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        spec: dict[str, Any] = {
+            "symbol": str(symbol).upper(),
+            "side": "buy" if quantity > 0 else "sell",
+            "total_quantity": abs(float(quantity)),
+            "limit_price": float(limit_price) if limit_price is not None else None,
+            "seed": int(seed) if seed is not None else None,
+            "tag": str(tag),
+            "params": {
+                "algo": "implementation_shortfall",
+                "duration_secs": max(0, int(duration_secs)),
+                "slice_count": max(1, min(500, int(slice_count))),
+                "risk_aversion": max(0.0, float(risk_aversion)),
+                "temp_impact_bps": max(0.01, float(temp_impact_bps)),
+                "perm_impact_bps": max(0.0, float(perm_impact_bps)),
+                "volatility_ann": (
+                    float(volatility_ann)
+                    if (volatility_ann is not None and float(volatility_ann) > 0)
+                    else None
+                ),
+                "adaptive_recompute": bool(adaptive_recompute),
+            },
+        }
+        if venue is not None and str(venue).strip():
+            spec["venue"] = str(venue).strip()
+        self._actions.append({"action": "submit_algo_order", "spec": spec})
 
     def cancel_algo(self, parent_id: str) -> None:
         self._actions.append({"action": "cancel_algo_order", "parent_id": str(parent_id)})

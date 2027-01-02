@@ -12,6 +12,9 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::brokers::ws_order::{
+    is_loopback_http_url, is_loopback_ws_url, WsOrderChannel, WsRpcError,
+};
 use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
@@ -293,6 +296,8 @@ pub struct OkxAdapter {
     event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
     ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     ws_task: Option<tokio::task::JoinHandle<()>>,
+    ws_order: WsOrderChannel,
+    cancel_on_disconnect_timeout_secs: Option<u64>,
 }
 
 impl Drop for OkxAdapter {
@@ -332,12 +337,23 @@ impl OkxAdapter {
             event_rx: None,
             ws_stop_tx: None,
             ws_task: None,
+            ws_order: WsOrderChannel::default(),
+            cancel_on_disconnect_timeout_secs: None,
         })
     }
 
     pub fn with_ws_url(mut self, ws_url: String) -> Self {
         self.ws_url = ws_url;
         self
+    }
+
+    pub fn with_cancel_on_disconnect(mut self, timeout_secs: Option<u64>) -> Self {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn ws_order_channel(&self) -> &WsOrderChannel {
+        &self.ws_order
     }
 
     fn is_demo(&self) -> bool {
@@ -351,6 +367,34 @@ impl OkxAdapter {
         if let Some(h) = self.ws_task.take() {
             h.abort();
         }
+        self.ws_order.mark_disconnected("OKX private WS stopped");
+    }
+
+    async fn ws_or_rest_trade(
+        &self,
+        ws_op: &str,
+        rest_path: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        if self.venue.is_live() && !self.arm_live_trading {
+            bail!("Live trading on {} is not armed", self.venue.label());
+        }
+        if self.ws_order.is_ready() {
+            let req_id = self.ws_order.next_string_id("okx");
+            let frame = json!({
+                "id": req_id,
+                "op": ws_op,
+                "args": [payload.clone()],
+            });
+            match self.ws_order.request_json(req_id, frame).await {
+                Ok(val) => return Ok(val),
+                Err(WsRpcError::Rejected(msg)) => bail!("{msg}"),
+                Err(WsRpcError::Transport(_)) => {
+                    self.ws_order.record_rest_fallback();
+                }
+            }
+        }
+        self.signed_call("POST", rest_path, Some(payload)).await
     }
 
     fn spawn_private_ws(&mut self) {
@@ -359,11 +403,16 @@ impl OkxAdapter {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         self.event_rx = Some(ev_rx);
         self.ws_stop_tx = Some(stop_tx);
+        if is_loopback_http_url(&self.base_url) && !is_loopback_ws_url(&self.ws_url) {
+            return;
+        }
 
         let ws_url = self.ws_url.clone();
         let creds = self.creds.clone();
         let passphrase = self.passphrase.clone();
         let venue_label = self.venue.label().to_string();
+        let ws_order = self.ws_order.clone();
+        let dms_secs = self.cancel_on_disconnect_timeout_secs;
         self.ws_task = Some(tokio::spawn(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
@@ -377,6 +426,8 @@ impl OkxAdapter {
                     Ok((ws_stream, _)) => {
                         backoff = Duration::from_millis(250);
                         let (mut write, mut read) = ws_stream.split();
+                        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(256);
+                        ws_order.attach_outbound(out_tx);
                         let login =
                             build_okx_ws_login_frame(&creds, &passphrase, Utc::now().timestamp());
                         let _ = write.send(Message::Text(login.to_string().into())).await;
@@ -392,11 +443,27 @@ impl OkxAdapter {
                             tokio::select! {
                                 _ = stop_rx.changed() => {
                                     if *stop_rx.borrow() {
+                                        ws_order.mark_disconnected("OKX private WS stopped");
                                         return;
                                     }
                                 }
                                 _ = ping_iv.tick() => {
                                     if write.send(Message::Text("ping".into())).await.is_err() {
+                                        break;
+                                    }
+                                    if ws_order.is_ready() {
+                                        if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                                            let dms = json!({
+                                                "id": "dms-hb",
+                                                "op": "cancel-all-after",
+                                                "args": [{ "timeOut": secs.clamp(10, 120).to_string() }]
+                                            });
+                                            let _ = write.send(Message::Text(dms.to_string().into())).await;
+                                        }
+                                    }
+                                }
+                                Some(out_txt) = out_rx.recv() => {
+                                    if write.send(Message::Text(out_txt.into())).await.is_err() {
                                         break;
                                     }
                                 }
@@ -405,6 +472,31 @@ impl OkxAdapter {
                                         Some(Ok(Message::Text(txt))) => {
                                             if txt == "pong" {
                                                 continue;
+                                            }
+                                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                                if val.get("event").and_then(|x| x.as_str()) == Some("login") {
+                                                    if val.get("code").and_then(|c| c.as_str()).unwrap_or("0") == "0" {
+                                                        ws_order.mark_ready();
+                                                        if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                                                            let dms = json!({
+                                                                "id": "dms-init",
+                                                                "op": "cancel-all-after",
+                                                                "args": [{ "timeOut": secs.clamp(10, 120).to_string() }]
+                                                            });
+                                                            let _ = write.send(Message::Text(dms.to_string().into())).await;
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                                if val.get("op").and_then(|x| x.as_str()) == Some("cancel-all-after") {
+                                                    if val.get("code").and_then(|c| c.as_str()).unwrap_or("0") == "0" {
+                                                        ws_order.set_dms_armed(true);
+                                                    }
+                                                    continue;
+                                                }
+                                                if ws_order.try_resolve_response(&val) {
+                                                    continue;
+                                                }
                                             }
                                             for ev in parse_okx_ws_event(&txt) {
                                                 let _ = ev_tx.send(ev).await;
@@ -431,6 +523,7 @@ impl OkxAdapter {
                                 }
                             }
                         }
+                        ws_order.mark_disconnected("OKX private WS closed");
                     }
                     Err(err) => {
                         if !*stop_rx.borrow() {
@@ -692,9 +785,13 @@ impl BrokerAdapter for OkxAdapter {
                 path
             };
 
-        let val = self
-            .signed_call("POST", endpoint_path, Some(payload))
-            .await?;
+        let val = if endpoint_path == "/api/v5/trade/order" {
+            self.ws_or_rest_trade("order", endpoint_path, payload)
+                .await?
+        } else {
+            self.signed_call("POST", endpoint_path, Some(payload))
+                .await?
+        };
         let ex_id = val
             .pointer(id_pointer)
             .and_then(|x| x.as_str())
@@ -758,7 +855,7 @@ impl BrokerAdapter for OkxAdapter {
             payload["newSz"] = json!(qty.to_string());
         }
         let val = self
-            .signed_call("POST", "/api/v5/trade/amend-order", Some(payload))
+            .ws_or_rest_trade("amend-order", "/api/v5/trade/amend-order", payload)
             .await?;
         let new_ex = val
             .pointer("/data/0/ordId")
@@ -929,18 +1026,21 @@ impl BrokerAdapter for OkxAdapter {
             .get(order_id)
             .map(|o| o.symbol.clone())
             .ok_or_else(|| anyhow!("Unknown OKX order id: {order_id}"))?;
-        let (path, payload) = if order_id.starts_with("okx-algo-") {
-            (
+        if order_id.starts_with("okx-algo-") {
+            self.signed_call(
+                "POST",
                 "/api/v5/trade/cancel-algos",
-                json!([{ "instId": sym, "algoId": ex_id }]),
+                Some(json!([{ "instId": sym, "algoId": ex_id }])),
             )
+            .await?;
         } else {
-            (
+            self.ws_or_rest_trade(
+                "cancel-order",
                 "/api/v5/trade/cancel-order",
                 json!({ "instId": sym, "ordId": ex_id }),
             )
-        };
-        self.signed_call("POST", path, Some(payload)).await?;
+            .await?;
+        }
         self.open_orders.remove(order_id);
         self.active_quotes.retain(|_, v| v != order_id);
         Ok(())
@@ -1099,5 +1199,17 @@ impl BrokerAdapter for OkxAdapter {
             }
         }
         Ok((submitted, warnings))
+    }
+
+    fn order_transport_mode(&self) -> &'static str {
+        self.ws_order.order_transport_mode()
+    }
+
+    fn ws_order_rtt_us(&self) -> f64 {
+        self.ws_order.ewma_rtt_us()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
     }
 }

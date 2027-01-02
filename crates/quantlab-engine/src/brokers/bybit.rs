@@ -9,6 +9,9 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::brokers::ws_order::{
+    is_loopback_http_url, is_loopback_ws_url, WsOrderChannel, WsRpcError,
+};
 use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
@@ -286,6 +289,7 @@ pub struct BybitAdapter {
     creds: BrokerCredentials,
     base_url: String,
     ws_url: String,
+    trade_ws_url: Option<String>,
     arm_live_trading: bool,
     connected: bool,
     account_id: Option<String>,
@@ -294,6 +298,9 @@ pub struct BybitAdapter {
     event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
     ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     ws_task: Option<tokio::task::JoinHandle<()>>,
+    trade_ws_task: Option<tokio::task::JoinHandle<()>>,
+    ws_order: WsOrderChannel,
+    cancel_on_disconnect_timeout_secs: Option<u64>,
     category: &'static str,
 }
 
@@ -315,6 +322,7 @@ impl BybitAdapter {
             creds,
             base_url: base_url.trim_end_matches('/').to_string(),
             ws_url: venue.default_ws_url().to_string(),
+            trade_ws_url: None,
             arm_live_trading,
             connected: false,
             account_id: None,
@@ -323,6 +331,9 @@ impl BybitAdapter {
             event_rx: None,
             ws_stop_tx: None,
             ws_task: None,
+            trade_ws_task: None,
+            ws_order: WsOrderChannel::default(),
+            cancel_on_disconnect_timeout_secs: None,
             category: "linear",
         }
     }
@@ -332,6 +343,20 @@ impl BybitAdapter {
         self
     }
 
+    pub fn with_trade_ws_url(mut self, trade_ws_url: String) -> Self {
+        self.trade_ws_url = Some(trade_ws_url);
+        self
+    }
+
+    pub fn with_cancel_on_disconnect(mut self, timeout_secs: Option<u64>) -> Self {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn ws_order_channel(&self) -> &WsOrderChannel {
+        &self.ws_order
+    }
+
     fn stop_ws_task(&mut self) {
         if let Some(tx) = self.ws_stop_tx.take() {
             let _ = tx.send(true);
@@ -339,6 +364,140 @@ impl BybitAdapter {
         if let Some(h) = self.ws_task.take() {
             h.abort();
         }
+        if let Some(h) = self.trade_ws_task.take() {
+            h.abort();
+        }
+        self.ws_order.mark_disconnected("Bybit WS tasks stopped");
+    }
+
+    async fn ws_or_rest_trade(
+        &self,
+        ws_op: &str,
+        rest_path: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        if self.venue.is_live() && !self.arm_live_trading {
+            bail!("Live trading on {} is not armed", self.venue.label());
+        }
+        if self.ws_order.is_ready() {
+            let req_id = self.ws_order.next_string_id("byb");
+            let frame = json!({
+                "reqId": req_id,
+                "header": {
+                    "X-BAPI-TIMESTAMP": ts_ms(),
+                    "X-BAPI-RECV-WINDOW": RECV_WINDOW,
+                },
+                "op": ws_op,
+                "args": [payload.clone()],
+            });
+            match self.ws_order.request_json(req_id, frame).await {
+                Ok(val) => return Ok(val),
+                Err(WsRpcError::Rejected(msg)) => bail!("{msg}"),
+                Err(WsRpcError::Transport(_)) => {
+                    self.ws_order.record_rest_fallback();
+                }
+            }
+        }
+        self.signed_call("POST", rest_path, "", Some(payload)).await
+    }
+
+    fn spawn_trade_ws_task(
+        &mut self,
+        trade_url: String,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let creds = self.creds.clone();
+        let ws_order = self.ws_order.clone();
+        let dms_secs = self.cancel_on_disconnect_timeout_secs;
+        self.trade_ws_task = Some(tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&trade_url).await {
+                    backoff = Duration::from_millis(250);
+                    let (mut write, mut read) = ws_stream.split();
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(256);
+                    ws_order.attach_outbound(out_tx);
+                    let auth = build_bybit_ws_auth_frame(&creds, ts_ms_u64() + 10_000);
+                    if write
+                        .send(Message::Text(auth.to_string().into()))
+                        .await
+                        .is_ok()
+                    {
+                        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                        ping_iv.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        ws_order.mark_disconnected("Bybit trade WS stopped");
+                                        return;
+                                    }
+                                }
+                                _ = ping_iv.tick() => {
+                                    if write.send(Message::Text(r#"{"op":"ping"}"#.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(out_txt) = out_rx.recv() => {
+                                    if write.send(Message::Text(out_txt.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    let Some(Ok(Message::Text(txt))) = msg else {
+                                        if matches!(msg, Some(Ok(Message::Close(_))) | Some(Err(_)) | None) {
+                                            break;
+                                        }
+                                        continue;
+                                    };
+                                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                        let op = val.get("op").and_then(|x| x.as_str()).unwrap_or("");
+                                        if op == "auth" {
+                                            let ok = val.get("retCode").and_then(|c| c.as_i64()) == Some(0)
+                                                || val.get("success").and_then(|b| b.as_bool()) == Some(true);
+                                            if ok {
+                                                ws_order.mark_ready();
+                                                if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                                                    let dcp = json!({
+                                                        "reqId": "dcp-init",
+                                                        "op": "dcp",
+                                                        "args": [secs.clamp(3, 300)]
+                                                    });
+                                                    let _ = write.send(Message::Text(dcp.to_string().into())).await;
+                                                }
+                                            }
+                                            continue;
+                                        } else if op == "dcp" {
+                                            if val.get("retCode").and_then(|c| c.as_i64()).unwrap_or(0) == 0 {
+                                                ws_order.set_dms_armed(true);
+                                            }
+                                            continue;
+                                        }
+                                        let _ = ws_order.try_resolve_response(&val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ws_order.mark_disconnected("Bybit trade WS closed");
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }));
     }
 
     fn spawn_private_ws(&mut self) {
@@ -348,9 +507,28 @@ impl BybitAdapter {
         self.event_rx = Some(ev_rx);
         self.ws_stop_tx = Some(stop_tx);
 
+        let base_is_loopback = is_loopback_http_url(&self.base_url);
+        let ws_is_loopback = is_loopback_ws_url(&self.ws_url);
+        let resolved_trade_ws = self.trade_ws_url.clone().or_else(|| {
+            if self.ws_url.contains("/v5/private") && (!base_is_loopback || ws_is_loopback) {
+                Some(self.ws_url.replace("/v5/private", "/v5/trade"))
+            } else {
+                None
+            }
+        });
+        let multiplex_on_private = resolved_trade_ws.is_none();
+        if let Some(t_url) = resolved_trade_ws {
+            self.spawn_trade_ws_task(t_url, stop_rx.clone());
+        }
+        if base_is_loopback && !ws_is_loopback {
+            return;
+        }
+
         let ws_url = self.ws_url.clone();
         let creds = self.creds.clone();
         let venue_label = self.venue.label().to_string();
+        let ws_order = self.ws_order.clone();
+        let dms_secs = self.cancel_on_disconnect_timeout_secs;
         self.ws_task = Some(tokio::spawn(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
@@ -364,6 +542,10 @@ impl BybitAdapter {
                     Ok((ws_stream, _)) => {
                         backoff = Duration::from_millis(250);
                         let (mut write, mut read) = ws_stream.split();
+                        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(256);
+                        if multiplex_on_private {
+                            ws_order.attach_outbound(out_tx);
+                        }
                         let auth = build_bybit_ws_auth_frame(&creds, ts_ms_u64() + 10_000);
                         let _ = write.send(Message::Text(auth.to_string().into())).await;
                         let sub = json!({ "op": "subscribe", "args": ["order", "execution"] });
@@ -375,6 +557,9 @@ impl BybitAdapter {
                             tokio::select! {
                                 _ = stop_rx.changed() => {
                                     if *stop_rx.borrow() {
+                                        if multiplex_on_private {
+                                            ws_order.mark_disconnected("Bybit private WS stopped");
+                                        }
                                         return;
                                     }
                                 }
@@ -383,9 +568,43 @@ impl BybitAdapter {
                                         break;
                                     }
                                 }
+                                Some(out_txt) = out_rx.recv(), if multiplex_on_private => {
+                                    if write.send(Message::Text(out_txt.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(txt))) => {
+                                            if multiplex_on_private {
+                                                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                                    let op = val.get("op").and_then(|x| x.as_str()).unwrap_or("");
+                                                    if op == "auth" {
+                                                        let ok = val.get("retCode").and_then(|c| c.as_i64()) == Some(0)
+                                                            || val.get("success").and_then(|b| b.as_bool()) == Some(true);
+                                                        if ok {
+                                                            ws_order.mark_ready();
+                                                            if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                                                                let dcp = json!({
+                                                                    "reqId": "dcp-init",
+                                                                    "op": "dcp",
+                                                                    "args": [secs.clamp(3, 300)]
+                                                                });
+                                                                let _ = write.send(Message::Text(dcp.to_string().into())).await;
+                                                            }
+                                                        }
+                                                        continue;
+                                                    } else if op == "dcp" {
+                                                        if val.get("retCode").and_then(|c| c.as_i64()).unwrap_or(0) == 0 {
+                                                            ws_order.set_dms_armed(true);
+                                                        }
+                                                        continue;
+                                                    }
+                                                    if ws_order.try_resolve_response(&val) {
+                                                        continue;
+                                                    }
+                                                }
+                                            }
                                             for ev in parse_bybit_ws_event(&txt) {
                                                 let _ = ev_tx.send(ev).await;
                                             }
@@ -410,6 +629,9 @@ impl BybitAdapter {
                                     }
                                 }
                             }
+                        }
+                        if multiplex_on_private {
+                            ws_order.mark_disconnected("Bybit private WS closed");
                         }
                     }
                     Err(err) => {
@@ -659,10 +881,11 @@ impl BrokerAdapter for BybitAdapter {
             }
         }
         let val = self
-            .signed_call("POST", "/v5/order/create", "", Some(payload))
+            .ws_or_rest_trade("order.create", "/v5/order/create", payload)
             .await?;
         let ex_id = val
-            .pointer("/result/orderId")
+            .pointer("/data/orderId")
+            .or_else(|| val.pointer("/result/orderId"))
             .and_then(|x| x.as_str())
             .unwrap_or("unknown");
         let ts = now_ns();
@@ -713,8 +936,9 @@ impl BrokerAdapter for BybitAdapter {
             .get(order_id)
             .cloned()
             .ok_or_else(|| anyhow!("Bybit order not found in open orders cache: {order_id}"))?;
+        let cat = infer_bybit_category(&existing.symbol, self.category);
         let mut payload = json!({
-            "category": self.category,
+            "category": cat,
             "symbol": existing.symbol,
             "orderId": ex_id,
         });
@@ -725,10 +949,11 @@ impl BrokerAdapter for BybitAdapter {
             payload["qty"] = json!(qty.to_string());
         }
         let val = self
-            .signed_call("POST", "/v5/order/amend", "", Some(payload))
+            .ws_or_rest_trade("order.amend", "/v5/order/amend", payload)
             .await?;
         let new_ex = val
-            .pointer("/result/orderId")
+            .pointer("/data/orderId")
+            .or_else(|| val.pointer("/result/orderId"))
             .and_then(|x| x.as_str())
             .unwrap_or(ex_id);
         let mut updated = existing;
@@ -899,7 +1124,7 @@ impl BrokerAdapter for BybitAdapter {
             "symbol": sym,
             "orderId": ex_id,
         });
-        self.signed_call("POST", "/v5/order/cancel", "", Some(payload))
+        self.ws_or_rest_trade("order.cancel", "/v5/order/cancel", payload)
             .await?;
         self.open_orders.remove(order_id);
         self.active_quotes.retain(|_, v| v != order_id);
@@ -1102,5 +1327,17 @@ impl BrokerAdapter for BybitAdapter {
             }
         }
         Ok((submitted, warnings))
+    }
+
+    fn order_transport_mode(&self) -> &'static str {
+        self.ws_order.order_transport_mode()
+    }
+
+    fn ws_order_rtt_us(&self) -> f64 {
+        self.ws_order.ewma_rtt_us()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        self.cancel_on_disconnect_timeout_secs = timeout_secs;
     }
 }

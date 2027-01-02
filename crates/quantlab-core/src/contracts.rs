@@ -98,6 +98,9 @@ pub struct SymbolProperties {
     /// Optional per-symbol/venue taker fee rate override (in bps) used by `SmartOrderRouter`.
     #[serde(default)]
     pub taker_fee_bps: Option<f64>,
+    /// Optional per-symbol/venue maker fee/rebate rate override (in bps, negative = rebate) used by `SmartOrderRouter`.
+    #[serde(default)]
+    pub maker_fee_bps: Option<f64>,
 }
 
 /// Official HKEX Part A dynamic spread table (minimum price fluctuation in HKD).
@@ -153,6 +156,7 @@ impl Default for SymbolProperties {
             use_hkex_tick_table: false,
             daily_price_limit_pct: None,
             taker_fee_bps: None,
+            maker_fee_bps: None,
         }
     }
 }

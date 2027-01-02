@@ -37,16 +37,198 @@ pub struct SmartRouteSlice {
     pub quantity: f64,
     pub limit_price: Option<f64>,
     pub effective_price: f64,
+    pub post_only: bool,
 }
 
-/// Per-venue liquidity & fee descriptor fed into `plan_smart_order_slices`.
+/// Per-venue liquidity & fee descriptor fed into `plan_smart_order_slices` and `plan_smart_passive_maker_slices`.
 pub struct SmartVenueCandidate<'a> {
     pub alias: String,
     pub taker_fee_bps: f64,
+    pub maker_fee_bps: f64,
     pub lot_size: f64,
     pub min_qty: f64,
     pub orderbook: Option<&'a OrderBookSnapshot>,
     pub tick: Option<&'a Tick>,
+}
+
+/// Computes passive post-only maker slices ranking venues by net maker rebate/fee and shallowest L1 queue depth.
+pub fn plan_smart_passive_maker_slices(
+    side: quantlab_core::OrderSide,
+    total_qty: f64,
+    limit_price: Option<f64>,
+    venue_books: &[SmartVenueCandidate<'_>],
+) -> Vec<SmartRouteSlice> {
+    if total_qty <= 1e-12 || venue_books.is_empty() {
+        return Vec::new();
+    }
+    struct MakerCand<'a> {
+        alias: &'a str,
+        post_px: f64,
+        eff_px: f64,
+        score_px: f64,
+        queue_sz: f64,
+        lot_size: f64,
+        min_qty: f64,
+    }
+    let mut cands: Vec<MakerCand<'_>> = Vec::with_capacity(venue_books.len());
+    for cand in venue_books {
+        let (touch_px, opp_px, queue_sz) = if let Some(ob) = cand.orderbook {
+            match side {
+                quantlab_core::OrderSide::Buy => (
+                    ob.bids.first().map(|l| l.price).unwrap_or(0.0),
+                    ob.asks.first().map(|l| l.price).unwrap_or(0.0),
+                    ob.bids.first().map(|l| l.size).unwrap_or(1.0),
+                ),
+                quantlab_core::OrderSide::Sell => (
+                    ob.asks.first().map(|l| l.price).unwrap_or(0.0),
+                    ob.bids.first().map(|l| l.price).unwrap_or(0.0),
+                    ob.asks.first().map(|l| l.size).unwrap_or(1.0),
+                ),
+            }
+        } else if let Some(t) = cand.tick {
+            match side {
+                quantlab_core::OrderSide::Buy => (
+                    if t.bid > 0.0 { t.bid } else { t.price },
+                    if t.ask > 0.0 { t.ask } else { 0.0 },
+                    t.bid_size.max(0.1),
+                ),
+                quantlab_core::OrderSide::Sell => (
+                    if t.ask > 0.0 { t.ask } else { t.price },
+                    if t.bid > 0.0 { t.bid } else { 0.0 },
+                    t.ask_size.max(0.1),
+                ),
+            }
+        } else {
+            continue;
+        };
+        if touch_px <= 0.0 || !touch_px.is_finite() {
+            continue;
+        }
+        let mut post_px = match (limit_price.filter(|p| *p > 0.0), side) {
+            (Some(lp), quantlab_core::OrderSide::Buy) => touch_px.min(lp),
+            (Some(lp), quantlab_core::OrderSide::Sell) => touch_px.max(lp),
+            (None, _) => touch_px,
+        };
+        // Guarantee non-crossing passive price relative to opposite touch.
+        if opp_px > 0.0 {
+            match side {
+                quantlab_core::OrderSide::Buy if post_px >= opp_px => {
+                    post_px = opp_px * (1.0 - 1e-5);
+                }
+                quantlab_core::OrderSide::Sell if post_px <= opp_px => {
+                    post_px = opp_px * (1.0 + 1e-5);
+                }
+                _ => {}
+            }
+        }
+        let fee_mult = match side {
+            quantlab_core::OrderSide::Buy => 1.0 + cand.maker_fee_bps * 1e-4,
+            quantlab_core::OrderSide::Sell => 1.0 - cand.maker_fee_bps * 1e-4,
+        };
+        let eff_px = post_px * fee_mult;
+        // Tie-break / penalize deeper L1 queues (~0.20 bps per order-multiple of resting L1 depth ahead).
+        let q_ratio = (queue_sz.max(0.0) / total_qty.max(1e-6)).min(15.0);
+        let queue_penalty = post_px * (q_ratio * 0.20 * 1e-4);
+        let score_px = match side {
+            quantlab_core::OrderSide::Buy => eff_px + queue_penalty,
+            quantlab_core::OrderSide::Sell => eff_px - queue_penalty,
+        };
+        cands.push(MakerCand {
+            alias: cand.alias.as_str(),
+            post_px,
+            eff_px,
+            score_px,
+            queue_sz: queue_sz.max(1e-6),
+            lot_size: cand.lot_size,
+            min_qty: cand.min_qty,
+        });
+    }
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    cands.sort_by(|a, b| match side {
+        quantlab_core::OrderSide::Buy => a
+            .score_px
+            .partial_cmp(&b.score_px)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        quantlab_core::OrderSide::Sell => b
+            .score_px
+            .partial_cmp(&a.score_px)
+            .unwrap_or(std::cmp::Ordering::Equal),
+    });
+
+    // Allocate to the best maker-rebate + shallowest-queue venue(s).
+    // When multiple venues are within 0.35 bps of the leader's net score, split inversely to L1 queue depth.
+    let best_score = cands[0].score_px;
+    let close_band = cands[0].post_px * (0.35 * 1e-4);
+    let active_group: Vec<&MakerCand<'_>> = cands
+        .iter()
+        .filter(|c| (c.score_px - best_score).abs() <= close_band)
+        .collect();
+    let inv_q_sum: f64 = active_group
+        .iter()
+        .map(|c| 1.0 / (1.0 + c.queue_sz))
+        .sum::<f64>()
+        .max(1e-12);
+
+    let mut out = Vec::new();
+    let mut remaining = total_qty;
+    for (idx, c) in active_group.iter().enumerate() {
+        if remaining <= 1e-12 {
+            break;
+        }
+        let raw_alloc = if idx + 1 == active_group.len() {
+            remaining
+        } else {
+            let w = (1.0 / (1.0 + c.queue_sz)) / inv_q_sum;
+            (total_qty * w).min(remaining)
+        };
+        let mut q = if c.lot_size > 0.0 {
+            (raw_alloc / c.lot_size).floor() * c.lot_size
+        } else {
+            raw_alloc
+        };
+        if q <= 1e-12 || (c.min_qty > 0.0 && q + 1e-12 < c.min_qty) {
+            if idx + 1 == active_group.len() && remaining >= c.min_qty {
+                q = if c.lot_size > 0.0 {
+                    (remaining / c.lot_size).floor() * c.lot_size
+                } else {
+                    remaining
+                };
+            } else {
+                continue;
+            }
+        }
+        if q <= 1e-12 {
+            continue;
+        }
+        remaining = (remaining - q).max(0.0);
+        out.push(SmartRouteSlice {
+            alias: c.alias.to_string(),
+            quantity: q,
+            limit_price: Some(c.post_px),
+            effective_price: c.eff_px,
+            post_only: true,
+        });
+    }
+    if out.is_empty() {
+        let leader = &cands[0];
+        let q = if leader.lot_size > 0.0 {
+            (total_qty / leader.lot_size).floor() * leader.lot_size
+        } else {
+            total_qty
+        };
+        if q > 1e-12 && (leader.min_qty <= 0.0 || q + 1e-12 >= leader.min_qty) {
+            out.push(SmartRouteSlice {
+                alias: leader.alias.to_string(),
+                quantity: q,
+                limit_price: Some(leader.post_px),
+                effective_price: leader.eff_px,
+                post_only: true,
+            });
+        }
+    }
+    out
 }
 
 /// Computes fee-adjusted L2 depth sweep slices across venues.
@@ -203,9 +385,23 @@ pub fn plan_smart_order_slices(
                 limit_price: matches!(order_type, quantlab_core::OrderType::Limit)
                     .then_some(limit_price.unwrap_or(worst_px)),
                 effective_price: eff_notional / qty.max(1e-12),
+                post_only: false,
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone)]
+struct PassiveSmartOrderState {
+    order_id: String,
+    alias: String,
+    base_symbol: String,
+    side: quantlab_core::OrderSide,
+    remaining_qty: f64,
+    posted_price: f64,
+    parent_limit: Option<f64>,
+    last_update_ts_ns: i64,
+    tag: String,
 }
 
 /// Unified multi-venue execution router implementing `BrokerAdapter` over `2+` concurrent venues
@@ -219,6 +415,10 @@ pub struct MultiVenueAdapter {
     last_ticks: HashMap<String, Tick>,
     venue_lot_sizes: HashMap<String, f64>,
     venue_min_qtys: HashMap<String, f64>,
+    passive_smart_orders: BTreeMap<String, PassiveSmartOrderState>,
+    passive_repeg_drift_bps: f64,
+    passive_repeg_timeout_ns: i64,
+    needs_passive_repeg: bool,
 }
 
 impl MultiVenueAdapter {
@@ -235,7 +435,16 @@ impl MultiVenueAdapter {
             last_ticks: HashMap::new(),
             venue_lot_sizes: HashMap::new(),
             venue_min_qtys: HashMap::new(),
+            passive_smart_orders: BTreeMap::new(),
+            passive_repeg_drift_bps: 1.0,
+            passive_repeg_timeout_ns: 5_000_000_000,
+            needs_passive_repeg: false,
         }
+    }
+
+    pub fn set_passive_repeg_policy(&mut self, drift_bps: f64, timeout: Duration) {
+        self.passive_repeg_drift_bps = drift_bps.max(0.05);
+        self.passive_repeg_timeout_ns = (timeout.as_nanos() as i64).max(1_000_000);
     }
 
     pub fn add_venue(&mut self, alias: impl Into<String>, adapter: Box<dyn BrokerAdapter>) {
@@ -331,19 +540,26 @@ impl MultiVenueAdapter {
             venue_books.push(SmartVenueCandidate {
                 alias: alias.clone(),
                 taker_fee_bps: adapter.effective_taker_fee_bps(),
+                maker_fee_bps: adapter.effective_maker_fee_bps(),
                 lot_size: lot,
                 min_qty: min_q,
                 orderbook: ob,
                 tick,
             });
         }
-        let slices = plan_smart_order_slices(
-            req.side,
-            req.order_type,
-            req.quantity,
-            req.limit_price,
-            &venue_books,
-        );
+        let is_passive =
+            req.smart_routing_style == quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+        let slices = if is_passive {
+            plan_smart_passive_maker_slices(req.side, req.quantity, req.limit_price, &venue_books)
+        } else {
+            plan_smart_order_slices(
+                req.side,
+                req.order_type,
+                req.quantity,
+                req.limit_price,
+                &venue_books,
+            )
+        };
         if !slices.is_empty() {
             return slices;
         }
@@ -353,7 +569,129 @@ impl MultiVenueAdapter {
             quantity: req.quantity,
             limit_price: req.limit_price,
             effective_price: 0.0,
+            post_only: is_passive || req.post_only,
         }]
+    }
+
+    /// Evaluates active `PassiveMakerFirst` child orders against updated cross-venue L1/L2 quotes
+    /// and timeouts, amending in-place on quote drift or migrating to a superior maker-rebate venue.
+    pub async fn repeg_passive_orders(&mut self, now_ts_ns: i64) -> Result<Vec<Order>> {
+        self.needs_passive_repeg = false;
+        if self.passive_smart_orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active_list: Vec<PassiveSmartOrderState> =
+            self.passive_smart_orders.values().cloned().collect();
+        let mut updated_orders = Vec::new();
+
+        for st in active_list {
+            if st.remaining_qty <= 1e-12 {
+                self.passive_smart_orders.remove(&st.order_id);
+                continue;
+            }
+            let mut probe = OrderRequest::simple(
+                st.base_symbol.clone(),
+                st.side,
+                quantlab_core::OrderType::Limit,
+                st.remaining_qty,
+            );
+            probe.limit_price = st.parent_limit;
+            probe.smart_routing_style = quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+            let slices = self.plan_smart_slices(&probe);
+            let Some(best) = slices.first() else {
+                continue;
+            };
+            let Some(target_px) = best.limit_price.filter(|p| *p > 0.0) else {
+                continue;
+            };
+            let drift_bps = if st.posted_price > 0.0 {
+                ((target_px - st.posted_price).abs() / st.posted_price) * 10_000.0
+            } else {
+                f64::INFINITY
+            };
+            let timed_out =
+                now_ts_ns.saturating_sub(st.last_update_ts_ns) >= self.passive_repeg_timeout_ns;
+            let venue_changed = best.alias != st.alias;
+            if drift_bps < self.passive_repeg_drift_bps && !venue_changed && !timed_out {
+                continue;
+            }
+            if !venue_changed && (target_px - st.posted_price).abs() <= 1e-12 {
+                if let Some(cur) = self.passive_smart_orders.get_mut(&st.order_id) {
+                    cur.last_update_ts_ns = now_ts_ns;
+                }
+                continue;
+            }
+
+            if !venue_changed {
+                if let Ok(amended) = self
+                    .amend_order(&st.order_id, Some(target_px), Some(st.remaining_qty))
+                    .await
+                {
+                    self.passive_smart_orders.remove(&st.order_id);
+                    if amended.status.is_open() {
+                        self.passive_smart_orders.insert(
+                            amended.id.clone(),
+                            PassiveSmartOrderState {
+                                order_id: amended.id.clone(),
+                                alias: st.alias,
+                                base_symbol: st.base_symbol,
+                                side: st.side,
+                                remaining_qty: (amended.quantity - amended.filled_qty).max(0.0),
+                                posted_price: amended.limit_price.unwrap_or(target_px),
+                                parent_limit: st.parent_limit,
+                                last_update_ts_ns: now_ts_ns,
+                                tag: st.tag,
+                            },
+                        );
+                    }
+                    self.event_queue
+                        .push_back(BrokerEvent::OrderUpdate(amended.clone()));
+                    updated_orders.push(amended);
+                }
+            } else if self.cancel_order(&st.order_id).await.is_ok() {
+                self.passive_smart_orders.remove(&st.order_id);
+                let mut mig = OrderRequest::simple(
+                    st.base_symbol.clone(),
+                    st.side,
+                    quantlab_core::OrderType::Limit,
+                    st.remaining_qty,
+                );
+                mig.limit_price = Some(target_px);
+                mig.post_only = true;
+                mig.venue = Some(best.alias.clone());
+                mig.tag = st.tag.clone();
+                let mig_res = if let Some(ad) = self.adapters.get_mut(&best.alias) {
+                    ad.submit_order(&mig, target_px).await
+                } else {
+                    Err(anyhow!("Missing venue '{}'", best.alias))
+                };
+                if let Ok(raw_ord) = mig_res {
+                    let ord = self.prefix_order(&best.alias, raw_ord);
+                    self.order_to_venue
+                        .insert(ord.id.clone(), best.alias.clone());
+                    if ord.status.is_open() {
+                        self.passive_smart_orders.insert(
+                            ord.id.clone(),
+                            PassiveSmartOrderState {
+                                order_id: ord.id.clone(),
+                                alias: best.alias.clone(),
+                                base_symbol: st.base_symbol,
+                                side: st.side,
+                                remaining_qty: (ord.quantity - ord.filled_qty).max(0.0),
+                                posted_price: ord.limit_price.unwrap_or(target_px),
+                                parent_limit: st.parent_limit,
+                                last_update_ts_ns: now_ts_ns,
+                                tag: st.tag,
+                            },
+                        );
+                    }
+                    self.event_queue
+                        .push_back(BrokerEvent::OrderUpdate(ord.clone()));
+                    updated_orders.push(ord);
+                }
+            }
+        }
+        Ok(updated_orders)
     }
 }
 
@@ -473,6 +811,8 @@ impl BrokerAdapter for MultiVenueAdapter {
         ref_price: f64,
     ) -> Result<Vec<Order>> {
         let (clean_sym, _) = parse_qualified_symbol(&req.symbol);
+        let is_passive =
+            req.smart_routing_style == quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
         let slices = self.plan_smart_slices(req);
         let mut placed = Vec::with_capacity(slices.len());
         let mut errs = Vec::new();
@@ -481,7 +821,11 @@ impl BrokerAdapter for MultiVenueAdapter {
             child.symbol = clean_sym.clone();
             child.quantity = slice.quantity;
             child.venue = Some(slice.alias.clone());
-            if matches!(child.order_type, quantlab_core::OrderType::Limit) {
+            if slice.post_only || is_passive {
+                child.order_type = quantlab_core::OrderType::Limit;
+                child.limit_price = slice.limit_price.or(req.limit_price);
+                child.post_only = true;
+            } else if matches!(child.order_type, quantlab_core::OrderType::Limit) {
                 child.limit_price = slice.limit_price;
             }
             let res = {
@@ -494,7 +838,26 @@ impl BrokerAdapter for MultiVenueAdapter {
             match res {
                 Ok(raw_ord) => {
                     let ord = self.prefix_order(&slice.alias, raw_ord);
-                    self.order_to_venue.insert(ord.id.clone(), slice.alias);
+                    self.order_to_venue
+                        .insert(ord.id.clone(), slice.alias.clone());
+                    if is_passive && ord.status.is_open() {
+                        let rem = (ord.quantity - ord.filled_qty).max(0.0);
+                        let px = ord.limit_price.or(slice.limit_price).unwrap_or(ref_price);
+                        self.passive_smart_orders.insert(
+                            ord.id.clone(),
+                            PassiveSmartOrderState {
+                                order_id: ord.id.clone(),
+                                alias: slice.alias,
+                                base_symbol: clean_sym.clone(),
+                                side: req.side,
+                                remaining_qty: rem,
+                                posted_price: px,
+                                parent_limit: req.limit_price,
+                                last_update_ts_ns: quantlab_core::now_ns(),
+                                tag: req.tag.clone(),
+                            },
+                        );
+                    }
                     placed.push(ord);
                 }
                 Err(e) => errs.push(format!("{}: {e}", slice.alias)),
@@ -585,6 +948,7 @@ impl BrokerAdapter for MultiVenueAdapter {
     }
 
     async fn cancel_order(&mut self, order_id: &str) -> Result<()> {
+        self.passive_smart_orders.remove(order_id);
         let (alias_hint, raw_id) = Self::strip_alias(order_id);
         let alias = alias_hint
             .or_else(|| self.order_to_venue.get(order_id).cloned())
@@ -601,18 +965,23 @@ impl BrokerAdapter for MultiVenueAdapter {
             let (clean, target) = parse_qualified_symbol(sym);
             if let Some(raw_alias) = target {
                 let alias = self.resolve_alias(Some(&raw_alias), sym)?;
+                self.passive_smart_orders
+                    .retain(|_, st| !(st.base_symbol == clean && st.alias == alias));
                 let adapter = self
                     .adapters
                     .get_mut(&alias)
                     .ok_or_else(|| anyhow!("Missing venue adapter '{alias}' for cancel_all"))?;
                 return adapter.cancel_all(Some(&clean)).await;
             }
+            self.passive_smart_orders
+                .retain(|_, st| st.base_symbol != clean);
             let mut total = 0usize;
             for adapter in self.adapters.values_mut() {
                 total += adapter.cancel_all(Some(&clean)).await.unwrap_or(0);
             }
             return Ok(total);
         }
+        self.passive_smart_orders.clear();
         let mut total = 0usize;
         for adapter in self.adapters.values_mut() {
             total += adapter.cancel_all(None).await.unwrap_or(0);
@@ -736,6 +1105,9 @@ impl BrokerAdapter for MultiVenueAdapter {
     }
 
     async fn poll_event(&mut self, wait: Duration) -> Result<Option<BrokerEvent>> {
+        if !self.passive_smart_orders.is_empty() && self.needs_passive_repeg {
+            let _ = self.repeg_passive_orders(quantlab_core::now_ns()).await;
+        }
         if let Some(ev) = self.event_queue.pop_front() {
             return Ok(Some(ev));
         }
@@ -753,6 +1125,14 @@ impl BrokerAdapter for MultiVenueAdapter {
                         } else {
                             base
                         };
+                        if !o.status.is_open() {
+                            self.passive_smart_orders.remove(&o.id);
+                        } else if let Some(ps) = self.passive_smart_orders.get_mut(&o.id) {
+                            ps.remaining_qty = (o.quantity - o.filled_qty).max(0.0);
+                            if let Some(lp) = o.limit_price.filter(|p| *p > 0.0) {
+                                ps.posted_price = lp;
+                            }
+                        }
                         BrokerEvent::OrderUpdate(o)
                     }
                     BrokerEvent::Fill(mut f) => {
@@ -768,6 +1148,16 @@ impl BrokerAdapter for MultiVenueAdapter {
                         } else {
                             base
                         };
+                        let remove_passive =
+                            if let Some(ps) = self.passive_smart_orders.get_mut(&f.order_id) {
+                                ps.remaining_qty = (ps.remaining_qty - f.quantity).max(0.0);
+                                ps.remaining_qty <= 1e-12
+                            } else {
+                                false
+                            };
+                        if remove_passive {
+                            self.passive_smart_orders.remove(&f.order_id);
+                        }
                         BrokerEvent::Fill(f)
                     }
                     BrokerEvent::Warning(w) => BrokerEvent::Warning(format!("[{alias}] {w}")),
@@ -790,6 +1180,15 @@ impl BrokerAdapter for MultiVenueAdapter {
                     other => other,
                 };
                 self.event_queue.push_back(tagged);
+            }
+        }
+        if !self.passive_smart_orders.is_empty() {
+            let now_ts = quantlab_core::now_ns();
+            let has_timeout = self.passive_smart_orders.values().any(|st| {
+                now_ts.saturating_sub(st.last_update_ts_ns) >= self.passive_repeg_timeout_ns
+            });
+            if has_timeout {
+                let _ = self.repeg_passive_orders(now_ts).await;
             }
         }
         if let Some(ev) = self.event_queue.pop_front() {
@@ -826,6 +1225,9 @@ impl BrokerAdapter for MultiVenueAdapter {
     }
 
     fn on_market_packet(&mut self, tick: &Tick, orderbook: Option<&OrderBookSnapshot>) {
+        if !self.passive_smart_orders.is_empty() {
+            self.needs_passive_repeg = true;
+        }
         let (clean, target) = parse_qualified_symbol(&tick.symbol);
         let mut clean_tick = tick.clone();
         clean_tick.symbol = clean.clone();
@@ -884,5 +1286,43 @@ impl BrokerAdapter for MultiVenueAdapter {
             }
         }
         Ok(())
+    }
+
+    fn order_transport_mode(&self) -> &'static str {
+        if self
+            .adapters
+            .values()
+            .any(|a| a.order_transport_mode() == "ws_trade")
+        {
+            "ws_trade"
+        } else {
+            self.adapters
+                .get(&self.primary_alias)
+                .map(|a| a.order_transport_mode())
+                .unwrap_or("rest_fallback")
+        }
+    }
+
+    fn ws_order_rtt_us(&self) -> f64 {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for a in self.adapters.values() {
+            let rtt = a.ws_order_rtt_us();
+            if rtt > 0.0 && rtt.is_finite() {
+                sum += rtt;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            sum / cnt as f64
+        } else {
+            0.0
+        }
+    }
+
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        for adapter in self.adapters.values_mut() {
+            adapter.set_cancel_on_disconnect(timeout_secs);
+        }
     }
 }
