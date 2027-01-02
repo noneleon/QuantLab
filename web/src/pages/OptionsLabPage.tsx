@@ -7,6 +7,7 @@ import {
   type SviSmileDto,
 } from "../api";
 import { useToast } from "../components/Toast";
+import { VolSurfacePanel } from "../components/VolSurfacePanel";
 
 type PayoffPreset = "iron_condor" | "bull_put" | "bear_call" | "straddle" | "short_strangle";
 
@@ -472,6 +473,13 @@ export const OptionsLabPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <VolSurfacePanel
+        dataset={selectedDs}
+        spot={chain?.underlying_price ?? 0}
+        selectedExpiry={selectedExpiry}
+        contracts={chain?.contracts ?? []}
+      />
 
       <div className="card">
         <div className="card-title">Option Chain Ladder — Calls | Strike | Puts</div>

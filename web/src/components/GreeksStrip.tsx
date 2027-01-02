@@ -29,11 +29,23 @@ export const GreeksStrip: React.FC<GreeksStripProps> = ({
   const g = greeks?.net_gamma_1pct_dollars ?? 0;
   const v = greeks?.net_vega_1vol_dollars ?? 0;
   const t = greeks?.net_theta_daily_dollars ?? 0;
+  const vanna = greeks?.net_vanna_1pct_1vol_dollars ?? 0;
+  const volga = greeks?.net_volga_1vol_sq_dollars ?? 0;
+  const charm = greeks?.net_charm_daily_delta_dollars ?? 0;
+  const veta = greeks?.net_veta_daily_vega_dollars ?? 0;
+  const hasSecondOrder =
+    Math.abs(vanna) > 1e-6 ||
+    Math.abs(volga) > 1e-6 ||
+    Math.abs(charm) > 1e-6 ||
+    Math.abs(veta) > 1e-6 ||
+    greeks?.net_vanna_1pct_1vol_dollars !== undefined ||
+    greeks?.net_volga_1vol_sq_dollars !== undefined;
   const hasAny =
     Math.abs(d) > 1e-6 ||
     Math.abs(g) > 1e-6 ||
     Math.abs(v) > 1e-6 ||
     Math.abs(t) > 1e-6 ||
+    hasSecondOrder ||
     stressMarginReq > 1e-6;
 
   if (!hasAny && !alwaysShow) {
@@ -74,6 +86,26 @@ export const GreeksStrip: React.FC<GreeksStripProps> = ({
           <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>Theta / Day ($)</span>
           <span className={`mono ${t >= 0 ? "num-pos" : "num-neg"}`}>{fmtSignedUsd(t)}</span>
         </div>
+        {(hasSecondOrder || alwaysShow) && (
+          <>
+            <div>
+              <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>Vanna ($)</span>
+              <span className={`mono ${vanna >= 0 ? "num-pos" : "num-neg"}`}>{fmtSignedUsd(vanna)}</span>
+            </div>
+            <div>
+              <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>Volga ($)</span>
+              <span className={`mono ${volga >= 0 ? "num-pos" : "num-neg"}`}>{fmtSignedUsd(volga)}</span>
+            </div>
+            <div>
+              <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>Charm / Day ($)</span>
+              <span className={`mono ${charm >= 0 ? "num-pos" : "num-neg"}`}>{fmtSignedUsd(charm)}</span>
+            </div>
+            <div>
+              <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>Veta / Day ($)</span>
+              <span className={`mono ${veta >= 0 ? "num-pos" : "num-neg"}`}>{fmtSignedUsd(veta)}</span>
+            </div>
+          </>
+        )}
         <div>
           <span className="muted" style={{ fontSize: 11, marginRight: 6 }}>SPAN Stress Margin</span>
           <span className="mono" style={{ fontWeight: 600 }}>

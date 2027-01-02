@@ -1818,12 +1818,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.5.0
+    // 1. Verify /api/health advertises v3.6.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.5.0"),
-        "expected v3.5.0 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.6.0"),
+        "expected v3.6.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -3704,4 +3704,113 @@ async fn v360_black_litterman_equity_optimize_nsga2_and_capacity_curve_routes_e2
         !frontier.is_empty(),
         "Expected non-empty pareto_frontier on NSGA-II REST response"
     );
+}
+
+#[tokio::test]
+async fn v360_hive_partitioned_dataset_query_pruning_and_streaming_backtest_e2e() {
+    use chrono::{TimeZone, Utc};
+    use quantlab_core::{AssetClass, DataProvenance, Resolution};
+
+    let srv = TestServer::spawn().await;
+    let mk_bar = |y: i32, m: u32, d: u32, px: f64| quantlab_core::Bar {
+        symbol: "SPY".into(),
+        ts_ns: Utc
+            .with_ymd_and_hms(y, m, d, 16, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap(),
+        open: px - 1.0,
+        high: px + 1.5,
+        low: px - 1.5,
+        close: px,
+        volume: 15_000.0,
+    };
+
+    // Persist 4 Hive-partitioned months (Jan..Apr 2026) and verify incremental May 2026 append.
+    srv.state
+        .catalog
+        .store_or_append_bars_partitioned(
+            "spy-hive-v36",
+            "SPY Hive Partitioned Lake",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::RealHistorical,
+            vec![
+                mk_bar(2026, 1, 15, 500.0),
+                mk_bar(2026, 2, 12, 506.0),
+                mk_bar(2026, 3, 12, 512.0),
+                mk_bar(2026, 4, 15, 518.0),
+            ],
+            false,
+        )
+        .unwrap();
+    let jan_file = srv
+        .tmp_dir
+        .join("data/datasets/spy-hive-v36/year=2026/month=01/part-00000.parquet");
+    let jan_mtime = std::fs::metadata(&jan_file).unwrap().modified().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    srv.state
+        .catalog
+        .store_or_append_bars(
+            "spy-hive-v36",
+            "SPY Hive Partitioned Lake",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::RealHistorical,
+            vec![mk_bar(2026, 5, 14, 525.0)],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&jan_file).unwrap().modified().unwrap(),
+        jan_mtime,
+        "Historical Jan 2026 partition must stay untouched on May 2026 append"
+    );
+
+    // Query ONLY March 2026 via POST /api/datasets/spy-hive-v36/query -> must prune 4 of 5 partitions!
+    let mar_lo = Utc
+        .with_ymd_and_hms(2026, 3, 1, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    let mar_hi = Utc
+        .with_ymd_and_hms(2026, 3, 31, 23, 59, 59)
+        .single()
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    let (st_q, q) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/spy-hive-v36/query",
+            Some(json!({
+                "start_ts_ns": mar_lo,
+                "end_ts_ns": mar_hi,
+                "limit": 50
+            })),
+        )
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "query failed: {q}");
+    assert_eq!(q["partitioned"], true);
+    assert_eq!(q["partitions_total"], 5);
+    assert_eq!(q["partitions_scanned"], 1);
+    assert_eq!(q["matched_rows"], 1);
+
+    // Streaming backtest (`use_streaming_replay: true`) over the Hive-partitioned directory must succeed cleanly!
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "spy-hive-v36",
+                "execution": { "use_streaming_replay": true }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "partitioned backtest failed: {bt}");
+    assert_eq!(bt["status"], "completed");
 }

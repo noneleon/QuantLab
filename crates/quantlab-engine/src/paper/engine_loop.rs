@@ -600,6 +600,47 @@ impl SessionLoopState {
                     push_broker_order_ring(rej_ord, &mut self.open_orders, &mut self.recent_orders);
                 }
             }
+            SessionCommand::ManualAlgoOrder(spec) => {
+                let ts = now_ns();
+                let ms = spec.symbol.trim().to_uppercase();
+                let rpx = self
+                    .last_prices
+                    .get(&ms)
+                    .copied()
+                    .unwrap_or(self.start_price);
+                super::dispatcher::execute_broker_action_queue_with_journal(
+                    &self.session_id,
+                    vec![quantlab_core::StrategyAction {
+                        kind: quantlab_core::StrategyActionKind::SubmitAlgoOrder { spec },
+                    }],
+                    rpx,
+                    ts,
+                    true,
+                    self.adapter.as_mut(),
+                    &self.risk,
+                    &self.portfolio,
+                    &self.exec_cfg,
+                    &self.last_prices,
+                    &self.bid_asks,
+                    &mut self.algo_scheduler,
+                    &mut self.indicators,
+                    &mut self.consolidators,
+                    &mut self.primary_consolidators,
+                    &mut self.schedules,
+                    &mut self.primitives,
+                    &mut self.object_store,
+                    self.persist_store.as_ref(),
+                    &mut self.open_orders,
+                    &mut self.recent_orders,
+                    &mut self.logs,
+                    self.alerts.as_ref(),
+                    self.journal.as_deref(),
+                )
+                .await;
+                if self.is_local_sim {
+                    self.adapter.sync_local_portfolio(&mut self.portfolio);
+                }
+            }
             SessionCommand::CancelOrder(oid) => {
                 if self.adapter.cancel_order(&oid).await.is_ok() {
                     self.risk.record_cancel();

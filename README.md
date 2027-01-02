@@ -1,24 +1,24 @@
-# QuantLab v3.5.0
+# QuantLab v3.6.0
 
-**Local-First Rust Sub-Millisecond Quantitative Research, Algorithmic Execution, Options & Volatility Surface, HFT Microstructure, ONNX ML Inference & Multi-Broker Execution Workstation**
+**Local-First Rust Sub-Millisecond Quantitative Research, Algorithmic Execution, Options & Arbitrage-Free Volatility Surface, Unified Cross-Margin, HFT Microstructure, Sequence ONNX ML Inference & Multi-Broker WS Execution Workstation**
 
-[![Version](https://img.shields.io/badge/version-3.5.0-0284c7)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-3.6.0-0284c7)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f97316)](Cargo.toml)
-[![Python SDK](https://img.shields.io/badge/python_sdk-3.5.0-3b82f6)](python/pyproject.toml)
+[![Python SDK](https://img.shields.io/badge/python_sdk-3.6.0-3b82f6)](python/pyproject.toml)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-10b981)](LICENSE)
 
 QuantLab is a self-hosted, local-first quantitative trading platform engineered in **Rust** (`Axum` + `Tokio` + `Rayon` + Apache `Parquet` + `SQLite WAL` + `ort` ONNX Runtime) paired with a **13-page React 19 + TypeScript + CodeMirror 6 + Lightweight Charts v5 Web Workstation** (featuring the **Options Lab & Volatility Surface** page), a **headless `quantlab` CLI**, and an offline **Python `quantlab-sdk` (`QuantBook`)**.
 
-It combines **QuantConnect LEAN (`QCAlgorithm`) developer ergonomics** with **microsecond-class native Rust execution**, **parent-to-child TWAP/VWAP/POV/Iceberg execution algos with TCA**, **pure-Rust OptionChain BSM/BAW/Halley-Brent IV/SVI pricing, atomic multi-leg Combo OMS, IBKR `BAG` & Deribit/Bybit/OKX options routing, and SPAN stress margining**, **10-year PIT SEC EDGAR XBRL fundamentals, Polygon/Databento connectors, trade-validated L2 queue depletion, Ledoit-Wolf/Barra covariance optimization, VaR/CVaR/Beta gating & AutoHedger, CPCV validation, unified Meta-Portfolio WAL recovery, Smart Order Router (`SMART`), and tamper-evident SHA-256 live ops auditing**—without cloud lock-in, telemetry leakage, or per-node subscription fees.
+It combines **QuantConnect LEAN (`QCAlgorithm`) developer ergonomics** with **microsecond-class native Rust execution**, **multiplexed WebSocket order entry & Dead-Man's-Switch (`DMS`), Almgren-Chriss Implementation Shortfall (`IS`) & TWAP/VWAP/POV/Iceberg execution algos with TCA**, **arbitrage-free `eSSVI` & `SABR` volatility surfaces, 2nd-order Greeks (`Vanna`/`Volga`/`Charm`/`Veta`), multi-leg `DeltaGamma`/`DeltaVega` `AutoHedger`, OCC TIMS Portfolio Margin & Crypto Unified Cross-Margin**, **online regime/drawdown Meta-Portfolio sleeve allocation, Black-Litterman & tax/borrow-aware basket optimization, `NSGA-II` Pareto optimization & AUM capacity decay frontiers**, and **binary MsgPack + `QLARW01` `mmap` Python IPC, rolling `[1, T, F]` sequence ONNX inference, and Hive-partitioned (`year=YYYY/month=MM`) Parquet data lakes**—without cloud lock-in, telemetry leakage, or per-node subscription fees.
 
 ---
 
-## Key Capabilities (v3.5.0)
+## Key Capabilities (v3.6.0)
 
-### 1. Dual Low-Latency Strategy Runtimes & In-Process ONNX Inference
+### 1. Dual Low-Latency Strategy Runtimes, Binary `mmap` IPC & Sequence ONNX Inference
 - **Embedded Rhai AST Runtime (`~5–35 μs` P50/event)**: Zero-IPC in-process Rust scripting sandboxed with `max_operations` loop protection, multi-file helper module assembly, and direct zero-copy access to indicators, microstructure signals, and history buffers.
-- **Persistent Python `QCAlgorithm` Worker (`~30–150 μs` P50/event)**: Long-lived stdio NDJSON worker (`runtime/python_worker.py`) supporting `from AlgorithmImports import QCAlgorithm`, `initialize`, `on_data` / `on_bar`, `on_tick`, `on_orderbook`, `on_consolidated_bar`, `on_schedule`, `on_securities_changed`, and `on_order_event`.
-- **In-Process Rust ONNX Runtime (`ort 2.0`)**: Load `.onnx` models from confined project files or `b64:` Object Store blobs (`ctx.register_onnx_model` / `self.bind_onnx_indicator`). Zero-copy `TensorRef` inference executes natively inside the Rust event loop—eliminating Python IPC round-trips on hot HFT tick paths.
+- **Persistent Python `QCAlgorithm` Worker (`~20–110 μs` P50/event)**: Negotiated length-prefixed **Binary MsgPack** (`IpcWireFormat::MsgPackBinary`) or `Ndjson` worker (`runtime/python_worker.py`) with 8-byte-aligned **`QLARW01` `mmap` columnar history export** supporting `from AlgorithmImports import QCAlgorithm` with zero required pip dependencies on bare runners.
+- **In-Process Rust `[1, F]` & `[1, T, F]` Sequence ONNX Runtime (`ort 2.0`)**: Load `.onnx` models (`f32`/`f64`, multi-output heads) with `RollingFeatureWindow` ring buffers (`ctx.onnx_bind_seq` / `self.onnx_bind(..., seq_len=T)`) executing temporal TCN/LSTM/GRU/Transformer tensors natively inside the Rust event loop.
 
 ### 2. Full Backtest-to-Live Strategy Primitive Parity
 - **22 Native $O(1)$ Streaming Indicators**: `SMA`, `EMA`, `DEMA`, `TEMA`, `WMA`, `RSI`, `Stochastic (%K/%D)`, `Williams %R`, `CCI`, `ROC`, `Momentum`, `MACD`, `Bollinger Bands`, `Keltner Channels`, `Donchian Channels`, `ATR`, `ADX (+DI/-DI)`, `StdDev`, `Rolling Z-Score`, calendar-session `VWAP`, `Rolling VWAP`, and `OBV`—all NaN-hardened on flat prices and zero volume.
@@ -60,7 +60,7 @@ QuantLab/
 │   ├── quantlab-server/    # Axum REST + WebSocket daemon, SQLite WAL persistence, 4-layer localhost security gate
 │   └── quantlab-cli/       # Headless `quantlab` CLI for datasets, projects, CI backtest gates, optimization & paper
 ├── python/
-│   ├── quantlab/           # `quantlab-sdk` v3.5.0: QuantBook Arrow loader, Alphalens-style factor IC/quantiles, Purged CV
+│   ├── quantlab/           # `quantlab-sdk` v3.6.0: QuantBook Arrow/QLARW01 mmap/Hive loader, factor IC/quantiles, Purged CV
 │   └── tests/              # Python SDK unit test suite
 ├── runtime/
 │   └── python_worker.py    # Persistent resident QCAlgorithm Python execution bridge
@@ -198,9 +198,9 @@ Because QuantLab executes user code and connects to live brokerage sockets and e
 
 ## Subsystem Completeness & Future Roadmap
 
-QuantLab `v3.5.0` completes the single-machine institutional quantitative research, algorithmic execution, options pricing & volatility surface analytics, atomic multi-leg Combo OMS, SPAN stress margining, multi-currency accounting, SEC EDGAR PIT fundamentals, Ledoit-Wolf/Barra covariance optimization, VaR/CVaR/Beta gating & AutoHedger, CPCV validation, unified Meta-Portfolio WAL recovery, SOR, HFT L2 simulation, ONNX inference, and 15-venue execution stack:
+QuantLab `v3.6.0` completes the single-machine institutional quantitative research, multiplexed WS order entry & DMS, Almgren-Chriss `IS` execution, `eSSVI`/`SABR` arbitrage-free volatility surfaces, 2nd-order Greeks & multi-leg `AutoHedger`, OCC TIMS Portfolio Margin & Crypto Unified Cross-Margin, online regime/drawdown Meta-Portfolio allocation, Black-Litterman & tax/borrow-aware basket optimization, `NSGA-II` Pareto & AUM capacity decay frontiers, binary MsgPack/`mmap` Python IPC, `[1, T, F]` sequence ONNX inference, Hive-partitioned Parquet data lakes, and 15-venue execution stack:
 
-| Subsystem | Maturity | Current Scope (`v3.5.0`) & Future Extensions |
+| Subsystem | Maturity | Current Scope (`v3.6.0`) & Future Extensions |
 | :--- | :---: | :--- |
 | **Core Event Engine, Primitives & ONNX** | **100%** | 22 $O(1)$ indicators, microstructure, `history()`, `ExchangeCalendar`, `ScheduledRule`, consolidators, universe selection, in-process `ort` ONNX. |
 | **Algorithmic Execution Layer & TCA** | **100%** | Shared `ExecAlgoScheduler` (`TWAP`, `VWAP` + VPIN/OFI tilt, self-volume-excluded `POV`, hybrid native/synthetic `Iceberg`), two-tier `RiskGate`, atomic kill-switch `abort_all()`, TCA Implementation Shortfall metrics & cancel UI. |

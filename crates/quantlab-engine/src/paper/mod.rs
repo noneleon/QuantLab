@@ -422,6 +422,21 @@ impl PaperEngineManager {
             .map_err(|_| anyhow!("Execution session is no longer active"))
     }
 
+    pub async fn submit_manual_algo(
+        &self,
+        id: &str,
+        spec: quantlab_core::AlgoOrderSpec,
+    ) -> Result<()> {
+        let tx = self
+            .sessions
+            .get(id)
+            .map(|e| e.value().cmd_tx.clone())
+            .ok_or_else(|| anyhow!("Execution session not found: {id}"))?;
+        tx.send(SessionCommand::ManualAlgoOrder(spec))
+            .await
+            .map_err(|_| anyhow!("Execution session is no longer active"))
+    }
+
     pub async fn cancel_order(&self, id: &str, order_id: String) -> Result<()> {
         let tx = self
             .sessions

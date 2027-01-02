@@ -250,6 +250,28 @@ pub(super) async fn paper_cancel_one(
     Ok(Json(json!({ "cancelled": order_id })))
 }
 
+pub(super) async fn paper_submit_algo(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(spec): Json<quantlab_core::AlgoOrderSpec>,
+) -> ApiResult<Value> {
+    let payload = json!({
+        "symbol": spec.symbol,
+        "side": spec.side,
+        "total_quantity": spec.total_quantity,
+        "algo": spec.params.algo_name(),
+    })
+    .to_string();
+    st.paper.submit_manual_algo(&id, spec).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "manual_algo_submitted",
+        &payload,
+    );
+    Ok(Json(json!({ "submitted_algo": true })))
+}
+
 pub(super) async fn paper_cancel_algo(
     State(st): State<Arc<AppState>>,
     AxumPath((id, parent_id)): AxumPath<(String, String)>,

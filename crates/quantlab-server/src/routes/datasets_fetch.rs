@@ -34,9 +34,46 @@ pub(super) struct FetchPublicDatasetReq {
     /// Optional Databento schema (`ohlcv-1m`, `ohlcv-1h`, `ohlcv-1d`, `trades`, `mbp-1`, `mbp-10`).
     #[serde(default)]
     pub schema: Option<String>,
+    /// Store fetched OHLCV bars in a Hive-partitioned (`year=YYYY/month=MM`) Parquet directory for O(1) incremental appends.
+    #[serde(default)]
+    pub partitioned: bool,
     /// Optional loopback-only (`http://127.0.0.1:<port>`) base URL override for deterministic local/CI pagination tests.
     #[serde(default)]
     pub loopback_base_url: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_fetched_bars(
+    cat: &DataCatalog,
+    partitioned: bool,
+    name: &str,
+    desc: &str,
+    asset_class: AssetClass,
+    resolution: Resolution,
+    bars: Vec<Bar>,
+    append_to_existing: bool,
+) -> anyhow::Result<quantlab_data::DatasetInfo> {
+    if partitioned {
+        cat.store_or_append_bars_partitioned(
+            name,
+            desc,
+            asset_class,
+            resolution,
+            DataProvenance::RealHistorical,
+            bars,
+            append_to_existing,
+        )
+    } else {
+        cat.store_or_append_bars(
+            name,
+            desc,
+            asset_class,
+            resolution,
+            DataProvenance::RealHistorical,
+            bars,
+            append_to_existing,
+        )
+    }
 }
 
 pub(super) async fn fetch_public_dataset(
@@ -60,6 +97,7 @@ pub(super) async fn fetch_public_dataset(
     };
     let allow_loopback = loopback_base.is_some();
     let include_actions = req.include_actions;
+    let partitioned = req.partitioned;
     let progress_run_id = req
         .run_id
         .clone()
@@ -218,12 +256,13 @@ pub(super) async fn fetch_public_dataset(
             let ds_name_for_ca = ds_name.clone();
             let cat_store = st.catalog.clone();
             let mut info = run_blocking(move || {
-                cat_store.store_or_append_bars(
+                store_fetched_bars(
+                    &cat_store,
+                    partitioned,
                     &ds_name,
                     &desc,
                     asset_class,
                     resolution,
-                    DataProvenance::RealHistorical,
                     bars,
                     append_to_existing,
                 )
@@ -658,12 +697,13 @@ pub(super) async fn fetch_public_dataset(
             let ds_name_for_ca = ds_name.clone();
             let cat_store = st.catalog.clone();
             let mut info = run_blocking(move || {
-                cat_store.store_or_append_bars(
+                store_fetched_bars(
+                    &cat_store,
+                    partitioned,
                     &ds_name,
                     &desc,
                     asset_class,
                     resolution,
-                    DataProvenance::RealHistorical,
                     bars,
                     append_to_existing,
                 )

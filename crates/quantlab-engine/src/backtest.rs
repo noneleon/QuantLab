@@ -8,8 +8,7 @@ use quantlab_core::{
 };
 use quantlab_data::DatasetInfo;
 use quantlab_runtime::{
-    build_runtime, RuntimeContextView, SharedHistory, StrategyInitContext, StrategyProject,
-    StrategyRuntime,
+    RuntimeContextView, SharedHistory, StrategyInitContext, StrategyProject, StrategyRuntime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -384,11 +383,12 @@ where
     let mut owned_rt: Option<Box<dyn StrategyRuntime>> = if is_pooled {
         None
     } else {
-        Some(build_runtime(
+        Some(quantlab_runtime::build_runtime_with_ipc_format(
             project,
             project_dir,
             runtime_dir,
             merged_params.clone(),
+            exec_cfg.ipc_wire_format,
         )?)
     };
     let mut indicators = IndicatorRegistry::new();

@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use quantlab_core::{
-    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, MicrostructureSnapshot, Order,
-    OrderBookSnapshot, PortfolioSnapshot, StrategyAction, StrategyActionKind, StrategyLanguage,
-    Tick, UniverseCandidate,
+    Bar, ConsolidatorRegistry, IndicatorRegistry, IndicatorValue, IpcWireFormat,
+    MicrostructureSnapshot, Order, OrderBookSnapshot, PortfolioSnapshot, StrategyAction,
+    StrategyActionKind, StrategyLanguage, Tick, UniverseCandidate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,17 +11,37 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::msgpack_wire::{
+    decode_msgpack_value, read_length_prefixed_frame, write_columnar_bars_mmap_file,
+    write_length_prefixed_msgpack,
+};
 use crate::traits::{RuntimeContextView, StrategyInitContext, StrategyRuntime};
 
+static NEXT_MMAP_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+const MMAP_HISTORY_MIN_BARS: usize = 8;
 const DEFAULT_INIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 2_000;
 const STDERR_RING_MAX_LINES: usize = 200;
 const STDERR_RING_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+struct HistoryMmapDescriptor {
+    path: String,
+    rows: usize,
+    byte_len: usize,
+    seq: u64,
+}
+
+enum WorkerRawReply {
+    Ndjson(String),
+    MsgPack(Vec<u8>),
+}
 
 #[derive(Debug, Deserialize)]
 struct IndicatorRegistration {
@@ -87,6 +107,8 @@ struct EventRequest<'a, P: Serialize> {
     object_store_removed: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_delta: Option<&'a [Bar]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_mmap: Option<&'a HistoryMmapDescriptor>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     history_reset: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,10 +245,15 @@ pub fn validate_python_file(path: &Path, repo_root: Option<&Path>) -> Result<Opt
 pub struct PythonStrategyRuntime {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    resp_rx: Receiver<std::io::Result<Option<String>>>,
+    resp_rx: Receiver<std::io::Result<Option<WorkerRawReply>>>,
     stderr_ring: Arc<Mutex<StderrRing>>,
     init_timeout: Duration,
     step_timeout: Duration,
+    wire_format: IpcWireFormat,
+    history_mmap_path: PathBuf,
+    history_mmap_seq: u64,
+    mmap_used_in_batch: bool,
+    ipc_bytes_sent: u64,
     /// Tracks ObjectStore state already synchronized to the worker to send deltas only.
     synced_object_store: HashMap<String, String>,
     /// Tracks last-sent prices to send only changed prices per event.
@@ -239,7 +266,7 @@ pub struct PythonStrategyRuntime {
     synced_pit_revision: u64,
     /// Dynamic indicators registered during runtime callbacks (flushed into engine registry).
     pending_dynamic_indicators: Vec<IndicatorRegistration>,
-    /// Optional Rust-side option chain filter applied before NDJSON IPC serialization.
+    /// Optional Rust-side option chain filter applied before IPC serialization.
     option_filter: Option<quantlab_core::OptionChainFilter>,
 }
 
@@ -248,7 +275,26 @@ impl PythonStrategyRuntime {
         project_dir: &Path,
         entry_file: &str,
         runtime_dir: &Path,
+        parameters: HashMap<String, Value>,
+    ) -> Result<Self> {
+        let fmt = match std::env::var("QUANTLAB_PY_IPC_FORMAT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ndjson" | "json" => IpcWireFormat::Ndjson,
+            _ => IpcWireFormat::MsgPackBinary,
+        };
+        Self::spawn_with_format(project_dir, entry_file, runtime_dir, parameters, fmt)
+    }
+
+    pub fn spawn_with_format(
+        project_dir: &Path,
+        entry_file: &str,
+        runtime_dir: &Path,
         _parameters: HashMap<String, Value>,
+        wire_format: IpcWireFormat,
     ) -> Result<Self> {
         let repo_root = runtime_dir.parent();
         let python = find_python_executable(repo_root).ok_or_else(|| {
@@ -262,11 +308,17 @@ impl PythonStrategyRuntime {
             ));
         }
 
-        let mut child = Command::new(&python)
-            .arg("-u")
+        let mut cmd = Command::new(&python);
+        cmd.arg("-u")
             .arg(&worker_script)
             .arg(project_dir)
-            .arg(entry_file)
+            .arg(entry_file);
+        if wire_format == IpcWireFormat::MsgPackBinary {
+            cmd.arg("--wire-format").arg("msgpack");
+        } else {
+            cmd.arg("--wire-format").arg("ndjson");
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -308,24 +360,50 @@ impl PythonStrategyRuntime {
         });
 
         // Dedicated stdout reader thread enables exact per-RPC watchdog timeouts via recv_timeout.
-        let (resp_tx, resp_rx) = mpsc::sync_channel::<std::io::Result<Option<String>>>(4);
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<std::io::Result<Option<WorkerRawReply>>>(4);
         thread::spawn(move || {
             let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-            loop {
-                let mut line = String::with_capacity(1024);
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = resp_tx.send(Ok(None));
-                        break;
-                    }
-                    Ok(_) => {
-                        if resp_tx.send(Ok(Some(line))).is_err() {
+            if wire_format == IpcWireFormat::MsgPackBinary {
+                loop {
+                    match read_length_prefixed_frame(&mut reader) {
+                        Ok(None) => {
+                            let _ = resp_tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(Some(frame)) => {
+                            if resp_tx
+                                .send(Ok(Some(WorkerRawReply::MsgPack(frame))))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = resp_tx.send(Err(e));
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = resp_tx.send(Err(e));
-                        break;
+                }
+            } else {
+                loop {
+                    let mut line = String::with_capacity(1024);
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = resp_tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if resp_tx
+                                .send(Ok(Some(WorkerRawReply::Ndjson(line))))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = resp_tx.send(Err(e));
+                            break;
+                        }
                     }
                 }
             }
@@ -341,6 +419,12 @@ impl PythonStrategyRuntime {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
+        let mmap_id = NEXT_MMAP_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let history_mmap_path = std::env::temp_dir().join(format!(
+            "ql_py_hist_{}_{}.qlarw",
+            std::process::id(),
+            mmap_id
+        ));
 
         Ok(Self {
             child,
@@ -349,6 +433,11 @@ impl PythonStrategyRuntime {
             stderr_ring,
             init_timeout: Duration::from_millis(init_ms),
             step_timeout: Duration::from_millis(step_ms),
+            wire_format,
+            history_mmap_path,
+            history_mmap_seq: 0,
+            mmap_used_in_batch: false,
+            ipc_bytes_sent: 0,
             synced_object_store: HashMap::new(),
             synced_last_prices: HashMap::new(),
             full_sync_done: false,
@@ -358,6 +447,14 @@ impl PythonStrategyRuntime {
             pending_dynamic_indicators: Vec::new(),
             option_filter: None,
         })
+    }
+
+    pub fn wire_format(&self) -> IpcWireFormat {
+        self.wire_format
+    }
+
+    pub fn ipc_bytes_sent(&self) -> u64 {
+        self.ipc_bytes_sent
     }
 
     pub fn set_timeouts(&mut self, init_timeout: Duration, step_timeout: Duration) {
@@ -372,6 +469,36 @@ impl PythonStrategyRuntime {
     fn kill_worker(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.history_mmap_path);
+    }
+
+    fn maybe_export_history_mmap(
+        &mut self,
+        bars: &[Bar],
+        in_deferred_batch: bool,
+    ) -> Option<HistoryMmapDescriptor> {
+        if self.wire_format != IpcWireFormat::MsgPackBinary || bars.len() < MMAP_HISTORY_MIN_BARS {
+            return None;
+        }
+        if in_deferred_batch && self.mmap_used_in_batch {
+            return None;
+        }
+        let next_seq = self.history_mmap_seq.wrapping_add(1);
+        match write_columnar_bars_mmap_file(&self.history_mmap_path, bars, next_seq) {
+            Ok(byte_len) => {
+                self.history_mmap_seq = next_seq;
+                if in_deferred_batch {
+                    self.mmap_used_in_batch = true;
+                }
+                Some(HistoryMmapDescriptor {
+                    path: self.history_mmap_path.to_string_lossy().to_string(),
+                    rows: bars.len(),
+                    byte_len,
+                    seq: next_seq,
+                })
+            }
+            Err(_) => None,
+        }
     }
 
     fn rpc_with_timeout<T: Serialize>(
@@ -379,23 +506,34 @@ impl PythonStrategyRuntime {
         payload: &T,
         timeout: Duration,
     ) -> Result<WorkerResponse> {
-        if let Err(err) = serde_json::to_writer(&mut self.stdin, payload)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| {
-                self.stdin.write_all(b"\n")?;
-                self.stdin.flush()?;
-                Ok(())
-            })
-        {
-            let tail = self.stderr_tail();
-            return Err(anyhow!(
-                "Failed writing RPC to Python worker ({err}). stderr: {}",
-                tail.trim()
-            ));
+        let write_res: Result<usize> = if self.wire_format == IpcWireFormat::MsgPackBinary {
+            write_length_prefixed_msgpack(&mut self.stdin, payload)
+        } else {
+            serde_json::to_vec(payload)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| {
+                    let n = bytes.len() + 1;
+                    self.stdin.write_all(&bytes)?;
+                    self.stdin.write_all(b"\n")?;
+                    self.stdin.flush()?;
+                    Ok(n)
+                })
+        };
+        match write_res {
+            Ok(sent) => {
+                self.ipc_bytes_sent = self.ipc_bytes_sent.saturating_add(sent as u64);
+            }
+            Err(err) => {
+                let tail = self.stderr_tail();
+                return Err(anyhow!(
+                    "Failed writing RPC to Python worker ({err}). stderr: {}",
+                    tail.trim()
+                ));
+            }
         }
 
-        let line = match self.resp_rx.recv_timeout(timeout) {
-            Ok(Ok(Some(line))) => line,
+        let raw_reply = match self.resp_rx.recv_timeout(timeout) {
+            Ok(Ok(Some(reply))) => reply,
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
                 // Give stderr drain thread a tiny moment to flush final traceback bytes.
                 thread::sleep(Duration::from_millis(15));
@@ -427,8 +565,15 @@ impl PythonStrategyRuntime {
             }
         };
 
-        let resp: WorkerResponse = serde_json::from_str(&line)
-            .with_context(|| format!("decode python worker response: {}", line.trim()))?;
+        let resp: WorkerResponse = match raw_reply {
+            WorkerRawReply::Ndjson(line) => serde_json::from_str(&line)
+                .with_context(|| format!("decode python worker response: {}", line.trim()))?,
+            WorkerRawReply::MsgPack(bytes) => {
+                let val =
+                    decode_msgpack_value(&bytes).context("decode python worker MsgPack frame")?;
+                serde_json::from_value(val).context("deserialize python worker MsgPack response")?
+            }
+        };
         if !resp.ok {
             return Err(anyhow!(
                 "{}",
@@ -563,6 +708,7 @@ impl PythonStrategyRuntime {
         let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
         let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
         let (hist_delta, history_reset) = self.compute_history_delta(view.history, focus_symbol);
+        let mmap_desc = self.maybe_export_history_mmap(&hist_delta, true);
         let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
         self.full_sync_done = true;
 
@@ -577,11 +723,12 @@ impl PythonStrategyRuntime {
             last_prices_delta: lp_delta.as_ref(),
             object_store_delta: os_delta.as_ref(),
             object_store_removed: os_removed.as_deref(),
-            history_delta: if hist_delta.is_empty() {
+            history_delta: if mmap_desc.is_some() || hist_delta.is_empty() {
                 None
             } else {
                 Some(&hist_delta)
             },
+            history_mmap: mmap_desc.as_ref(),
             history_reset,
             pit_fundamentals: pit_funds.as_deref(),
             pit_earnings: pit_earns.as_deref(),
@@ -630,6 +777,7 @@ impl PythonStrategyRuntime {
         let lp_delta = self.compute_last_prices_delta(view.last_prices, focus_symbol);
         let (os_delta, os_removed) = self.compute_object_store_delta(view.object_store);
         let (hist_delta, history_reset) = self.compute_history_delta(view.history, focus_symbol);
+        let mmap_desc = self.maybe_export_history_mmap(&hist_delta, false);
         let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
         self.full_sync_done = true;
 
@@ -644,11 +792,12 @@ impl PythonStrategyRuntime {
             last_prices_delta: lp_delta.as_ref(),
             object_store_delta: os_delta.as_ref(),
             object_store_removed: os_removed.as_deref(),
-            history_delta: if hist_delta.is_empty() {
+            history_delta: if mmap_desc.is_some() || hist_delta.is_empty() {
                 None
             } else {
                 Some(&hist_delta)
             },
+            history_mmap: mmap_desc.as_ref(),
             history_reset,
             pit_fundamentals: pit_funds.as_deref(),
             pit_earnings: pit_earns.as_deref(),
@@ -710,7 +859,7 @@ impl PythonStrategyRuntime {
         let hist = hist_arc.read();
         let epoch = hist.history_epoch();
         let reset = epoch != self.synced_history_epoch;
-        if reset {
+        if reset || !self.full_sync_done {
             self.synced_history_epoch = epoch;
             self.synced_history_ts.clear();
             let mut out = Vec::new();
@@ -721,7 +870,7 @@ impl PythonStrategyRuntime {
                 }
                 out.extend(bars);
             }
-            return (out, true);
+            return (out, reset);
         }
         let symbols: Vec<String> = match focus_symbol {
             Some(s) if self.full_sync_done => vec![s.trim().to_uppercase()],
@@ -949,6 +1098,7 @@ impl StrategyRuntime for PythonStrategyRuntime {
         view: &RuntimeContextView<'_>,
     ) -> Result<Option<Vec<String>>> {
         let (hist_delta, history_reset) = self.compute_history_delta(view.history, None);
+        let mmap_desc = self.maybe_export_history_mmap(&hist_delta, false);
         let (pit_funds, pit_earns, new_pit_rev) = self.compute_pit_delta(view.history);
         let req = EventRequest {
             op: "on_universe_selection",
@@ -961,11 +1111,12 @@ impl StrategyRuntime for PythonStrategyRuntime {
             last_prices_delta: None,
             object_store_delta: None,
             object_store_removed: None,
-            history_delta: if hist_delta.is_empty() {
+            history_delta: if mmap_desc.is_some() || hist_delta.is_empty() {
                 None
             } else {
                 Some(&hist_delta)
             },
+            history_mmap: mmap_desc.as_ref(),
             history_reset,
             pit_fundamentals: pit_funds.as_deref(),
             pit_earnings: pit_earns.as_deref(),
@@ -1089,6 +1240,7 @@ impl PythonStrategyRuntime {
         self.synced_object_store.clear();
         self.synced_last_prices.clear();
         self.full_sync_done = false;
+        self.mmap_used_in_batch = false;
         self.synced_history_ts.clear();
         self.synced_history_epoch = 0;
         self.synced_pit_revision = 0;
@@ -1121,6 +1273,7 @@ impl PythonStrategyRuntime {
         &mut self,
         events: &[Value],
     ) -> Result<(Vec<StrategyAction>, Option<usize>)> {
+        self.mmap_used_in_batch = false;
         if events.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -1146,7 +1299,7 @@ impl PythonStrategyRuntime {
         Ok((resp.actions, resp.flushed_at))
     }
 
-    /// Sends a micro-batch of serialized event frames in a single NDJSON round-trip.
+    /// Sends a micro-batch of serialized event frames in a single IPC round-trip.
     /// Returns `(actions, flushed_at)` where `flushed_at` is the 0-based index of the event
     /// that triggered an early flush (or `None` when every event completed with no actions).
     pub fn send_batch_events(
@@ -1180,6 +1333,7 @@ pub struct PythonWorkerPool {
     runtime_dir: PathBuf,
     max_workers: usize,
     max_reuses_per_worker: usize,
+    wire_format: IpcWireFormat,
     idle: Mutex<Vec<(PythonStrategyRuntime, usize)>>,
 }
 
@@ -1196,12 +1350,18 @@ impl PythonWorkerPool {
             runtime_dir,
             max_workers: max_workers.max(1),
             max_reuses_per_worker: 250,
+            wire_format: IpcWireFormat::default(),
             idle: Mutex::new(Vec::new()),
         }
     }
 
     pub fn with_max_reuses(mut self, max_reuses: usize) -> Self {
         self.max_reuses_per_worker = max_reuses.max(1);
+        self
+    }
+
+    pub fn with_wire_format(mut self, wire_format: IpcWireFormat) -> Self {
+        self.wire_format = wire_format;
         self
     }
 
@@ -1222,11 +1382,12 @@ impl PythonWorkerPool {
                     let _ = worker.shutdown();
                 }
                 None => {
-                    let worker = PythonStrategyRuntime::spawn(
+                    let worker = PythonStrategyRuntime::spawn_with_format(
                         &self.project_dir,
                         &self.entry_file,
                         &self.runtime_dir,
                         HashMap::new(),
+                        self.wire_format,
                     )?;
                     return Ok(PooledPythonWorker {
                         pool: self,
@@ -1761,6 +1922,130 @@ class PoolAlgo(QCAlgorithm):
             let _ = run_init(&mut w3, "C");
         }
         assert_eq!(pool.idle_count(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v360_binary_msgpack_ipc_and_mmap_history_match_ndjson_with_lower_wire_bytes() {
+        use parking_lot::RwLock;
+        use quantlab_core::{HistoryBuffer, MarketEvent, MicrostructureRegistry};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ql_py_msgpack_mmap_{}_{}",
+            std::process::id(),
+            NEXT_MMAP_WORKER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("main.py"),
+            r#"
+from quantlab import QCAlgorithm
+
+class BinaryParityAlgo(QCAlgorithm):
+    def on_bar(self, bar):
+        cols = self.history_columnar(["AAPL", "MSFT", "NVDA"], 20)
+        mean_sum = sum(sum(cols[s]["close"]) for s in ("AAPL", "MSFT", "NVDA"))
+        if mean_sum > 0:
+            self.market_order(bar.symbol, round(mean_sum * 0.0001, 4))
+            self.log(f"DIGEST={mean_sum:.6f}")
+"#,
+        )
+        .unwrap();
+
+        let runtime_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("runtime");
+
+        // Pre-populate 90 bars across 3 symbols (>= MMAP_HISTORY_MIN_BARS) so initial sync uses QLARW01 mmap.
+        let mut hbuf = HistoryBuffer::default();
+        for i in 0..30 {
+            let ts = 1_760_000_000_000_000_000_i64 + i * 60_000_000_000;
+            for (idx, sym) in ["AAPL", "MSFT", "NVDA"].iter().enumerate() {
+                let px = 100.0 + (idx as f64) * 50.0 + (i as f64) * 0.375;
+                hbuf.push_event(&MarketEvent::Bar(Bar {
+                    symbol: (*sym).to_string(),
+                    ts_ns: ts,
+                    open: px - 0.1,
+                    high: px + 0.4,
+                    low: px - 0.3,
+                    close: px,
+                    volume: 1_000.0 + (i as f64) * 10.0,
+                }));
+            }
+        }
+        let shared_hist = Arc::new(RwLock::new(hbuf));
+
+        let run_with_format = |fmt: IpcWireFormat| -> (Vec<StrategyAction>, u64) {
+            let mut rt = PythonStrategyRuntime::spawn_with_format(
+                &tmp,
+                "main.py",
+                &runtime_dir,
+                HashMap::new(),
+                fmt,
+            )
+            .unwrap();
+            let params = HashMap::new();
+            let mut inds = IndicatorRegistry::new();
+            let mut cons = ConsolidatorRegistry::new();
+            let mut sched = Vec::new();
+            let store = HashMap::new();
+            let mut init_ctx = StrategyInitContext {
+                parameters: &params,
+                indicators: &mut inds,
+                consolidators: &mut cons,
+                schedules: &mut sched,
+                object_store: &store,
+            };
+            rt.initialize(&mut init_ctx).unwrap();
+
+            let snap = empty_snap();
+            let micro = MicrostructureRegistry::new();
+            let prices = HashMap::from([
+                ("AAPL".to_string(), 111.25),
+                ("MSFT".to_string(), 161.25),
+                ("NVDA".to_string(), 211.25),
+            ]);
+            let trigger_bar = Bar {
+                symbol: "AAPL".into(),
+                ts_ns: 1_760_000_000_000_000_000_i64 + 30 * 60_000_000_000,
+                open: 111.0,
+                high: 111.5,
+                low: 110.8,
+                close: 111.25,
+                volume: 1500.0,
+            };
+            let view = RuntimeContextView {
+                ts_ns: trigger_bar.ts_ns,
+                is_warming_up: false,
+                portfolio: &snap,
+                indicators: &inds,
+                microstructure: &micro,
+                last_prices: &prices,
+                object_store: &store,
+                history: Some(&shared_hist),
+            };
+            let acts = rt.on_bar(&trigger_bar, &view).unwrap();
+            let sent = rt.ipc_bytes_sent();
+            rt.shutdown().unwrap();
+            (acts, sent)
+        };
+
+        let (acts_ndjson, bytes_ndjson) = run_with_format(IpcWireFormat::Ndjson);
+        let (acts_msgpack, bytes_msgpack) = run_with_format(IpcWireFormat::MsgPackBinary);
+
+        assert_eq!(
+            serde_json::to_string(&acts_msgpack).unwrap(),
+            serde_json::to_string(&acts_ndjson).unwrap(),
+            "MsgPackBinary + mmap history actions must be bit-identical to Ndjson"
+        );
+        assert!(
+            bytes_msgpack * 2 < bytes_ndjson,
+            "Expected MsgPackBinary + mmap history pipe bytes ({bytes_msgpack}) to be <50% of Ndjson ({bytes_ndjson})"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2313,6 +2313,128 @@ impl ScriptContext {
             Err(_) => Array::new(),
         }
     }
+
+    fn onnx_predict_tensor(&mut self, alias: ImmutableString, shape: Array, data: Array) -> Map {
+        let dims: Vec<usize> = shape
+            .into_iter()
+            .filter_map(|v| {
+                v.as_int()
+                    .ok()
+                    .or_else(|| v.as_float().ok().map(|f| f as i64))
+                    .filter(|&d| d > 0)
+                    .map(|d| d as usize)
+            })
+            .collect();
+        let flat: Vec<f64> = data
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        let mut out_map = Map::new();
+        if let Ok(heads) = g.predict_tensor(alias.as_str(), &dims, &flat) {
+            for (h_name, vals) in heads {
+                let arr: Array = vals.into_iter().map(Dynamic::from).collect();
+                out_map.insert(h_name.into(), Dynamic::from(arr));
+            }
+        }
+        out_map
+    }
+
+    fn onnx_predict_seq(
+        &mut self,
+        alias: ImmutableString,
+        symbol: ImmutableString,
+        seq_len: i64,
+        step_features: Array,
+    ) -> Map {
+        let vec: Vec<f64> = step_features
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        let primary_name = g
+            .primary_output_name(alias.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "output".into());
+        let mut out_map = Map::new();
+        match g.push_and_predict_seq(
+            alias.as_str(),
+            symbol.as_str(),
+            seq_len.max(1) as usize,
+            &vec,
+        ) {
+            Ok(Some(heads)) => {
+                out_map.insert("ready".into(), Dynamic::from(true));
+                let mut primary_val = 0.0_f64;
+                let mut primary_set = false;
+                for (h_name, vals) in heads {
+                    let first = vals.first().copied().unwrap_or(0.0);
+                    if h_name == primary_name || !primary_set {
+                        primary_val = first;
+                        primary_set = true;
+                    }
+                    out_map.insert(h_name.clone().into(), Dynamic::from(first));
+                    let arr: Array = vals.into_iter().map(Dynamic::from).collect();
+                    out_map.insert(format!("{h_name}_vec").into(), Dynamic::from(arr));
+                }
+                out_map.insert("value".into(), Dynamic::from(primary_val));
+            }
+            Ok(None) => {
+                out_map.insert("ready".into(), Dynamic::from(false));
+                out_map.insert("value".into(), Dynamic::from(0.0_f64));
+            }
+            Err(err) => {
+                drop(g);
+                self.warn(format!("onnx_predict_seq('{alias}') failed: {err}").into());
+                out_map.insert("ready".into(), Dynamic::from(false));
+                out_map.insert("value".into(), Dynamic::from(0.0_f64));
+            }
+        }
+        out_map
+    }
+
+    fn onnx_bind_seq(
+        &mut self,
+        alias: ImmutableString,
+        model_path: ImmutableString,
+        seq_len: i64,
+        features: Array,
+    ) {
+        let feats: Vec<String> = features
+            .into_iter()
+            .filter_map(|v| v.into_string().ok())
+            .collect();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::OnnxBind {
+                alias: alias.to_string(),
+                model_path: model_path.to_string(),
+                features: feats,
+                seq_len: Some(seq_len.max(1) as usize),
+            },
+        });
+    }
+
+    fn onnx_head(&mut self, alias: ImmutableString, head: ImmutableString) -> f64 {
+        let key = format!("onnx:{}:{}", alias.trim().to_lowercase(), head.trim());
+        self.inner
+            .lock()
+            .indicators
+            .get(&key)
+            .map(|v| v.value)
+            .unwrap_or(0.0)
+    }
 }
 
 pub fn create_rhai_engine() -> Engine {
@@ -2481,7 +2603,11 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("onnx_load", ScriptContext::onnx_load)
         .register_fn("onnx_load_store", ScriptContext::onnx_load_store)
         .register_fn("onnx_predict", ScriptContext::onnx_predict)
-        .register_fn("onnx_predict_vec", ScriptContext::onnx_predict_vec);
+        .register_fn("onnx_predict_vec", ScriptContext::onnx_predict_vec)
+        .register_fn("onnx_predict_tensor", ScriptContext::onnx_predict_tensor)
+        .register_fn("onnx_predict_seq", ScriptContext::onnx_predict_seq)
+        .register_fn("onnx_bind_seq", ScriptContext::onnx_bind_seq)
+        .register_fn("onnx_head", ScriptContext::onnx_head);
 
     engine
 }

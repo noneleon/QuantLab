@@ -348,3 +348,323 @@ class LivePyOnnx(QCAlgorithm):
         "Expected live paper session Python ONNX score > 10.0 (0.5*100+1.5=51.5), logs: {logs}"
     );
 }
+
+#[tokio::test]
+async fn v360_sequence_onnx_1_t_f_and_multihead_in_backtest_and_paper() {
+    use quantlab_engine::ibkr::{ExecutionVenue, IbkrConfig};
+    use quantlab_engine::{MarketFeedSource, PaperDeployRequest, PaperEngineManager};
+    use quantlab_runtime::onnx_runtime::build_sequence_multihead_onnx_bytes;
+
+    // [1, 4, 2] sequence model: 4 timesteps x 2 features, two output heads (`alpha`, `volatility`).
+    let seq_onnx = build_sequence_multihead_onnx_bytes(
+        4,
+        2,
+        &[0.1, 0.0, 0.2, 0.0, 0.3, 0.0, 0.4, 0.0],
+        0.5,
+        &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        2.0,
+    );
+
+    let events: Vec<MarketEvent> = [10.0, 20.0, 30.0, 40.0, 50.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, px)| {
+            MarketEvent::Bar(Bar {
+                symbol: "SPY".into(),
+                ts_ns: (i as i64 + 1) * 60_000_000_000,
+                open: px,
+                high: px + 1.0,
+                low: px - 1.0,
+                close: px,
+                volume: 100.0 + (i as f64) * 10.0,
+            })
+        })
+        .collect();
+
+    // 1. Rhai backtest using `onnx_predict_seq` over 4-bar rolling window
+    let rhai_code = r#"
+fn initialize(ctx) {
+    ctx.onnx_load("seq", "seq.onnx");
+}
+fn on_bar(ctx, bar) {
+    let out = ctx.onnx_predict_seq("seq", bar.symbol, 4, [bar.close, 3.0]);
+    if out["ready"] {
+        ctx.log("RHAI_SEQ_ALPHA=" + out["alpha"].to_string() + "|VOL=" + out["volatility"].to_string());
+    }
+}
+"#;
+    let (r_proj, r_dir, mut ds) = make_proj_and_ds(
+        "rhai_seq_onnx",
+        StrategyLanguage::Rhai,
+        "main.rhai",
+        rhai_code,
+    );
+    ds.row_count = events.len();
+    fs::write(r_dir.join("seq.onnx"), &seq_onnx).unwrap();
+    let r_req = BacktestRequest {
+        run_id: None,
+        project_id: r_proj.id.clone(),
+        dataset: "ds".into(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: None,
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store = HashMap::new();
+    let r_rec = run_backtest(
+        None,
+        &r_proj,
+        &r_dir,
+        &repo_runtime_dir(),
+        &ds,
+        &events,
+        &r_req,
+        &mut store,
+        None,
+    )
+    .unwrap();
+    let r_logs: String = r_rec
+        .logs
+        .iter()
+        .map(|l| l.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // On bar 4 ([10, 20, 30, 40]): alpha = 0.1*10 + 0.2*20 + 0.3*30 + 0.4*40 + 0.5 = 30.5; vol = 4*3 + 2 = 14.0
+    assert!(
+        r_logs.contains("RHAI_SEQ_ALPHA=30.5|VOL=14.0"),
+        "logs: {r_logs}"
+    );
+    let _ = fs::remove_dir_all(&r_dir);
+
+    // 2. Python backtest using declarative Rust-side `onnx_bind(..., seq_len=4)` + `onnx_outputs`
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class PySeqOnnx(QCAlgorithm):
+    def initialize(self):
+        self.onnx_bind("seq", "seq.onnx", ["price", "obi"], seq_len=4)
+
+    def on_bar(self, bar):
+        heads = self.onnx_outputs("seq", bar.symbol)
+        if "alpha" in heads and "volatility" in heads:
+            self.log(f"PY_SEQ_ALPHA={heads['alpha']:.1f}|VOL={heads['volatility']:.1f}")
+"#;
+    let (p_proj, p_dir, mut ds2) =
+        make_proj_and_ds("py_seq_onnx", StrategyLanguage::Python, "main.py", py_code);
+    ds2.row_count = events.len();
+    fs::write(p_dir.join("seq.onnx"), &seq_onnx).unwrap();
+    let p_req = BacktestRequest {
+        run_id: None,
+        project_id: p_proj.id.clone(),
+        dataset: "ds".into(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig::default(),
+        risk: None,
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store2 = HashMap::new();
+    let p_rec = run_backtest(
+        None,
+        &p_proj,
+        &p_dir,
+        &repo_runtime_dir(),
+        &ds2,
+        &events,
+        &p_req,
+        &mut store2,
+        None,
+    )
+    .unwrap();
+    let p_logs: String = p_rec
+        .logs
+        .iter()
+        .map(|l| l.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        p_logs.contains("PY_SEQ_ALPHA=30.5|VOL=2.0"),
+        "logs: {p_logs}"
+    );
+    let _ = fs::remove_dir_all(&p_dir);
+
+    // 3. Live/Paper unified session executing `[1, 4, 2]` sequence ONNX on streaming ticks
+    let live_rhai = r#"
+fn initialize(ctx) {
+    ctx.onnx_load("seq", "seq.onnx");
+    ctx.state_set("fired", 0);
+}
+fn on_tick(ctx, tick) {
+    let out = ctx.onnx_predict_seq("seq", tick.symbol, 4, [tick.price, 2.5]);
+    if out["ready"] && ctx.state_int("fired", 0) == 0 {
+        ctx.state_set("fired", 1);
+        ctx.log("LIVE_SEQ_READY_VOL=" + out["volatility"].to_string());
+    }
+}
+"#;
+    let (mut l_proj, l_dir, _) = make_proj_and_ds(
+        "live_seq_onnx",
+        StrategyLanguage::Rhai,
+        "main.rhai",
+        live_rhai,
+    );
+    l_proj.manifest.resolution = Resolution::Tick;
+    fs::write(l_dir.join("seq.onnx"), &seq_onnx).unwrap();
+    let mgr = PaperEngineManager::new();
+    let snap = mgr
+        .deploy(
+            l_proj.clone(),
+            l_dir.clone(),
+            repo_runtime_dir(),
+            PaperDeployRequest {
+                project_id: l_proj.id.clone(),
+                symbol: "SPY".into(),
+                execution_venue: ExecutionVenue::LocalPaper,
+                feed_source: MarketFeedSource::SimulatedTick,
+                resolution: Some(Resolution::Tick),
+                tick_interval_ms: 15,
+                start_price: 100.0,
+                parameters: HashMap::new(),
+                execution: ExecutionConfig::default(),
+                risk: None,
+                ibkr: IbkrConfig::default(),
+                ..Default::default()
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut live_logs = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let cur = mgr.get(&snap.id).unwrap();
+        live_logs = cur
+            .logs
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if live_logs.contains("LIVE_SEQ_READY_VOL=12.0") {
+            break;
+        }
+    }
+    let _ = mgr.stop(&snap.id).await;
+    let _ = fs::remove_dir_all(&l_dir);
+    assert!(
+        live_logs.contains("LIVE_SEQ_READY_VOL=12.0"),
+        "Expected live paper session [1,4,2] sequence ONNX volatility head = 12.0 (4*2.5+2.0), logs: {live_logs}"
+    );
+}
+
+#[test]
+fn v360_binary_msgpack_ipc_and_mmap_history_full_backtest_bit_identical_to_ndjson() {
+    use quantlab_core::IpcWireFormat;
+
+    let mut events = Vec::new();
+    for i in 0..45_i64 {
+        let ts = 1_760_000_000_000_000_000_i64 + i * 60_000_000_000;
+        for (idx, sym) in ["AAPL", "MSFT"].iter().enumerate() {
+            let wave = ((i as f64) * 0.45 + (idx as f64)).sin() * 2.5;
+            let px = 150.0 + (idx as f64) * 40.0 + (i as f64) * 0.25 + wave;
+            events.push(MarketEvent::Bar(Bar {
+                symbol: (*sym).into(),
+                ts_ns: ts,
+                open: px - 0.2,
+                high: px + 0.6,
+                low: px - 0.6,
+                close: px,
+                volume: 5_000.0 + (i as f64) * 50.0,
+            }));
+        }
+    }
+
+    let py_code = r#"
+from quantlab import QCAlgorithm
+
+class MultiSymBinaryParity(QCAlgorithm):
+    def initialize(self):
+        self.sma("AAPL", 8)
+        self.ema("MSFT", 8)
+
+    def on_bar(self, bar):
+        if bar.symbol != "AAPL":
+            return
+        hist = self.history(["AAPL", "MSFT"], 15)
+        cols = self.history_columnar(["AAPL", "MSFT"], 15)
+        if len(hist.get("AAPL", [])) < 12 or len(cols.get("MSFT", {}).get("close", [])) < 12:
+            return
+        spread = cols["MSFT"]["close"][-1] - cols["AAPL"]["close"][-1]
+        invested = self.portfolio["AAPL"].invested
+        if spread > 40.5 and not invested:
+            self.market_order("AAPL", 10)
+        elif spread < 39.5 and invested:
+            self.liquidate("AAPL")
+"#;
+
+    let (proj, dir, mut ds) = make_proj_and_ds(
+        "py_msgpack_bt_parity",
+        StrategyLanguage::Python,
+        "main.py",
+        py_code,
+    );
+    ds.symbols = vec!["AAPL".into(), "MSFT".into()];
+    ds.row_count = events.len();
+
+    let run_fmt = |fmt: IpcWireFormat| {
+        let exec = ExecutionConfig {
+            ipc_wire_format: fmt,
+            ..ExecutionConfig::default()
+        };
+        let req = BacktestRequest {
+            run_id: None,
+            project_id: proj.id.clone(),
+            dataset: "ds".into(),
+            parameters: HashMap::new(),
+            execution: exec,
+            risk: None,
+            benchmark_symbol: None,
+            auxiliary_datasets: Vec::new(),
+        };
+        let mut store = HashMap::new();
+        run_backtest(
+            None,
+            &proj,
+            &dir,
+            &repo_runtime_dir(),
+            &ds,
+            &events,
+            &req,
+            &mut store,
+            None,
+        )
+        .unwrap()
+    };
+
+    let rec_ndjson = run_fmt(IpcWireFormat::Ndjson);
+    let rec_msgpack = run_fmt(IpcWireFormat::MsgPackBinary);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        !rec_msgpack.fills.is_empty(),
+        "Expected non-empty fills in parity test"
+    );
+    assert_eq!(rec_msgpack.fills.len(), rec_ndjson.fills.len());
+    for (a, b) in rec_msgpack.fills.iter().zip(rec_ndjson.fills.iter()) {
+        assert_eq!(a.symbol, b.symbol);
+        assert_eq!(a.ts_ns, b.ts_ns);
+        assert!((a.price - b.price).abs() < 1e-12);
+        assert!((a.quantity - b.quantity).abs() < 1e-12);
+    }
+    assert_eq!(
+        serde_json::to_string(&rec_msgpack.equity_curve).unwrap(),
+        serde_json::to_string(&rec_ndjson.equity_curve).unwrap()
+    );
+    assert!(
+        (rec_msgpack.metrics.net_profit - rec_ndjson.metrics.net_profit).abs() < 1e-10,
+        "Net profit mismatch: msgpack={} vs ndjson={}",
+        rec_msgpack.metrics.net_profit,
+        rec_ndjson.metrics.net_profit
+    );
+}

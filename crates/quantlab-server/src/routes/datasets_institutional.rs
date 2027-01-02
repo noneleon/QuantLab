@@ -137,8 +137,11 @@ pub(super) async fn query_dataset(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_uppercase());
     let cat = st.catalog.clone();
+    let start_ts_ns = req.start_ts_ns;
+    let end_ts_ns = req.end_ts_ns;
     let payload = run_blocking(move || {
-        let (info, stream) = cat.open_event_stream(&name)?;
+        let (info, stream, prune_stats) =
+            cat.open_event_stream_with_range(&name, start_ts_ns, end_ts_ns)?;
         let mut scanned_rows = 0usize;
         let mut matched_rows = 0usize;
         let mut rows: Vec<Value> = Vec::with_capacity(limit.min(256));
@@ -151,12 +154,12 @@ pub(super) async fn query_dataset(
             let ev = ev_res?;
             scanned_rows += 1;
             let ts = ev.ts_ns();
-            if let Some(s) = req.start_ts_ns {
+            if let Some(s) = start_ts_ns {
                 if ts < s {
                     continue;
                 }
             }
-            if let Some(e) = req.end_ts_ns {
+            if let Some(e) = end_ts_ns {
                 if ts > e {
                     continue;
                 }
@@ -305,6 +308,9 @@ pub(super) async fn query_dataset(
         Ok(json!({
             "dataset": info.name,
             "schema_kind": info.schema_kind,
+            "partitioned": prune_stats.is_partitioned,
+            "partitions_total": prune_stats.partitions_total,
+            "partitions_scanned": prune_stats.partitions_scanned,
             "scanned_rows": scanned_rows,
             "matched_rows": matched_rows,
             "offset": offset,

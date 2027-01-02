@@ -303,6 +303,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
+        .route("/api/paper/{id}/algos", post(paper_submit_algo))
         .route("/api/paper/{id}/cancel/{order_id}", post(paper_cancel_one))
         .route(
             "/api/paper/{id}/algos/{parent_id}/cancel",
@@ -341,7 +342,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.5.0 (Meta-Portfolio WAL + SOR + Deribit/IBKR Options + SEC EDGAR PIT + Ledoit-Wolf/Barra + VaR/CVaR/AutoHedger + CPCV + Tamper-Evident Audit)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.6.0 (WS OMS & DMS + eSSVI/SABR & Unified Cross-Margin + Dynamic Sleeve Allocator + NSGA-II/Capacity + Binary MsgPack/mmap IPC + [1,T,F] ONNX + Hive Parquet Lake)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },

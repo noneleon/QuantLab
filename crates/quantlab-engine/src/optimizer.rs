@@ -1585,12 +1585,15 @@ pub fn run_optimization_with_control(
 
     let py_pool: Option<quantlab_runtime::PythonWorkerPool> =
         if project.manifest.language == quantlab_core::StrategyLanguage::Python {
-            Some(quantlab_runtime::PythonWorkerPool::new(
-                project_dir.to_path_buf(),
-                project.manifest.entry_file.clone(),
-                runtime_dir.to_path_buf(),
-                rayon::current_num_threads().max(1),
-            ))
+            Some(
+                quantlab_runtime::PythonWorkerPool::new(
+                    project_dir.to_path_buf(),
+                    project.manifest.entry_file.clone(),
+                    runtime_dir.to_path_buf(),
+                    rayon::current_num_threads().max(1),
+                )
+                .with_wire_format(req.execution.ipc_wire_format),
+            )
         } else {
             None
         };

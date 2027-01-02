@@ -4,7 +4,7 @@ use quantlab_core::{
     now_ns, AssetClass, ConsolidatorRegistry, ExchangeCalendar, IndicatorRegistry, LatencyReport,
     LogEntry, StrategyActionKind, StrategyLanguage, SymbolPropertiesRegistry, Tick,
 };
-use quantlab_runtime::{build_runtime, StrategyInitContext, StrategyProject};
+use quantlab_runtime::{StrategyInitContext, StrategyProject};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -301,8 +301,13 @@ impl PaperEngineManager {
             ExchangeCalendar::default_for_asset_class(asset_hint.unwrap_or(AssetClass::Crypto))
         });
 
-        let mut runtime =
-            build_runtime(&project, &project_dir, &runtime_dir, merged_params.clone())?;
+        let mut runtime = quantlab_runtime::build_runtime_with_ipc_format(
+            &project,
+            &project_dir,
+            &runtime_dir,
+            merged_params.clone(),
+            req.execution.ipc_wire_format,
+        )?;
         let mut indicators = IndicatorRegistry::new();
         let mut consolidators = ConsolidatorRegistry::new();
         let mut schedules: Vec<(usize, String)> = Vec::new();

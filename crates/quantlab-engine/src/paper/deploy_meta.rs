@@ -5,9 +5,7 @@ use quantlab_core::{
     LogEntry, Order, Resolution, RiskConfig, StrategyAction, StrategyLanguage,
     SymbolPropertiesRegistry, Tick,
 };
-use quantlab_runtime::{
-    build_runtime, RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime,
-};
+use quantlab_runtime::{RuntimeContextView, StrategyInitContext, StrategyProject, StrategyRuntime};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -302,8 +300,13 @@ impl PaperEngineManager {
             merged_params
                 .entry("symbol".into())
                 .or_insert_with(|| Value::String(sym.clone()));
-            let mut runtime =
-                build_runtime(&project, &project_dir, &runtime_dir, merged_params.clone())?;
+            let mut runtime = quantlab_runtime::build_runtime_with_ipc_format(
+                &project,
+                &project_dir,
+                &runtime_dir,
+                merged_params.clone(),
+                exec_cfg.ipc_wire_format,
+            )?;
             let mut indicators = IndicatorRegistry::new();
             let mut consolidators = ConsolidatorRegistry::new();
             let mut schedules = Vec::new();

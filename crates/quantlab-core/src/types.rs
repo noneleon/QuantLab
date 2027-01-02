@@ -783,6 +783,9 @@ pub struct ExecutionConfig {
     /// Disables causal micro-batched Python IPC (`batch_events`) and forces single-event dispatch.
     #[serde(default)]
     pub disable_ipc_batching: bool,
+    /// Negotiated wire framing format for Python `QCAlgorithm` worker IPC (`msg_pack_binary` or `ndjson`).
+    #[serde(default)]
+    pub ipc_wire_format: IpcWireFormat,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
@@ -804,6 +807,17 @@ pub struct ExecutionConfig {
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+/// Wire framing protocol between Rust `PythonStrategyRuntime` and `runtime/python_worker.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcWireFormat {
+    #[default]
+    #[serde(alias = "msgpack", alias = "binary")]
+    MsgPackBinary,
+    #[serde(alias = "json")]
+    Ndjson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1091,6 +1105,7 @@ impl Default for ExecutionConfig {
             dividend_withholding_tax_rate: 0.0,
             streaming_threshold_rows: default_streaming_threshold_rows(),
             disable_ipc_batching: false,
+            ipc_wire_format: IpcWireFormat::default(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             auto_hedge: AutoHedgeConfig::default(),
@@ -1634,6 +1649,8 @@ pub enum StrategyActionKind {
         alias: String,
         model_path: String,
         features: Vec<String>,
+        #[serde(default)]
+        seq_len: Option<usize>,
     },
     SetOptionFilter {
         filter: crate::options::OptionChainFilter,

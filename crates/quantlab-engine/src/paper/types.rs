@@ -210,6 +210,7 @@ pub enum PaperWsEvent {
 
 pub enum SessionCommand {
     ManualOrder(ManualOrderRequest),
+    ManualAlgoOrder(quantlab_core::AlgoOrderSpec),
     CancelOrder(String),
     CancelAlgo(String),
     CancelAll,
