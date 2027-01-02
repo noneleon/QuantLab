@@ -69,6 +69,8 @@ class CombinatorialPurgedCV:
     ) -> None:
         if n_splits < 3 or not (1 <= n_test_splits < n_splits):
             raise ValueError("Require n_splits >= 3 and 1 <= n_test_splits < n_splits")
+        if not (0.0 <= embargo_pct < 0.5):
+            raise ValueError("embargo_pct must be in [0.0, 0.5)")
         self.n_splits = int(n_splits)
         self.n_test_splits = int(n_test_splits)
         self.embargo_pct = float(embargo_pct)
@@ -79,8 +81,12 @@ class CombinatorialPurgedCV:
         t0: Sequence[int] | None = None,
         t1: Sequence[int] | None = None,
     ) -> Iterator[tuple[list[int], list[int]]]:
+        if n_samples < self.n_splits:
+            raise ValueError("n_samples must be >= n_splits")
         starts = list(t0) if t0 is not None else list(range(n_samples))
         ends = list(t1) if t1 is not None else list(range(n_samples))
+        if len(starts) != n_samples or len(ends) != n_samples:
+            raise ValueError("t0 and t1 lengths must match n_samples")
         embargo = int(round(n_samples * self.embargo_pct))
 
         fold_size = n_samples // self.n_splits

@@ -389,6 +389,11 @@ class CustomStrategy(QCAlgorithm):
     }
 
     pub fn rename_file(&self, id: &str, old_path: &str, new_path: &str) -> Result<ProjectFileInfo> {
+        let old_norm = normalize_rel_path(old_path);
+        let new_norm = normalize_rel_path(new_path);
+        if old_norm == "strategy.toml" || new_norm == "strategy.toml" {
+            return Err(anyhow!("Cannot rename strategy.toml manifest"));
+        }
         let dir = self.project_dir(id)?;
         let src = safe_join(&dir, old_path)?;
         let dst = safe_join(&dir, new_path)?;
@@ -414,6 +419,13 @@ class CustomStrategy(QCAlgorithm):
         let norm = normalize_rel_path(rel_path);
         if norm == "strategy.toml" {
             return Err(anyhow!("Cannot delete strategy.toml manifest"));
+        }
+        let proj = self.get_project(id)?;
+        if norm == normalize_rel_path(&proj.manifest.entry_file) {
+            return Err(anyhow!(
+                "Cannot delete active entry_file '{}'",
+                proj.manifest.entry_file
+            ));
         }
         let dir = self.project_dir(id)?;
         let path = safe_join(&dir, rel_path)?;

@@ -960,7 +960,7 @@ impl RiskGate {
         }
 
         if let Some(limit) = req.limit_price {
-            if ref_price > 0.0 {
+            if self.config.fat_finger_bps > 0.0 && ref_price > 0.0 {
                 let bps = ((limit - ref_price).abs() / ref_price) * 10_000.0;
                 if bps > self.config.fat_finger_bps {
                     return RiskDecision::reject(format!(

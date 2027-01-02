@@ -1568,12 +1568,15 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
       notifyAuthRequired(true);
     }
     let msg = `HTTP ${res.status}`;
-    try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) msg = data.error;
-    } catch {
-      const txt = await res.text();
-      if (txt) msg = txt;
+    const rawText = await res.text();
+    if (rawText) {
+      try {
+        const data = JSON.parse(rawText) as { error?: string };
+        if (data.error) msg = data.error;
+        else msg = rawText;
+      } catch {
+        msg = rawText;
+      }
     }
     throw new Error(msg);
   }
@@ -2346,7 +2349,8 @@ async function downloadAuthenticatedFile(url: string, fallbackName: string): Pro
 
 export function wsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}${path}`;
+  const norm = path.startsWith("/") ? path : `/${path}`;
+  return `${proto}//${window.location.host}${norm}`;
 }
 
 export function fmtUsd(v: number): string {
@@ -2375,14 +2379,16 @@ export function fmtBytes(bytes?: number | null): string {
 }
 
 export function fmtTimeShort(tsNs: number): string {
-  if (!tsNs) return "--:--:--";
+  if (!tsNs || !Number.isFinite(tsNs)) return "--:--:--";
   const d = new Date(Math.floor(tsNs / 1_000_000));
+  if (Number.isNaN(d.getTime())) return "--:--:--";
   return d.toISOString().slice(11, 19);
 }
 
 export function fmtDateTime(tsNs: number): string {
-  if (!tsNs) return "—";
+  if (!tsNs || !Number.isFinite(tsNs)) return "—";
   const d = new Date(Math.floor(tsNs / 1_000_000));
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toISOString().replace("T", " ").slice(0, 19);
 }
 

@@ -162,11 +162,11 @@ pub fn sanitize_orderbook_snapshot(mut ob: OrderBookSnapshot) -> Option<(OrderBo
         ob.bids.first().map(|l| l.price),
         ob.asks.first().map(|l| l.price),
     ) {
-        if b0 > a0 {
-            // Trim crossed levels against mid so top-of-book remains non-inverted
+        if b0 >= a0 {
+            // Trim crossed or locked levels strictly around mid so best_bid < best_ask holds.
             let mid = (b0 + a0) * 0.5;
-            ob.bids.retain(|l| l.price <= mid);
-            ob.asks.retain(|l| l.price >= mid);
+            ob.bids.retain(|l| l.price < mid);
+            ob.asks.retain(|l| l.price > mid);
             if ob.bids.is_empty() && ob.asks.is_empty() {
                 return None;
             }
@@ -359,7 +359,6 @@ mod tests {
     #[test]
     fn repairs_inverted_ohlc_deduplicates_and_sorts_bars() {
         let raw = vec![
-            // Out-of-order later bar
             Bar {
                 symbol: " spy ".into(),
                 ts_ns: 2_000,
@@ -369,7 +368,6 @@ mod tests {
                 close: 105.5,
                 volume: 500.0,
             },
-            // Inverted OHLC (high < low, open > high) at ts=1_000
             Bar {
                 symbol: "SPY".into(),
                 ts_ns: 1_000,
@@ -379,7 +377,6 @@ mod tests {
                 close: 100.0,
                 volume: 1000.0,
             },
-            // Duplicate (ts=1_000, SPY) -> must be deduplicated
             Bar {
                 symbol: "spy".into(),
                 ts_ns: 1_000,
@@ -389,7 +386,6 @@ mod tests {
                 close: 101.5,
                 volume: 900.0,
             },
-            // Different symbol at same ts=1_000 -> must be preserved!
             Bar {
                 symbol: "QQQ".into(),
                 ts_ns: 1_000,
@@ -399,7 +395,6 @@ mod tests {
                 close: 401.0,
                 volume: 800.0,
             },
-            // Invalid bars (negative price, NaN close, negative volume, empty symbol) -> must be dropped
             Bar {
                 symbol: "SPY".into(),
                 ts_ns: 3_000,
@@ -437,11 +432,9 @@ mod tests {
         assert_eq!(report.start_ts_ns, Some(1_000));
         assert_eq!(report.end_ts_ns, Some(2_000));
 
-        // Sorted by (ts_ns, symbol): (1_000, QQQ), (1_000, SPY), (2_000, SPY)
         assert_eq!(cleaned[0].symbol, "QQQ");
         assert_eq!(cleaned[1].symbol, "SPY");
         assert_eq!(cleaned[1].ts_ns, 1_000);
-        // Repaired inverted OHLC bounds: max(110, 95, 108, 100) = 110, min(...) = 95
         assert!((cleaned[1].high - 110.0).abs() < 1e-9);
         assert!((cleaned[1].low - 95.0).abs() < 1e-9);
         assert_eq!(cleaned[2].ts_ns, 2_000);
@@ -456,7 +449,7 @@ mod tests {
                 price: 65_000.0,
                 size: 0.5,
                 bid: 65_010.0,
-                ask: 64_990.0, // Crossed ask < bid -> repaired
+                ask: 64_990.0,
                 bid_size: 1.0,
                 ask_size: 1.0,
             },
@@ -465,15 +458,15 @@ mod tests {
                 ts_ns: 100,
                 price: 64_900.0,
                 size: 1.0,
-                bid: -5.0, // Non-positive bid -> repaired
-                ask: 0.0,  // Non-positive ask -> repaired
+                bid: -5.0,
+                ask: 0.0,
                 bid_size: 2.0,
                 ask_size: 2.0,
             },
             Tick {
                 symbol: "BTCUSDT".into(),
                 ts_ns: 300,
-                price: 0.0, // Invalid price -> dropped
+                price: 0.0,
                 size: 1.0,
                 bid: 0.0,
                 ask: 0.0,
