@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, DEFAULT_EXECUTION, DEFAULT_IBKR_CONFIG } from "../api";
 import { GreeksStrip } from "../components/GreeksStrip";
@@ -38,6 +38,11 @@ describe("v3.6.0 Institutional Workstation UI", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
+  });
+
+  afterEach(async () => {
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
   it("renders 2nd-order Greeks (Vanna, Volga, Charm, Veta) and calibrates arbitrage-free eSSVI & SABR surface in OptionsLabPage", async () => {
@@ -285,14 +290,14 @@ describe("v3.6.0 Institutional Workstation UI", () => {
       },
     ]);
 
-    const startSpy = vi.spyOn(api, "startOptimizationJob").mockResolvedValue({
+    const runningJob = {
       job_id: "job-nsga2-1",
       project_id: "proj-1",
       dataset: "synth-spy-1m",
-      method: "nsga2",
+      method: "nsga2" as const,
       objective: "sharpe_ratio",
       secondary_objective: "sortino_ratio",
-      status: "running",
+      status: "running" as const,
       completed: 0,
       total: 27,
       pct: 0,
@@ -303,7 +308,9 @@ describe("v3.6.0 Institutional Workstation UI", () => {
       error: null,
       result_id: null,
       result: null,
-    });
+    };
+    const startSpy = vi.spyOn(api, "startOptimizationJob").mockResolvedValue(runningJob);
+    vi.spyOn(api, "getOptimizationJob").mockResolvedValue(runningJob);
 
     render(
       <MemoryRouter>
@@ -321,6 +328,7 @@ describe("v3.6.0 Institutional Workstation UI", () => {
     fireEvent.click(screen.getByRole("button", { name: /Launch Parallel Optimization/i }));
 
     await waitFor(() => expect(startSpy).toHaveBeenCalled());
+    expect(await screen.findByRole("button", { name: /Cancel Optimization/i })).toBeTruthy();
     expect(startSpy.mock.calls[0]?.[0]).toMatchObject({
       method: "nsga2",
       secondary_objective: "sortino_ratio",
@@ -656,6 +664,7 @@ describe("v3.6.0 Institutional Workstation UI", () => {
     fireEvent.click(screen.getByRole("button", { name: /Fetch & Store Parquet/i }));
 
     await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    expect(await screen.findByRole("button", { name: /Fetch & Store Parquet/i })).toBeTruthy();
     expect(fetchSpy.mock.calls[0]?.[0]).toMatchObject({
       partitioned: true,
     });
