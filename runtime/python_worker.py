@@ -119,7 +119,7 @@ class PositionView:
         return self.invested
 
     @property
-    def Quantity(self) -> float:
+    def Quantity(self) -> bool | float:
         return self.quantity
 
     @property
@@ -1577,7 +1577,7 @@ def _dispatch_event(
         _sync(algo, msg)
         res = algo.on_universe_selection(list(msg.get("candidates") or []))
         if res is not None:
-            selected_symbols = [str(s).upper() for s in res if str(s).strip()]
+            selected_symbols = [str(s).strip().upper() for s in res if str(s).strip()]
     elif op == "on_securities_changed":
         _sync(algo, msg)
         algo.on_securities_changed(

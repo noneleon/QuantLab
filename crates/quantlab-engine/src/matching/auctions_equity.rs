@@ -466,6 +466,9 @@ impl MatchingEngine {
             if rem_qty <= 1e-12 {
                 continue;
             }
+            let was_uninitialized_queue = self.config.queue_position_model
+                && ord.order_type == OrderType::Limit
+                && ord.queue_ahead_qty < 0.0;
 
             let outcome = if matches!(ord.time_in_force, TimeInForce::Opg | TimeInForce::Cls) {
                 let is_opg = ord.time_in_force == TimeInForce::Opg;
@@ -604,6 +607,25 @@ impl MatchingEngine {
                     }
                 }
             };
+
+            if was_uninitialized_queue && ord.queue_ahead_qty >= 0.0 {
+                if let Some(lim) = ord.limit_price {
+                    let tol = sym_props.effective_tick_size(lim).max(1e-6) * 0.49;
+                    let own_ahead: f64 = remaining
+                        .iter()
+                        .filter(|p| {
+                            p.symbol == ord.symbol
+                                && p.side == ord.side
+                                && p.order_type == OrderType::Limit
+                                && p.limit_price
+                                    .map(|pl| (pl - lim).abs() <= tol)
+                                    .unwrap_or(false)
+                        })
+                        .map(|p| (p.quantity - p.filled_qty).max(0.0))
+                        .sum();
+                    ord.queue_ahead_qty += own_ahead;
+                }
+            }
 
             match outcome {
                 MatchOutcome::Fill {
