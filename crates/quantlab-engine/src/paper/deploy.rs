@@ -683,7 +683,8 @@ impl PaperEngineManager {
             exec_cfg.allow_unsettled_buys,
             exec_cfg.enforce_gfv_block,
             exec_cfg.enforce_pdt,
-        );
+        )
+        .with_margin_model(exec_cfg.margin_model, exec_cfg.collateral_haircuts.clone());
 
         let mut algo_scheduler = ExecAlgoScheduler::new();
         let mut initial_risk_state = None;

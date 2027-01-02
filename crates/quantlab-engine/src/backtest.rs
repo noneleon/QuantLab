@@ -426,7 +426,9 @@ where
         exec_cfg.enable_wash_sale_tracking,
         exec_cfg.enable_drip,
         exec_cfg.dividend_withholding_tax_rate,
-    );
+    )
+    .with_margin_model(exec_cfg.margin_model, exec_cfg.collateral_haircuts.clone());
+    portfolio.set_scheduled_dividends_from_actions(&dataset_info.corporate_actions);
     let effective_risk = req.risk.clone().unwrap_or_default();
     let mut risk = RiskGate::new(effective_risk, exec_cfg.initial_cash);
     let mut matcher = MatchingEngine::with_symbols(exec_cfg.clone(), symbol_specs);
@@ -434,6 +436,10 @@ where
     matcher.active_resolution = Some(dataset_info.resolution);
     let mut algo_scheduler = crate::exec_algos::ExecAlgoScheduler::new();
     let mut auto_hedger = crate::auto_hedger::AutoHedger::new(exec_cfg.auto_hedge.clone());
+    let mut latest_option_chains: HashMap<
+        String,
+        std::sync::Arc<quantlab_core::OptionChainSnapshot>,
+    > = HashMap::new();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut plots: Vec<PlotPoint> = Vec::new();
@@ -1013,7 +1019,11 @@ where
                         last_prices.insert(c.symbol.to_uppercase(), mid);
                     }
                 }
-                last_prices.insert(ch.underlying.to_uppercase(), ch.underlying_price);
+                let und_up = ch.underlying.to_uppercase();
+                last_prices.insert(und_up.clone(), ch.underlying_price);
+                let cluster_key = quantlab_core::canonical_margin_cluster(&und_up, None);
+                latest_option_chains.insert(und_up, ch.clone());
+                latest_option_chains.insert(cluster_key, ch.clone());
                 None
             }
             MarketEvent::TradingHalt { .. } => None,
@@ -1187,19 +1197,25 @@ where
                 let h_beta = risk.asset_beta(&h_sym);
                 let (_, _, _, p_beta) =
                     risk.estimate_portfolio_tail_risk(&snap, &portfolio.symbols);
-                let pending_hedge_qty: f64 = matcher
-                    .open_orders
-                    .iter()
-                    .filter(|o| o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG)
-                    .map(|o| {
+                let mut pending_by_sym: HashMap<String, f64> = HashMap::new();
+                for o in &matcher.open_orders {
+                    if o.tag == crate::auto_hedger::AUTO_HEDGE_TAG {
                         let rem = (o.quantity - o.filled_qty).max(0.0);
-                        match o.side {
+                        let signed = match o.side {
                             quantlab_core::OrderSide::Buy => rem,
                             quantlab_core::OrderSide::Sell => -rem,
-                        }
+                        };
+                        *pending_by_sym.entry(o.symbol.to_uppercase()).or_insert(0.0) += signed;
+                    }
+                }
+                let chain_ref = latest_option_chains
+                    .get(&h_sym)
+                    .or_else(|| {
+                        let ck = quantlab_core::canonical_margin_cluster(&h_sym, None);
+                        latest_option_chains.get(&ck)
                     })
-                    .sum();
-                if let Some(h_act) = auto_hedger.evaluate(
+                    .map(|a| a.as_ref());
+                if let Some(h_act) = auto_hedger.evaluate_with_chain(
                     ts_ns,
                     &snap,
                     h_px,
@@ -1208,9 +1224,11 @@ where
                     p_beta,
                     h_props.lot_size,
                     h_props.min_order_qty,
-                    pending_hedge_qty,
+                    &pending_by_sym,
+                    chain_ref,
+                    &portfolio.symbols,
                 ) {
-                    let action_vec = match h_act {
+                    let action_vec: Vec<StrategyAction> = match h_act {
                         crate::auto_hedger::AutoHedgeAction::MarketOrder(req) => {
                             vec![StrategyAction {
                                 kind: StrategyActionKind::SubmitOrder { request: req },
@@ -1221,6 +1239,18 @@ where
                                 kind: StrategyActionKind::SubmitAlgoOrder { spec },
                             }]
                         }
+                        crate::auto_hedger::AutoHedgeAction::MultiLegOrders(reqs) => reqs
+                            .into_iter()
+                            .map(|request| StrategyAction {
+                                kind: StrategyActionKind::SubmitOrder { request },
+                            })
+                            .collect(),
+                        crate::auto_hedger::AutoHedgeAction::MultiLegTwap(specs) => specs
+                            .into_iter()
+                            .map(|spec| StrategyAction {
+                                kind: StrategyActionKind::SubmitAlgoOrder { spec },
+                            })
+                            .collect(),
                     };
                     let _ = process_actions(
                         action_vec,
@@ -1541,6 +1571,11 @@ where
     metrics.cash_balances = portfolio.cash_balances.clone();
     let final_metrics_snap = portfolio.snapshot(last_event_meta.map(|m| m.0).unwrap_or(0));
     metrics.stress_margin_req = final_metrics_snap.stress_margin_req;
+    metrics.margin_model = final_metrics_snap.margin_model;
+    metrics.initial_margin_req = final_metrics_snap.initial_margin_req;
+    metrics.maintenance_margin_req = final_metrics_snap.maintenance_margin_req;
+    metrics.margin_utilization_pct = final_metrics_snap.margin_utilization_pct;
+    metrics.liquidation_distance_pct = final_metrics_snap.liquidation_distance_pct;
     metrics.dividend_receivable = final_metrics_snap.dividend_receivable;
     metrics.short_term_realized_gains = final_metrics_snap.short_term_realized_gains;
     metrics.long_term_realized_gains = final_metrics_snap.long_term_realized_gains;

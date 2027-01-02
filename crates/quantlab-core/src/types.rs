@@ -524,6 +524,27 @@ pub struct PortfolioSnapshot {
     pub cvar_99_pct: f64,
     #[serde(default)]
     pub portfolio_beta: f64,
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    /// Haircut-adjusted account equity available as margin collateral (equals `equity` in `RegTStandard` without haircuts).
+    #[serde(default)]
+    pub effective_collateral: f64,
+    /// `100.0 * initial_margin_req / effective_collateral` (0.0 when no margin requirement).
+    #[serde(default)]
+    pub margin_utilization_pct: f64,
+    /// Percentage drop in collateral/portfolio value remaining before maintenance margin liquidation (`100.0` when unleveraged).
+    #[serde(default)]
+    pub liquidation_distance_pct: f64,
+}
+
+/// Cross-asset margining & collateral valuation methodology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginModel {
+    #[default]
+    RegTStandard,
+    PortfolioMarginTims,
+    CryptoUnifiedCrossMargin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -752,9 +773,15 @@ pub struct ExecutionConfig {
     /// Per-run corporate action & carry events layered with dataset corporate actions.
     #[serde(default)]
     pub corporate_actions: Vec<crate::contracts::CorporateAction>,
-    /// Autonomous engine-level Delta/Beta auto-hedger configuration.
+    /// Autonomous engine-level Delta/Beta/Gamma/Vega auto-hedger configuration.
     #[serde(default)]
     pub auto_hedge: AutoHedgeConfig,
+    /// Cross-asset margining model (`RegTStandard`, `PortfolioMarginTims`, `CryptoUnifiedCrossMargin`).
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    /// Optional per-currency / per-asset collateral valuation factors in `(0.0, 1.0]` (e.g., `USDT: 0.99`, `BTC: 0.95`).
+    #[serde(default)]
+    pub collateral_haircuts: BTreeMap<String, f64>,
     /// Optional exchange-side Dead-Man's Switch (cancel-on-disconnect) timeout in seconds.
     #[serde(default)]
     pub cancel_on_disconnect_timeout_secs: Option<u64>,
@@ -771,6 +798,9 @@ pub enum AutoHedgeMode {
     DeltaNeutral,
     BetaNeutral,
     DeltaAndBeta,
+    DeltaGamma,
+    DeltaVega,
+    DeltaGammaVega,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -784,6 +814,22 @@ pub enum AutoHedgeExecutionStyle {
     },
 }
 
+fn default_gamma_tolerance() -> f64 {
+    500.0
+}
+
+fn default_vega_tolerance() -> f64 {
+    500.0
+}
+
+fn default_option_dte_range() -> (u32, u32) {
+    (7, 60)
+}
+
+fn default_max_opt_spread_pct() -> f64 {
+    0.35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoHedgeConfig {
@@ -794,6 +840,18 @@ pub struct AutoHedgeConfig {
     pub delta_tolerance: f64,
     /// Deadband threshold in net portfolio equity Beta (`|portfolio_beta| <= beta_tolerance` does not hedge).
     pub beta_tolerance: f64,
+    /// Deadband threshold in net 1%-move Gamma dollars (`|net_gamma_1pct_dollars| <= gamma_tolerance`).
+    #[serde(default = "default_gamma_tolerance")]
+    pub gamma_tolerance: f64,
+    /// Deadband threshold in net 1-vol-pt Vega dollars (`|net_vega_1vol_dollars| <= vega_tolerance`).
+    #[serde(default = "default_vega_tolerance")]
+    pub vega_tolerance: f64,
+    /// Preferred `(min_dte, max_dte)` window when selecting benchmark options from `OptionChainSnapshot`.
+    #[serde(default = "default_option_dte_range")]
+    pub target_option_dte_range: (u32, u32),
+    /// Maximum allowed relative bid-ask spread `(ask - bid) / mid` on candidate hedge options.
+    #[serde(default = "default_max_opt_spread_pct")]
+    pub max_option_spread_pct: f64,
     /// Minimum cooldown interval between consecutive automated hedge submissions.
     pub min_hedge_interval_secs: u64,
     pub execution_style: AutoHedgeExecutionStyle,
@@ -806,6 +864,10 @@ impl Default for AutoHedgeConfig {
             hedge_symbol: String::new(),
             delta_tolerance: 5_000.0,
             beta_tolerance: 0.15,
+            gamma_tolerance: default_gamma_tolerance(),
+            vega_tolerance: default_vega_tolerance(),
+            target_option_dte_range: default_option_dte_range(),
+            max_option_spread_pct: default_max_opt_spread_pct(),
             min_hedge_interval_secs: 60,
             execution_style: AutoHedgeExecutionStyle::Market,
         }
@@ -914,6 +976,8 @@ impl Default for ExecutionConfig {
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             auto_hedge: AutoHedgeConfig::default(),
+            margin_model: MarginModel::RegTStandard,
+            collateral_haircuts: BTreeMap::new(),
             cancel_on_disconnect_timeout_secs: None,
             start_ts_ns: None,
             end_ts_ns: None,
@@ -1008,6 +1072,7 @@ impl ExecutionConfig {
             cfg.allow_short = false;
             cfg.max_leverage = 1.0;
             cfg.auto_fx_sweep = true;
+            cfg.margin_model = MarginModel::RegTStandard;
         }
         cfg
     }
@@ -1056,6 +1121,12 @@ pub struct RiskConfig {
     /// Maximum absolute net GICS sector exposure as a percentage of equity (None = disabled).
     #[serde(default)]
     pub max_sector_net_exposure_pct: Option<f64>,
+    /// Maximum allowed initial margin utilization percentage (`100 * IM / effective_collateral`, None = disabled).
+    #[serde(default)]
+    pub max_margin_utilization_pct: Option<f64>,
+    /// Minimum required liquidation distance percentage before margin-increasing orders are blocked (None = disabled).
+    #[serde(default)]
+    pub min_liquidation_distance_pct: Option<f64>,
 }
 
 fn default_max_order_qty() -> f64 {
@@ -1098,6 +1169,8 @@ impl Default for RiskConfig {
             max_portfolio_cvar_99_pct: None,
             max_portfolio_abs_beta: None,
             max_sector_net_exposure_pct: None,
+            max_margin_utilization_pct: None,
+            min_liquidation_distance_pct: None,
         }
     }
 }
@@ -1257,6 +1330,16 @@ pub struct BacktestMetrics {
     pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
     #[serde(default)]
     pub stress_margin_req: f64,
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    #[serde(default)]
+    pub initial_margin_req: f64,
+    #[serde(default)]
+    pub maintenance_margin_req: f64,
+    #[serde(default)]
+    pub margin_utilization_pct: f64,
+    #[serde(default)]
+    pub liquidation_distance_pct: f64,
     #[serde(default)]
     pub dividend_receivable: f64,
     #[serde(default)]

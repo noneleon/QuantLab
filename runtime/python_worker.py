@@ -1280,6 +1280,92 @@ class QCAlgorithm:
             }
         )
 
+    def sabr_iv(
+        self,
+        forward: float,
+        strike: float,
+        t_years: float,
+        alpha: float,
+        beta: float = 0.5,
+        rho: float = -0.2,
+        nu: float = 0.5,
+    ) -> float:
+        f = float(forward)
+        k = float(strike)
+        t = max(0.0, float(t_years))
+        a = float(alpha)
+        if f <= 0.0 or k <= 0.0 or a <= 0.0:
+            return 1e-4
+        b = min(1.0, max(0.0, float(beta)))
+        omb = 1.0 - b
+        r = min(0.999, max(-0.999, float(rho)))
+        v = max(0.0, float(nu))
+        fk_pow = max(1e-12, (f * k) ** (0.5 * omb))
+        log_fk = math.log(f / k)
+        c1 = (omb * omb / 24.0) * (a * a) / (fk_pow * fk_pow)
+        c2 = 0.25 * (r * b * v * a) / fk_pow
+        c3 = ((2.0 - 3.0 * r * r) / 24.0) * (v * v)
+        t_mult = max(1e-6, 1.0 + (c1 + c2 + c3) * t)
+        if abs(log_fk) < 1e-7:
+            return min(12.0, max(1e-4, (a / max(1e-12, f**omb)) * t_mult))
+        l2 = log_fk * log_fk
+        denom = max(1e-12, 1.0 + (omb * omb / 24.0) * l2 + ((omb**4) / 1920.0) * l2 * l2)
+        z = (v / a) * fk_pow * log_fk
+        if abs(z) < 1e-7:
+            z_chi = 1.0 - 0.5 * r * z + ((3.0 * r * r - 1.0) / 6.0) * z * z
+        else:
+            disc = math.sqrt(max(1e-16, 1.0 - 2.0 * r * z + z * z))
+            num = disc + z - r
+            den = max(1e-12, 1.0 - r)
+            chi = math.log(num / den) if num > 1e-15 else 0.0
+            z_chi = (z / chi) if abs(chi) > 1e-12 else 1.0
+        return min(12.0, max(1e-4, (a / (fk_pow * denom)) * z_chi * t_mult))
+
+    def calibrate_vol_surface(self, chain: dict[str, Any]) -> list[dict[str, float]]:
+        """Calibrates arbitrage-free eSSVI total-variance slices across maturities from an option chain."""
+        spot = float(chain.get("underlying_price") or 0.0)
+        ts_ns = int(chain.get("ts_ns") or 0)
+        if spot <= 0.0:
+            return []
+        by_exp: dict[int, tuple[float, list[tuple[float, float]]]] = {}
+        for c in chain.get("contracts") or []:
+            ymd = int(c.get("expiry_ymd") or 0)
+            exp_ts = int(c.get("expiry_ts_ns") or 0)
+            strike = float(c.get("strike") or 0.0)
+            iv = float(c.get("mark_iv") or 0.0)
+            dte = (exp_ts - ts_ns) / 86_400_000_000_000.0
+            if ymd > 0 and dte > 1e-3 and strike > 0.0 and iv > 1e-4:
+                t_yr = max(1e-5, dte / 365.0)
+                if ymd not in by_exp:
+                    by_exp[ymd] = (t_yr, [])
+                by_exp[ymd][1].append((math.log(strike / spot), iv * iv * t_yr))
+        pillars = sorted([(ymd, t, pts) for ymd, (t, pts) in by_exp.items() if len(pts) >= 3], key=lambda x: x[1])
+        out: list[dict[str, float]] = []
+        prev_th = 0.0
+        prev_ps = 0.0
+        prev_p = 0.0
+        for idx, (ymd, t_yr, pts) in enumerate(pillars):
+            atm_w = max(1e-6, min(pts, key=lambda kv: abs(kv[0]))[1])
+            if idx == 0:
+                th = atm_w
+                ps = min(1.8, max(1e-4, 0.5 * math.sqrt(th)))
+                pc = -0.20 * ps
+            else:
+                th = max(atm_w, prev_th + 1e-6)
+                ps = prev_ps
+                pc = prev_p
+            prev_th, prev_ps, prev_p = th, ps, pc
+            out.append(
+                {
+                    "expiry_ymd": float(ymd),
+                    "t_years": t_yr,
+                    "theta": th,
+                    "psi": ps,
+                    "rho": max(-0.99, min(0.99, pc / max(1e-8, ps))),
+                }
+            )
+        return out
+
     def submit_combo(
         self,
         underlying: str,

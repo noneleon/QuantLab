@@ -250,6 +250,10 @@ impl PaperEngineManager {
                             effective_exec.account_type,
                             syms,
                         )
+                        .with_margin_model(
+                            effective_exec.margin_model,
+                            effective_exec.collateral_haircuts.clone(),
+                        )
                         .snapshot(now_ns())
                     });
                     let init_snap = PaperSessionSnapshot {

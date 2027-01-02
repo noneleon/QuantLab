@@ -1,8 +1,8 @@
 use chrono::NaiveDate;
 use quantlab_core::{
     AccountType, AssetClass, CorporateAction, CorporateActionKind, ExchangeCalendar, Fill,
-    OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TaxLot, TaxLotMethod,
-    TimestampNs,
+    MarginModel, OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TaxLot,
+    TaxLotMethod, TimestampNs,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -29,6 +29,8 @@ pub struct PortfolioAccountant {
     pub fx_spread_bps: f64,
     pub fx_borrow_apr_bps: f64,
     pub account_type: AccountType,
+    pub margin_model: MarginModel,
+    pub collateral_haircuts: BTreeMap<String, f64>,
     pub symbols: SymbolPropertiesRegistry,
     pub total_fees: f64,
     pub total_slippage: f64,
@@ -48,6 +50,8 @@ pub struct PortfolioAccountant {
     pub option_vols: HashMap<String, f64>,
     /// Latest underlying spot price per symbol for option Greeks and SPAN stress revaluation.
     pub spot_prices: HashMap<String, f64>,
+    /// Scheduled discrete cash dividends per underlying symbol (`[(ex_date_ts_ns, cash_per_share)]`).
+    pub scheduled_dividends: HashMap<String, Vec<(TimestampNs, f64)>>,
     /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
     pub risk_free_rate: f64,
     /// Exchange calendar used for settlement, lunch breaks, PDT 5-business-day windows, and Reg-T EOD checks.
@@ -119,6 +123,8 @@ impl PortfolioAccountant {
             fx_spread_bps: 2.0,
             fx_borrow_apr_bps: 0.0,
             account_type,
+            margin_model: MarginModel::RegTStandard,
+            collateral_haircuts: BTreeMap::new(),
             symbols,
             total_fees: 0.0,
             total_slippage: 0.0,
@@ -132,6 +138,7 @@ impl PortfolioAccountant {
             open_base_cost: HashMap::new(),
             option_vols: HashMap::new(),
             spot_prices: HashMap::new(),
+            scheduled_dividends: HashMap::new(),
             risk_free_rate: 0.045,
             exchange_calendar: ExchangeCalendar::Nyse,
             enforce_t1_settlement: false,
@@ -177,6 +184,58 @@ impl PortfolioAccountant {
         self.enforce_gfv_block = enforce_gfv_block;
         self.enforce_pdt = enforce_pdt;
         self
+    }
+
+    pub fn with_margin_model(
+        mut self,
+        margin_model: MarginModel,
+        collateral_haircuts: BTreeMap<String, f64>,
+    ) -> Self {
+        self.margin_model = margin_model;
+        self.collateral_haircuts = collateral_haircuts;
+        self
+    }
+
+    pub fn set_scheduled_dividends_from_actions(&mut self, actions: &[CorporateAction]) {
+        self.scheduled_dividends.clear();
+        for act in actions {
+            if let CorporateActionKind::Dividend { cash_per_share, .. } = &act.kind {
+                if *cash_per_share > 0.0 && cash_per_share.is_finite() {
+                    self.scheduled_dividends
+                        .entry(act.symbol.trim().to_uppercase())
+                        .or_default()
+                        .push((act.ts_ns, *cash_per_share));
+                }
+            }
+        }
+    }
+
+    /// Re-prices an option contract accounting for any scheduled discrete cash dividends on its underlying.
+    pub fn theoretical_option_price(
+        &self,
+        spec: &quantlab_core::OptionSpec,
+        spot: f64,
+        eval_ts_ns: TimestampNs,
+        sigma: f64,
+        dividend_yield: f64,
+    ) -> f64 {
+        let divs = self
+            .scheduled_dividends
+            .get(&spec.underlying.to_uppercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        quantlab_core::option_price_with_dividends(
+            spot,
+            spec.strike,
+            eval_ts_ns,
+            spec.expiry_ts_ns,
+            self.risk_free_rate,
+            dividend_yield,
+            sigma,
+            spec.right,
+            spec.exercise_style,
+            divs,
+        )
     }
 
     pub fn with_tax_and_dividend_options(
@@ -1640,7 +1699,20 @@ impl PortfolioAccountant {
             )
         };
 
-        if !option_underlyings.is_empty() {
+        if self.account_type == AccountType::Margin
+            && self.margin_model != MarginModel::RegTStandard
+            && !legs.is_empty()
+        {
+            let um = quantlab_core::compute_unified_portfolio_margin(
+                self.margin_model,
+                &legs,
+                ts_ns,
+                self.risk_free_rate,
+                0.0,
+            );
+            initial_margin_req = um.initial_margin_req;
+            maintenance_margin_req = um.maintenance_margin_req;
+        } else if !option_underlyings.is_empty() {
             if self.account_type == AccountType::Cash {
                 for (sym, pos) in &self.positions {
                     if parsed_specs.contains_key(sym)
@@ -1660,10 +1732,60 @@ impl PortfolioAccountant {
         let cash_base = self.total_cash_in_base();
         let div_recv_base = self.total_dividend_receivable_in_base();
         let equity = cash_base + div_recv_base + holdings_value;
-        let free_margin = equity - initial_margin_req;
+        let gross_exposure_base: f64 = self.positions.values().map(|p| p.market_value.abs()).sum();
+
+        let effective_collateral = if self.margin_model == MarginModel::RegTStandard
+            && self.collateral_haircuts.is_empty()
+        {
+            equity
+        } else {
+            let mut eff_cash = 0.0_f64;
+            for (ccy, &bal) in &self.cash_balances {
+                let fx = self.fx_rate_for_ccy(ccy);
+                let val_base = bal * fx;
+                if val_base > 0.0 {
+                    eff_cash += val_base
+                        * quantlab_core::resolve_collateral_haircut(
+                            ccy,
+                            None,
+                            &self.collateral_haircuts,
+                        );
+                } else {
+                    eff_cash += val_base;
+                }
+            }
+            let mut eff_holdings = 0.0_f64;
+            for (sym, pos) in &self.positions {
+                if pos.market_value > 0.0 && !parsed_specs.contains_key(sym) {
+                    let props = self.symbols.resolve(sym);
+                    let hc = if props.asset_class == AssetClass::Futures {
+                        1.0
+                    } else {
+                        quantlab_core::resolve_collateral_haircut(
+                            sym,
+                            Some(props.asset_class),
+                            &self.collateral_haircuts,
+                        )
+                    };
+                    eff_holdings += pos.market_value * hc;
+                } else {
+                    eff_holdings += pos.market_value;
+                }
+            }
+            eff_cash + div_recv_base + eff_holdings
+        };
+
+        let free_margin = effective_collateral - initial_margin_req;
         let margin_call = self.account_type == AccountType::Margin
             && maintenance_margin_req > 0.0
-            && equity + 1e-6 < maintenance_margin_req;
+            && effective_collateral + 1e-6 < maintenance_margin_req;
+        let (margin_utilization_pct, liquidation_distance_pct) =
+            quantlab_core::compute_margin_health_ratios(
+                effective_collateral,
+                initial_margin_req,
+                maintenance_margin_req,
+                gross_exposure_base,
+            );
 
         PortfolioSnapshot {
             ts_ns,
@@ -1698,6 +1820,10 @@ impl PortfolioAccountant {
             var_99_pct: 0.0,
             cvar_99_pct: 0.0,
             portfolio_beta: 0.0,
+            margin_model: self.margin_model,
+            effective_collateral,
+            margin_utilization_pct,
+            liquidation_distance_pct,
         }
     }
 

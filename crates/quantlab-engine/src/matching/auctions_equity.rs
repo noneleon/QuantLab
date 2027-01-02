@@ -447,7 +447,14 @@ impl MatchingEngine {
                     continue;
                 }
             }
-            if ord.symbol != evt_sym || ts_ns < ord.effective_ts_ns {
+            let opt_quote = match event {
+                MarketEvent::OptionChain(ch) => ch
+                    .contracts
+                    .iter()
+                    .find(|c| c.symbol.eq_ignore_ascii_case(&ord.symbol)),
+                _ => None,
+            };
+            if (ord.symbol != evt_sym && opt_quote.is_none()) || ts_ns < ord.effective_ts_ns {
                 remaining.push(ord);
                 continue;
             }
@@ -542,7 +549,25 @@ impl MatchingEngine {
                             )
                         }
                     }
-                    MarketEvent::OptionChain(_) | MarketEvent::TradingHalt { .. } => continue,
+                    MarketEvent::OptionChain(_) => {
+                        if let Some(cq) = opt_quote {
+                            let mid = cq.mid();
+                            let synth_tick = quantlab_core::Tick {
+                                symbol: ord.symbol.clone(),
+                                ts_ns,
+                                price: mid,
+                                size: cq.volume.max(100.0),
+                                bid: if cq.bid > 0.0 { cq.bid } else { mid },
+                                ask: if cq.ask > 0.0 { cq.ask } else { mid },
+                                bid_size: cq.bid_size.max(10.0),
+                                ask_size: cq.ask_size.max(10.0),
+                            };
+                            check_and_ratchet_tick(&mut ord, &synth_tick, rem_qty, false)
+                        } else {
+                            MatchOutcome::Resting
+                        }
+                    }
+                    MarketEvent::TradingHalt { .. } => MatchOutcome::Resting,
                     MarketEvent::OrderBook(_) => {
                         if let Some(ref mut wb) = working_book {
                             let ref_px = wb

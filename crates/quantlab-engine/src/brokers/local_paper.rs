@@ -54,14 +54,15 @@ impl LocalPaperAdapter {
     ) -> Self {
         let initial_cash = exec_cfg.initial_cash;
         let portfolio =
-            PortfolioAccountant::with_config(initial_cash, exec_cfg.account_type, symbols)
+            PortfolioAccountant::with_config(initial_cash, exec_cfg.account_type, symbols.clone())
                 .with_fx_options(
                     exec_cfg.auto_fx_sweep,
                     exec_cfg.fx_spread_bps,
                     exec_cfg.fx_borrow_apr_bps,
-                );
+                )
+                .with_margin_model(exec_cfg.margin_model, exec_cfg.collateral_haircuts.clone());
         Self {
-            matching: MatchingEngine::new(exec_cfg),
+            matching: MatchingEngine::with_symbols(exec_cfg, symbols),
             portfolio,
             risk: RiskGate::new(risk_cfg, initial_cash),
             last_prices: HashMap::new(),

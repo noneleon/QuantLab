@@ -3712,6 +3712,7 @@ fn on_bar(ctx, bar) {
             beta_tolerance: 0.15,
             min_hedge_interval_secs: 0,
             execution_style: AutoHedgeExecutionStyle::Market,
+            ..Default::default()
         },
         ..ExecutionConfig::default()
     };
@@ -4063,6 +4064,418 @@ fn on_bar(ctx, bar) {
         msft_rej.is_some(),
         "Expected MSFT over-allocation to be rejected by auto-populated PIT sector / LW VaR99 gate, got orders: {:?}",
         rec.orders
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v360_auto_hedger_delta_gamma_and_unified_portfolio_margin_backtest_e2e() {
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v36_opt_pm_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let ts0 = 1_750_080_000_000_000_000_i64; // 2025-06-16 13:20 UTC
+    let exp_30d = quantlab_core::parse_option_symbol("SPY-20250718-500-C")
+        .unwrap()
+        .expiry_ts_ns;
+    let exp_60d = quantlab_core::parse_option_symbol("SPY-20250815-500-C")
+        .unwrap()
+        .expiry_ts_ns;
+    let spot = 500.0;
+
+    let build_chain = |ts_ns: i64| -> quantlab_core::OptionChainSnapshot {
+        let mut contracts = Vec::new();
+        for (ymd, exp_ts) in [(20250718_u32, exp_30d), (20250815_u32, exp_60d)] {
+            let t_yr = ((exp_ts - ts_ns) as f64 / (86_400_000_000_000.0 * 365.0)).max(0.01);
+            for strike in [485.0, 495.0, 500.0, 505.0, 515.0] {
+                for right in [
+                    quantlab_core::OptionRight::Call,
+                    quantlab_core::OptionRight::Put,
+                ] {
+                    let mid = quantlab_core::bsm_price(spot, strike, t_yr, 0.045, 0.0, 0.22, right);
+                    let suf = if right == quantlab_core::OptionRight::Call {
+                        "C"
+                    } else {
+                        "P"
+                    };
+                    contracts.push(quantlab_core::OptionContractQuote {
+                        symbol: format!("SPY-{ymd}-{strike:.0}-{suf}"),
+                        underlying: "SPY".into(),
+                        expiry_ymd: ymd,
+                        expiry_ts_ns: exp_ts,
+                        strike,
+                        right,
+                        exercise_style: quantlab_core::ExerciseStyle::American,
+                        settlement: quantlab_core::SettlementKind::Physical,
+                        multiplier: 100.0,
+                        bid: (mid * 0.995).max(0.05),
+                        ask: (mid * 1.005).max(0.06),
+                        bid_size: 100.0,
+                        ask_size: 100.0,
+                        volume: 1_000.0,
+                        open_interest: 5_000.0,
+                        mark_iv: 0.22,
+                        greeks: None,
+                    });
+                }
+            }
+        }
+        quantlab_core::OptionChainSnapshot {
+            underlying: "SPY".into(),
+            ts_ns,
+            underlying_price: spot,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.0,
+            contracts,
+        }
+    };
+
+    let mut events = Vec::new();
+    for step in 0..4 {
+        let ts = ts0 + step * 60_000_000_000;
+        events.push(quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "SPY".into(),
+            ts_ns: ts,
+            open: spot,
+            high: spot + 0.5,
+            low: spot - 0.5,
+            close: spot,
+            volume: 100_000.0,
+        }));
+        events.push(quantlab_core::MarketEvent::OptionChain(
+            std::sync::Arc::new(build_chain(ts + 1_000_000)),
+        ));
+    }
+
+    let ds = quantlab_data::DatasetInfo {
+        id: "spy-opt-v36".into(),
+        name: "spy-opt-v36".into(),
+        description: "v3.6 E2E".into(),
+        schema_kind: quantlab_core::DatasetSchemaKind::OptionChain,
+        provenance: quantlab_core::DataProvenance::Synthetic,
+        asset_class: AssetClass::OptionContract,
+        symbols: vec!["SPY".into()],
+        resolution: Resolution::Minute,
+        row_count: events.len(),
+        start_ts_ns: Some(ts0),
+        end_ts_ns: Some(ts0 + 240_000_000_000),
+        created_at: "2026-12-30T00:00:00Z".into(),
+        ..Default::default()
+    };
+
+    // Strategy sells 6 naked near-ATM calls on the first option chain callback.
+    let rhai_short_opt = r#"
+        fn on_option_chain(ctx, chain) {
+            if ctx.store_get("entered") == "" {
+                ctx.market_order("SPY-20250718-505-C", -6.0);
+                ctx.store_set("entered", "1");
+            }
+        }
+    "#;
+    std::fs::write(proj_dir.join("main.rhai"), rhai_short_opt).unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "dg-hedge-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "dg_hedge_e2e".into(),
+            language: StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "DeltaGamma & DeltaVega AutoHedger E2E".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: ds.name.clone(),
+            resolution: Resolution::Minute,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    // 1. DeltaGamma mode neutralizes both net Gamma and net Delta within tolerances!
+    let req_dg = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 500_000.0,
+            fee_bps: 0.0,
+            slippage_bps: 0.0,
+            auto_hedge: quantlab_core::AutoHedgeConfig {
+                mode: quantlab_core::AutoHedgeMode::DeltaGamma,
+                hedge_symbol: "SPY".into(),
+                delta_tolerance: 1_000.0,
+                gamma_tolerance: 1_200.0,
+                min_hedge_interval_secs: 0,
+                target_option_dte_range: (15, 45),
+                ..Default::default()
+            },
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 2_000_000.0,
+            max_position_weight: 4.0,
+            ..RiskConfig::default()
+        }),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut store_dg = HashMap::new();
+    let rec_dg = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req_dg,
+        &mut store_dg,
+        None,
+    )
+    .expect("DeltaGamma backtest");
+    assert!(rec_dg.error.is_none(), "{:?}", rec_dg.error);
+    let g_dg = rec_dg
+        .metrics
+        .portfolio_greeks
+        .as_ref()
+        .expect("portfolio_greeks populated");
+    assert!(
+        g_dg.net_delta_dollars.abs() <= 1_000.0 && g_dg.net_gamma_1pct_dollars.abs() <= 1_200.0,
+        "DeltaGamma should neutralize both Delta and Gamma inside deadbands: delta={}, gamma={}",
+        g_dg.net_delta_dollars,
+        g_dg.net_gamma_1pct_dollars
+    );
+    assert!(
+        rec_dg
+            .orders
+            .iter()
+            .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol.starts_with("SPY-2025"))
+            && rec_dg
+                .orders
+                .iter()
+                .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol == "SPY"),
+        "Expected multi-leg [AUTO_HEDGE] orders on both benchmark option and SPY"
+    );
+
+    // 2. DeltaVega mode neutralizes both net Vega and net Delta within tolerances!
+    let mut req_dv = req_dg.clone();
+    req_dv.execution.auto_hedge.mode = quantlab_core::AutoHedgeMode::DeltaVega;
+    req_dv.execution.auto_hedge.vega_tolerance = 600.0;
+    let mut store_dv = HashMap::new();
+    let rec_dv = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &req_dv,
+        &mut store_dv,
+        None,
+    )
+    .expect("DeltaVega backtest");
+    let g_dv = rec_dv
+        .metrics
+        .portfolio_greeks
+        .as_ref()
+        .expect("portfolio_greeks populated");
+    assert!(
+        g_dv.net_delta_dollars.abs() <= 1_000.0 && g_dv.net_vega_1vol_dollars.abs() <= 600.0,
+        "DeltaVega should neutralize both Delta and Vega inside deadbands: delta={}, vega={}",
+        g_dv.net_delta_dollars,
+        g_dv.net_vega_1vol_dollars
+    );
+
+    // 3A. PortfolioMarginTims on delta-hedged +260 SPY + -5 Calls vs standalone additive margin,
+    // plus max_margin_utilization_pct RiskGate blocking unhedged expansion!
+    let rhai_naked_call = r#"
+        fn on_option_chain(ctx, chain) {
+            if ctx.store_get("nc") == "" {
+                ctx.market_order("SPY-20250718-505-C", -5.0);
+                ctx.store_set("nc", "1");
+            }
+        }
+    "#;
+    std::fs::write(proj_dir.join("main.rhai"), rhai_naked_call).unwrap();
+    let base_pm_req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 300_000.0,
+            margin_model: quantlab_core::MarginModel::RegTStandard,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 2_000_000.0,
+            max_position_weight: 3.0,
+            ..RiskConfig::default()
+        }),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let rec_naked = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &base_pm_req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let standalone_additive_im = rec_naked.metrics.initial_margin_req + (260.0 * spot * 0.25);
+
+    let rhai_delta_hedged_call = r#"
+        fn on_option_chain(ctx, chain) {
+            if ctx.store_get("cc") == "" {
+                ctx.market_order("SPY", 260.0);
+                ctx.market_order("SPY-20250718-505-C", -5.0);
+                ctx.store_set("cc", "1");
+            }
+        }
+    "#;
+    std::fs::write(proj_dir.join("main.rhai"), rhai_delta_hedged_call).unwrap();
+    let mut tims_req = base_pm_req.clone();
+    tims_req.execution.margin_model = quantlab_core::MarginModel::PortfolioMarginTims;
+    let rec_tims = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds,
+        &events,
+        &tims_req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rec_tims.metrics.margin_model,
+        quantlab_core::MarginModel::PortfolioMarginTims
+    );
+    assert!(
+        rec_tims.metrics.initial_margin_req > 0.0
+            && rec_tims.metrics.initial_margin_req < standalone_additive_im * 0.40,
+        "TIMS PM delta-hedged short call IM ({:.2}) should grant >60% relief vs standalone additive IM ({:.2})",
+        rec_tims.metrics.initial_margin_req,
+        standalone_additive_im
+    );
+
+    // 3B. CryptoUnifiedCrossMargin vs RegTStandard on Spot + Short Perp basis book + RiskGate utilization cap
+    let basis_events = vec![
+        quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: ts0,
+            open: 90_000.0,
+            high: 90_100.0,
+            low: 89_900.0,
+            close: 90_000.0,
+            volume: 500.0,
+        }),
+        quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "BTCUSDT@PERP".into(),
+            ts_ns: ts0 + 1_000,
+            open: 90_000.0,
+            high: 90_100.0,
+            low: 89_900.0,
+            close: 90_000.0,
+            volume: 500.0,
+        }),
+        quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "BTCUSDT@SPOT".into(),
+            ts_ns: ts0 + 60_000_000_000,
+            open: 90_000.0,
+            high: 90_100.0,
+            low: 89_900.0,
+            close: 90_000.0,
+            volume: 500.0,
+        }),
+        quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "BTCUSDT@PERP".into(),
+            ts_ns: ts0 + 60_000_001_000,
+            open: 90_000.0,
+            high: 90_100.0,
+            low: 89_900.0,
+            close: 90_000.0,
+            volume: 500.0,
+        }),
+    ];
+    let ds_basis = quantlab_data::DatasetInfo {
+        id: "btc-basis-v36".into(),
+        name: "btc-basis-v36".into(),
+        asset_class: AssetClass::Crypto,
+        symbols: vec!["BTCUSDT@SPOT".into(), "BTCUSDT@PERP".into()],
+        resolution: Resolution::Minute,
+        row_count: basis_events.len(),
+        ..Default::default()
+    };
+    std::fs::write(
+        proj_dir.join("main.rhai"),
+        r#"
+        fn on_bar(ctx, bar) {
+            if bar.symbol == "BTCUSDT@PERP" && ctx.store_get("b") == "" {
+                ctx.market_order("BTCUSDT@SPOT", 2.0);
+                ctx.market_order("BTCUSDT@PERP", -2.0);
+                ctx.store_set("b", "1");
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let basis_regt_req = BacktestRequest {
+        run_id: None,
+        project_id: proj.id.clone(),
+        dataset: ds_basis.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 200_000.0,
+            margin_model: quantlab_core::MarginModel::RegTStandard,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 2_000_000.0,
+            max_position_weight: 3.0,
+            ..RiskConfig::default()
+        }),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let rec_basis_regt = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds_basis,
+        &basis_events,
+        &basis_regt_req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut basis_uta_req = basis_regt_req.clone();
+    basis_uta_req.execution.margin_model = quantlab_core::MarginModel::CryptoUnifiedCrossMargin;
+    let rec_basis_uta = run_backtest(
+        None,
+        &proj,
+        &proj_dir,
+        &repo_root().join("runtime"),
+        &ds_basis,
+        &basis_events,
+        &basis_uta_req,
+        &mut HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        rec_basis_uta.metrics.initial_margin_req
+            < rec_basis_regt.metrics.initial_margin_req * 0.30,
+        "CryptoUnifiedCrossMargin basis IM ({:.2}) should grant >70% relief vs standalone RegT ({:.2})",
+        rec_basis_uta.metrics.initial_margin_req,
+        rec_basis_regt.metrics.initial_margin_req
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

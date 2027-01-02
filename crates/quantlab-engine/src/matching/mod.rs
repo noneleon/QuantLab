@@ -182,8 +182,9 @@ impl MatchingEngine {
             .unwrap_or_else(|| format!("QL-{}", &id[..8]));
         let symbol = req.symbol.clone();
         let lat_ns = self.latency_ns();
-        let defer_to_next_bar =
-            is_bar_event && self.config.bar_fill_mode == BarFillMode::NextBarOpen;
+        let defer_to_next_bar = is_bar_event
+            && self.config.bar_fill_mode == BarFillMode::NextBarOpen
+            && props.asset_class != quantlab_core::AssetClass::OptionContract;
         let eff_ts_ns = if defer_to_next_bar {
             ts_ns.saturating_add(lat_ns.max(1))
         } else {

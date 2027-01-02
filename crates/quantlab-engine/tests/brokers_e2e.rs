@@ -4405,3 +4405,171 @@ async fn v360_passive_maker_first_sor_queue_aware_post_only_and_repegging_e2e() 
     assert!((mig_ord.limit_price.unwrap() - 99.80).abs() < 1e-9);
     mv.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn v360_paper_session_delta_gamma_auto_hedger_e2e() {
+    // Compute a +28d expiry dynamically from Utc::now() so the test stays inside (14, 45) DTE forever!
+    let exp_dt = (chrono::Utc::now() + chrono::Duration::days(28)).date_naive();
+    let exp_str = exp_dt.format("%d%b%y").to_string().to_uppercase();
+    let opt_atm = format!("BTC-{exp_str}-90000-C");
+    let opt_otm = format!("BTC-{exp_str}-95000-C");
+    let opt_atm_srv = opt_atm.clone();
+    let opt_otm_srv = opt_otm.clone();
+
+    let (dr_opt_port, _) = spawn_mock_http_server(move |_m, _path, _h, _b| {
+        (
+            200,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": [
+                    {
+                        "instrument_name": opt_atm_srv,
+                        "underlying_price": 90000.0,
+                        "bid_price": 0.065,
+                        "ask_price": 0.067,
+                        "mark_iv": 55.0,
+                        "volume": 450.0,
+                        "open_interest": 3200.0
+                    },
+                    {
+                        "instrument_name": opt_otm_srv,
+                        "underlying_price": 90000.0,
+                        "bid_price": 0.045,
+                        "ask_price": 0.047,
+                        "mark_iv": 56.0,
+                        "volume": 380.0,
+                        "open_interest": 2900.0
+                    }
+                ]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v36_paper_dg_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("main.rhai"),
+        format!(
+            r#"
+            fn on_option_chain(ctx, chain) {{
+                if ctx.store_get("sold") == "" {{
+                    ctx.market_order("{opt_otm}", -4.0);
+                    ctx.store_set("sold", "1");
+                }}
+            }}
+            "#
+        ),
+    )
+    .unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "paper-dg-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "paper_dg_e2e".into(),
+            language: quantlab_core::StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "Paper DeltaGamma AutoHedger E2E".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "synth".into(),
+            resolution: quantlab_core::Resolution::Second,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let mgr = quantlab_engine::PaperEngineManager::new().with_loopback_overrides(true);
+    let req = quantlab_engine::PaperDeployRequest {
+        project_id: proj.id.clone(),
+        symbol: "BTC".into(),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: quantlab_engine::adapters::MarketFeedSource::SimulatedTick,
+        resolution: None,
+        tick_interval_ms: 40,
+        start_price: 90_000.0,
+        parameters: std::collections::HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 1_000_000.0,
+            margin_model: quantlab_core::MarginModel::CryptoUnifiedCrossMargin,
+            auto_hedge: quantlab_core::AutoHedgeConfig {
+                mode: quantlab_core::AutoHedgeMode::DeltaGamma,
+                hedge_symbol: "BTC".into(),
+                delta_tolerance: 5_000.0,
+                gamma_tolerance: 300.0,
+                min_hedge_interval_secs: 0,
+                ..Default::default()
+            },
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 5_000_000.0,
+            max_position_weight: 5.0,
+            ..RiskConfig::default()
+        }),
+        ibkr: quantlab_engine::IbkrConfig::default(),
+        credential_profile: None,
+        arm_live_trading: false,
+        broker_endpoint_override: None,
+        ws_endpoint_override: None,
+        cancel_on_disconnect_timeout_secs: None,
+        extra_venues: Vec::new(),
+        capture_option_chain: true,
+        option_chain_provider: Some("deribit_options".into()),
+        option_chain_interval_secs: 1,
+        option_chain_endpoint_override: Some(format!("http://127.0.0.1:{dr_opt_port}")),
+        pit_fundamentals: Vec::new(),
+        pit_earnings: Vec::new(),
+        pit_constituent_windows: std::collections::BTreeMap::new(),
+    };
+
+    let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("runtime");
+    let snap0 = mgr
+        .deploy(
+            proj,
+            proj_dir,
+            runtime_dir,
+            req,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let opt_prefix = format!("BTC-{exp_str}-");
+    let mut hedged_both = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(s) = mgr.get(&snap0.id) {
+            let has_opt_hedge = s
+                .recent_orders
+                .iter()
+                .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol.starts_with(&opt_prefix));
+            let has_spot_hedge = s
+                .recent_orders
+                .iter()
+                .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol == "BTC");
+            if has_opt_hedge && has_spot_hedge {
+                hedged_both = true;
+                assert_eq!(
+                    s.portfolio.margin_model,
+                    quantlab_core::MarginModel::CryptoUnifiedCrossMargin
+                );
+                break;
+            }
+        }
+    }
+    let _ = mgr.stop(&snap0.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        hedged_both,
+        "Expected live Paper session DeltaGamma AutoHedger to emit multi-leg option + BTC spot hedges"
+    );
+}

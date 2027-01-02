@@ -476,6 +476,11 @@ pub fn compute_metrics(
         disallowed_wash_sale_loss: 0.0,
         tax_lot_method: quantlab_core::TaxLotMethod::AverageCost,
         equity_attribution: None,
+        margin_model: quantlab_core::MarginModel::RegTStandard,
+        initial_margin_req: 0.0,
+        maintenance_margin_req: 0.0,
+        margin_utilization_pct: 0.0,
+        liquidation_distance_pct: 100.0,
     }
 }
 

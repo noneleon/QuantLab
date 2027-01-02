@@ -17,7 +17,25 @@ impl SessionLoopState {
         let mut force_checkpoint = false;
         let t0 = Instant::now();
 
+        let mut opt_chain_ts: Option<i64> = None;
         if let Some(chain) = pkt.option_chain {
+            opt_chain_ts = Some(chain.ts_ns);
+            self.portfolio.update_option_chain(chain.as_ref());
+            for c in &chain.contracts {
+                let mid = c.mid();
+                if mid > 0.0 {
+                    self.last_prices.insert(c.symbol.to_uppercase(), mid);
+                }
+            }
+            let und_up = chain.underlying.to_uppercase();
+            if chain.underlying_price > 0.0 {
+                self.last_prices
+                    .insert(und_up.clone(), chain.underlying_price);
+            }
+            let cluster_key = quantlab_core::canonical_margin_cluster(&und_up, None);
+            self.latest_option_chains.insert(und_up, chain.clone());
+            self.latest_option_chains.insert(cluster_key, chain.clone());
+
             self.portfolio.mark_to_market(&self.last_prices);
             let c_snap = self.portfolio.snapshot(chain.ts_ns);
             let ref_px = if chain.underlying_price > 0.0 {
@@ -65,6 +83,9 @@ impl SessionLoopState {
                         self.journal.as_deref(),
                     )
                     .await;
+                    if self.is_local_sim {
+                        self.adapter.sync_local_portfolio(&mut self.portfolio);
+                    }
                     force_broadcast = true;
                     force_checkpoint = true;
                 }
@@ -116,6 +137,9 @@ impl SessionLoopState {
                             self.journal.as_deref(),
                         )
                         .await;
+                        if self.is_local_sim {
+                            self.adapter.sync_local_portfolio(&mut self.portfolio);
+                        }
                         force_broadcast = true;
                         force_checkpoint = true;
                     }
@@ -125,6 +149,12 @@ impl SessionLoopState {
 
         let tick = pkt.tick;
         if tick.price <= 0.0 {
+            if let Some(c_ts) = opt_chain_ts {
+                self.portfolio.mark_to_market(&self.last_prices);
+                let (hb, hc) = self.evaluate_auto_hedge(c_ts).await;
+                force_broadcast |= hb;
+                force_checkpoint |= hc;
+            }
             return (force_broadcast, force_checkpoint);
         }
         let ob_opt = if self.is_local_sim {
@@ -570,19 +600,27 @@ impl SessionLoopState {
         let (_, _, _, p_beta) = self
             .risk
             .estimate_portfolio_tail_risk(&pf_snap_h, &self.portfolio.symbols);
-        let pending_hedge_qty: f64 = self
-            .open_orders
-            .values()
-            .filter(|o| o.symbol == h_sym && o.tag == crate::auto_hedger::AUTO_HEDGE_TAG)
-            .map(|o| {
+        let mut pending_by_sym: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for o in self.open_orders.values() {
+            if o.tag == crate::auto_hedger::AUTO_HEDGE_TAG {
                 let rem = (o.quantity - o.filled_qty).max(0.0);
-                match o.side {
+                let signed = match o.side {
                     quantlab_core::OrderSide::Buy => rem,
                     quantlab_core::OrderSide::Sell => -rem,
-                }
+                };
+                *pending_by_sym.entry(o.symbol.to_uppercase()).or_insert(0.0) += signed;
+            }
+        }
+        let chain_arc = self
+            .latest_option_chains
+            .get(&h_sym)
+            .or_else(|| {
+                let ck = quantlab_core::canonical_margin_cluster(&h_sym, None);
+                self.latest_option_chains.get(&ck)
             })
-            .sum();
-        let Some(h_act) = self.auto_hedger.evaluate(
+            .cloned();
+        let Some(h_act) = self.auto_hedger.evaluate_with_chain(
             ts_ns,
             &pf_snap_h,
             h_px,
@@ -591,7 +629,9 @@ impl SessionLoopState {
             p_beta,
             h_props.lot_size,
             h_props.min_order_qty,
-            pending_hedge_qty,
+            &pending_by_sym,
+            chain_arc.as_deref(),
+            &self.portfolio.symbols,
         ) else {
             return (false, false);
         };
@@ -599,10 +639,15 @@ impl SessionLoopState {
         let mut force_checkpoint = false;
         match h_act {
             crate::auto_hedger::AutoHedgeAction::MarketOrder(h_req) => {
+                let leg_px = self
+                    .last_prices
+                    .get(&h_req.symbol.to_uppercase())
+                    .copied()
+                    .unwrap_or(h_px);
                 if let Some(approved) = route_broker_order_with_journal(
                     &self.session_id,
                     h_req,
-                    h_px,
+                    leg_px,
                     ts_ns,
                     &self.risk,
                     &self.portfolio,
@@ -612,7 +657,7 @@ impl SessionLoopState {
                     self.alerts.as_ref(),
                     self.journal.as_deref(),
                 ) {
-                    if let Ok(ord) = self.adapter.submit_order(&approved, h_px).await {
+                    if let Ok(ord) = self.adapter.submit_order(&approved, leg_px).await {
                         record_audit_event(
                             self.journal.as_deref(),
                             &self.session_id,
@@ -632,33 +677,17 @@ impl SessionLoopState {
                     }
                 }
             }
-            crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
-                let open_vec: Vec<Order> = self.open_orders.values().cloned().collect();
-                let (parent, init_children, warn_opt) = self.algo_scheduler.submit(
-                    spec,
-                    ts_ns,
-                    h_px,
-                    self.bid_asks.get(&h_sym).copied(),
-                    &pf_snap_h,
-                    &self.risk,
-                    &self.exec_cfg,
-                    &self.portfolio.symbols,
-                    self.adapter.venue(),
-                    None,
-                    &open_vec,
-                );
-                if let Some(w) = warn_opt {
-                    self.logs.push(LogEntry {
-                        ts_ns,
-                        level: "WARN".into(),
-                        message: w,
-                    });
-                }
-                for child_req in init_children {
+            crate::auto_hedger::AutoHedgeAction::MultiLegOrders(reqs) => {
+                for h_req in reqs {
+                    let leg_px = self
+                        .last_prices
+                        .get(&h_req.symbol.to_uppercase())
+                        .copied()
+                        .unwrap_or(h_px);
                     if let Some(approved) = route_broker_order_with_journal(
                         &self.session_id,
-                        child_req,
-                        h_px,
+                        h_req,
+                        leg_px,
                         ts_ns,
                         &self.risk,
                         &self.portfolio,
@@ -668,7 +697,7 @@ impl SessionLoopState {
                         self.alerts.as_ref(),
                         self.journal.as_deref(),
                     ) {
-                        if let Ok(ord) = self.adapter.submit_order(&approved, h_px).await {
+                        if let Ok(ord) = self.adapter.submit_order(&approved, leg_px).await {
                             record_audit_event(
                                 self.journal.as_deref(),
                                 &self.session_id,
@@ -676,28 +705,115 @@ impl SessionLoopState {
                                 "order_submitted",
                                 serde_json::json!({
                                     "order_id": ord.id,
-                                    "parent_algo_id": parent.parent_id,
                                     "symbol": ord.symbol,
                                     "side": ord.side,
                                     "quantity": ord.quantity,
                                     "auto_hedge": true,
+                                    "multi_leg": true,
                                 }),
                             );
-                            self.algo_scheduler
-                                .register_child_order(&parent.parent_id, &ord.id);
-                            self.algo_scheduler.on_child_order_update(&ord, ts_ns);
                             push_broker_order_ring(
                                 ord,
                                 &mut self.open_orders,
                                 &mut self.recent_orders,
                             );
+                            force_broadcast = true;
+                            force_checkpoint = true;
                         }
                     }
                 }
+            }
+            crate::auto_hedger::AutoHedgeAction::TwapAlgo(spec) => {
+                let specs = vec![spec];
+                self.submit_auto_hedge_twap_specs(specs, ts_ns, h_px, &pf_snap_h)
+                    .await;
+                force_broadcast = true;
+                force_checkpoint = true;
+            }
+            crate::auto_hedger::AutoHedgeAction::MultiLegTwap(specs) => {
+                self.submit_auto_hedge_twap_specs(specs, ts_ns, h_px, &pf_snap_h)
+                    .await;
                 force_broadcast = true;
                 force_checkpoint = true;
             }
         }
+        if self.is_local_sim && force_broadcast {
+            self.adapter.sync_local_portfolio(&mut self.portfolio);
+        }
         (force_broadcast, force_checkpoint)
+    }
+
+    async fn submit_auto_hedge_twap_specs(
+        &mut self,
+        specs: Vec<quantlab_core::AlgoOrderSpec>,
+        ts_ns: i64,
+        fallback_px: f64,
+        pf_snap_h: &quantlab_core::PortfolioSnapshot,
+    ) {
+        for spec in specs {
+            let leg_sym = spec.symbol.to_uppercase();
+            let leg_px = self
+                .last_prices
+                .get(&leg_sym)
+                .copied()
+                .unwrap_or(fallback_px);
+            let open_vec: Vec<Order> = self.open_orders.values().cloned().collect();
+            let (parent, init_children, warn_opt) = self.algo_scheduler.submit(
+                spec,
+                ts_ns,
+                leg_px,
+                self.bid_asks.get(&leg_sym).copied(),
+                pf_snap_h,
+                &self.risk,
+                &self.exec_cfg,
+                &self.portfolio.symbols,
+                self.adapter.venue(),
+                None,
+                &open_vec,
+            );
+            if let Some(w) = warn_opt {
+                self.logs.push(LogEntry {
+                    ts_ns,
+                    level: "WARN".into(),
+                    message: w,
+                });
+            }
+            for child_req in init_children {
+                if let Some(approved) = route_broker_order_with_journal(
+                    &self.session_id,
+                    child_req,
+                    leg_px,
+                    ts_ns,
+                    &self.risk,
+                    &self.portfolio,
+                    &self.open_orders,
+                    &self.exec_cfg,
+                    &mut self.logs,
+                    self.alerts.as_ref(),
+                    self.journal.as_deref(),
+                ) {
+                    if let Ok(ord) = self.adapter.submit_order(&approved, leg_px).await {
+                        record_audit_event(
+                            self.journal.as_deref(),
+                            &self.session_id,
+                            ts_ns,
+                            "order_submitted",
+                            serde_json::json!({
+                                "order_id": ord.id,
+                                "parent_algo_id": parent.parent_id,
+                                "symbol": ord.symbol,
+                                "side": ord.side,
+                                "quantity": ord.quantity,
+                                "auto_hedge": true,
+                            }),
+                        );
+                        self.algo_scheduler
+                            .register_child_order(&parent.parent_id, &ord.id);
+                        self.algo_scheduler.on_child_order_update(&ord, ts_ns);
+                        push_broker_order_ring(ord, &mut self.open_orders, &mut self.recent_orders);
+                    }
+                }
+            }
+        }
     }
 }

@@ -50,6 +50,7 @@ mod backtests;
 mod datasets;
 mod datasets_fetch;
 mod datasets_institutional;
+mod options;
 mod paper;
 mod research;
 mod settings;
@@ -58,6 +59,7 @@ use backtests::*;
 use datasets::*;
 use datasets_fetch::*;
 use datasets_institutional::*;
+use options::*;
 pub(crate) use paper::resume_persisted_session_by_id;
 use paper::*;
 use research::*;
@@ -203,6 +205,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/datasets/{name}/option-chain",
             get(get_dataset_option_chain),
+        )
+        .route(
+            "/api/options/surface-calibrate",
+            post(calibrate_options_surface),
         )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
         .route(

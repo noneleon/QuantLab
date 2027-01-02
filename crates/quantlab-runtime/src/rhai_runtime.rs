@@ -1727,6 +1727,135 @@ impl ScriptContext {
             .unwrap_or(0.0)
     }
 
+    fn portfolio_vanna(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_vanna_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_volga(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_volga_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_charm(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_charm_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_veta(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_veta_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn margin_utilization_pct(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.margin_utilization_pct)
+            .unwrap_or(0.0)
+    }
+
+    fn liquidation_distance_pct(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.liquidation_distance_pct)
+            .unwrap_or(100.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sabr_iv(
+        &mut self,
+        forward: f64,
+        strike: f64,
+        t_years: f64,
+        alpha: f64,
+        beta: f64,
+        rho: f64,
+        nu: f64,
+    ) -> f64 {
+        quantlab_core::SabrParams {
+            alpha,
+            beta,
+            rho,
+            nu,
+        }
+        .implied_vol(forward, strike, t_years)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn essvi_surface_iv(&mut self, chain_map: Map, strike: f64, t_years: f64) -> f64 {
+        let as_f64 = |d: &Dynamic| {
+            d.as_float()
+                .ok()
+                .or_else(|| d.as_int().ok().map(|i| i as f64))
+        };
+        let spot = chain_map
+            .get("underlying_price")
+            .and_then(as_f64)
+            .unwrap_or(0.0);
+        let ts_ns = chain_map
+            .get("ts_ns")
+            .and_then(|d| d.as_int().ok())
+            .unwrap_or(0);
+        let Some(arr) = chain_map
+            .get("contracts")
+            .and_then(|d| d.clone().try_cast::<rhai::Array>())
+        else {
+            return 0.0;
+        };
+        let mut by_exp: std::collections::BTreeMap<u32, (f64, Vec<(f64, f64)>)> =
+            std::collections::BTreeMap::new();
+        for item in arr {
+            let Some(cm) = item.try_cast::<Map>() else {
+                continue;
+            };
+            let ymd = cm
+                .get("expiry_ymd")
+                .and_then(|d| d.as_int().ok())
+                .unwrap_or(0) as u32;
+            let exp_ts = cm
+                .get("expiry_ts_ns")
+                .and_then(|d| d.as_int().ok())
+                .unwrap_or(0);
+            let k = cm.get("strike").and_then(as_f64).unwrap_or(0.0);
+            let iv = cm.get("mark_iv").and_then(as_f64).unwrap_or(0.0);
+            let dte = (exp_ts - ts_ns) as f64 / 86_400_000_000_000.0;
+            if ymd > 0 && dte > 1e-3 && k > 0.0 && iv > 1e-4 {
+                let entry = by_exp
+                    .entry(ymd)
+                    .or_insert_with(|| (dte / quantlab_core::DAYS_PER_YEAR, Vec::new()));
+                entry.1.push((k, iv));
+            }
+        }
+        let raw_slices: Vec<quantlab_core::RawVolSlice> = by_exp
+            .into_iter()
+            .filter(|(_, (_, pts))| pts.len() >= 3)
+            .map(|(ymd, (t, pts))| (ymd, t, spot, pts))
+            .collect();
+        quantlab_core::EssviSurface::fit_slices("UND", spot, &raw_slices)
+            .map(|s| s.implied_vol(strike, spot, t_years))
+            .unwrap_or(0.0)
+    }
+
     fn submit_combo(
         &mut self,
         underlying: ImmutableString,
@@ -2277,6 +2406,20 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("portfolio_gamma", ScriptContext::portfolio_gamma)
         .register_fn("portfolio_vega", ScriptContext::portfolio_vega)
         .register_fn("portfolio_theta", ScriptContext::portfolio_theta)
+        .register_fn("portfolio_vanna", ScriptContext::portfolio_vanna)
+        .register_fn("portfolio_volga", ScriptContext::portfolio_volga)
+        .register_fn("portfolio_charm", ScriptContext::portfolio_charm)
+        .register_fn("portfolio_veta", ScriptContext::portfolio_veta)
+        .register_fn(
+            "margin_utilization_pct",
+            ScriptContext::margin_utilization_pct,
+        )
+        .register_fn(
+            "liquidation_distance_pct",
+            ScriptContext::liquidation_distance_pct,
+        )
+        .register_fn("sabr_iv", ScriptContext::sabr_iv)
+        .register_fn("essvi_surface_iv", ScriptContext::essvi_surface_iv)
         .register_fn("submit_combo", ScriptContext::submit_combo)
         .register_fn("iron_condor", ScriptContext::iron_condor)
         .register_fn("vertical_spread", ScriptContext::vertical_spread)
@@ -2734,6 +2877,8 @@ impl StrategyRuntime for RhaiStrategyRuntime {
                     cm.insert("vega".into(), Dynamic::from(g.vega_per_vol_pt));
                     cm.insert("vanna".into(), Dynamic::from(g.vanna));
                     cm.insert("volga".into(), Dynamic::from(g.volga));
+                    cm.insert("charm".into(), Dynamic::from(g.charm));
+                    cm.insert("veta".into(), Dynamic::from(g.veta));
                 }
                 Dynamic::from(cm)
             })

@@ -3454,3 +3454,56 @@ fn on_tick(ctx, tick) {
     db.set_last_eod_summary_date(&d1).unwrap();
     assert_eq!(db.get_last_eod_summary_date().as_deref(), Some(d1.as_str()));
 }
+
+#[tokio::test]
+async fn v360_options_surface_calibrate_essvi_and_sabr_route_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Generate a multi-expiry synthetic option chain dataset.
+    let (st_gen, gen_body) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/synthetic/options",
+            Some(json!({
+                "name": "spy_vol_surf_v36",
+                "spec": {
+                    "underlying": "SPY",
+                    "snapshots": 4,
+                    "start_spot": 500.0,
+                    "dtes": [14, 30, 60]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_gen, StatusCode::OK, "synth options failed: {gen_body}");
+
+    // 2. Calibrate arbitrage-free eSSVI + SABR surface via POST /api/options/surface-calibrate.
+    let (st_cal, cal) = srv
+        .json_request(
+            Method::POST,
+            "/api/options/surface-calibrate",
+            Some(json!({
+                "dataset": "spy_vol_surf_v36",
+                "sabr_beta": 0.5,
+                "grid_strike_steps": 15
+            })),
+        )
+        .await;
+    assert_eq!(st_cal, StatusCode::OK, "surface-calibrate failed: {cal}");
+    assert_eq!(cal["underlying"], "SPY");
+    assert_eq!(cal["arbitrage_report"]["calendar_arbitrage_free"], true);
+    assert_eq!(cal["arbitrage_report"]["butterfly_arbitrage_free"], true);
+
+    let essvi = cal["essvi_slices"].as_array().expect("essvi_slices array");
+    assert!(essvi.len() >= 2, "expected multiple calibrated maturities");
+    for w in essvi.windows(2) {
+        let th0 = w[0]["theta"].as_f64().unwrap();
+        let th1 = w[1]["theta"].as_f64().unwrap();
+        assert!(th1 >= th0, "eSSVI theta must be non-decreasing across T");
+    }
+    let sabr = cal["sabr_slices"].as_array().expect("sabr_slices array");
+    assert_eq!(sabr.len(), essvi.len());
+    let grid = cal["grid_rows"].as_array().expect("grid_rows array");
+    assert_eq!(grid.len(), essvi.len());
+    assert_eq!(grid[0]["essvi_ivs"].as_array().unwrap().len(), 15);
+}

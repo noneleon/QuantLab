@@ -8,7 +8,7 @@ const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const IV_MIN: f64 = 1e-4;
 const IV_MAX: f64 = 12.0;
-const DAYS_PER_YEAR: f64 = 365.0;
+pub const DAYS_PER_YEAR: f64 = 365.0;
 const NS_PER_DAY: f64 = 86_400_000_000_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -316,6 +316,7 @@ pub fn parse_option_symbol(raw: &str) -> Option<OptionSpec> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OptionGreeks {
     pub delta: f64,
     pub gamma: f64,
@@ -328,6 +329,10 @@ pub struct OptionGreeks {
     pub vanna: f64,
     /// Second-order sensitivity: d(vega_unit) / d(sigma).
     pub volga: f64,
+    /// Second-order time-delta decay: -d(delta) / d(t_years).
+    pub charm: f64,
+    /// Second-order time-vega sensitivity: d(vega_unit) / d(t_years).
+    pub veta: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -784,8 +789,91 @@ pub fn option_price(
     }
 }
 
+/// Prices European or American options accounting for discrete scheduled cash dividends
+/// `dividends = &[(ex_date_ts_ns, cash_per_share)]`.
+///
+/// - When no positive cash dividends fall inside `(eval_ts_ns, expiry_ts_ns]`, delegates directly
+///   to `option_price` with zero overhead.
+/// - For European options, applies the Escrowed-Dividend BSM adjustment on prepaid-forward spot.
+/// - For American options, evaluates a recombining 64-step CRR binomial tree on the smooth
+///   ex-dividend stock component while restoring the present value of un-ex-dated dividends at
+///   each node so pre-dividend American call early-exercise boundaries are captured accurately.
+#[allow(clippy::too_many_arguments)]
+pub fn option_price_with_dividends(
+    spot: f64,
+    strike: f64,
+    eval_ts_ns: TimestampNs,
+    expiry_ts_ns: TimestampNs,
+    r: f64,
+    q_cont: f64,
+    sigma: f64,
+    right: OptionRight,
+    style: ExerciseStyle,
+    dividends: &[(TimestampNs, f64)],
+) -> f64 {
+    let ns_per_year = NS_PER_DAY * DAYS_PER_YEAR;
+    let t_years = ((expiry_ts_ns - eval_ts_ns) as f64 / ns_per_year).max(0.0);
+    if t_years <= 1e-9 || sigma <= 1e-9 || spot <= 0.0 || strike <= 0.0 {
+        return intrinsic(spot, strike, right);
+    }
+    let fut_divs: Vec<(f64, f64)> = dividends
+        .iter()
+        .filter_map(|&(div_ts, cash)| {
+            if div_ts > eval_ts_ns && div_ts <= expiry_ts_ns && cash > 0.0 && cash.is_finite() {
+                let tau = (div_ts - eval_ts_ns) as f64 / ns_per_year;
+                Some((tau, cash))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if fut_divs.is_empty() {
+        return option_price(spot, strike, t_years, r, q_cont, sigma, right, style);
+    }
+
+    let pv_all: f64 = fut_divs
+        .iter()
+        .map(|&(tau, cash)| cash * (-r * tau).exp())
+        .sum();
+    let s_tilde = (spot - pv_all).max(1e-6);
+
+    match style {
+        ExerciseStyle::European => bsm_price(s_tilde, strike, t_years, r, q_cont, sigma, right),
+        ExerciseStyle::American => {
+            let n: usize = 64;
+            let dt = t_years / n as f64;
+            let u = (sigma * dt.sqrt()).exp();
+            let d = 1.0 / u;
+            let disc = (-r * dt).exp();
+            let growth = ((r - q_cont) * dt).exp();
+            let p = ((growth - d) / (u - d)).clamp(0.0, 1.0);
+            let q_p = 1.0 - p;
+
+            let mut vals = Vec::with_capacity(n + 1);
+            for j in 0..=n {
+                let s_node = s_tilde * u.powi(j as i32) * d.powi((n - j) as i32);
+                vals.push(intrinsic(s_node, strike, right));
+            }
+            for i in (0..n).rev() {
+                let t_i = i as f64 * dt;
+                let rem_pv: f64 = fut_divs
+                    .iter()
+                    .filter(|&&(tau, _)| tau > t_i + 1e-12)
+                    .map(|&(tau, cash)| cash * (-r * (tau - t_i)).exp())
+                    .sum();
+                for j in 0..=i {
+                    let cont = disc * (p * vals[j + 1] + q_p * vals[j]);
+                    let s_node = s_tilde * u.powi(j as i32) * d.powi((i - j) as i32) + rem_pv;
+                    vals[j] = cont.max(intrinsic(s_node, strike, right));
+                }
+            }
+            vals[0].max(0.0)
+        }
+    }
+}
+
 /// Computes 1st- and 2nd-order analytical BSM Greeks (`delta`, `gamma`, `theta_per_day`,
-/// `vega_per_vol_pt`, `rho`, `vanna`, `volga`).
+/// `vega_per_vol_pt`, `rho`, `vanna`, `volga`, `charm`, `veta`).
 pub fn bsm_greeks(
     spot: f64,
     strike: f64,
@@ -856,11 +944,20 @@ pub fn bsm_greeks(
         OptionRight::Call => strike * t_years * df_r * nd2 * 0.01,
         OptionRight::Put => -strike * t_years * df_r * norm_cdf(-d2) * 0.01,
     };
-    // Exact 2nd-order cross/vol Greeks:
+    // Exact 2nd-order cross/vol/time Greeks:
     // Vanna = d(delta)/d(sigma) = -df_q * pdf(d1) * d2 / sigma
     let vanna = -df_q * pdf_d1 * (d2 / sigma);
     // Volga = d(vega_unit)/d(sigma) = vega_unit * d1 * d2 / sigma
     let volga = vega_unit * (d1 * d2 / sigma);
+    // dd1 / d(t_years) = (2*(r - q)*t_years - d2 * sigma * sqrt_t) / (2 * t_years * sigma * sqrt_t)
+    let dd1_dt = (2.0 * (r - q) * t_years - d2 * vol_sqrt_t) / (2.0 * t_years * vol_sqrt_t);
+    // Charm = -d(delta)/d(t_years)
+    let charm = match right {
+        OptionRight::Call => q * df_q * nd1 - df_q * pdf_d1 * dd1_dt,
+        OptionRight::Put => q * df_q * (nd1 - 1.0) - df_q * pdf_d1 * dd1_dt,
+    };
+    // Veta = d(vega_unit)/d(t_years)
+    let veta = vega_unit * (-q - d1 * dd1_dt + 1.0 / (2.0 * t_years));
 
     OptionGreeks {
         delta: if delta.is_finite() { delta } else { 0.0 },
@@ -878,6 +975,8 @@ pub fn bsm_greeks(
         rho: if rho.is_finite() { rho } else { 0.0 },
         vanna: if vanna.is_finite() { vanna } else { 0.0 },
         volga: if volga.is_finite() { volga } else { 0.0 },
+        charm: if charm.is_finite() { charm } else { 0.0 },
+        veta: if veta.is_finite() { veta } else { 0.0 },
     }
 }
 
@@ -1344,6 +1443,10 @@ pub struct UnderlyingGreeks {
     pub net_gamma_1pct_dollars: f64,
     pub net_vega_1vol_dollars: f64,
     pub net_theta_daily_dollars: f64,
+    pub net_vanna_dollars: f64,
+    pub net_volga_dollars: f64,
+    pub net_charm_daily_dollars: f64,
+    pub net_veta_daily_dollars: f64,
 }
 
 /// Portfolio-wide dollar-normalized Greeks converted into account `base_currency`.
@@ -1354,6 +1457,10 @@ pub struct PortfolioGreeks {
     pub net_gamma_1pct_dollars: f64,
     pub net_vega_1vol_dollars: f64,
     pub net_theta_daily_dollars: f64,
+    pub net_vanna_dollars: f64,
+    pub net_volga_dollars: f64,
+    pub net_charm_daily_dollars: f64,
+    pub net_veta_daily_dollars: f64,
     pub by_underlying: std::collections::BTreeMap<String, UnderlyingGreeks>,
 }
 
@@ -1375,13 +1482,13 @@ pub struct ClusterLegInput {
     pub option_spec: Option<OptionSpec>,
 }
 
-/// Computes `(delta_dollars, gamma_1pct_dollars, vega_1vol_dollars, theta_daily_dollars)` for one position leg.
-pub fn compute_leg_dollar_greeks(
+#[allow(clippy::type_complexity)]
+fn compute_leg_all_dollar_greeks(
     leg: &ClusterLegInput,
     ts_ns: TimestampNs,
     risk_free_rate: f64,
     dividend_yield: f64,
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
     let fx = leg.fx_rate_to_base.max(1e-12);
     if let Some(spec) = &leg.option_spec {
         let spot = leg.spot_price.max(1e-8);
@@ -1403,11 +1510,23 @@ pub fn compute_leg_dollar_greeks(
         let scale = leg.quantity * spec.multiplier * fx;
         let delta_d = scale * g.delta * spot;
         // Dealer convention: 1% dollar Gamma = Gamma * S * (0.01 * S) * scale
-        // (represents delta-dollar change per 1% underlying move).
         let gamma_1pct_d = scale * g.gamma * spot * spot * 0.01;
         let vega_1vol_d = scale * g.vega_per_vol_pt;
         let theta_day_d = scale * g.theta_per_day;
-        (delta_d, gamma_1pct_d, vega_1vol_d, theta_day_d)
+        let vanna_d = scale * g.vanna * spot * 0.01;
+        let volga_d = scale * g.volga * 0.0001;
+        let charm_day_d = scale * (g.charm / DAYS_PER_YEAR) * spot;
+        let veta_day_d = scale * (g.veta * 0.01 / DAYS_PER_YEAR);
+        (
+            delta_d,
+            gamma_1pct_d,
+            vega_1vol_d,
+            theta_day_d,
+            vanna_d,
+            volga_d,
+            charm_day_d,
+            veta_day_d,
+        )
     } else {
         let mult = leg.contract_multiplier.max(1e-12);
         let spot = if leg.spot_price.is_finite() && leg.spot_price > 0.0 {
@@ -1416,8 +1535,20 @@ pub fn compute_leg_dollar_greeks(
             leg.mark_price
         };
         let delta_d = leg.quantity * mult * spot * fx;
-        (delta_d, 0.0, 0.0, 0.0)
+        (delta_d, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     }
+}
+
+/// Computes `(delta_dollars, gamma_1pct_dollars, vega_1vol_dollars, theta_daily_dollars)` for one position leg.
+pub fn compute_leg_dollar_greeks(
+    leg: &ClusterLegInput,
+    ts_ns: TimestampNs,
+    risk_free_rate: f64,
+    dividend_yield: f64,
+) -> (f64, f64, f64, f64) {
+    let (dd, gd, vd, td, _, _, _, _) =
+        compute_leg_all_dollar_greeks(leg, ts_ns, risk_free_rate, dividend_yield);
+    (dd, gd, vd, td)
 }
 
 /// Computes `(PortfolioGreeks, total_span_stress_margin_base)` across a slice of positions.
@@ -1447,12 +1578,16 @@ pub fn compute_portfolio_greeks_and_stress_margin(
         } else {
             leg.symbol.to_uppercase()
         };
-        let (dd, gd, vd, td) =
-            compute_leg_dollar_greeks(leg, ts_ns, risk_free_rate, dividend_yield);
+        let (dd, gd, vd, td, vanna_d, volga_d, charm_d, veta_d) =
+            compute_leg_all_dollar_greeks(leg, ts_ns, risk_free_rate, dividend_yield);
         greeks.net_delta_dollars += dd;
         greeks.net_gamma_1pct_dollars += gd;
         greeks.net_vega_1vol_dollars += vd;
         greeks.net_theta_daily_dollars += td;
+        greeks.net_vanna_dollars += vanna_d;
+        greeks.net_volga_dollars += volga_d;
+        greeks.net_charm_daily_dollars += charm_d;
+        greeks.net_veta_daily_dollars += veta_d;
         let entry = greeks
             .by_underlying
             .entry(und.clone())
@@ -1464,6 +1599,10 @@ pub fn compute_portfolio_greeks_and_stress_margin(
         entry.net_gamma_1pct_dollars += gd;
         entry.net_vega_1vol_dollars += vd;
         entry.net_theta_daily_dollars += td;
+        entry.net_vanna_dollars += vanna_d;
+        entry.net_volga_dollars += volga_d;
+        entry.net_charm_daily_dollars += charm_d;
+        entry.net_veta_daily_dollars += veta_d;
         clusters.entry(und).or_default().push(leg);
     }
 
@@ -1789,5 +1928,82 @@ mod tests {
         // Monotone spline fallback on sparse 3-strike slice.
         let sparse = SmileInterpolator::fit(&quotes[2..5], fwd, t).unwrap();
         assert!(sparse.eval_iv(100.0, fwd, t).is_finite());
+    }
+
+    #[test]
+    fn second_order_greeks_vanna_volga_charm_veta_match_central_fd_sub_1e4() {
+        let s = 105.0;
+        let k = 100.0;
+        let t = 0.40;
+        let r = 0.045;
+        let q = 0.015;
+        let sig = 0.28;
+        let d_sig = 1e-5;
+        let d_t = 1e-5;
+
+        for right in [OptionRight::Call, OptionRight::Put] {
+            let g = bsm_greeks(s, k, t, r, q, sig, right);
+            let g_sig_up = bsm_greeks(s, k, t, r, q, sig + d_sig, right);
+            let g_sig_dn = bsm_greeks(s, k, t, r, q, sig - d_sig, right);
+            let fd_vanna = (g_sig_up.delta - g_sig_dn.delta) / (2.0 * d_sig);
+            let fd_volga =
+                ((g_sig_up.vega_per_vol_pt - g_sig_dn.vega_per_vol_pt) * 100.0) / (2.0 * d_sig);
+
+            let g_t_up = bsm_greeks(s, k, t + d_t, r, q, sig, right);
+            let g_t_dn = bsm_greeks(s, k, t - d_t, r, q, sig, right);
+            let fd_charm = -(g_t_up.delta - g_t_dn.delta) / (2.0 * d_t);
+            let fd_veta = ((g_t_up.vega_per_vol_pt - g_t_dn.vega_per_vol_pt) * 100.0) / (2.0 * d_t);
+
+            for (name, ana, fd) in [
+                ("vanna", g.vanna, fd_vanna),
+                ("volga", g.volga, fd_volga),
+                ("charm", g.charm, fd_charm),
+                ("veta", g.veta, fd_veta),
+            ] {
+                let rel_err = (ana - fd).abs() / fd.abs().max(1e-6);
+                assert!(
+                    rel_err < 1e-4,
+                    "{right:?} {name} mismatch: analytic={ana:.8} vs fd={fd:.8} (rel={rel_err:.2e})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discrete_dividend_american_call_captures_early_exercise_over_european() {
+        let eval_ts = 1_700_000_000_000_000_000_i64;
+        let day_ns = 86_400_000_000_000_i64;
+        let expiry_ts = eval_ts + 60 * day_ns;
+        // Large discrete $4.00 special dividend 20 days before expiration on deep ITM Call:
+        // triggers pre-dividend American call early exercise!
+        let divs = [(eval_ts + 40 * day_ns, 4.0)];
+        let eur = option_price_with_dividends(
+            120.0,
+            100.0,
+            eval_ts,
+            expiry_ts,
+            0.03,
+            0.0,
+            0.22,
+            OptionRight::Call,
+            ExerciseStyle::European,
+            &divs,
+        );
+        let ame = option_price_with_dividends(
+            120.0,
+            100.0,
+            eval_ts,
+            expiry_ts,
+            0.03,
+            0.0,
+            0.22,
+            OptionRight::Call,
+            ExerciseStyle::American,
+            &divs,
+        );
+        assert!(
+            ame > eur + 1.50,
+            "American call ({ame:.4}) should exceed Escrowed-Dividend European call ({eur:.4}) due to pre-ex-date early exercise"
+        );
     }
 }

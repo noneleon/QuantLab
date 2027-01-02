@@ -122,6 +122,7 @@ pub(super) struct SessionLoopState {
     pub last_reg_t_date: Option<chrono::NaiveDate>,
     pub last_tick: Option<Tick>,
     pub last_book: Option<OrderBookSnapshot>,
+    pub latest_option_chains: HashMap<String, Arc<quantlab_core::OptionChainSnapshot>>,
     pub is_local_sim: bool,
     pub last_factor_refresh: Instant,
 }
@@ -234,6 +235,7 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         last_reg_t_date: None,
         last_tick: None,
         last_book: None,
+        latest_option_chains: HashMap::new(),
         is_local_sim,
         last_factor_refresh: Instant::now(),
     };

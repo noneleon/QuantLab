@@ -68,9 +68,7 @@ pub fn parse_bybit_options_snapshot(
                 gamma,
                 theta_per_day: theta,
                 vega_per_vol_pt: vega,
-                rho: 0.0,
-                vanna: 0.0,
-                volga: 0.0,
+                ..Default::default()
             })
         } else {
             None
@@ -188,9 +186,7 @@ pub fn parse_okx_options_snapshot(
                 gamma,
                 theta_per_day: theta,
                 vega_per_vol_pt: vega,
-                rho: 0.0,
-                vanna: 0.0,
-                volga: 0.0,
+                ..Default::default()
             }),
         });
     }
@@ -318,8 +314,7 @@ pub fn parse_alpaca_options_snapshot(
             theta_per_day: json_f64_opt(gv.get("theta")),
             vega_per_vol_pt: json_f64_opt(gv.get("vega")),
             rho: json_f64_opt(gv.get("rho")),
-            vanna: 0.0,
-            volga: 0.0,
+            ..Default::default()
         });
         contracts.push(quantlab_core::OptionContractQuote {
             symbol: occ_sym.to_uppercase(),

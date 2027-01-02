@@ -362,7 +362,8 @@ impl PaperEngineManager {
             exec_cfg.allow_unsettled_buys,
             exec_cfg.enforce_gfv_block,
             exec_cfg.enforce_pdt,
-        );
+        )
+        .with_margin_model(exec_cfg.margin_model, exec_cfg.collateral_haircuts.clone());
         if let Some(ref acct) = acct_opt {
             if !acct.cash_balances.is_empty() {
                 portfolio.reset_cash_balances(acct.cash_balances.clone());
