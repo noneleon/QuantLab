@@ -148,6 +148,7 @@ pub fn stitch_contract_bars(
     let mut cross_streak = 0usize;
     let mut raw_stitched: Vec<(Bar, usize)> = Vec::new();
     let mut rolls: Vec<ContinuousRollEvent> = Vec::new();
+    let mut roll_from_indices: Vec<usize> = Vec::new();
 
     for ts_ns in ts_union.keys() {
         let Some(front_bar) = bar_maps[active_idx].get(ts_ns).cloned() else {
@@ -178,6 +179,7 @@ pub fn stitch_contract_bars(
                         price_offset: offset,
                         ratio,
                     });
+                    roll_from_indices.push(active_idx);
                     active_idx = next_idx;
                     cross_streak = 0;
                     raw_stitched.push((to_bar, active_idx));
@@ -239,6 +241,7 @@ pub fn stitch_contract_bars(
                         price_offset: offset,
                         ratio,
                     });
+                    roll_from_indices.push(active_idx);
                     active_idx = next_idx;
                     cross_streak = 0;
                     raw_stitched.push((next_bar, active_idx));
@@ -260,16 +263,11 @@ pub fn stitch_contract_bars(
     let n_contracts = ordered.len();
     let mut cum_add_shift = vec![0.0_f64; n_contracts];
     let mut cum_mul_ratio = vec![1.0_f64; n_contracts];
-    for r in rolls.iter().rev() {
-        if let Some(pos) = ordered
-            .iter()
-            .position(|(c, _)| c.symbol.eq_ignore_ascii_case(&r.from_contract))
-        {
-            for s in 0..=pos {
-                cum_add_shift[s] += r.price_offset;
-                if r.ratio.is_finite() && r.ratio > 0.0 {
-                    cum_mul_ratio[s] *= r.ratio;
-                }
+    for (r, &pos) in rolls.iter().zip(roll_from_indices.iter()).rev() {
+        for s in 0..=pos {
+            cum_add_shift[s] += r.price_offset;
+            if r.ratio.is_finite() && r.ratio > 0.0 {
+                cum_mul_ratio[s] *= r.ratio;
             }
         }
     }
@@ -406,7 +404,6 @@ mod tests {
             expiry_ts_ns: t0 + 100 * NS_PER_DAY,
             open_interest: Some(2000.0),
         };
-        // Day 0..5: ESH26 trades 5000..5005, ESM26 trades +50 contango spread (5050..5055).
         let b1: Vec<Bar> = (0..8)
             .map(|d| {
                 mk_bar(
@@ -429,7 +426,6 @@ mod tests {
             .collect();
         let input = vec![(c1.clone(), b1.clone()), (c2.clone(), b2.clone())];
 
-        // 1. VolumeCrossover + PanamaAdditive => day 4->5 step is +1.0 (NOT +51.0!)
         let (bars_pan, rolls_pan, ca_pan) = stitch_contract_bars(
             "ES1!",
             &input,
@@ -444,7 +440,6 @@ mod tests {
         assert!(((bars_pan[5].close - bars_pan[4].close) - 1.0).abs() < 1e-6);
         assert!(ca_pan.is_empty());
 
-        // 2. CalendarDaysBeforeExpiry(5) + RatioMultiplicative => ratio preserves return continuity
         let (bars_rat, rolls_rat, _) = stitch_contract_bars(
             "ES1!",
             &input,
@@ -453,8 +448,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rolls_rat.len(), 1);
-        // Day 4->5 holds front contract through the roll timestamp (5005/5004 - 1),
-        // then day 5->6 holds the new back contract (5056/5055 - 1).
         let ret_roll = bars_rat[5].close / bars_rat[4].close - 1.0;
         let ret_front = 5005.0 / 5004.0 - 1.0;
         assert!((ret_roll - ret_front).abs() < 1e-6);
@@ -462,7 +455,6 @@ mod tests {
         let ret_back = 5056.0 / 5055.0 - 1.0;
         assert!((ret_post - ret_back).abs() < 1e-6);
 
-        // 3. Unadjusted emits CorporateActionKind::FuturesRoll with exact +50 offset
         let (bars_unadj, _, ca_unadj) = stitch_contract_bars(
             "ES1!",
             &input,
