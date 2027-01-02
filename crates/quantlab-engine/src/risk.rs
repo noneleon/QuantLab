@@ -1268,6 +1268,96 @@ impl RiskGate {
             init_margin_after += exp_a * s_props.initial_margin_rate;
         }
 
+        let eff_collateral = if portfolio.effective_collateral > 0.0 {
+            portfolio.effective_collateral
+        } else {
+            portfolio.equity
+        };
+
+        let (eff_im_before, eff_im_after, eff_mm_cur, eff_mm_after) = if cfg.account_type
+            == AccountType::Margin
+            && cfg.margin_model != quantlab_core::MarginModel::RegTStandard
+        {
+            let ts_eval = rate_ts_ns.unwrap_or(portfolio.ts_ns);
+            let signed_req = match req.side {
+                OrderSide::Buy => req.quantity,
+                OrderSide::Sell => -req.quantity,
+            };
+            let build_cluster_legs = |add_order: bool| -> Vec<quantlab_core::ClusterLegInput> {
+                let mut out = Vec::with_capacity(symbols.len());
+                for s in &symbols {
+                    let base_q = portfolio
+                        .positions
+                        .get(s)
+                        .map(|p| p.quantity)
+                        .unwrap_or(0.0);
+                    let q = if add_order && s == &sym {
+                        base_q + signed_req
+                    } else {
+                        base_q
+                    };
+                    if q.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let px = symbol_price(s);
+                    let s_props = symbol_specs.resolve(s);
+                    let opt_spec = quantlab_core::parse_option_symbol(s);
+                    let spot_px = if let Some(sp) = &opt_spec {
+                        let u_key = sp.underlying.to_uppercase();
+                        let p_u = symbol_price(&u_key);
+                        if p_u > 0.0 {
+                            p_u
+                        } else {
+                            sp.strike.max(1.0)
+                        }
+                    } else {
+                        px
+                    };
+                    out.push(quantlab_core::ClusterLegInput {
+                        symbol: s.clone(),
+                        quantity: q,
+                        mark_price: px,
+                        spot_price: spot_px,
+                        implied_vol: 0.30,
+                        contract_multiplier: opt_spec
+                            .as_ref()
+                            .map(|sp| sp.multiplier)
+                            .unwrap_or(s_props.contract_multiplier),
+                        fx_rate_to_base: s_props.fx_rate_to_base,
+                        option_spec: opt_spec,
+                    });
+                }
+                out
+            };
+            let um_b = quantlab_core::compute_unified_portfolio_margin(
+                cfg.margin_model,
+                &build_cluster_legs(false),
+                ts_eval,
+                0.045,
+                0.0,
+            );
+            let um_a = quantlab_core::compute_unified_portfolio_margin(
+                cfg.margin_model,
+                &build_cluster_legs(true),
+                ts_eval,
+                0.045,
+                0.0,
+            );
+            (
+                um_b.initial_margin_req,
+                um_a.initial_margin_req,
+                um_b.maintenance_margin_req,
+                um_a.maintenance_margin_req,
+            )
+        } else {
+            (
+                init_margin_before,
+                init_margin_after,
+                maint_margin_cur,
+                init_margin_after * 0.80,
+            )
+        };
+
         if gross_after > gross_before + 1e-6 {
             if portfolio.equity <= 0.0 {
                 return RiskDecision::reject(format!(
@@ -1276,18 +1366,17 @@ impl RiskGate {
                 ));
             }
             if cfg.account_type == AccountType::Margin {
-                if maint_margin_cur > 0.0 && portfolio.equity + 1e-6 < maint_margin_cur {
-                    return RiskDecision::reject(format!(
-                        "Maintenance margin deficit (margin call): equity ${:.2} < maintenance margin ${maint_margin_cur:.2}",
-                        portfolio.equity
-                    ));
-                }
-                if init_margin_after > init_margin_before + 1e-6
-                    && init_margin_after > portfolio.equity + 1e-6
+                if eff_mm_cur > 0.0
+                    && eff_collateral + 1e-6 < eff_mm_cur
+                    && eff_im_after > eff_im_before + 1e-6
                 {
                     return RiskDecision::reject(format!(
-                        "Initial margin requirement exceeded: projected initial margin ${init_margin_after:.2} > equity ${:.2}",
-                        portfolio.equity
+                        "Maintenance margin deficit (margin call): effective collateral ${eff_collateral:.2} < maintenance margin ${eff_mm_cur:.2}"
+                    ));
+                }
+                if eff_im_after > eff_im_before + 1e-6 && eff_im_after > eff_collateral + 1e-6 {
+                    return RiskDecision::reject(format!(
+                        "Initial margin requirement exceeded: projected initial margin ${eff_im_after:.2} > effective collateral ${eff_collateral:.2}"
                     ));
                 }
             }
@@ -1298,6 +1387,43 @@ impl RiskGate {
                     return RiskDecision::reject(format!(
                         "Projected gross leverage {projected_leverage:.2}x (exposure ${gross_after:.2} / equity ${:.2}) exceeds max_leverage {max_lev:.2}x",
                         portfolio.equity
+                    ));
+                }
+            }
+        }
+
+        if cfg.account_type == AccountType::Margin
+            && !is_flatten_tag
+            && !is_reducing
+            && eff_im_after > eff_im_before + 1e-6
+            && (self.config.max_margin_utilization_pct.is_some()
+                || self.config.min_liquidation_distance_pct.is_some())
+        {
+            let (proj_util_pct, proj_liq_dist_pct) = quantlab_core::compute_margin_health_ratios(
+                eff_collateral,
+                eff_im_after,
+                eff_mm_after,
+                gross_after,
+            );
+            if let Some(max_util) = self
+                .config
+                .max_margin_utilization_pct
+                .filter(|&v| v > 0.0 && v.is_finite())
+            {
+                if proj_util_pct > max_util + 1e-6 {
+                    return RiskDecision::reject(format!(
+                        "[MARGIN_UTIL_GUARD] Projected margin utilization {proj_util_pct:.2}% exceeds max_margin_utilization_pct {max_util:.2}% (IM ${eff_im_after:.2} / collateral ${eff_collateral:.2})"
+                    ));
+                }
+            }
+            if let Some(min_liq) = self
+                .config
+                .min_liquidation_distance_pct
+                .filter(|&v| v > 0.0 && v.is_finite())
+            {
+                if proj_liq_dist_pct + 1e-6 < min_liq {
+                    return RiskDecision::reject(format!(
+                        "[LIQ_DIST_GUARD] Projected liquidation distance {proj_liq_dist_pct:.2}% falls below min_liquidation_distance_pct {min_liq:.2}%"
                     ));
                 }
             }
@@ -2027,6 +2153,61 @@ mod tests {
         assert!(
             lp_beta < -0.15,
             "Long put must register negative underlying delta/beta exposure, got beta={lp_beta}"
+        );
+    }
+
+    #[test]
+    fn unified_cross_margin_utilization_gate_blocks_unhedged_expansion_and_allows_basis_hedge() {
+        let gate = RiskGate::new(
+            RiskConfig {
+                max_order_qty: 100.0,
+                max_order_notional: 5_000_000.0,
+                max_position_weight: 5.0,
+                max_margin_utilization_pct: Some(50.0),
+                ..RiskConfig::default()
+            },
+            40_000.0,
+        );
+        let exec_cfg = ExecutionConfig {
+            account_type: AccountType::Margin,
+            margin_model: quantlab_core::MarginModel::CryptoUnifiedCrossMargin,
+            max_leverage: 10.0,
+            ..ExecutionConfig::default()
+        };
+        // Account has $40k cash + 1 BTC Spot ($90k) -> equity $130k? Wait: cash = -50k + 90k = $40k equity!
+        // Under CryptoUnifiedCrossMargin (16% worst shock), 1 BTC ($90k) has IM = $14,400 -> 36% of $40k equity.
+        let snap = snap_with(-50_000.0, vec![("BTCUSDT@BINANCE_SPOT", 1.0, 90_000.0)]);
+        assert!((snap.equity - 40_000.0).abs() < 1e-6);
+
+        // Adding +1 more unhedged BTC Spot would double IM to $28,800 (72% > 50% max_margin_utilization_pct) -> BLOCKED!
+        let expand_req = OrderRequest::simple(
+            "BTCUSDT@BINANCE_SPOT".into(),
+            OrderSide::Buy,
+            OrderType::Market,
+            1.0,
+        );
+        let dec_expand = gate.check_order(&expand_req, 90_000.0, &snap, &exec_cfg, &[]);
+        assert!(
+            !dec_expand.approved,
+            "Unhedged BTC expansion should exceed 50% margin utilization cap"
+        );
+        assert!(dec_expand
+            .reason
+            .unwrap_or_default()
+            .contains("[MARGIN_UTIL_GUARD]"));
+
+        // Selling -1 BTC Perp delta-hedges the BTC cluster, REDUCING unified IM from $14,400 to $4,500 floor -> APPROVED!
+        let hedge_req = OrderRequest::simple(
+            "BTCUSDT@BINANCE_USDM_FUTURES".into(),
+            OrderSide::Sell,
+            OrderType::Market,
+            1.0,
+        );
+        let dec_hedge = gate.check_order(&hedge_req, 90_000.0, &snap, &exec_cfg, &[]);
+        assert!(
+            dec_hedge.approved,
+            "Cross-asset basis hedge reducing unified IM must be approved: {:?}",
+            dec_hedge.reason
         );
     }
 }

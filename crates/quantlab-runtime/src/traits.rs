@@ -139,6 +139,23 @@ pub fn build_runtime(
     runtime_dir: &Path,
     parameters: HashMap<String, Value>,
 ) -> Result<Box<dyn StrategyRuntime>> {
+    build_runtime_with_ipc_format(
+        project,
+        project_dir,
+        runtime_dir,
+        parameters,
+        quantlab_core::IpcWireFormat::default(),
+    )
+}
+
+/// Factory creating a dynamic strategy runtime with an explicit Python IPC wire format.
+pub fn build_runtime_with_ipc_format(
+    project: &StrategyProject,
+    project_dir: &Path,
+    runtime_dir: &Path,
+    parameters: HashMap<String, Value>,
+    wire_format: quantlab_core::IpcWireFormat,
+) -> Result<Box<dyn StrategyRuntime>> {
     match project.manifest.language {
         StrategyLanguage::Rhai => {
             let rt =
@@ -146,11 +163,12 @@ pub fn build_runtime(
             Ok(Box::new(rt))
         }
         StrategyLanguage::Python => {
-            let rt = PythonStrategyRuntime::spawn(
+            let rt = PythonStrategyRuntime::spawn_with_format(
                 project_dir,
                 &project.manifest.entry_file,
                 runtime_dir,
                 parameters,
+                wire_format,
             )?;
             Ok(Box::new(rt))
         }

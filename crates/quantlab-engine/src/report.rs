@@ -421,6 +421,7 @@ mod tests {
                 max_us: 7.0,
                 sub_ms_pct: 100.0,
                 buckets: Vec::new(),
+                ..LatencyReport::default()
             },
             equity_curve: vec![
                 EquityPoint {

@@ -50,6 +50,7 @@ mod backtests;
 mod datasets;
 mod datasets_fetch;
 mod datasets_institutional;
+mod options;
 mod paper;
 mod research;
 mod settings;
@@ -58,6 +59,7 @@ use backtests::*;
 use datasets::*;
 use datasets_fetch::*;
 use datasets_institutional::*;
+use options::*;
 pub(crate) use paper::resume_persisted_session_by_id;
 use paper::*;
 use research::*;
@@ -204,6 +206,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             "/api/datasets/{name}/option-chain",
             get(get_dataset_option_chain),
         )
+        .route(
+            "/api/options/surface-calibrate",
+            post(calibrate_options_surface),
+        )
         .route("/api/datasets/{name}/metadata", put(put_dataset_metadata))
         .route(
             "/api/datasets/{name}/fundamentals",
@@ -239,6 +245,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
             get(get_backtest).delete(delete_backtest),
         )
         .route("/api/backtests/{id}/montecarlo", post(execute_monte_carlo))
+        .route(
+            "/api/backtests/{id}/capacity-curve",
+            post(execute_capacity_curve),
+        )
         .route(
             "/api/backtests/{id}/report.html",
             get(export_backtest_report_html),
@@ -293,6 +303,7 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/paper/{id}/stop", post(stop_paper))
         .route("/api/paper/{id}/order", post(paper_manual_order))
+        .route("/api/paper/{id}/algos", post(paper_submit_algo))
         .route("/api/paper/{id}/cancel/{order_id}", post(paper_cancel_one))
         .route(
             "/api/paper/{id}/algos/{parent_id}/cancel",
@@ -331,7 +342,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "status": "ok",
-        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.5.0 (Meta-Portfolio WAL + SOR + Deribit/IBKR Options + SEC EDGAR PIT + Ledoit-Wolf/Barra + VaR/CVaR/AutoHedger + CPCV + Tamper-Evident Audit)",
+        "engine": "QuantLab Rust Sub-Millisecond & HFT Engine v3.6.0 (WS OMS & DMS + eSSVI/SABR & Unified Cross-Margin + Dynamic Sleeve Allocator + NSGA-II/Capacity + Binary MsgPack/mmap IPC + [1,T,F] ONNX + Hive Parquet Lake)",
         "runtimes": {
             "rhai": { "available": true, "latency_class": "microsecond (5-35 us)" },
             "python": { "available": py.is_some(), "executable": py, "latency_class": "sub-millisecond IPC (30-150 us)" },

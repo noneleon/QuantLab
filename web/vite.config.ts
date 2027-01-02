@@ -91,5 +91,5 @@ export default defineConfig({
       },
     },
   },
-  test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"] },
+  test: { globals: true, environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"] },
 });

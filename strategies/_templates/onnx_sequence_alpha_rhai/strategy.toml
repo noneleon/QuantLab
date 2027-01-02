@@ -1,0 +1,16 @@
+name = "ONNX Sequence TCN Multi-Head Alpha (Rhai)"
+description = "Rolling [1, T, F] sequence-tensor ONNX strategy scoring multi-bar return and volatility features through an in-process dual-head (alpha + volatility) ONNX model."
+language = "rhai"
+entry_file = "main.rhai"
+default_dataset = "synth-spy-1m"
+resolution = "minute"
+tags = ["rhai", "onnx", "sequence", "tcn", "multi-head", "ml"]
+updated_at = "2026-12-30T00:00:00Z"
+
+[parameters]
+symbol = "SPY"
+seq_len = 4
+entry_threshold = 0.25
+exit_threshold = 0.05
+target_vol_bps = 35.0
+max_weight = 0.90

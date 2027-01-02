@@ -283,6 +283,26 @@ impl OrderStatus {
     }
 }
 
+/// Execution style for cross-exchange `venue = "SMART"` order routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartRoutingStyle {
+    #[default]
+    AggressiveSweep,
+    PassiveMakerFirst,
+}
+
+impl SmartRoutingStyle {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "passive" | "passive_maker" | "passive_maker_first" | "maker" | "post_only" => {
+                Self::PassiveMakerFirst
+            }
+            _ => Self::AggressiveSweep,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderRequest {
     #[serde(default)]
@@ -320,6 +340,9 @@ pub struct OrderRequest {
     /// Optional venue alias/qualifier for multi-venue execution routing (e.g. `binance_futures`).
     #[serde(default)]
     pub venue: Option<String>,
+    /// Execution style when `venue` is `"SMART"` (`AggressiveSweep` vs `PassiveMakerFirst`).
+    #[serde(default)]
+    pub smart_routing_style: SmartRoutingStyle,
     #[serde(default)]
     pub tag: String,
 }
@@ -360,6 +383,7 @@ impl OrderRequest {
             parent_algo_id: None,
             extended_hours: false,
             venue: parsed_venue,
+            smart_routing_style: SmartRoutingStyle::AggressiveSweep,
             tag: String::new(),
         }
     }
@@ -500,6 +524,38 @@ pub struct PortfolioSnapshot {
     pub cvar_99_pct: f64,
     #[serde(default)]
     pub portfolio_beta: f64,
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    /// Haircut-adjusted account equity available as margin collateral (equals `equity` in `RegTStandard` without haircuts).
+    #[serde(default)]
+    pub effective_collateral: f64,
+    /// `100.0 * initial_margin_req / effective_collateral` (0.0 when no margin requirement).
+    #[serde(default)]
+    pub margin_utilization_pct: f64,
+    /// Percentage drop in collateral/portfolio value remaining before maintenance margin liquidation (`100.0` when unleveraged).
+    #[serde(default)]
+    pub liquidation_distance_pct: f64,
+    /// Per-symbol open tax-lot unrealized ST/LT gain bps and 30-day wash-sale restriction flags.
+    #[serde(default)]
+    pub tax_lot_summaries: BTreeMap<String, SymbolTaxLotSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SymbolTaxLotSummary {
+    pub unrealized_st_gain_bps: f64,
+    pub unrealized_lt_gain_bps: f64,
+    pub wash_sale_restricted: bool,
+}
+
+/// Cross-asset margining & collateral valuation methodology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginModel {
+    #[default]
+    RegTStandard,
+    PortfolioMarginTims,
+    CryptoUnifiedCrossMargin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -648,6 +704,11 @@ pub struct ExecutionConfig {
     /// Annualized stock-loan fee rate accrued daily on open short notional (e.g., `0.015` = 1.5%/yr).
     #[serde(default)]
     pub annual_short_borrow_rate: f64,
+    /// Default annualized stock-borrow fee rate in basis points accrued daily on open short positions
+    /// (e.g. `150.0` = 1.50%/yr; takes precedence over `annual_short_borrow_rate` when `> 0.0`,
+    /// overridden per symbol by `SymbolProperties::short_borrow_bps_ann` / `short_borrow_apr`).
+    #[serde(default)]
+    pub default_short_borrow_bps_ann: f64,
     /// Automatically sweep foreign-currency cash deficits against `base_currency`
     /// (always enforced in `AccountType::Cash`; optional in `AccountType::Margin`).
     #[serde(default)]
@@ -722,18 +783,142 @@ pub struct ExecutionConfig {
     /// Disables causal micro-batched Python IPC (`batch_events`) and forces single-event dispatch.
     #[serde(default)]
     pub disable_ipc_batching: bool,
+    /// Negotiated wire framing format for Python `QCAlgorithm` worker IPC (`msg_pack_binary` or `ndjson`).
+    #[serde(default)]
+    pub ipc_wire_format: IpcWireFormat,
     /// Per-run symbol contract specification overrides layered on top of dataset/project presets.
     #[serde(default)]
     pub symbol_properties: BTreeMap<String, crate::contracts::SymbolProperties>,
     /// Per-run corporate action & carry events layered with dataset corporate actions.
     #[serde(default)]
     pub corporate_actions: Vec<crate::contracts::CorporateAction>,
-    /// Autonomous engine-level Delta/Beta auto-hedger configuration.
+    /// Autonomous engine-level Delta/Beta/Gamma/Vega auto-hedger configuration.
     #[serde(default)]
     pub auto_hedge: AutoHedgeConfig,
+    /// Cross-asset margining model (`RegTStandard`, `PortfolioMarginTims`, `CryptoUnifiedCrossMargin`).
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    /// Optional per-currency / per-asset collateral valuation factors in `(0.0, 1.0]` (e.g., `USDT: 0.99`, `BTC: 0.95`).
+    #[serde(default)]
+    pub collateral_haircuts: BTreeMap<String, f64>,
+    /// Optional exchange-side Dead-Man's Switch (cancel-on-disconnect) timeout in seconds.
+    #[serde(default)]
+    pub cancel_on_disconnect_timeout_secs: Option<u64>,
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+/// Wire framing protocol between Rust `PythonStrategyRuntime` and `runtime/python_worker.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcWireFormat {
+    #[default]
+    #[serde(alias = "msgpack", alias = "binary")]
+    MsgPackBinary,
+    #[serde(alias = "json")]
+    Ndjson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicAllocationMode {
+    #[default]
+    Static,
+    RollingHrp,
+    RollingInverseVol,
+    FractionalKelly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketVolRegime {
+    #[default]
+    Calm,
+    Stressed,
+}
+
+fn default_sleeve_lookback() -> usize {
+    30
+}
+fn default_sleeve_rebal_bars() -> usize {
+    10
+}
+fn default_sleeve_rebal_secs() -> u64 {
+    5
+}
+fn default_kelly_fraction() -> f64 {
+    0.25
+}
+fn default_stressed_vol_quantile() -> f64 {
+    0.80
+}
+fn default_stressed_gross_scale() -> f64 {
+    0.50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicSleevePolicy {
+    pub mode: DynamicAllocationMode,
+    /// Rolling return window length used for `RollingHrp`, `RollingInverseVol`, or `FractionalKelly`.
+    #[serde(default = "default_sleeve_lookback")]
+    pub lookback_bars: usize,
+    /// Re-evaluation interval in aligned bars/steps during multi-sleeve backtests (`0` disables periodic re-opt).
+    #[serde(default = "default_sleeve_rebal_bars")]
+    pub rebalance_interval_bars: usize,
+    /// Minimum elapsed seconds between online sleeve re-allocations in `run_unified_session`.
+    #[serde(default = "default_sleeve_rebal_secs")]
+    pub rebalance_interval_secs: u64,
+    /// Fractional Kelly shrink factor (`0 < f <= 1`, default `0.25` quarter-Kelly).
+    #[serde(default = "default_kelly_fraction")]
+    pub kelly_fraction: f64,
+    /// Per-sleeve HWM drawdown % where linear de-grossing begins (`<= 0` disables drawdown throttling).
+    #[serde(default)]
+    pub soft_dd_pct: f64,
+    /// Per-sleeve HWM drawdown % where target weight is cut to `0.0` (auto-quarantine).
+    #[serde(default)]
+    pub hard_dd_pct: f64,
+    /// Optional drawdown % below which a quarantined sleeve is allowed to resume active allocation.
+    #[serde(default)]
+    pub recovery_dd_pct: Option<f64>,
+    /// Enables 2-state (`Calm` vs `Stressed`) realized-vol + vol-of-vol regime filter.
+    #[serde(default)]
+    pub vol_regime_filter: bool,
+    /// Empirical rolling quantile (`[0.50, 0.99]`) above which realized vol + vol-of-vol enters `Stressed`.
+    #[serde(default = "default_stressed_vol_quantile")]
+    pub stressed_vol_quantile: f64,
+    /// Gross exposure multiplier (`[0.0, 1.0]`) applied across sleeves during `Stressed` regimes (excess held in cash).
+    #[serde(default = "default_stressed_gross_scale")]
+    pub stressed_gross_scale: f64,
+}
+
+impl Default for DynamicSleevePolicy {
+    fn default() -> Self {
+        Self {
+            mode: DynamicAllocationMode::Static,
+            lookback_bars: default_sleeve_lookback(),
+            rebalance_interval_bars: default_sleeve_rebal_bars(),
+            rebalance_interval_secs: default_sleeve_rebal_secs(),
+            kelly_fraction: default_kelly_fraction(),
+            soft_dd_pct: 0.0,
+            hard_dd_pct: 0.0,
+            recovery_dd_pct: None,
+            vol_regime_filter: false,
+            stressed_vol_quantile: default_stressed_vol_quantile(),
+            stressed_gross_scale: default_stressed_gross_scale(),
+        }
+    }
+}
+
+impl DynamicSleevePolicy {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.mode != DynamicAllocationMode::Static
+            || self.soft_dd_pct > 0.0
+            || self.hard_dd_pct > 0.0
+            || self.vol_regime_filter
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -744,6 +929,9 @@ pub enum AutoHedgeMode {
     DeltaNeutral,
     BetaNeutral,
     DeltaAndBeta,
+    DeltaGamma,
+    DeltaVega,
+    DeltaGammaVega,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -757,6 +945,22 @@ pub enum AutoHedgeExecutionStyle {
     },
 }
 
+fn default_gamma_tolerance() -> f64 {
+    500.0
+}
+
+fn default_vega_tolerance() -> f64 {
+    500.0
+}
+
+fn default_option_dte_range() -> (u32, u32) {
+    (7, 60)
+}
+
+fn default_max_opt_spread_pct() -> f64 {
+    0.35
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoHedgeConfig {
@@ -767,6 +971,18 @@ pub struct AutoHedgeConfig {
     pub delta_tolerance: f64,
     /// Deadband threshold in net portfolio equity Beta (`|portfolio_beta| <= beta_tolerance` does not hedge).
     pub beta_tolerance: f64,
+    /// Deadband threshold in net 1%-move Gamma dollars (`|net_gamma_1pct_dollars| <= gamma_tolerance`).
+    #[serde(default = "default_gamma_tolerance")]
+    pub gamma_tolerance: f64,
+    /// Deadband threshold in net 1-vol-pt Vega dollars (`|net_vega_1vol_dollars| <= vega_tolerance`).
+    #[serde(default = "default_vega_tolerance")]
+    pub vega_tolerance: f64,
+    /// Preferred `(min_dte, max_dte)` window when selecting benchmark options from `OptionChainSnapshot`.
+    #[serde(default = "default_option_dte_range")]
+    pub target_option_dte_range: (u32, u32),
+    /// Maximum allowed relative bid-ask spread `(ask - bid) / mid` on candidate hedge options.
+    #[serde(default = "default_max_opt_spread_pct")]
+    pub max_option_spread_pct: f64,
     /// Minimum cooldown interval between consecutive automated hedge submissions.
     pub min_hedge_interval_secs: u64,
     pub execution_style: AutoHedgeExecutionStyle,
@@ -779,6 +995,10 @@ impl Default for AutoHedgeConfig {
             hedge_symbol: String::new(),
             delta_tolerance: 5_000.0,
             beta_tolerance: 0.15,
+            gamma_tolerance: default_gamma_tolerance(),
+            vega_tolerance: default_vega_tolerance(),
+            target_option_dte_range: default_option_dte_range(),
+            max_option_spread_pct: default_max_opt_spread_pct(),
             min_hedge_interval_secs: 60,
             execution_style: AutoHedgeExecutionStyle::Market,
         }
@@ -860,6 +1080,7 @@ impl Default for ExecutionConfig {
             maker_adverse_selection_bps: 0.0,
             annual_margin_rate: 0.0,
             annual_short_borrow_rate: 0.0,
+            default_short_borrow_bps_ann: 0.0,
             auto_fx_sweep: false,
             fx_spread_bps: default_fx_spread_bps(),
             fx_borrow_apr_bps: 0.0,
@@ -884,9 +1105,13 @@ impl Default for ExecutionConfig {
             dividend_withholding_tax_rate: 0.0,
             streaming_threshold_rows: default_streaming_threshold_rows(),
             disable_ipc_batching: false,
+            ipc_wire_format: IpcWireFormat::default(),
             symbol_properties: BTreeMap::new(),
             corporate_actions: Vec::new(),
             auto_hedge: AutoHedgeConfig::default(),
+            margin_model: MarginModel::RegTStandard,
+            collateral_haircuts: BTreeMap::new(),
+            cancel_on_disconnect_timeout_secs: None,
             start_ts_ns: None,
             end_ts_ns: None,
             max_events: None,
@@ -895,6 +1120,18 @@ impl Default for ExecutionConfig {
 }
 
 impl ExecutionConfig {
+    #[inline]
+    pub fn effective_short_borrow_apr(&self) -> f64 {
+        if self.default_short_borrow_bps_ann.is_finite() && self.default_short_borrow_bps_ann > 0.0
+        {
+            self.default_short_borrow_bps_ann * 1e-4
+        } else if self.annual_short_borrow_rate.is_finite() && self.annual_short_borrow_rate > 0.0 {
+            self.annual_short_borrow_rate
+        } else {
+            0.0
+        }
+    }
+
     /// Applies QuantConnect-style brokerage fee/margin presets when a non-Custom preset is selected.
     pub fn normalized(&self) -> Self {
         let mut cfg = self.clone();
@@ -980,6 +1217,7 @@ impl ExecutionConfig {
             cfg.allow_short = false;
             cfg.max_leverage = 1.0;
             cfg.auto_fx_sweep = true;
+            cfg.margin_model = MarginModel::RegTStandard;
         }
         cfg
     }
@@ -1028,6 +1266,12 @@ pub struct RiskConfig {
     /// Maximum absolute net GICS sector exposure as a percentage of equity (None = disabled).
     #[serde(default)]
     pub max_sector_net_exposure_pct: Option<f64>,
+    /// Maximum allowed initial margin utilization percentage (`100 * IM / effective_collateral`, None = disabled).
+    #[serde(default)]
+    pub max_margin_utilization_pct: Option<f64>,
+    /// Minimum required liquidation distance percentage before margin-increasing orders are blocked (None = disabled).
+    #[serde(default)]
+    pub min_liquidation_distance_pct: Option<f64>,
 }
 
 fn default_max_order_qty() -> f64 {
@@ -1070,6 +1314,8 @@ impl Default for RiskConfig {
             max_portfolio_cvar_99_pct: None,
             max_portfolio_abs_beta: None,
             max_sector_net_exposure_pct: None,
+            max_margin_utilization_pct: None,
+            min_liquidation_distance_pct: None,
         }
     }
 }
@@ -1229,6 +1475,16 @@ pub struct BacktestMetrics {
     pub portfolio_greeks: Option<crate::options::PortfolioGreeks>,
     #[serde(default)]
     pub stress_margin_req: f64,
+    #[serde(default)]
+    pub margin_model: MarginModel,
+    #[serde(default)]
+    pub initial_margin_req: f64,
+    #[serde(default)]
+    pub maintenance_margin_req: f64,
+    #[serde(default)]
+    pub margin_utilization_pct: f64,
+    #[serde(default)]
+    pub liquidation_distance_pct: f64,
     #[serde(default)]
     pub dividend_receivable: f64,
     #[serde(default)]
@@ -1393,6 +1649,8 @@ pub enum StrategyActionKind {
         alias: String,
         model_path: String,
         features: Vec<String>,
+        #[serde(default)]
+        seq_len: Option<usize>,
     },
     SetOptionFilter {
         filter: crate::options::OptionChainFilter,

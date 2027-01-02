@@ -261,6 +261,7 @@ impl LiveFeedRecorderManager {
             | MarketFeedSource::BinanceHftL2
             | MarketFeedSource::BybitWs
             | MarketFeedSource::OkxWs
+            | MarketFeedSource::DeribitWs
             | MarketFeedSource::AlpacaWs
             | MarketFeedSource::IbkrTws => DataProvenance::LiveRecorded,
             MarketFeedSource::SimulatedTick => DataProvenance::Synthetic,
@@ -273,6 +274,7 @@ impl LiveFeedRecorderManager {
                 MarketFeedSource::BinanceHftL2
                     | MarketFeedSource::BybitWs
                     | MarketFeedSource::OkxWs
+                    | MarketFeedSource::DeribitWs
             ) || (req.feed_source == MarketFeedSource::SimulatedTick && req.capture_l2));
         let schema_kind = if is_opt_chain {
             DatasetSchemaKind::OptionChain
@@ -290,7 +292,14 @@ impl LiveFeedRecorderManager {
                 MarketFeedSource::BinanceWs
                 | MarketFeedSource::BinanceHftL2
                 | MarketFeedSource::BybitWs
-                | MarketFeedSource::OkxWs => AssetClass::Crypto,
+                | MarketFeedSource::OkxWs
+                | MarketFeedSource::DeribitWs => {
+                    if quantlab_core::parse_option_symbol(&symbol).is_some() {
+                        AssetClass::OptionContract
+                    } else {
+                        AssetClass::Crypto
+                    }
+                }
                 MarketFeedSource::AlpacaWs => AssetClass::Equity,
                 MarketFeedSource::IbkrTws => match ibkr_cfg.sec_type.trim().to_uppercase().as_str()
                 {
@@ -311,6 +320,7 @@ impl LiveFeedRecorderManager {
                 MarketFeedSource::BinanceWs => "live-l1",
                 MarketFeedSource::BybitWs => "bybit-l2",
                 MarketFeedSource::OkxWs => "okx-l2",
+                MarketFeedSource::DeribitWs => "deribit-l2",
                 MarketFeedSource::AlpacaWs => "alpaca-l1",
                 MarketFeedSource::IbkrTws => "ibkr-live",
                 MarketFeedSource::SimulatedTick => "sim-rec",
@@ -389,9 +399,9 @@ impl LiveFeedRecorderManager {
                 MarketFeedSource::BybitWs => Some("bybit_options".to_string()),
                 MarketFeedSource::OkxWs => Some("okx_options".to_string()),
                 MarketFeedSource::AlpacaWs => Some("alpaca_options".to_string()),
-                MarketFeedSource::BinanceWs | MarketFeedSource::BinanceHftL2 => {
-                    Some("deribit_options".to_string())
-                }
+                MarketFeedSource::BinanceWs
+                | MarketFeedSource::BinanceHftL2
+                | MarketFeedSource::DeribitWs => Some("deribit_options".to_string()),
                 _ => None,
             });
         let opt_chain_endpoint = match req.option_chain_endpoint_override.as_deref() {
@@ -616,6 +626,19 @@ impl LiveFeedRecorderManager {
                                 .await
                             } else {
                                 crate::adapters::stream_okx_public_ws(
+                                    feed_sym, false, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            }
+                        }
+                        MarketFeedSource::DeribitWs => {
+                            if let Some(url) = ws_override {
+                                crate::adapters::stream_deribit_public_ws_url(
+                                    feed_sym, &url, true, pkt_tx, feed_stop,
+                                )
+                                .await
+                            } else {
+                                crate::adapters::stream_deribit_public_ws(
                                     feed_sym, false, true, pkt_tx, feed_stop,
                                 )
                                 .await
@@ -1091,7 +1114,12 @@ impl LiveFeedRecorderManager {
                 }
             }
         } else if is_l2 {
-            if pkt.tick.size > 0.0 && feed_source == MarketFeedSource::BinanceHftL2 {
+            if pkt.tick.size > 0.0
+                && matches!(
+                    feed_source,
+                    MarketFeedSource::BinanceHftL2 | MarketFeedSource::DeribitWs
+                )
+            {
                 l2_buf.push(MarketEvent::Tick(pkt.tick));
                 tick_inc += 1;
             } else if let Some(ob) = pkt.orderbook {

@@ -227,4 +227,33 @@ pub(super) async fn export_backtest_report_html(
     Ok(Html(html))
 }
 
-// --- QuantBook Local Rust Research & Multi-Strategy Portfolio Combiner ---
+pub(super) async fn execute_capacity_curve(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Value> {
+    let req: quantlab_engine::CapacityFrontierRequest = if body.is_empty() {
+        quantlab_engine::CapacityFrontierRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| anyhow::anyhow!("Invalid capacity curve request payload: {e}"))?
+    };
+    let st_bg = st.clone();
+    let report = run_blocking(move || {
+        let rec = st_bg.db.get_backtest(&id)?;
+        let (primary_name, _) = quantlab_data::parse_dataset_spec(&rec.dataset_name);
+        let ds_bars = if !primary_name.is_empty() {
+            st_bg
+                .catalog
+                .load_bars(primary_name, None)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(quantlab_engine::compute_capacity_frontier(
+            &rec, &ds_bars, &req,
+        ))
+    })
+    .await?;
+    Ok(Json(json!(report)))
+}

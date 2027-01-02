@@ -250,6 +250,28 @@ pub(super) async fn paper_cancel_one(
     Ok(Json(json!({ "cancelled": order_id })))
 }
 
+pub(super) async fn paper_submit_algo(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(spec): Json<quantlab_core::AlgoOrderSpec>,
+) -> ApiResult<Value> {
+    let payload = json!({
+        "symbol": spec.symbol,
+        "side": spec.side,
+        "total_quantity": spec.total_quantity,
+        "algo": spec.params.algo_name(),
+    })
+    .to_string();
+    st.paper.submit_manual_algo(&id, spec).await?;
+    let _ = st.db.append_audit_event(
+        &id,
+        quantlab_core::now_ns(),
+        "manual_algo_submitted",
+        &payload,
+    );
+    Ok(Json(json!({ "submitted_algo": true })))
+}
+
 pub(super) async fn paper_cancel_algo(
     State(st): State<Arc<AppState>>,
     AxumPath((id, parent_id)): AxumPath<(String, String)>,
@@ -382,6 +404,19 @@ pub(super) async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl 
         out.push_str(&format!(
             "quantlab_oms_latency_us{{session_id=\"{}\",quantile=\"p99\"}} {:.2}\n",
             s.id, s.latency.p99_us
+        ));
+    }
+    out.push_str("# HELP quantlab_ws_order_rtt_us Persistent WebSocket order-entry EWMA round-trip latency in microseconds.\n");
+    out.push_str("# TYPE quantlab_ws_order_rtt_us gauge\n");
+    for s in &sessions {
+        let transport = if s.order_transport.is_empty() {
+            "unknown"
+        } else {
+            s.order_transport.as_str()
+        };
+        out.push_str(&format!(
+            "quantlab_ws_order_rtt_us{{session_id=\"{}\",transport=\"{}\"}} {:.2}\n",
+            s.id, transport, s.ws_order_rtt_us
         ));
     }
     out.push_str("# HELP quantlab_ws_reconnects_total Total tracked broker reconnect events.\n");

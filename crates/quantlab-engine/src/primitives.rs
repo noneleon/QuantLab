@@ -143,6 +143,7 @@ impl SessionPrimitives {
                 alias,
                 model_path,
                 features,
+                seq_len,
             } => {
                 let loaded = self
                     .onnx_registry
@@ -157,6 +158,7 @@ impl SessionPrimitives {
                     self.onnx_bindings.push(OnnxFeatureBinding {
                         alias: normalized,
                         feature_names: features.clone(),
+                        seq_len: seq_len.filter(|&n| n >= 2),
                     });
                 }
                 true
@@ -172,8 +174,9 @@ impl SessionPrimitives {
             || self.active_universe.contains(&up)
     }
 
-    /// Evaluates every registered `OnnxFeatureBinding` natively in Rust and stores the score
-    /// under `onnx:<alias>` in `indicators` for zero-copy reading via `self.onnx_score(alias)`.
+    /// Evaluates every registered `OnnxFeatureBinding` natively in Rust (both flat `[1, F]` and
+    /// rolling `[1, T, F]` sequence bindings) and stores primary & named multi-head outputs under
+    /// `onnx:<alias>`, `onnx:<alias>:<head>`, and `onnx:<alias>:<SYMBOL>:<head>` in `indicators`.
     pub fn evaluate_onnx_bindings(
         &mut self,
         symbol: &str,
@@ -184,7 +187,8 @@ impl SessionPrimitives {
         if self.onnx_bindings.is_empty() {
             return;
         }
-        let micro_snap = microstructure.get(symbol);
+        let sym_up = symbol.trim().to_uppercase();
+        let micro_snap = microstructure.get(&sym_up);
         for b in &self.onnx_bindings {
             self.onnx_feat_scratch.clear();
             for fname in &b.feature_names {
@@ -210,11 +214,43 @@ impl SessionPrimitives {
                 };
                 self.onnx_feat_scratch.push(fv);
             }
-            if let Ok(score) = self
+            let primary_head = self
                 .onnx_registry
-                .predict_scalar(&b.alias, &self.onnx_feat_scratch)
-            {
-                indicators.set_external_value(&format!("onnx:{}", b.alias), score);
+                .primary_output_name(&b.alias)
+                .map(str::to_string)
+                .unwrap_or_else(|| "output".to_string());
+            let heads_opt = if let Some(t) = b.seq_len {
+                self.onnx_registry
+                    .push_and_predict_seq(&b.alias, &sym_up, t, &self.onnx_feat_scratch)
+                    .ok()
+                    .flatten()
+            } else {
+                self.onnx_registry
+                    .predict_tensor(
+                        &b.alias,
+                        &[1usize, self.onnx_feat_scratch.len()],
+                        &self.onnx_feat_scratch,
+                    )
+                    .ok()
+            };
+            if let Some(heads) = heads_opt {
+                let mut primary_val: Option<f64> = None;
+                for (head_name, vals) in &heads {
+                    let scalar = vals.first().copied().unwrap_or(0.0);
+                    if head_name == &primary_head || primary_val.is_none() {
+                        primary_val = Some(scalar);
+                    }
+                    indicators
+                        .set_external_value(&format!("onnx:{}:{}", b.alias, head_name), scalar);
+                    indicators.set_external_value(
+                        &format!("onnx:{}:{}:{}", b.alias, sym_up, head_name),
+                        scalar,
+                    );
+                }
+                if let Some(score) = primary_val {
+                    indicators.set_external_value(&format!("onnx:{}", b.alias), score);
+                    indicators.set_external_value(&format!("onnx:{}:{}", b.alias, sym_up), score);
+                }
             }
         }
     }

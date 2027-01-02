@@ -952,4 +952,8 @@ impl BrokerAdapter for IbkrTwsAdapter {
             }
         }
     }
+
+    fn order_transport_mode(&self) -> &'static str {
+        "ibkr_socket"
+    }
 }

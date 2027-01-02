@@ -151,6 +151,12 @@ class PortfolioView:
         self.total_fees: float = float(d.get("total_fees", 0.0))
         self.greeks: dict[str, Any] = dict(d.get("portfolio_greeks") or {})
         self.stress_margin_req: float = float(d.get("stress_margin_req", 0.0))
+        self.effective_collateral: float = float(d.get("effective_collateral", self.equity))
+        self.margin_utilization_pct: float = float(d.get("margin_utilization_pct", 0.0))
+        self.liquidation_distance_pct: float = float(d.get("liquidation_distance_pct", 100.0))
+        self.tax_lot_summaries: dict[str, dict[str, Any]] = {
+            k.upper(): dict(v) for k, v in (d.get("tax_lot_summaries") or {}).items()
+        }
         self._positions: dict[str, PositionView] = {
             k.upper(): PositionView(v) for k, v in (d.get("positions") or {}).items()
         }
@@ -430,6 +436,27 @@ class QCAlgorithm:
             return _fetch_one(symbols)
         return {str(s).upper(): _fetch_one(s) for s in symbols}
 
+    def history_columnar(
+        self,
+        symbols: str | list[str],
+        periods: int,
+    ) -> dict[str, Any]:
+        """Returns contiguous columnar OHLCV arrays (ts_ns, open, high, low, close, volume) for zero-copy analytics."""
+        def _cols(rows: list[dict[str, Any]]) -> dict[str, list[Any]]:
+            return {
+                "ts_ns": [int(r["ts_ns"]) for r in rows],
+                "open": [float(r["open"]) for r in rows],
+                "high": [float(r["high"]) for r in rows],
+                "low": [float(r["low"]) for r in rows],
+                "close": [float(r["close"]) for r in rows],
+                "volume": [float(r["volume"]) for r in rows],
+            }
+
+        res = self.history(symbols, periods)
+        if isinstance(symbols, str):
+            return _cols(res)
+        return {sym: _cols(rows) for sym, rows in res.items()}
+
     def fundamental(self, symbol: str) -> dict[str, Any] | None:
         """Returns the latest point-in-time fundamental record with filing_ts_ns <= self.ts_ns."""
         sym = str(symbol).strip().upper()
@@ -557,24 +584,76 @@ class QCAlgorithm:
 
     register_universe = add_universe
 
-    def onnx_bind(self, alias: str, model_path: str, features: list[str]) -> None:
-        """Registers a declarative Rust-side ONNX model evaluated natively on every event."""
-        self._actions.append(
-            {
-                "action": "onnx_bind",
-                "alias": str(alias).strip().lower(),
-                "model_path": str(model_path),
-                "features": [str(f) for f in features],
-            }
-        )
+    def onnx_bind(
+        self,
+        alias: str,
+        model_path: str,
+        features: list[str],
+        seq_len: int | None = None,
+    ) -> None:
+        """Registers a declarative Rust-side ONNX model (flat [1, F] or rolling [1, T, F] sequence)."""
+        act: dict[str, Any] = {
+            "action": "onnx_bind",
+            "alias": str(alias).strip().lower(),
+            "model_path": str(model_path),
+            "features": [str(f) for f in features],
+        }
+        if seq_len is not None and int(seq_len) >= 2:
+            act["seq_len"] = int(seq_len)
+        self._actions.append(act)
 
-    def onnx_score(self, alias: str, default: float = 0.0) -> float:
-        """Reads the latest native Rust ONNX inference score without IPC tensor overhead."""
-        key = f"onnx:{str(alias).strip().lower()}"
-        entry = self._indicators.get(key)
-        if not entry or not entry.get("ready", False):
-            return float(default)
-        return float(entry.get("value", default))
+    def onnx_score(
+        self,
+        alias: str,
+        default: float = 0.0,
+        symbol: str | None = None,
+        head: str | None = None,
+    ) -> float:
+        """Reads the latest native Rust ONNX inference score or named multi-head output."""
+        al = str(alias).strip().lower()
+        candidates: list[str] = []
+        if symbol and head:
+            candidates.append(f"onnx:{al}:{str(symbol).strip().upper()}:{str(head).strip()}")
+        if head:
+            candidates.append(f"onnx:{al}:{str(head).strip()}")
+        if symbol:
+            candidates.append(f"onnx:{al}:{str(symbol).strip().upper()}")
+        candidates.append(f"onnx:{al}")
+        for key in candidates:
+            entry = self._indicators.get(key)
+            if entry and entry.get("ready", False):
+                return float(entry.get("value", default))
+        return float(default)
+
+    def onnx_predict_seq(
+        self,
+        alias: str,
+        symbol: str | None = None,
+        head: str | None = None,
+        default: float = 0.0,
+    ) -> float:
+        """Reads the latest rolling [1, T, F] sequence ONNX prediction head evaluated natively in Rust."""
+        return self.onnx_score(alias, default=default, symbol=symbol, head=head)
+
+    def onnx_outputs(self, alias: str, symbol: str | None = None) -> dict[str, float]:
+        """Returns all ready named multi-head outputs for `alias` (optionally scoped to `symbol`)."""
+        al = str(alias).strip().lower()
+        out: dict[str, float] = {}
+        if symbol:
+            sym = str(symbol).strip().upper()
+            prefix = f"onnx:{al}:{sym}:"
+            for k, entry in self._indicators.items():
+                if k.startswith(prefix) and entry and entry.get("ready", False):
+                    out[k[len(prefix) :]] = float(entry.get("value", 0.0))
+            if out:
+                return out
+        prefix = f"onnx:{al}:"
+        for k, entry in self._indicators.items():
+            if k.startswith(prefix) and entry and entry.get("ready", False):
+                rest = k[len(prefix) :]
+                if ":" not in rest:
+                    out[rest] = float(entry.get("value", 0.0))
+        return out
 
     # --- 21 Native Rust Indicators ---
     def _reg_p(self, kind: str, symbol: str, period: int) -> IndicatorHandle:
@@ -728,15 +807,23 @@ class QCAlgorithm:
         turnover_penalty: float = 0.0,
         max_sector_net_weight: float | None = None,
         max_adv_pct: float | None = None,
+        impact_coeff: float = 0.0,
+        borrow_rates_bps: dict[str, float] | None = None,
+        default_borrow_rate_bps: float = 0.0,
+        tax_aware: bool | None = None,
+        short_term_tax_rate: float = 0.37,
+        long_term_tax_rate: float = 0.20,
+        black_litterman: dict[str, Any] | None = None,
     ) -> dict[str, float]:
         """Converts cross-sectional alpha scores into box-constrained equity weights without violating max_weight."""
         if len(alphas) < 2:
             return {k.upper(): 0.0 for k in alphas}
         syms = sorted(k.upper() for k in alphas)
-        raw = [float(alphas[k]) for k in syms]
+        raw = [float(alphas.get(k, alphas.get(k.lower(), 0.0))) for k in syms]
         mode = str(mandate).strip().lower()
         n = len(syms)
         cap_w = max(1e-6, float(max_weight))
+        eq = max(1.0, float(getattr(self.portfolio, "equity", 100000.0) or 100000.0))
 
         # Auto-compute rolling 60-bar Ledoit-Wolf shrunk covariance from self._history when >= 20 bars overlap.
         close_vecs: list[list[float]] = []
@@ -744,6 +831,7 @@ class QCAlgorithm:
             bars = self._history.get(s) or []
             close_vecs.append([float(b.get("close", 0.0)) for b in bars[-61:]])
         min_len = min((len(v) for v in close_vecs), default=0)
+        cov = [[0.04 if i == j else 0.0 for j in range(n)] for i in range(n)]
         if min_len >= 21:
             t = min_len - 1
             rets: list[list[float]] = []
@@ -770,20 +858,103 @@ class QCAlgorithm:
             target = [[vars_i[i] if i == j else r_bar * stds[i] * stds[j] for j in range(n)] for i in range(n)]
             delta = 0.25 if n >= t else 0.15
             cov = [[(delta * target[i][j] + (1.0 - delta) * samp[i][j]) * 252.0 for j in range(n)] for i in range(n)]
-            # Penalize correlated variance (projected-gradient shrinkage step on alpha scores).
+
+        # Optional Black-Litterman Woodbury posterior blending.
+        if isinstance(black_litterman, dict):
+            tau = max(1e-6, float(black_litterman.get("tau", 0.05)))
+            ra_delta = max(1e-4, float(black_litterman.get("risk_aversion_delta", 2.5)))
+            mkt_in = black_litterman.get("market_weights") or {}
+            w_mkt = [max(0.0, float(mkt_in.get(s, mkt_in.get(s.lower(), 0.0)) or 0.0)) for s in syms]
+            s_mkt = sum(w_mkt)
+            w_mkt = [x / s_mkt for x in w_mkt] if s_mkt > 1e-12 else [1.0 / n] * n
+            pi = [ra_delta * sum(cov[i][j] * w_mkt[j] for j in range(n)) for i in range(n)]
+            views = black_litterman.get("views") or []
+            mu_bl = list(pi)
+            for vw in views:
+                if not isinstance(vw, dict):
+                    continue
+                v_assets = vw.get("assets") or {}
+                p_row = [float(v_assets.get(s, v_assets.get(s.lower(), 0.0)) or 0.0) for s in syms]
+                if all(abs(x) <= 1e-15 for x in p_row):
+                    continue
+                s_p = [sum((tau * cov[i][j]) * p_row[j] for j in range(n)) for i in range(n)]
+                prior_v = max(1e-12, sum(p_row[i] * s_p[i] for i in range(n)))
+                om = vw.get("variance")
+                if om is not None:
+                    om_f = float(om)
+                    if om_f > 1e30:
+                        continue
+                else:
+                    conf = max(1e-9, min(1.0, float(vw.get("confidence", 0.5))))
+                    om_f = ((1.0 - conf) / conf) * prior_v
+                denom = prior_v + max(0.0, om_f)
+                q_val = float(vw.get("expected_return", 0.0))
+                p_pi = sum(p_row[i] * mu_bl[i] for i in range(n))
+                gain = (q_val - p_pi) / max(1e-15, denom)
+                mu_bl = [mu_bl[i] + s_p[i] * gain for i in range(n)]
+            blend = float(black_litterman.get("alpha_blend_weight", 0.0))
+            raw = [mu_bl[i] + blend * raw[i] for i in range(n)]
+
+        # Resolve per-symbol prev_weight and open tax-lot summaries from self.portfolio.
+        tax_map = getattr(self.portfolio, "tax_lot_summaries", {}) or {}
+        use_tax = bool(tax_map) if tax_aware is None else bool(tax_aware)
+        pw_vec: list[float] = []
+        wash_locked: dict[str, tuple[float | None, float | None]] = {}
+        for i, s in enumerate(syms):
+            if prev_weights and (s in prev_weights or s.lower() in prev_weights):
+                pw = float(prev_weights.get(s, prev_weights.get(s.lower(), 0.0)) or 0.0)
+            else:
+                pos = self.portfolio[s]
+                pw = (pos.market_value / eq) if pos.invested else 0.0
+            pw_vec.append(pw)
+            tsum = tax_map.get(s) or {}
+            st_bps = float(tsum.get("unrealized_st_gain_bps", 0.0))
+            lt_bps = float(tsum.get("unrealized_lt_gain_bps", 0.0))
+            ws_flag = bool(tsum.get("wash_sale_restricted", False))
+            if ws_flag:
+                if pw <= 0.0:
+                    wash_locked[s] = (None, 0.0)
+                elif st_bps + lt_bps < 0.0:
+                    wash_locked[s] = (pw, pw)
+                else:
+                    wash_locked[s] = (None, pw)
+            elif use_tax and pw > 1e-9:
+                tax_u = float(short_term_tax_rate) * (st_bps * 1e-4) + float(long_term_tax_rate) * (lt_bps * 1e-4)
+                raw[i] += tax_u
+            b_bps = (
+                float(borrow_rates_bps.get(s, borrow_rates_bps.get(s.lower(), default_borrow_rate_bps)))
+                if borrow_rates_bps
+                else float(default_borrow_rate_bps)
+            )
+            if b_bps > 0.0 and raw[i] < 0.0:
+                raw[i] = min(0.0, raw[i] + b_bps * 1e-4)
+
+        if min_len >= 21:
             max_var = max((cov[i][i] for i in range(n)), default=0.04)
             step = max(1e-3, min(1.0, 0.25 / max(1e-4, max_var)))
             w_est = [1.0 / n if mode == "long_only" else raw[i] - sum(raw) / n for i in range(n)]
             for _ in range(12):
                 grads = [sum(cov[i][j] * w_est[j] for j in range(n)) - raw[i] for i in range(n)]
+                if impact_coeff > 0.0:
+                    for i, s in enumerate(syms):
+                        bars = (self._history.get(s) or [])[-20:]
+                        adv_u = (
+                            sum(float(b.get("close", 0.0)) * float(b.get("volume", 0.0)) for b in bars) / len(bars)
+                            if bars
+                            else 10.0 * eq
+                        )
+                        dw = w_est[i] - pw_vec[i]
+                        if abs(dw) > 1e-9 and adv_u > 0.0:
+                            imp_s = float(impact_coeff) * (max(1e-8, cov[i][i]) ** 0.5) * ((eq / adv_u) ** 0.5)
+                            grads[i] += 1.5 * imp_s * (1.0 if dw > 0.0 else -1.0) * (abs(dw) ** 0.5)
                 w_est = [w_est[i] - step * grads[i] for i in range(n)]
             raw = w_est
 
         # Apply optional L1 turnover shrinkage toward prev_weights before projection.
-        if prev_weights and turnover_penalty > 0.0:
+        if (prev_weights or any(abs(p) > 1e-9 for p in pw_vec)) and turnover_penalty > 0.0:
             tp = max(0.0, float(turnover_penalty))
-            for i, s in enumerate(syms):
-                pw = float(prev_weights.get(s, prev_weights.get(s.lower(), 0.0)) or 0.0)
+            for i in range(n):
+                pw = pw_vec[i]
                 if abs(raw[i]) < tp and abs(pw) > 1e-6:
                     raw[i] = 0.0
                 elif pw > 0:
@@ -862,10 +1033,15 @@ class QCAlgorithm:
                         if out[s] < 0:
                             out[s] *= scale
 
-        # Clamp strictly against floating-point overshoot and optional ADV participation limit.
-        eq = max(1.0, float(getattr(self.portfolio, "equity", 100000.0) or 100000.0))
+        # Clamp strictly against floating-point overshoot, IRS 30-day wash-sale locks, and optional ADV cap.
         for s in syms:
             w = max(-cap_w, min(cap_w, out[s]))
+            if s in wash_locked:
+                lo_ws, hi_ws = wash_locked[s]
+                if lo_ws is not None:
+                    w = max(lo_ws, w)
+                if hi_ws is not None:
+                    w = min(hi_ws, w)
             if max_adv_pct is not None and max_adv_pct > 0.0:
                 bars = self._history.get(s) or []
                 if bars:
@@ -892,6 +1068,7 @@ class QCAlgorithm:
         extended_hours: bool = False,
         tag: str = "",
         venue: str | None = None,
+        smart_style: str | None = None,
     ) -> None:
         qty = float(quantity)
         if abs(qty) <= 1e-12:
@@ -913,6 +1090,8 @@ class QCAlgorithm:
         }
         if venue is not None and str(venue).strip():
             req["venue"] = str(venue).strip()
+        if smart_style is not None and str(smart_style).strip():
+            req["smart_routing_style"] = str(smart_style).strip()
         self._actions.append(
             {
                 "action": "submit_order",
@@ -963,6 +1142,7 @@ class QCAlgorithm:
         tag: str = "",
         extended_hours: bool = False,
         venue: str | None = None,
+        smart_style: str | None = None,
     ) -> None:
         self._submit(
             symbol,
@@ -972,6 +1152,25 @@ class QCAlgorithm:
             extended_hours=extended_hours,
             tag=tag,
             venue=venue,
+            smart_style=smart_style,
+        )
+
+    def smart_maker_order(
+        self,
+        symbol: str,
+        quantity: float,
+        limit_price: float | None = None,
+        tag: str = "smart-maker",
+    ) -> None:
+        self._submit(
+            symbol,
+            quantity,
+            "limit",
+            limit_price=float(limit_price) if limit_price is not None else None,
+            post_only=True,
+            tag=tag,
+            venue="SMART",
+            smart_style="passive_maker_first",
         )
 
     def post_only_limit(
@@ -1189,6 +1388,50 @@ class QCAlgorithm:
             }
         )
 
+    def is_order(
+        self,
+        symbol: str,
+        quantity: float,
+        duration_secs: int = 120,
+        slice_count: int = 8,
+        risk_aversion: float = 1.0,
+        temp_impact_bps: float = 5.0,
+        perm_impact_bps: float = 0.0,
+        volatility_ann: float | None = None,
+        adaptive_recompute: bool = True,
+        limit_price: float | None = None,
+        venue: str | None = None,
+        seed: int | None = None,
+        tag: str = "py-is",
+    ) -> None:
+        if abs(quantity) <= 1e-12:
+            return
+        spec: dict[str, Any] = {
+            "symbol": str(symbol).upper(),
+            "side": "buy" if quantity > 0 else "sell",
+            "total_quantity": abs(float(quantity)),
+            "limit_price": float(limit_price) if limit_price is not None else None,
+            "seed": int(seed) if seed is not None else None,
+            "tag": str(tag),
+            "params": {
+                "algo": "implementation_shortfall",
+                "duration_secs": max(0, int(duration_secs)),
+                "slice_count": max(1, min(500, int(slice_count))),
+                "risk_aversion": max(0.0, float(risk_aversion)),
+                "temp_impact_bps": max(0.01, float(temp_impact_bps)),
+                "perm_impact_bps": max(0.0, float(perm_impact_bps)),
+                "volatility_ann": (
+                    float(volatility_ann)
+                    if (volatility_ann is not None and float(volatility_ann) > 0)
+                    else None
+                ),
+                "adaptive_recompute": bool(adaptive_recompute),
+            },
+        }
+        if venue is not None and str(venue).strip():
+            spec["venue"] = str(venue).strip()
+        self._actions.append({"action": "submit_algo_order", "spec": spec})
+
     def cancel_algo(self, parent_id: str) -> None:
         self._actions.append({"action": "cancel_algo_order", "parent_id": str(parent_id)})
 
@@ -1212,6 +1455,92 @@ class QCAlgorithm:
                 },
             }
         )
+
+    def sabr_iv(
+        self,
+        forward: float,
+        strike: float,
+        t_years: float,
+        alpha: float,
+        beta: float = 0.5,
+        rho: float = -0.2,
+        nu: float = 0.5,
+    ) -> float:
+        f = float(forward)
+        k = float(strike)
+        t = max(0.0, float(t_years))
+        a = float(alpha)
+        if f <= 0.0 or k <= 0.0 or a <= 0.0:
+            return 1e-4
+        b = min(1.0, max(0.0, float(beta)))
+        omb = 1.0 - b
+        r = min(0.999, max(-0.999, float(rho)))
+        v = max(0.0, float(nu))
+        fk_pow = max(1e-12, (f * k) ** (0.5 * omb))
+        log_fk = math.log(f / k)
+        c1 = (omb * omb / 24.0) * (a * a) / (fk_pow * fk_pow)
+        c2 = 0.25 * (r * b * v * a) / fk_pow
+        c3 = ((2.0 - 3.0 * r * r) / 24.0) * (v * v)
+        t_mult = max(1e-6, 1.0 + (c1 + c2 + c3) * t)
+        if abs(log_fk) < 1e-7:
+            return min(12.0, max(1e-4, (a / max(1e-12, f**omb)) * t_mult))
+        l2 = log_fk * log_fk
+        denom = max(1e-12, 1.0 + (omb * omb / 24.0) * l2 + ((omb**4) / 1920.0) * l2 * l2)
+        z = (v / a) * fk_pow * log_fk
+        if abs(z) < 1e-7:
+            z_chi = 1.0 - 0.5 * r * z + ((3.0 * r * r - 1.0) / 6.0) * z * z
+        else:
+            disc = math.sqrt(max(1e-16, 1.0 - 2.0 * r * z + z * z))
+            num = disc + z - r
+            den = max(1e-12, 1.0 - r)
+            chi = math.log(num / den) if num > 1e-15 else 0.0
+            z_chi = (z / chi) if abs(chi) > 1e-12 else 1.0
+        return min(12.0, max(1e-4, (a / (fk_pow * denom)) * z_chi * t_mult))
+
+    def calibrate_vol_surface(self, chain: dict[str, Any]) -> list[dict[str, float]]:
+        """Calibrates arbitrage-free eSSVI total-variance slices across maturities from an option chain."""
+        spot = float(chain.get("underlying_price") or 0.0)
+        ts_ns = int(chain.get("ts_ns") or 0)
+        if spot <= 0.0:
+            return []
+        by_exp: dict[int, tuple[float, list[tuple[float, float]]]] = {}
+        for c in chain.get("contracts") or []:
+            ymd = int(c.get("expiry_ymd") or 0)
+            exp_ts = int(c.get("expiry_ts_ns") or 0)
+            strike = float(c.get("strike") or 0.0)
+            iv = float(c.get("mark_iv") or 0.0)
+            dte = (exp_ts - ts_ns) / 86_400_000_000_000.0
+            if ymd > 0 and dte > 1e-3 and strike > 0.0 and iv > 1e-4:
+                t_yr = max(1e-5, dte / 365.0)
+                if ymd not in by_exp:
+                    by_exp[ymd] = (t_yr, [])
+                by_exp[ymd][1].append((math.log(strike / spot), iv * iv * t_yr))
+        pillars = sorted([(ymd, t, pts) for ymd, (t, pts) in by_exp.items() if len(pts) >= 3], key=lambda x: x[1])
+        out: list[dict[str, float]] = []
+        prev_th = 0.0
+        prev_ps = 0.0
+        prev_p = 0.0
+        for idx, (ymd, t_yr, pts) in enumerate(pillars):
+            atm_w = max(1e-6, min(pts, key=lambda kv: abs(kv[0]))[1])
+            if idx == 0:
+                th = atm_w
+                ps = min(1.8, max(1e-4, 0.5 * math.sqrt(th)))
+                pc = -0.20 * ps
+            else:
+                th = max(atm_w, prev_th + 1e-6)
+                ps = prev_ps
+                pc = prev_p
+            prev_th, prev_ps, prev_p = th, ps, pc
+            out.append(
+                {
+                    "expiry_ymd": float(ymd),
+                    "t_years": t_yr,
+                    "theta": th,
+                    "psi": ps,
+                    "rho": max(-0.99, min(0.99, pc / max(1e-8, ps))),
+                }
+            )
+        return out
 
     def submit_combo(
         self,
@@ -1480,6 +1809,298 @@ class _AlgoStdoutRedirector:
             sys.stderr.flush()
 
 
+import mmap
+import struct
+
+try:
+    import msgpack as _native_msgpack  # type: ignore[import-untyped]
+except Exception:
+    _native_msgpack = None
+
+
+def _mp_pack_into(obj: Any, out: bytearray) -> None:
+    if obj is None:
+        out.append(0xC0)
+    elif obj is False:
+        out.append(0xC2)
+    elif obj is True:
+        out.append(0xC3)
+    elif isinstance(obj, int):
+        if 0 <= obj <= 0x7F:
+            out.append(obj)
+        elif -32 <= obj < 0:
+            out.append(obj & 0xFF)
+        elif 0 <= obj <= 0xFF:
+            out.append(0xCC)
+            out.append(obj)
+        elif 0 <= obj <= 0xFFFF:
+            out.extend(struct.pack(">BH", 0xCD, obj))
+        elif 0 <= obj <= 0xFFFFFFFF:
+            out.extend(struct.pack(">BI", 0xCE, obj))
+        elif 0 <= obj <= 0xFFFFFFFFFFFFFFFF:
+            out.extend(struct.pack(">BQ", 0xCF, obj))
+        elif -128 <= obj < 0:
+            out.extend(struct.pack(">Bb", 0xD0, obj))
+        elif -32768 <= obj < 0:
+            out.extend(struct.pack(">Bh", 0xD1, obj))
+        elif -2147483648 <= obj < 0:
+            out.extend(struct.pack(">Bi", 0xD2, obj))
+        else:
+            out.extend(struct.pack(">Bq", 0xD3, obj))
+    elif isinstance(obj, float):
+        out.extend(struct.pack(">Bd", 0xCB, obj))
+    elif isinstance(obj, str):
+        b = obj.encode("utf-8")
+        n = len(b)
+        if n <= 31:
+            out.append(0xA0 | n)
+        elif n <= 0xFF:
+            out.extend(struct.pack(">BB", 0xD9, n))
+        elif n <= 0xFFFF:
+            out.extend(struct.pack(">BH", 0xDA, n))
+        else:
+            out.extend(struct.pack(">BI", 0xDB, n))
+        out.extend(b)
+    elif isinstance(obj, (bytes, bytearray)):
+        n = len(obj)
+        if n <= 0xFF:
+            out.extend(struct.pack(">BB", 0xC4, n))
+        elif n <= 0xFFFF:
+            out.extend(struct.pack(">BH", 0xC5, n))
+        else:
+            out.extend(struct.pack(">BI", 0xC6, n))
+        out.extend(obj)
+    elif isinstance(obj, (list, tuple)):
+        n = len(obj)
+        if n <= 15:
+            out.append(0x90 | n)
+        elif n <= 0xFFFF:
+            out.extend(struct.pack(">BH", 0xDC, n))
+        else:
+            out.extend(struct.pack(">BI", 0xDD, n))
+        for item in obj:
+            _mp_pack_into(item, out)
+    elif isinstance(obj, dict):
+        n = len(obj)
+        if n <= 15:
+            out.append(0x80 | n)
+        elif n <= 0xFFFF:
+            out.extend(struct.pack(">BH", 0xDE, n))
+        else:
+            out.extend(struct.pack(">BI", 0xDF, n))
+        for k, v in obj.items():
+            _mp_pack_into(str(k), out)
+            _mp_pack_into(v, out)
+    else:
+        _mp_pack_into(str(obj), out)
+
+
+def _mp_pack(obj: Any) -> bytes:
+    if _native_msgpack is not None:
+        return _native_msgpack.packb(obj, use_bin_type=True)
+    buf = bytearray()
+    _mp_pack_into(obj, buf)
+    return bytes(buf)
+
+
+def _mp_unpack_at(buf: bytes, off: int) -> tuple[Any, int]:
+    tag = buf[off]
+    off += 1
+    if tag <= 0x7F:
+        return tag, off
+    if tag >= 0xE0:
+        return tag - 256, off
+    if 0x80 <= tag <= 0x8F:
+        n = tag & 0x0F
+        d: dict[str, Any] = {}
+        for _ in range(n):
+            k, off = _mp_unpack_at(buf, off)
+            v, off = _mp_unpack_at(buf, off)
+            d[str(k)] = v
+        return d, off
+    if 0x90 <= tag <= 0x9F:
+        n = tag & 0x0F
+        arr: list[Any] = []
+        for _ in range(n):
+            item, off = _mp_unpack_at(buf, off)
+            arr.append(item)
+        return arr, off
+    if 0xA0 <= tag <= 0xBF:
+        n = tag & 0x1F
+        return buf[off : off + n].decode("utf-8"), off + n
+    if tag == 0xC0:
+        return None, off
+    if tag == 0xC2:
+        return False, off
+    if tag == 0xC3:
+        return True, off
+    if tag == 0xCA:
+        return struct.unpack_from(">f", buf, off)[0], off + 4
+    if tag == 0xCB:
+        return struct.unpack_from(">d", buf, off)[0], off + 8
+    if tag == 0xCC:
+        return buf[off], off + 1
+    if tag == 0xCD:
+        return struct.unpack_from(">H", buf, off)[0], off + 2
+    if tag == 0xCE:
+        return struct.unpack_from(">I", buf, off)[0], off + 4
+    if tag == 0xCF:
+        return struct.unpack_from(">Q", buf, off)[0], off + 8
+    if tag == 0xD0:
+        return struct.unpack_from(">b", buf, off)[0], off + 1
+    if tag == 0xD1:
+        return struct.unpack_from(">h", buf, off)[0], off + 2
+    if tag == 0xD2:
+        return struct.unpack_from(">i", buf, off)[0], off + 4
+    if tag == 0xD3:
+        return struct.unpack_from(">q", buf, off)[0], off + 8
+    if tag in (0xD9, 0xC4):
+        n = buf[off]
+        off += 1
+        return buf[off : off + n].decode("utf-8", errors="replace"), off + n
+    if tag in (0xDA, 0xC5):
+        n = struct.unpack_from(">H", buf, off)[0]
+        off += 2
+        return buf[off : off + n].decode("utf-8", errors="replace"), off + n
+    if tag in (0xDB, 0xC6):
+        n = struct.unpack_from(">I", buf, off)[0]
+        off += 4
+        return buf[off : off + n].decode("utf-8", errors="replace"), off + n
+    if tag == 0xDC:
+        n = struct.unpack_from(">H", buf, off)[0]
+        off += 2
+        arr = []
+        for _ in range(n):
+            item, off = _mp_unpack_at(buf, off)
+            arr.append(item)
+        return arr, off
+    if tag == 0xDD:
+        n = struct.unpack_from(">I", buf, off)[0]
+        off += 4
+        arr = []
+        for _ in range(n):
+            item, off = _mp_unpack_at(buf, off)
+            arr.append(item)
+        return arr, off
+    if tag == 0xDE:
+        n = struct.unpack_from(">H", buf, off)[0]
+        off += 2
+        d = {}
+        for _ in range(n):
+            k, off = _mp_unpack_at(buf, off)
+            v, off = _mp_unpack_at(buf, off)
+            d[str(k)] = v
+        return d, off
+    if tag == 0xDF:
+        n = struct.unpack_from(">I", buf, off)[0]
+        off += 4
+        d = {}
+        for _ in range(n):
+            k, off = _mp_unpack_at(buf, off)
+            v, off = _mp_unpack_at(buf, off)
+            d[str(k)] = v
+        return d, off
+    raise ValueError(f"Unsupported MsgPack tag 0x{tag:02x}")
+
+
+def _mp_unpack(buf: bytes) -> Any:
+    if _native_msgpack is not None:
+        return _native_msgpack.unpackb(buf, raw=False, strict_map_key=False)
+    val, _ = _mp_unpack_at(buf, 0)
+    return val
+
+
+def _read_exact_fd(fd: int, count: int) -> bytes | None:
+    chunks: list[bytes] = []
+    rem = count
+    while rem > 0:
+        piece = os.read(fd, rem)
+        if not piece:
+            if rem == count:
+                return None
+            raise EOFError("Unexpected EOF reading binary MsgPack IPC frame")
+        chunks.append(piece)
+        rem -= len(piece)
+    return b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
+
+
+def _write_all_fd(fd: int, payload: bytes) -> None:
+    mv = memoryview(payload)
+    off = 0
+    total = len(payload)
+    while off < total:
+        n = os.write(fd, mv[off:])
+        if n <= 0:
+            raise BrokenPipeError("Failed writing binary MsgPack IPC frame")
+        off += n
+
+
+def _unpack_qlarw_mmap(path: str) -> list[dict[str, Any]]:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        st_size = os.fstat(fd).st_size
+        if st_size < 32:
+            return []
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+        try:
+            if mm[0:8] != b"QLARW01\x00":
+                raise ValueError("Invalid QLARW01 mmap history magic header")
+            _ver, n_rows, n_syms, dict_len, _seq = struct.unpack_from("<IIIIQ", mm, 8)
+            if n_rows == 0:
+                return []
+            syms: list[str] = []
+            d_off = 32
+            for _ in range(n_syms):
+                slen = struct.unpack_from("<H", mm, d_off)[0]
+                d_off += 2
+                syms.append(mm[d_off : d_off + slen].decode("utf-8").upper())
+                d_off += slen
+            off = 32 + dict_len
+            sym_ids = struct.unpack_from(f"<{n_rows}H", mm, off)
+            off += (n_rows * 2 + 7) & ~7
+            ts_col = struct.unpack_from(f"<{n_rows}q", mm, off)
+            off += n_rows * 8
+            op_col = struct.unpack_from(f"<{n_rows}d", mm, off)
+            off += n_rows * 8
+            hi_col = struct.unpack_from(f"<{n_rows}d", mm, off)
+            off += n_rows * 8
+            lo_col = struct.unpack_from(f"<{n_rows}d", mm, off)
+            off += n_rows * 8
+            cl_col = struct.unpack_from(f"<{n_rows}d", mm, off)
+            off += n_rows * 8
+            vo_col = struct.unpack_from(f"<{n_rows}d", mm, off)
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+    return [
+        {
+            "symbol": syms[sym_ids[i]],
+            "ts_ns": ts_col[i],
+            "open": op_col[i],
+            "high": hi_col[i],
+            "low": lo_col[i],
+            "close": cl_col[i],
+            "volume": vo_col[i],
+        }
+        for i in range(n_rows)
+    ]
+
+
+def _append_history_bars(algo: QCAlgorithm, bars: list[dict[str, Any]]) -> None:
+    for bar in bars:
+        sym = str(bar["symbol"]).upper()
+        buf = algo._history.setdefault(sym, [])
+        if buf and int(buf[-1]["ts_ns"]) == int(bar["ts_ns"]):
+            buf[-1] = bar
+        else:
+            buf.append(bar)
+            if len(buf) > algo._history_cap:
+                del buf[: len(buf) - algo._history_cap]
+
+
 def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
     algo.ts_ns = int(msg.get("ts_ns", 0))
     algo.is_warming_up = bool(msg.get("is_warming_up", False))
@@ -1514,19 +2135,14 @@ def _sync(algo: QCAlgorithm, msg: dict[str, Any]) -> None:
             for k in msg["object_store_removed"]:
                 algo._object_store.pop(k, None)
 
-    # Incremental bar history ring-buffer sync (with full reset on split/dividend/rename epoch change)
+    # Incremental bar history ring-buffer sync (inline delta OR zero-copy mmap columnar buffer)
     if msg.get("history_reset"):
         algo._history.clear()
+    mmap_meta = msg.get("history_mmap")
+    if mmap_meta and isinstance(mmap_meta, dict) and mmap_meta.get("path"):
+        _append_history_bars(algo, _unpack_qlarw_mmap(str(mmap_meta["path"])))
     if "history_delta" in msg and msg["history_delta"]:
-        for bar in msg["history_delta"]:
-            sym = str(bar["symbol"]).upper()
-            buf = algo._history.setdefault(sym, [])
-            if buf and int(buf[-1]["ts_ns"]) == int(bar["ts_ns"]):
-                buf[-1] = bar
-            else:
-                buf.append(bar)
-                if len(buf) > algo._history_cap:
-                    del buf[: len(buf) - algo._history_cap]
+        _append_history_bars(algo, msg["history_delta"])
     if "pit_fundamentals" in msg and msg["pit_fundamentals"] is not None:
         algo._pit_fundamentals = list(msg["pit_fundamentals"])
     if "pit_earnings" in msg and msg["pit_earnings"] is not None:
@@ -1592,17 +2208,128 @@ def _dispatch_event(
     return selected_symbols
 
 
+def _handle_rpc_message(
+    msg: dict[str, Any],
+    algo_box: list[QCAlgorithm],
+    algo_cls: type[QCAlgorithm],
+    stdout_catcher: _AlgoStdoutRedirector,
+    has_custom_on_bar: bool,
+    has_custom_on_tick: bool,
+    has_custom_on_data: bool,
+) -> tuple[bool, dict[str, Any]]:
+    selected_symbols: list[str] | None = None
+    flushed_at: int | None = None
+    algo = algo_box[0]
+    try:
+        op = msg.get("op")
+        algo._actions = []
+        algo._pending_indicators = []
+
+        if op == "shutdown":
+            return True, {"ok": True}
+
+        if op == "reset":
+            algo = algo_cls()
+            algo_box[0] = algo
+            stdout_catcher.attach(algo)
+            algo._actions = []
+            algo._pending_indicators = []
+            algo._parameters = msg.get("parameters") or {}
+            algo._object_store = dict(msg.get("object_store") or {})
+            algo.initialize()
+            if (has_custom_on_bar and has_custom_on_data) or (
+                has_custom_on_tick and has_custom_on_data
+            ):
+                algo.log(
+                    "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
+                    "QuantLab dispatches only the specific handler to prevent duplicate execution.",
+                    level="INFO",
+                )
+        elif op == "initialize":
+            algo._parameters = msg.get("parameters") or {}
+            algo._object_store = dict(msg.get("object_store") or {})
+            algo.initialize()
+            if (has_custom_on_bar and has_custom_on_data) or (
+                has_custom_on_tick and has_custom_on_data
+            ):
+                algo.log(
+                    "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
+                    "QuantLab dispatches only the specific handler to prevent duplicate execution.",
+                    level="INFO",
+                )
+        elif op == "batch_events":
+            for idx, sub_msg in enumerate(msg.get("events") or []):
+                sel = _dispatch_event(
+                    algo,
+                    sub_msg,
+                    has_custom_on_bar,
+                    has_custom_on_tick,
+                    has_custom_on_data,
+                )
+                if sel is not None:
+                    selected_symbols = sel
+                if (
+                    algo._actions
+                    or algo._pending_indicators
+                    or selected_symbols is not None
+                ):
+                    flushed_at = idx
+                    break
+        else:
+            selected_symbols = _dispatch_event(
+                algo,
+                msg,
+                has_custom_on_bar,
+                has_custom_on_tick,
+                has_custom_on_data,
+            )
+
+        stdout_catcher.flush()
+        resp: dict[str, Any] = {
+            "ok": True,
+            "actions": algo._actions,
+            "indicators": algo._pending_indicators,
+        }
+        if selected_symbols is not None:
+            resp["selected_symbols"] = selected_symbols
+        if flushed_at is not None:
+            resp["flushed_at"] = flushed_at
+    except Exception as exc:
+        stdout_catcher.flush()
+        resp = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+            "actions": [],
+            "indicators": [],
+        }
+    return False, resp
+
+
 def main() -> None:
     if len(sys.argv) < 3:
-        sys.stderr.write("Usage: python_worker.py <project_dir> <entry_file>\n")
+        sys.stderr.write("Usage: python_worker.py <project_dir> <entry_file> [--wire-format msgpack|ndjson]\n")
         sys.exit(2)
 
-    # Isolate the NDJSON RPC channel onto a private duplicated fd before loading any user
-    # or third-party code, and redirect fd 1 + sys.stdout so `print()` or C-extension writes
+    wire_format = "ndjson"
+    extra = sys.argv[3:]
+    for i, tok in enumerate(extra):
+        if tok == "--wire-format" and i + 1 < len(extra):
+            wire_format = extra[i + 1].strip().lower()
+        elif tok.startswith("--wire-format="):
+            wire_format = tok.split("=", 1)[1].strip().lower()
+    use_msgpack = wire_format in ("msgpack", "msg_pack_binary", "binary")
+
+    # Isolate the RPC channel onto a private duplicated fd before loading any user or
+    # third-party code, and redirect fd 1 + sys.stdout so `print()` or C-extension writes
     # can NEVER corrupt the protocol stream!
     proto_fd = os.dup(1)
     os.dup2(2, 1)
-    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    if use_msgpack and os.name == "nt":
+        import msvcrt  # type: ignore[import-not-found]
+        msvcrt.setmode(0, os.O_BINARY)
+        msvcrt.setmode(proto_fd, os.O_BINARY)
+
+    proto_out = None if use_msgpack else os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
     stdout_catcher = _AlgoStdoutRedirector()
     sys.stdout = stdout_catcher  # type: ignore[assignment]
 
@@ -1619,102 +2346,82 @@ def main() -> None:
     has_custom_on_bar = algo_cls.on_bar is not QCAlgorithm.on_bar
     has_custom_on_tick = algo_cls.on_tick is not QCAlgorithm.on_tick
     has_custom_on_data = algo_cls.on_data is not QCAlgorithm.on_data
+    algo_box = [algo]
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        selected_symbols: list[str] | None = None
-        flushed_at: int | None = None
-        try:
-            msg = json.loads(line)
-            op = msg.get("op")
-            algo._actions = []
-            algo._pending_indicators = []
-
-            if op == "shutdown":
-                proto_out.write(json.dumps({"ok": True}) + "\n")
-                proto_out.flush()
+    if use_msgpack:
+        while True:
+            hdr = _read_exact_fd(0, 4)
+            if not hdr:
                 break
-
-            if op == "reset":
-                # Re-instantiate the strategy subclass cleanly without process spawn/import overhead.
-                algo = algo_cls()
-                stdout_catcher.attach(algo)
-                algo._actions = []
-                algo._pending_indicators = []
-                algo._parameters = msg.get("parameters") or {}
-                algo._object_store = dict(msg.get("object_store") or {})
-                algo.initialize()
-                if (has_custom_on_bar and has_custom_on_data) or (
-                    has_custom_on_tick and has_custom_on_data
-                ):
-                    algo.log(
-                        "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
-                        "QuantLab dispatches only the specific handler to prevent duplicate execution.",
-                        level="INFO",
-                    )
-            elif op == "initialize":
-                algo._parameters = msg.get("parameters") or {}
-                algo._object_store = dict(msg.get("object_store") or {})
-                algo.initialize()
-                if (has_custom_on_bar and has_custom_on_data) or (
-                    has_custom_on_tick and has_custom_on_data
-                ):
-                    algo.log(
-                        "Both specific handler (on_bar/on_tick) and generic on_data() are defined; "
-                        "QuantLab dispatches only the specific handler to prevent duplicate execution.",
-                        level="INFO",
-                    )
-            elif op == "batch_events":
-                # Process events sequentially and flush immediately on any emitted action,
-                # indicator registration, or universe selection to preserve exact causal parity.
-                for idx, sub_msg in enumerate(msg.get("events") or []):
-                    sel = _dispatch_event(
-                        algo,
-                        sub_msg,
-                        has_custom_on_bar,
-                        has_custom_on_tick,
-                        has_custom_on_data,
-                    )
-                    if sel is not None:
-                        selected_symbols = sel
-                    if (
-                        algo._actions
-                        or algo._pending_indicators
-                        or selected_symbols is not None
-                    ):
-                        flushed_at = idx
-                        break
-            else:
-                selected_symbols = _dispatch_event(
-                    algo,
-                    msg,
-                    has_custom_on_bar,
-                    has_custom_on_tick,
-                    has_custom_on_data,
+            frame_len = struct.unpack(">I", hdr)[0]
+            body = _read_exact_fd(0, frame_len)
+            if body is None:
+                break
+            try:
+                msg = _mp_unpack(body)
+            except Exception as exc:
+                err_payload = _mp_pack(
+                    {
+                        "ok": False,
+                        "error": f"MsgPack decode error: {exc}",
+                        "actions": [],
+                        "indicators": [],
+                    }
                 )
-
-            stdout_catcher.flush()
-            resp: dict[str, Any] = {
-                "ok": True,
-                "actions": algo._actions,
-                "indicators": algo._pending_indicators,
-            }
-            if selected_symbols is not None:
-                resp["selected_symbols"] = selected_symbols
-            if flushed_at is not None:
-                resp["flushed_at"] = flushed_at
-        except Exception as exc:
-            stdout_catcher.flush()
-            resp = {
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
-                "actions": [],
-                "indicators": [],
-            }
-        proto_out.write(json.dumps(resp) + "\n")
-        proto_out.flush()
+                _write_all_fd(proto_fd, struct.pack(">I", len(err_payload)) + err_payload)
+                continue
+            should_quit, resp = _handle_rpc_message(
+                msg,
+                algo_box,
+                algo_cls,
+                stdout_catcher,
+                has_custom_on_bar,
+                has_custom_on_tick,
+                has_custom_on_data,
+            )
+            packed = _mp_pack(resp)
+            _write_all_fd(proto_fd, struct.pack(">I", len(packed)) + packed)
+            if should_quit:
+                break
+        try:
+            os.close(proto_fd)
+        except OSError:
+            pass
+    else:
+        assert proto_out is not None
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception as exc:
+                proto_out.write(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"JSON decode error: {exc}",
+                            "actions": [],
+                            "indicators": [],
+                        }
+                    )
+                    + "\n"
+                )
+                proto_out.flush()
+                continue
+            should_quit, resp = _handle_rpc_message(
+                msg,
+                algo_box,
+                algo_cls,
+                stdout_catcher,
+                has_custom_on_bar,
+                has_custom_on_tick,
+                has_custom_on_data,
+            )
+            proto_out.write(json.dumps(resp) + "\n")
+            proto_out.flush()
+            if should_quit:
+                break
 
 
 if __name__ == "__main__":

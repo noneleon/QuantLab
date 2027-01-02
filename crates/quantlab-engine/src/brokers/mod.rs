@@ -7,6 +7,7 @@ pub mod local_paper;
 pub mod multi_venue;
 pub mod okx;
 pub mod vault;
+pub mod ws_order;
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ pub use vault::{
     validate_profile_id, BrokerCredentials, CredentialProfileMeta, InMemoryVault, OsKeyringVault,
     SecretVault,
 };
+pub use ws_order::{WsOrderChannel, WsRpcError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerCapabilities {
@@ -306,6 +308,19 @@ pub trait BrokerAdapter: Send + Sync {
     fn local_last_orderbook(&self) -> Option<OrderBookSnapshot> {
         None
     }
+
+    /// Active order-entry transport mode (`"ws_trade"`, `"rest_fallback"`, `"in_process"`, or `"ibkr_socket"`).
+    fn order_transport_mode(&self) -> &'static str {
+        "rest_fallback"
+    }
+
+    /// Smoothed WebSocket order-entry round-trip latency in microseconds (`0.0` when inactive).
+    fn ws_order_rtt_us(&self) -> f64 {
+        0.0
+    }
+
+    /// Configures optional exchange-side Dead-Man's Switch (cancel-on-disconnect) timeout in seconds.
+    fn set_cancel_on_disconnect(&mut self, _timeout_secs: Option<u64>) {}
 }
 
 /// Returns capability descriptors for every registered execution venue (for `/api/brokers/venues`).

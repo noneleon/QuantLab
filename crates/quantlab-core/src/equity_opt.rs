@@ -25,11 +25,316 @@ pub struct EquityBasketAssetInput {
     pub adv_usd: Option<f64>,
     /// Previous holding weight (signed fraction of equity).
     pub prev_weight: f64,
-    /// Benchmark constituent weight (used by `BenchmarkRelative`).
+    /// Benchmark constituent weight (used by `BenchmarkRelative` and Black-Litterman fallback).
     pub benchmark_weight: f64,
     /// Annualized asset return volatility (used when full covariance matrix is omitted).
     #[serde(default = "default_vol")]
     pub volatility: f64,
+    /// Optional annualized stock-borrow fee rate in basis points applied when `weight < 0.0`.
+    #[serde(default)]
+    pub borrow_rate_bps: Option<f64>,
+    /// Open short-term unrealized gain/loss on existing holding in bps of position value (`< 0` = tax loss).
+    #[serde(default)]
+    pub unrealized_st_gain_bps: f64,
+    /// Open long-term unrealized gain/loss on existing holding in bps of position value (`< 0` = tax loss).
+    #[serde(default)]
+    pub unrealized_lt_gain_bps: f64,
+    /// True when selling at a loss or buying replacement shares would violate the IRS 30-day Wash-Sale rule.
+    #[serde(default)]
+    pub wash_sale_restricted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlackLittermanView {
+    /// Pick-matrix row `P_k`: `symbol -> weight` (e.g. `{"AAPL": 1.0}` or `{"AAPL": 1.0, "MSFT": -1.0}`).
+    pub assets: BTreeMap<String, f64>,
+    /// Expected annualized excess return `Q_k` of the view portfolio.
+    pub expected_return: f64,
+    /// Explicit view error variance `Omega_kk` (`>= 0`; very large / `inf` collapses to equilibrium `Pi`).
+    pub variance: Option<f64>,
+    /// Optional Idzorek/He-Litterman confidence in `(0.0, 1.0]` used when `variance` is `None`.
+    pub confidence: Option<f64>,
+}
+
+impl Default for BlackLittermanView {
+    fn default() -> Self {
+        Self {
+            assets: BTreeMap::new(),
+            expected_return: 0.0,
+            variance: None,
+            confidence: None,
+        }
+    }
+}
+
+fn default_bl_tau() -> f64 {
+    0.05
+}
+fn default_bl_delta() -> f64 {
+    2.5
+}
+fn default_st_tax_rate() -> f64 {
+    0.37
+}
+fn default_lt_tax_rate() -> f64 {
+    0.20
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlackLittermanSpec {
+    /// Scalar uncertainty on prior equilibrium covariance `tau * Sigma` (default `0.05`).
+    #[serde(default = "default_bl_tau")]
+    pub tau: f64,
+    /// Market risk-aversion coefficient `delta` in `Pi = delta * Sigma * w_mkt` (default `2.5`).
+    #[serde(default = "default_bl_delta")]
+    pub risk_aversion_delta: f64,
+    /// Optional market-capitalization weights `symbol -> weight` (falls back to benchmark or `1/N`).
+    #[serde(default)]
+    pub market_weights: BTreeMap<String, f64>,
+    /// Investor or factor views `(P, Q, Omega)`.
+    #[serde(default)]
+    pub views: Vec<BlackLittermanView>,
+    /// Optional additive weight on raw `asset.alpha` on top of posterior `mu_BL` (default `0.0`).
+    #[serde(default)]
+    pub alpha_blend_weight: f64,
+}
+
+impl Default for BlackLittermanSpec {
+    fn default() -> Self {
+        Self {
+            tau: default_bl_tau(),
+            risk_aversion_delta: default_bl_delta(),
+            market_weights: BTreeMap::new(),
+            views: Vec::new(),
+            alpha_blend_weight: 0.0,
+        }
+    }
+}
+
+fn solve_small_dense_linear_system(a_in: &[Vec<f64>], b_in: &[f64]) -> Vec<f64> {
+    let m = b_in.len();
+    if m == 0 || a_in.len() != m {
+        return Vec::new();
+    }
+    let mut aug = vec![vec![0.0_f64; m + 1]; m];
+    let mut diag_scale = 0.0_f64;
+    for i in 0..m {
+        for j in 0..m {
+            aug[i][j] = a_in[i][j];
+            if i == j {
+                diag_scale = diag_scale.max(a_in[i][j].abs());
+            }
+        }
+        aug[i][m] = b_in[i];
+    }
+    let ridge = (diag_scale * 1e-14).max(1e-15);
+    for col in 0..m {
+        let mut piv = col;
+        let mut best = aug[col][col].abs();
+        for (row, r_vec) in aug.iter().enumerate().take(m).skip(col + 1) {
+            if r_vec[col].abs() > best {
+                best = r_vec[col].abs();
+                piv = row;
+            }
+        }
+        if piv != col {
+            aug.swap(col, piv);
+        }
+        if aug[col][col].abs() < ridge {
+            aug[col][col] = if aug[col][col] >= 0.0 { ridge } else { -ridge };
+        }
+        let inv_p = 1.0 / aug[col][col];
+        for cell in &mut aug[col][col..=m] {
+            *cell *= inv_p;
+        }
+        let piv_row = aug[col].clone();
+        for (row, r_vec) in aug.iter_mut().enumerate().take(m) {
+            if row == col {
+                continue;
+            }
+            let f = r_vec[col];
+            if f.abs() > 0.0 {
+                for (cell, &pv) in r_vec[col..=m].iter_mut().zip(&piv_row[col..=m]) {
+                    *cell -= f * pv;
+                }
+            }
+        }
+    }
+    (0..m)
+        .map(|i| {
+            if aug[i][m].is_finite() {
+                aug[i][m]
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Computes the Bayesian Black-Litterman posterior expected excess return vector `mu_BL`:
+/// `Pi = delta * Sigma * w_mkt`
+/// `mu_BL = [(tau Sigma)^(-1) + P^T Omega^(-1) P]^(-1) [(tau Sigma)^(-1) Pi + P^T Omega^(-1) Q]`
+/// evaluated via the numerically stable Sherman-Morrison-Woodbury dual form
+/// `mu_BL = Pi + (tau Sigma) P^T (P (tau Sigma) P^T + Omega)^(-1) (Q - P Pi)` so both
+/// `Omega -> 0` (exact view confidence) and `Omega -> inf` (zero view confidence -> `Pi`) are non-singular.
+pub fn compute_black_litterman_posterior(
+    cov: &[Vec<f64>],
+    symbols: &[String],
+    spec: &BlackLittermanSpec,
+) -> Vec<f64> {
+    let n = symbols.len();
+    if n == 0 || cov.len() != n || cov.iter().any(|r| r.len() != n) {
+        return vec![0.0; n];
+    }
+    let sym_upper: Vec<String> = symbols.iter().map(|s| s.trim().to_uppercase()).collect();
+    let mut upper_mkt: BTreeMap<String, f64> = BTreeMap::new();
+    for (k, &v) in &spec.market_weights {
+        if v.is_finite() && v > 0.0 {
+            *upper_mkt.entry(k.trim().to_uppercase()).or_insert(0.0) += v;
+        }
+    }
+    let mut w_mkt: Vec<f64> = sym_upper
+        .iter()
+        .map(|s| upper_mkt.get(s).copied().unwrap_or(0.0))
+        .collect();
+    let w_sum: f64 = w_mkt.iter().sum();
+    if w_sum > 1e-12 {
+        for w in &mut w_mkt {
+            *w /= w_sum;
+        }
+    } else {
+        w_mkt.fill(1.0 / n as f64);
+    }
+
+    let delta = if spec.risk_aversion_delta.is_finite() && spec.risk_aversion_delta > 0.0 {
+        spec.risk_aversion_delta
+    } else {
+        default_bl_delta()
+    };
+    let tau = if spec.tau.is_finite() && spec.tau > 0.0 {
+        spec.tau
+    } else {
+        default_bl_tau()
+    };
+
+    // Implied equilibrium returns Pi = delta * Sigma * w_mkt
+    let mut pi = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut acc = 0.0;
+        for j in 0..n {
+            acc += cov[i][j] * w_mkt[j];
+        }
+        pi[i] = delta * acc;
+    }
+    if spec.views.is_empty() {
+        return pi;
+    }
+
+    let mut p_rows: Vec<Vec<f64>> = Vec::new();
+    let mut q_vals: Vec<f64> = Vec::new();
+    let mut omegas: Vec<f64> = Vec::new();
+
+    for v in &spec.views {
+        if !v.expected_return.is_finite() {
+            continue;
+        }
+        let mut row = vec![0.0_f64; n];
+        for (ak, &aw) in &v.assets {
+            if !aw.is_finite() || aw.abs() <= 1e-15 {
+                continue;
+            }
+            let target = ak.trim().to_uppercase();
+            if let Some(idx) = sym_upper.iter().position(|s| s == &target) {
+                row[idx] += aw;
+            }
+        }
+        if row.iter().all(|x| x.abs() <= 1e-15) {
+            continue;
+        }
+        // Prior view variance p^T (tau Sigma) p
+        let mut prior_var = 0.0_f64;
+        for i in 0..n {
+            if row[i].abs() <= 1e-15 {
+                continue;
+            }
+            for j in 0..n {
+                prior_var += row[i] * (tau * cov[i][j]) * row[j];
+            }
+        }
+        prior_var = prior_var.max(1e-12);
+
+        let omega_k = if let Some(var) = v.variance {
+            if !var.is_finite() || var > 1e30 {
+                // Zero-precision view (Omega -> inf): contributes zero update over equilibrium Pi.
+                continue;
+            }
+            var.max(0.0)
+        } else if let Some(conf) = v.confidence {
+            if !conf.is_finite() || conf <= 1e-12 {
+                continue;
+            }
+            let c = conf.clamp(1e-9, 1.0);
+            ((1.0 - c) / c) * prior_var
+        } else {
+            prior_var
+        };
+
+        p_rows.push(row);
+        q_vals.push(v.expected_return);
+        omegas.push(omega_k);
+    }
+
+    let k_len = p_rows.len();
+    if k_len == 0 {
+        return pi;
+    }
+
+    // S_PT = (tau * Sigma) * P^T  [N x K]
+    let mut s_pt = vec![vec![0.0_f64; k_len]; n];
+    for i in 0..n {
+        for (k, p_row) in p_rows.iter().enumerate() {
+            let mut sum = 0.0;
+            for j in 0..n {
+                sum += (tau * cov[i][j]) * p_row[j];
+            }
+            s_pt[i][k] = sum;
+        }
+    }
+
+    // M = P * S_PT + Omega  [K x K]
+    let mut m_mat = vec![vec![0.0_f64; k_len]; k_len];
+    for a in 0..k_len {
+        for b in 0..k_len {
+            let mut sum = 0.0;
+            for i in 0..n {
+                sum += p_rows[a][i] * s_pt[i][b];
+            }
+            if a == b {
+                sum += omegas[a];
+            }
+            m_mat[a][b] = sum;
+        }
+    }
+
+    // rhs = Q - P * Pi
+    let mut rhs = vec![0.0_f64; k_len];
+    for k in 0..k_len {
+        let p_pi: f64 = (0..n).map(|i| p_rows[k][i] * pi[i]).sum();
+        rhs[k] = q_vals[k] - p_pi;
+    }
+
+    let gain_vec = solve_small_dense_linear_system(&m_mat, &rhs);
+    let mut mu_bl = pi;
+    for i in 0..n {
+        let mut adj = 0.0;
+        for (k, &gk) in gain_vec.iter().enumerate() {
+            adj += s_pt[i][k] * gk;
+        }
+        mu_bl[i] += adj;
+    }
+    mu_bl
 }
 
 fn default_one() -> f64 {
@@ -83,6 +388,9 @@ pub struct EquityBasketOptimizeRequest {
     /// Covariance estimator applied when `covariance` is omitted and `returns` has >= 20 bars.
     #[serde(default)]
     pub covariance_model: CovarianceModel,
+    /// Optional Bayesian Black-Litterman equilibrium & view specification.
+    #[serde(default)]
+    pub black_litterman: Option<BlackLittermanSpec>,
     #[serde(default = "default_risk_aversion")]
     pub risk_aversion: f64,
     #[serde(default = "default_capital")]
@@ -105,6 +413,19 @@ pub struct EquityBasketOptimizeRequest {
     /// L1 turnover penalty coefficient lambda applied to `sum(|w_i - w_prev_i|)`.
     #[serde(default)]
     pub turnover_penalty: f64,
+    /// Almgren square-root market-impact penalty coefficient `c` applied to `c * sigma_i * sqrt(C / ADV_i) * |dw_i|^1.5`.
+    #[serde(default)]
+    pub impact_coeff: f64,
+    /// Fallback annualized stock-borrow rate in bps for short positions (`w_i < 0`) when per-asset `borrow_rate_bps` is omitted.
+    #[serde(default)]
+    pub default_borrow_rate_bps: f64,
+    /// Enables asymmetric short-term / long-term capital-gains tax penalty, tax-loss harvesting credit, and 30-day wash-sale guards.
+    #[serde(default)]
+    pub tax_aware: bool,
+    #[serde(default = "default_st_tax_rate")]
+    pub short_term_tax_rate: f64,
+    #[serde(default = "default_lt_tax_rate")]
+    pub long_term_tax_rate: f64,
     /// Maximum fraction of ADV tradable per rebalance (`|dw_i| * capital <= max_adv_pct * adv_usd`).
     #[serde(default)]
     pub max_adv_pct: Option<f64>,
@@ -118,6 +439,7 @@ impl Default for EquityBasketOptimizeRequest {
             covariance: None,
             returns: None,
             covariance_model: CovarianceModel::LedoitWolf,
+            black_litterman: None,
             risk_aversion: 1.0,
             capital_usd: 1_000_000.0,
             gross_leverage: 2.0,
@@ -128,6 +450,11 @@ impl Default for EquityBasketOptimizeRequest {
             min_portfolio_beta: None,
             max_portfolio_beta: None,
             turnover_penalty: 0.0,
+            impact_coeff: 0.0,
+            default_borrow_rate_bps: 0.0,
+            tax_aware: false,
+            short_term_tax_rate: default_st_tax_rate(),
+            long_term_tax_rate: default_lt_tax_rate(),
             max_adv_pct: None,
         }
     }
@@ -147,6 +474,14 @@ pub struct EquityBasketOptimizeResult {
     pub expected_alpha: f64,
     pub estimated_turnover: f64,
     pub estimated_tracking_error: f64,
+    #[serde(default)]
+    pub posterior_alphas: Option<BTreeMap<String, f64>>,
+    #[serde(default)]
+    pub estimated_impact_bps: f64,
+    #[serde(default)]
+    pub estimated_borrow_cost_bps: f64,
+    #[serde(default)]
+    pub estimated_tax_cost_bps: f64,
     pub iterations: usize,
     pub converged: bool,
     pub warnings: Vec<String>,
@@ -250,10 +585,17 @@ pub fn optimize_equity_basket(
     let ra = req.risk_aversion.max(1e-4);
     let gross_target = req.gross_leverage.clamp(0.1, 10.0);
     let to_pen = req.turnover_penalty.max(0.0);
+    let imp_coeff = if req.impact_coeff.is_finite() {
+        req.impact_coeff.max(0.0)
+    } else {
+        0.0
+    };
+    let st_tax = req.short_term_tax_rate.clamp(0.0, 0.90);
+    let lt_tax = req.long_term_tax_rate.clamp(0.0, 0.90);
     let max_sec_net = req.max_sector_net_weight.max(0.0);
     let max_sec_gross = req.max_sector_gross_weight.max(0.0);
 
-    // Build per-stock feasible bounds intersecting global box bounds and ADV participation cap.
+    // Build per-stock feasible bounds intersecting global box bounds, ADV participation cap, and IRS 30-day Wash-Sale locks.
     let mut lo = Vec::with_capacity(n);
     let mut hi = Vec::with_capacity(n);
     for a in &req.assets {
@@ -278,8 +620,23 @@ pub fn optimize_equity_basket(
                 }
             }
         }
+        if a.wash_sale_restricted {
+            if a.prev_weight <= 0.0 {
+                // Recent 30-day realized loss sale: block replacement buys (`w <= prev_weight.min(0.0)`).
+                let cap_rep = a.prev_weight.max(l).min(0.0).max(l);
+                h = h.min(cap_rep);
+            } else if a.unrealized_st_gain_bps + a.unrealized_lt_gain_bps < 0.0 {
+                // Underwater long position with recent 30-day purchase: freeze weight to prevent wash-sale disqualification.
+                let locked = a.prev_weight.clamp(l, h);
+                l = locked;
+                h = locked;
+            } else {
+                // Profitable remaining lot after partial recent loss sale: block replacement buys above prev_weight.
+                h = h.min(a.prev_weight.clamp(l, h));
+            }
+        }
         lo.push(l);
-        hi.push(h);
+        hi.push(h.max(l));
     }
 
     // Build variance/covariance matrix (explicit -> rolling returns estimator -> diagonal fallback).
@@ -334,6 +691,70 @@ pub fn optimize_equity_basket(
     } else {
         diag_cov(&req.assets)
     };
+
+    // Optional Bayesian Black-Litterman posterior view blending.
+    let (eff_alphas, posterior_alphas_map): (Vec<f64>, Option<BTreeMap<String, f64>>) =
+        if let Some(ref bl_raw) = req.black_litterman {
+            let symbols: Vec<String> = req
+                .assets
+                .iter()
+                .map(|a| a.symbol.trim().to_uppercase())
+                .collect();
+            let mut bl_spec = bl_raw.clone();
+            if bl_spec.market_weights.is_empty() {
+                let bm_sum: f64 = req.assets.iter().map(|a| a.benchmark_weight.max(0.0)).sum();
+                if bm_sum > 1e-9 {
+                    for a in &req.assets {
+                        if a.benchmark_weight > 0.0 {
+                            bl_spec
+                                .market_weights
+                                .insert(a.symbol.trim().to_uppercase(), a.benchmark_weight);
+                        }
+                    }
+                }
+            }
+            let mu_bl = compute_black_litterman_posterior(&cov, &symbols, &bl_spec);
+            let blend_w = if bl_spec.alpha_blend_weight.is_finite() {
+                bl_spec.alpha_blend_weight
+            } else {
+                0.0
+            };
+            let mut post_map = BTreeMap::new();
+            let mut combined = Vec::with_capacity(n);
+            for (i, sym) in symbols.into_iter().enumerate() {
+                post_map.insert(sym, mu_bl[i]);
+                combined.push(mu_bl[i] + blend_w * req.assets[i].alpha);
+            }
+            (combined, Some(post_map))
+        } else {
+            (req.assets.iter().map(|a| a.alpha).collect(), None)
+        };
+
+    // Precompute per-asset square-root impact scale `c * sigma_i * sqrt(C / ADV_i)`, short-borrow APR, and tax rate per unit sold.
+    let mut impact_scales = vec![0.0_f64; n];
+    let mut borrow_aprs = vec![0.0_f64; n];
+    let mut tax_per_unit_sold = vec![0.0_f64; n];
+    for (i, a) in req.assets.iter().enumerate() {
+        if imp_coeff > 0.0 {
+            let sigma_i = cov[i][i].max(1e-8).sqrt();
+            let adv_i = a
+                .adv_usd
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(10.0 * cap)
+                .max(1.0);
+            impact_scales[i] = imp_coeff * sigma_i * (cap / adv_i).sqrt();
+        }
+        let b_bps = a
+            .borrow_rate_bps
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| req.default_borrow_rate_bps.max(0.0));
+        borrow_aprs[i] = b_bps * 1e-4;
+        if req.tax_aware && !a.wash_sale_restricted && a.prev_weight > 1e-9 {
+            tax_per_unit_sold[i] = st_tax * (a.unrealized_st_gain_bps * 1e-4)
+                + lt_tax * (a.unrealized_lt_gain_bps * 1e-4);
+        }
+    }
+
     let max_diag = cov
         .iter()
         .enumerate()
@@ -357,14 +778,15 @@ pub fn optimize_equity_basket(
             .push(i);
     }
 
-    // Initialize weights from alpha ranking (or prev/benchmark weights).
+    // Initialize weights from posterior/effective alpha ranking (or prev/benchmark weights).
     let mut w: Vec<f64> = req
         .assets
         .iter()
-        .map(|a| match req.mandate {
+        .enumerate()
+        .map(|(i, a)| match req.mandate {
             EquityMandateMode::BenchmarkRelative => a.benchmark_weight,
             EquityMandateMode::LongOnly => 1.0 / n as f64,
-            _ => a.alpha,
+            _ => eff_alphas[i],
         })
         .collect();
     if matches!(
@@ -388,7 +810,7 @@ pub fn optimize_equity_basket(
         iters = iter + 1;
         let prev = w.clone();
 
-        // Gradient of 0.5 * ra * (w - wb)^T Sigma (w - wb) - alpha^T w
+        // Gradient of 0.5 * ra * (w - wb)^T Sigma (w - wb) - eff_alpha^T w + impact(|w - w_prev|^1.5)
         let mut grad = vec![0.0_f64; n];
         for i in 0..n {
             let mut risk_g = 0.0;
@@ -400,14 +822,49 @@ pub fn optimize_equity_basket(
                 };
                 risk_g += cov[i][j] * (w[j] - ref_w);
             }
-            grad[i] = ra * risk_g - req.assets[i].alpha;
+            grad[i] = ra * risk_g - eff_alphas[i];
         }
 
-        // Gradient step + soft-thresholding around prev_weight for L1 turnover penalty
+        // Proximal gradient step combining L1 turnover, Almgren |dw|^1.5 impact, short-borrow fee, and ST/LT tax harvesting/deferral.
         let mut cand = vec![0.0_f64; n];
         for i in 0..n {
-            let raw = w[i] - step * grad[i];
             let pw = req.assets[i].prev_weight;
+            let mut raw = w[i] - step * grad[i];
+
+            // 1. Tax-aware capital-gains deferral & tax-loss harvesting on existing long lots (`pw > 0`).
+            let tax_u = tax_per_unit_sold[i];
+            if tax_u > 0.0 && raw < pw {
+                // Unrealized capital gain: proximal soft-threshold prevents selling unless alpha/risk gain exceeds tax drag.
+                raw = (raw + step * tax_u).min(pw);
+            } else if tax_u < 0.0 && raw > 0.0 {
+                // Unrealized capital loss (`tax_benefit = -tax_u > 0`): tilt downward toward 0.0 to harvest deductible loss.
+                let benefit = -tax_u;
+                if raw <= pw {
+                    raw = (raw - step * benefit).max(0.0);
+                } else if raw - step * benefit < pw {
+                    // Only harvest if net after-benefit utility beats holding/adding above pw.
+                    raw = (raw - step * benefit).max(0.0);
+                }
+            }
+
+            // 2. Short stock-borrow fee proximal hurdle at `w_i < 0`.
+            let b_apr = borrow_aprs[i];
+            if b_apr > 0.0 && raw < 0.0 {
+                raw = (raw + step * b_apr).min(0.0);
+            }
+
+            // 3. Nonlinear square-root market-impact restoring step (`d/dw [s_i |dw|^1.5] = 1.5 s_i sign(dw) sqrt(|dw|)`),
+            //    clamped so it never overshoots `prev_weight`.
+            let imp_s = impact_scales[i];
+            if imp_s > 0.0 {
+                let dw_pre = raw - pw;
+                if dw_pre.abs() > 1e-12 {
+                    let imp_pull = (step * 1.5 * imp_s * dw_pre.abs().sqrt()).min(dw_pre.abs());
+                    raw -= dw_pre.signum() * imp_pull;
+                }
+            }
+
+            // 4. L1 turnover soft-thresholding around `prev_weight`.
             let dw = raw - pw;
             let thresh = step * to_pen;
             let shrunk = if dw > thresh {
@@ -513,6 +970,9 @@ pub fn optimize_equity_basket(
     let mut p_beta = 0.0;
     let mut exp_alpha = 0.0;
     let mut turnover = 0.0;
+    let mut est_impact_dec = 0.0;
+    let mut est_borrow_dec = 0.0;
+    let mut est_tax_dec = 0.0;
     for (i, a) in req.assets.iter().enumerate() {
         let sym = a.symbol.trim().to_uppercase();
         let wi = w[i];
@@ -521,11 +981,20 @@ pub fn optimize_equity_basket(
             long_exp += wi;
         } else {
             short_exp += -wi;
+            est_borrow_dec += (-wi) * borrow_aprs[i];
         }
         net_exp += wi;
         p_beta += wi * a.beta;
-        exp_alpha += wi * a.alpha;
-        turnover += (wi - a.prev_weight).abs();
+        exp_alpha += wi * eff_alphas[i];
+        let dw_abs = (wi - a.prev_weight).abs();
+        turnover += dw_abs;
+        if impact_scales[i] > 0.0 && dw_abs > 0.0 {
+            est_impact_dec += impact_scales[i] * dw_abs.powf(1.5);
+        }
+        if req.tax_aware && !a.wash_sale_restricted && a.prev_weight > 0.0 && wi < a.prev_weight {
+            let sold_long = (a.prev_weight - wi.max(0.0)).max(0.0);
+            est_tax_dec += sold_long * tax_per_unit_sold[i];
+        }
         let sec = a.sector.as_str().to_string();
         *sector_net_exposures.entry(sec.clone()).or_insert(0.0) += wi;
         *sector_gross_exposures.entry(sec).or_insert(0.0) += wi.abs();
@@ -552,6 +1021,10 @@ pub fn optimize_equity_basket(
         expected_alpha: exp_alpha,
         estimated_turnover: turnover,
         estimated_tracking_error: te_var.max(0.0).sqrt(),
+        posterior_alphas: posterior_alphas_map,
+        estimated_impact_bps: est_impact_dec * 1e4,
+        estimated_borrow_cost_bps: est_borrow_dec * 1e4,
+        estimated_tax_cost_bps: est_tax_dec * 1e4,
         iterations: iters,
         converged,
         warnings,
@@ -950,6 +1423,7 @@ mod tests {
                 prev_weight: 0.0,
                 benchmark_weight: 0.25,
                 volatility: 0.25,
+                ..Default::default()
             },
             EquityBasketAssetInput {
                 symbol: "B".into(),
@@ -960,6 +1434,7 @@ mod tests {
                 prev_weight: 0.0,
                 benchmark_weight: 0.25,
                 volatility: 0.20,
+                ..Default::default()
             },
             EquityBasketAssetInput {
                 symbol: "C".into(),
@@ -970,6 +1445,7 @@ mod tests {
                 prev_weight: 0.0,
                 benchmark_weight: 0.25,
                 volatility: 0.15,
+                ..Default::default()
             },
             EquityBasketAssetInput {
                 symbol: "D".into(),
@@ -980,6 +1456,7 @@ mod tests {
                 prev_weight: 0.0,
                 benchmark_weight: 0.25,
                 volatility: 0.28,
+                ..Default::default()
             },
         ];
         let dn = optimize_equity_basket(&EquityBasketOptimizeRequest {
@@ -1095,6 +1572,255 @@ mod tests {
             res.weights["C"] > res.weights["A"] + 0.02,
             "Uncorrelated asset C must receive higher weight than correlated pair (A, B): {:?}",
             res.weights
+        );
+    }
+
+    #[test]
+    fn v360_black_litterman_posterior_tilts_on_views_and_collapses_to_pi_as_omega_grows() {
+        let cov = vec![
+            vec![0.040, 0.012, 0.006],
+            vec![0.012, 0.050, 0.010],
+            vec![0.006, 0.010, 0.030],
+        ];
+        let symbols = vec!["AAPL".into(), "MSFT".into(), "JNJ".into()];
+        let mut mkt = BTreeMap::new();
+        mkt.insert("AAPL".into(), 0.45);
+        mkt.insert("MSFT".into(), 0.35);
+        mkt.insert("JNJ".into(), 0.20);
+
+        let pi = compute_black_litterman_posterior(
+            &cov,
+            &symbols,
+            &BlackLittermanSpec {
+                tau: 0.05,
+                risk_aversion_delta: 2.5,
+                market_weights: mkt.clone(),
+                views: Vec::new(),
+                alpha_blend_weight: 0.0,
+            },
+        );
+        assert_eq!(pi.len(), 3);
+
+        // High-confidence relative view: AAPL outperforms MSFT by +12%/yr (Omega = 1e-6).
+        let mut rel_assets = BTreeMap::new();
+        rel_assets.insert("AAPL".into(), 1.0);
+        rel_assets.insert("MSFT".into(), -1.0);
+        let mu_tight = compute_black_litterman_posterior(
+            &cov,
+            &symbols,
+            &BlackLittermanSpec {
+                tau: 0.05,
+                risk_aversion_delta: 2.5,
+                market_weights: mkt.clone(),
+                views: vec![BlackLittermanView {
+                    assets: rel_assets.clone(),
+                    expected_return: 0.12,
+                    variance: Some(1e-6),
+                    confidence: None,
+                }],
+                alpha_blend_weight: 0.0,
+            },
+        );
+        assert!(
+            ((mu_tight[0] - mu_tight[1]) - 0.12).abs() < 1e-3,
+            "High-confidence BL view should pull posterior spread to Q=0.12: {:?}",
+            mu_tight
+        );
+
+        // Huge uncertainty (Omega -> 1e14 and f64::INFINITY) must collapse back to Pi.
+        let mu_huge = compute_black_litterman_posterior(
+            &cov,
+            &symbols,
+            &BlackLittermanSpec {
+                tau: 0.05,
+                risk_aversion_delta: 2.5,
+                market_weights: mkt.clone(),
+                views: vec![BlackLittermanView {
+                    assets: rel_assets.clone(),
+                    expected_return: 0.40,
+                    variance: Some(1e14),
+                    confidence: None,
+                }],
+                alpha_blend_weight: 0.0,
+            },
+        );
+        let mu_inf = compute_black_litterman_posterior(
+            &cov,
+            &symbols,
+            &BlackLittermanSpec {
+                tau: 0.05,
+                risk_aversion_delta: 2.5,
+                market_weights: mkt.clone(),
+                views: vec![BlackLittermanView {
+                    assets: rel_assets.clone(),
+                    expected_return: 0.40,
+                    variance: Some(f64::INFINITY),
+                    confidence: None,
+                }],
+                alpha_blend_weight: 0.0,
+            },
+        );
+        for i in 0..3 {
+            assert!((mu_huge[i] - pi[i]).abs() < 1e-10);
+            assert!((mu_inf[i] - pi[i]).abs() < 1e-15);
+        }
+
+        // Verify optimize_equity_basket tilts weights toward AAPL under the BL view.
+        let opt_res = optimize_equity_basket(&EquityBasketOptimizeRequest {
+            mandate: EquityMandateMode::LongOnly,
+            assets: symbols
+                .iter()
+                .map(|s| EquityBasketAssetInput {
+                    symbol: s.clone(),
+                    alpha: 0.0,
+                    benchmark_weight: mkt[s],
+                    ..Default::default()
+                })
+                .collect(),
+            covariance: Some(cov),
+            black_litterman: Some(BlackLittermanSpec {
+                tau: 0.05,
+                risk_aversion_delta: 2.5,
+                market_weights: mkt,
+                views: vec![BlackLittermanView {
+                    assets: rel_assets,
+                    expected_return: 0.14,
+                    variance: Some(1e-4),
+                    confidence: None,
+                }],
+                alpha_blend_weight: 0.0,
+            }),
+            risk_aversion: 2.5,
+            max_weight: 0.80,
+            max_sector_net_weight: 1.0,
+            max_sector_gross_weight: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(opt_res.weights["AAPL"] > opt_res.weights["MSFT"] + 0.15);
+        assert!(opt_res.posterior_alphas.is_some());
+    }
+
+    #[test]
+    fn v360_tax_aware_loss_harvesting_wash_sale_guard_and_short_borrow_impact() {
+        // 4 LongOnly assets:
+        // - LOSS_HARVEST: underwater ST loss (-1500 bps), unrestricted -> should be harvested (reduced)
+        // - LOSS_WASH_LOCKED: underwater ST loss (-1500 bps), wash_sale_restricted = true -> frozen at prev_weight (0.25)
+        // - FLAT_WASH_LOCKED: flat (prev_weight = 0.0), wash_sale_restricted = true, high alpha -> blocked from replacement buy (w == 0.0)
+        // - CLEAN_ALPHA: unrestricted winner candidate -> absorbs reallocated capital
+        let tax_res = optimize_equity_basket(&EquityBasketOptimizeRequest {
+            mandate: EquityMandateMode::LongOnly,
+            assets: vec![
+                EquityBasketAssetInput {
+                    symbol: "LOSS_HARVEST".into(),
+                    alpha: 0.01,
+                    prev_weight: 0.30,
+                    unrealized_st_gain_bps: -1500.0,
+                    wash_sale_restricted: false,
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "LOSS_WASH_LOCKED".into(),
+                    alpha: 0.01,
+                    prev_weight: 0.25,
+                    unrealized_st_gain_bps: -1500.0,
+                    wash_sale_restricted: true,
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "FLAT_WASH_LOCKED".into(),
+                    alpha: 0.20,
+                    prev_weight: 0.0,
+                    wash_sale_restricted: true,
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "CLEAN_ALPHA".into(),
+                    alpha: 0.03,
+                    prev_weight: 0.45,
+                    ..Default::default()
+                },
+            ],
+            tax_aware: true,
+            risk_aversion: 1.0,
+            max_weight: 0.85,
+            max_sector_net_weight: 1.0,
+            max_sector_gross_weight: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(
+            (tax_res.weights["LOSS_WASH_LOCKED"] - 0.25).abs() < 1e-6,
+            "Wash-sale restricted underwater lot must not be harvested: {:?}",
+            tax_res.weights
+        );
+        assert!(
+            tax_res.weights["FLAT_WASH_LOCKED"].abs() < 1e-9,
+            "Wash-sale restricted flat symbol must not be repurchased: {:?}",
+            tax_res.weights
+        );
+        assert!(
+            tax_res.weights["LOSS_HARVEST"] < 0.15,
+            "Unrestricted underwater ST lot should be harvested: {:?}",
+            tax_res.weights
+        );
+        assert!(
+            tax_res.estimated_tax_cost_bps < 0.0,
+            "Net tax cost should be negative (tax-loss harvesting credit): {}",
+            tax_res.estimated_tax_cost_bps
+        );
+
+        // Short borrow + square-root market impact: expensive-borrow HTB stock & low-ADV illiquid stock get penalized.
+        let ls_res = optimize_equity_basket(&EquityBasketOptimizeRequest {
+            mandate: EquityMandateMode::DollarNeutralLongShort,
+            assets: vec![
+                EquityBasketAssetInput {
+                    symbol: "LIQUID_LONG".into(),
+                    alpha: 0.08,
+                    adv_usd: Some(50_000_000.0),
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "ILLIQUID_LONG".into(),
+                    alpha: 0.08,
+                    adv_usd: Some(80_000.0),
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "ETB_SHORT".into(),
+                    alpha: -0.06,
+                    borrow_rate_bps: Some(25.0),
+                    adv_usd: Some(40_000_000.0),
+                    ..Default::default()
+                },
+                EquityBasketAssetInput {
+                    symbol: "HTB_SHORT".into(),
+                    alpha: -0.06,
+                    borrow_rate_bps: Some(1200.0),
+                    adv_usd: Some(40_000_000.0),
+                    ..Default::default()
+                },
+            ],
+            capital_usd: 2_000_000.0,
+            gross_leverage: 1.0,
+            min_weight: -0.50,
+            max_weight: 0.50,
+            max_sector_net_weight: 1.0,
+            max_sector_gross_weight: 2.0,
+            impact_coeff: 0.40,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            ls_res.weights["LIQUID_LONG"] > ls_res.weights["ILLIQUID_LONG"] + 0.05,
+            "Square-root impact must favor high-ADV long over low-ADV long: {:?}",
+            ls_res.weights
+        );
+        assert!(
+            ls_res.weights["ETB_SHORT"] < ls_res.weights["HTB_SHORT"] - 0.05,
+            "Short borrow penalty must concentrate short book in ETB over 1200 bps HTB: {:?}",
+            ls_res.weights
         );
     }
 }

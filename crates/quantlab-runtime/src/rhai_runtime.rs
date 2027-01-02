@@ -839,7 +839,7 @@ impl ScriptContext {
         gross_leverage: f64,
         opts: Map,
     ) -> Map {
-        let (hist_opt, ts_ns, equity) = {
+        let (hist_opt, ts_ns, equity, pf_snap_opt) = {
             let g = self.inner.lock();
             let eq = g
                 .portfolio
@@ -847,7 +847,7 @@ impl ScriptContext {
                 .map(|p| p.equity)
                 .unwrap_or(100_000.0)
                 .max(1.0);
-            (g.history.clone(), g.ts_ns, eq)
+            (g.history.clone(), g.ts_ns, eq, g.portfolio.clone())
         };
         let get_f64 = |m: &Map, k: &str| -> Option<f64> {
             m.get(k)
@@ -858,6 +858,17 @@ impl ScriptContext {
                 })
                 .filter(|x| x.is_finite())
         };
+        let tax_aware = opts
+            .get("tax_aware")
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or_else(|| {
+                pf_snap_opt
+                    .as_ref()
+                    .is_some_and(|p| !p.tax_lot_summaries.is_empty())
+            });
+        let borrow_map_opt = opts
+            .get("borrow_rates_bps")
+            .and_then(|v| v.clone().try_cast::<Map>());
         let mut assets = Vec::new();
         let mut known_sectors = std::collections::HashSet::new();
         let sectors_opt = opts
@@ -905,7 +916,20 @@ impl ScriptContext {
                 let prev_weight = prev_opt
                     .as_ref()
                     .and_then(|pm| get_f64(pm, sym.as_str()).or_else(|| get_f64(pm, k.as_str())))
+                    .or_else(|| {
+                        pf_snap_opt.as_ref().and_then(|pf| {
+                            pf.positions.get(&sym).and_then(|pos| {
+                                (pf.equity > 1e-6).then_some(pos.market_value / pf.equity)
+                            })
+                        })
+                    })
                     .unwrap_or(0.0);
+                let borrow_rate_bps = borrow_map_opt
+                    .as_ref()
+                    .and_then(|bm| get_f64(bm, sym.as_str()).or_else(|| get_f64(bm, k.as_str())));
+                let tax_sum = pf_snap_opt
+                    .as_ref()
+                    .and_then(|pf| pf.tax_lot_summaries.get(&sym));
                 assets.push(quantlab_core::EquityBasketAssetInput {
                     symbol: sym,
                     alpha: a,
@@ -915,6 +939,14 @@ impl ScriptContext {
                     prev_weight,
                     benchmark_weight: 0.0,
                     volatility: 0.20,
+                    borrow_rate_bps,
+                    unrealized_st_gain_bps: tax_sum
+                        .map(|t| t.unrealized_st_gain_bps)
+                        .unwrap_or(0.0),
+                    unrealized_lt_gain_bps: tax_sum
+                        .map(|t| t.unrealized_lt_gain_bps)
+                        .unwrap_or(0.0),
+                    wash_sale_restricted: tax_sum.is_some_and(|t| t.wash_sale_restricted),
                 });
             }
         }
@@ -993,6 +1025,13 @@ impl ScriptContext {
                 .filter(|&x| x > 0.0)
                 .unwrap_or(4.0),
             turnover_penalty: get_f64(&opts, "turnover_penalty").unwrap_or(0.0).max(0.0),
+            impact_coeff: get_f64(&opts, "impact_coeff").unwrap_or(0.0).max(0.0),
+            default_borrow_rate_bps: get_f64(&opts, "default_borrow_rate_bps")
+                .unwrap_or(0.0)
+                .max(0.0),
+            tax_aware,
+            short_term_tax_rate: get_f64(&opts, "short_term_tax_rate").unwrap_or(0.37),
+            long_term_tax_rate: get_f64(&opts, "long_term_tax_rate").unwrap_or(0.20),
             max_adv_pct: get_f64(&opts, "max_adv_pct").filter(|&x| x > 0.0),
             ..Default::default()
         };
@@ -1293,6 +1332,54 @@ impl ScriptContext {
         });
     }
 
+    fn smart_maker_buy(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req =
+            OrderRequest::simple(symbol.to_uppercase(), OrderSide::Buy, OrderType::Limit, qty);
+        if limit_price.is_finite() && limit_price > 0.0 {
+            req.limit_price = Some(limit_price);
+        }
+        req.post_only = true;
+        req.venue = Some("SMART".into());
+        req.smart_routing_style = quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+        req.tag = "smart-maker".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_maker_sell(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty <= 1e-12 {
+            return;
+        }
+        let mut req = OrderRequest::simple(
+            symbol.to_uppercase(),
+            OrderSide::Sell,
+            OrderType::Limit,
+            qty,
+        );
+        if limit_price.is_finite() && limit_price > 0.0 {
+            req.limit_price = Some(limit_price);
+        }
+        req.post_only = true;
+        req.venue = Some("SMART".into());
+        req.smart_routing_style = quantlab_core::SmartRoutingStyle::PassiveMakerFirst;
+        req.tag = "smart-maker".into();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitOrder { request: req },
+        });
+    }
+
+    fn smart_maker_limit_order(&mut self, symbol: ImmutableString, qty: f64, limit_price: f64) {
+        if qty > 1e-12 {
+            self.smart_maker_buy(symbol, qty, limit_price);
+        } else if qty < -1e-12 {
+            self.smart_maker_sell(symbol, qty.abs(), limit_price);
+        }
+    }
+
     fn quote_two_sided(
         &mut self,
         symbol: ImmutableString,
@@ -1482,6 +1569,118 @@ impl ScriptContext {
         });
     }
 
+    fn algo_is(
+        &mut self,
+        symbol: ImmutableString,
+        qty: f64,
+        duration_secs: i64,
+        slice_count: i64,
+        risk_aversion: f64,
+        temp_impact_bps: f64,
+    ) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price: None,
+                    params: quantlab_core::AlgoParams::ImplementationShortfall {
+                        duration_secs: duration_secs.max(0) as u64,
+                        slice_count: slice_count.clamp(1, 500) as usize,
+                        risk_aversion: risk_aversion.max(0.0),
+                        temp_impact_bps: temp_impact_bps.max(0.01),
+                        perm_impact_bps: 0.0,
+                        volatility_ann: None,
+                        adaptive_recompute: true,
+                    },
+                    seed: None,
+                    venue: None,
+                    tag: "rhai-is".into(),
+                },
+            },
+        });
+    }
+
+    fn algo_is_opts(&mut self, symbol: ImmutableString, qty: f64, opts: rhai::Map) {
+        if qty.abs() <= 1e-12 {
+            return;
+        }
+        let side = if qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let get_f64 = |k: &str| -> Option<f64> {
+            opts.get(k).and_then(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+            })
+        };
+        let duration_secs = opts
+            .get("duration_secs")
+            .and_then(|v| v.as_int().ok())
+            .unwrap_or(60)
+            .max(0) as u64;
+        let slice_count = opts
+            .get("slice_count")
+            .and_then(|v| v.as_int().ok())
+            .unwrap_or(6)
+            .clamp(1, 500) as usize;
+        let risk_aversion = get_f64("risk_aversion").unwrap_or(1.0).max(0.0);
+        let temp_impact_bps = get_f64("temp_impact_bps").unwrap_or(5.0).max(0.01);
+        let perm_impact_bps = get_f64("perm_impact_bps").unwrap_or(0.0).max(0.0);
+        let volatility_ann = get_f64("volatility_ann").filter(|v| v.is_finite() && *v > 0.0);
+        let adaptive_recompute = opts
+            .get("adaptive_recompute")
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or(true);
+        let limit_price = get_f64("limit_price").filter(|p| p.is_finite() && *p > 0.0);
+        let venue = opts
+            .get("venue")
+            .and_then(|v| v.clone().into_string().ok())
+            .filter(|s| !s.trim().is_empty());
+        let tag = opts
+            .get("tag")
+            .and_then(|v| v.clone().into_string().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "rhai-is".into());
+
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::SubmitAlgoOrder {
+                spec: quantlab_core::AlgoOrderSpec {
+                    parent_id: None,
+                    symbol: symbol.to_uppercase(),
+                    side,
+                    total_quantity: qty.abs(),
+                    limit_price,
+                    params: quantlab_core::AlgoParams::ImplementationShortfall {
+                        duration_secs,
+                        slice_count,
+                        risk_aversion,
+                        temp_impact_bps,
+                        perm_impact_bps,
+                        volatility_ann,
+                        adaptive_recompute,
+                    },
+                    seed: None,
+                    venue,
+                    tag,
+                },
+            },
+        });
+    }
+
     fn cancel_algo(&mut self, parent_id: ImmutableString) {
         self.inner.lock().pending_actions.push(StrategyAction {
             kind: StrategyActionKind::CancelAlgoOrder {
@@ -1564,6 +1763,135 @@ impl ScriptContext {
             .portfolio
             .as_ref()
             .map(|p| p.portfolio_greeks.net_theta_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_vanna(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_vanna_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_volga(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_volga_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_charm(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_charm_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn portfolio_veta(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.portfolio_greeks.net_veta_daily_dollars)
+            .unwrap_or(0.0)
+    }
+
+    fn margin_utilization_pct(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.margin_utilization_pct)
+            .unwrap_or(0.0)
+    }
+
+    fn liquidation_distance_pct(&mut self) -> f64 {
+        self.inner
+            .lock()
+            .portfolio
+            .as_ref()
+            .map(|p| p.liquidation_distance_pct)
+            .unwrap_or(100.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sabr_iv(
+        &mut self,
+        forward: f64,
+        strike: f64,
+        t_years: f64,
+        alpha: f64,
+        beta: f64,
+        rho: f64,
+        nu: f64,
+    ) -> f64 {
+        quantlab_core::SabrParams {
+            alpha,
+            beta,
+            rho,
+            nu,
+        }
+        .implied_vol(forward, strike, t_years)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn essvi_surface_iv(&mut self, chain_map: Map, strike: f64, t_years: f64) -> f64 {
+        let as_f64 = |d: &Dynamic| {
+            d.as_float()
+                .ok()
+                .or_else(|| d.as_int().ok().map(|i| i as f64))
+        };
+        let spot = chain_map
+            .get("underlying_price")
+            .and_then(as_f64)
+            .unwrap_or(0.0);
+        let ts_ns = chain_map
+            .get("ts_ns")
+            .and_then(|d| d.as_int().ok())
+            .unwrap_or(0);
+        let Some(arr) = chain_map
+            .get("contracts")
+            .and_then(|d| d.clone().try_cast::<rhai::Array>())
+        else {
+            return 0.0;
+        };
+        let mut by_exp: std::collections::BTreeMap<u32, (f64, Vec<(f64, f64)>)> =
+            std::collections::BTreeMap::new();
+        for item in arr {
+            let Some(cm) = item.try_cast::<Map>() else {
+                continue;
+            };
+            let ymd = cm
+                .get("expiry_ymd")
+                .and_then(|d| d.as_int().ok())
+                .unwrap_or(0) as u32;
+            let exp_ts = cm
+                .get("expiry_ts_ns")
+                .and_then(|d| d.as_int().ok())
+                .unwrap_or(0);
+            let k = cm.get("strike").and_then(as_f64).unwrap_or(0.0);
+            let iv = cm.get("mark_iv").and_then(as_f64).unwrap_or(0.0);
+            let dte = (exp_ts - ts_ns) as f64 / 86_400_000_000_000.0;
+            if ymd > 0 && dte > 1e-3 && k > 0.0 && iv > 1e-4 {
+                let entry = by_exp
+                    .entry(ymd)
+                    .or_insert_with(|| (dte / quantlab_core::DAYS_PER_YEAR, Vec::new()));
+                entry.1.push((k, iv));
+            }
+        }
+        let raw_slices: Vec<quantlab_core::RawVolSlice> = by_exp
+            .into_iter()
+            .filter(|(_, (_, pts))| pts.len() >= 3)
+            .map(|(ymd, (t, pts))| (ymd, t, spot, pts))
+            .collect();
+        quantlab_core::EssviSurface::fit_slices("UND", spot, &raw_slices)
+            .map(|s| s.implied_vol(strike, spot, t_years))
             .unwrap_or(0.0)
     }
 
@@ -1985,6 +2313,128 @@ impl ScriptContext {
             Err(_) => Array::new(),
         }
     }
+
+    fn onnx_predict_tensor(&mut self, alias: ImmutableString, shape: Array, data: Array) -> Map {
+        let dims: Vec<usize> = shape
+            .into_iter()
+            .filter_map(|v| {
+                v.as_int()
+                    .ok()
+                    .or_else(|| v.as_float().ok().map(|f| f as i64))
+                    .filter(|&d| d > 0)
+                    .map(|d| d as usize)
+            })
+            .collect();
+        let flat: Vec<f64> = data
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        let mut out_map = Map::new();
+        if let Ok(heads) = g.predict_tensor(alias.as_str(), &dims, &flat) {
+            for (h_name, vals) in heads {
+                let arr: Array = vals.into_iter().map(Dynamic::from).collect();
+                out_map.insert(h_name.into(), Dynamic::from(arr));
+            }
+        }
+        out_map
+    }
+
+    fn onnx_predict_seq(
+        &mut self,
+        alias: ImmutableString,
+        symbol: ImmutableString,
+        seq_len: i64,
+        step_features: Array,
+    ) -> Map {
+        let vec: Vec<f64> = step_features
+            .into_iter()
+            .map(|v| {
+                v.as_float()
+                    .ok()
+                    .or_else(|| v.as_int().ok().map(|i| i as f64))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let onnx = self.inner.lock().onnx.clone();
+        let mut g = onnx.lock();
+        let primary_name = g
+            .primary_output_name(alias.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "output".into());
+        let mut out_map = Map::new();
+        match g.push_and_predict_seq(
+            alias.as_str(),
+            symbol.as_str(),
+            seq_len.max(1) as usize,
+            &vec,
+        ) {
+            Ok(Some(heads)) => {
+                out_map.insert("ready".into(), Dynamic::from(true));
+                let mut primary_val = 0.0_f64;
+                let mut primary_set = false;
+                for (h_name, vals) in heads {
+                    let first = vals.first().copied().unwrap_or(0.0);
+                    if h_name == primary_name || !primary_set {
+                        primary_val = first;
+                        primary_set = true;
+                    }
+                    out_map.insert(h_name.clone().into(), Dynamic::from(first));
+                    let arr: Array = vals.into_iter().map(Dynamic::from).collect();
+                    out_map.insert(format!("{h_name}_vec").into(), Dynamic::from(arr));
+                }
+                out_map.insert("value".into(), Dynamic::from(primary_val));
+            }
+            Ok(None) => {
+                out_map.insert("ready".into(), Dynamic::from(false));
+                out_map.insert("value".into(), Dynamic::from(0.0_f64));
+            }
+            Err(err) => {
+                drop(g);
+                self.warn(format!("onnx_predict_seq('{alias}') failed: {err}").into());
+                out_map.insert("ready".into(), Dynamic::from(false));
+                out_map.insert("value".into(), Dynamic::from(0.0_f64));
+            }
+        }
+        out_map
+    }
+
+    fn onnx_bind_seq(
+        &mut self,
+        alias: ImmutableString,
+        model_path: ImmutableString,
+        seq_len: i64,
+        features: Array,
+    ) {
+        let feats: Vec<String> = features
+            .into_iter()
+            .filter_map(|v| v.into_string().ok())
+            .collect();
+        self.inner.lock().pending_actions.push(StrategyAction {
+            kind: StrategyActionKind::OnnxBind {
+                alias: alias.to_string(),
+                model_path: model_path.to_string(),
+                features: feats,
+                seq_len: Some(seq_len.max(1) as usize),
+            },
+        });
+    }
+
+    fn onnx_head(&mut self, alias: ImmutableString, head: ImmutableString) -> f64 {
+        let key = format!("onnx:{}:{}", alias.trim().to_lowercase(), head.trim());
+        self.inner
+            .lock()
+            .indicators
+            .get(&key)
+            .map(|v| v.value)
+            .unwrap_or(0.0)
+    }
 }
 
 pub fn create_rhai_engine() -> Engine {
@@ -2096,17 +2546,41 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("smart_buy", ScriptContext::smart_buy)
         .register_fn("smart_sell", ScriptContext::smart_sell)
         .register_fn("smart_limit_order", ScriptContext::smart_limit_order)
+        .register_fn("smart_maker_buy", ScriptContext::smart_maker_buy)
+        .register_fn("smart_maker_sell", ScriptContext::smart_maker_sell)
+        .register_fn(
+            "smart_maker_limit_order",
+            ScriptContext::smart_maker_limit_order,
+        )
         .register_fn("quote_two_sided", ScriptContext::quote_two_sided)
         .register_fn("twap_order", ScriptContext::twap_order)
         .register_fn("vwap_order", ScriptContext::vwap_order)
         .register_fn("pov_order", ScriptContext::pov_order)
         .register_fn("iceberg_order", ScriptContext::iceberg_order)
+        .register_fn("algo_is", ScriptContext::algo_is)
+        .register_fn("algo_is", ScriptContext::algo_is_opts)
+        .register_fn("is_order", ScriptContext::algo_is)
+        .register_fn("is_order", ScriptContext::algo_is_opts)
         .register_fn("cancel_algo", ScriptContext::cancel_algo)
         .register_fn("set_option_filter", ScriptContext::set_option_filter)
         .register_fn("portfolio_delta", ScriptContext::portfolio_delta)
         .register_fn("portfolio_gamma", ScriptContext::portfolio_gamma)
         .register_fn("portfolio_vega", ScriptContext::portfolio_vega)
         .register_fn("portfolio_theta", ScriptContext::portfolio_theta)
+        .register_fn("portfolio_vanna", ScriptContext::portfolio_vanna)
+        .register_fn("portfolio_volga", ScriptContext::portfolio_volga)
+        .register_fn("portfolio_charm", ScriptContext::portfolio_charm)
+        .register_fn("portfolio_veta", ScriptContext::portfolio_veta)
+        .register_fn(
+            "margin_utilization_pct",
+            ScriptContext::margin_utilization_pct,
+        )
+        .register_fn(
+            "liquidation_distance_pct",
+            ScriptContext::liquidation_distance_pct,
+        )
+        .register_fn("sabr_iv", ScriptContext::sabr_iv)
+        .register_fn("essvi_surface_iv", ScriptContext::essvi_surface_iv)
         .register_fn("submit_combo", ScriptContext::submit_combo)
         .register_fn("iron_condor", ScriptContext::iron_condor)
         .register_fn("vertical_spread", ScriptContext::vertical_spread)
@@ -2129,7 +2603,11 @@ pub fn create_rhai_engine() -> Engine {
         .register_fn("onnx_load", ScriptContext::onnx_load)
         .register_fn("onnx_load_store", ScriptContext::onnx_load_store)
         .register_fn("onnx_predict", ScriptContext::onnx_predict)
-        .register_fn("onnx_predict_vec", ScriptContext::onnx_predict_vec);
+        .register_fn("onnx_predict_vec", ScriptContext::onnx_predict_vec)
+        .register_fn("onnx_predict_tensor", ScriptContext::onnx_predict_tensor)
+        .register_fn("onnx_predict_seq", ScriptContext::onnx_predict_seq)
+        .register_fn("onnx_bind_seq", ScriptContext::onnx_bind_seq)
+        .register_fn("onnx_head", ScriptContext::onnx_head);
 
     engine
 }
@@ -2564,6 +3042,8 @@ impl StrategyRuntime for RhaiStrategyRuntime {
                     cm.insert("vega".into(), Dynamic::from(g.vega_per_vol_pt));
                     cm.insert("vanna".into(), Dynamic::from(g.vanna));
                     cm.insert("volga".into(), Dynamic::from(g.volga));
+                    cm.insert("charm".into(), Dynamic::from(g.charm));
+                    cm.insert("veta".into(), Dynamic::from(g.veta));
                 }
                 Dynamic::from(cm)
             })

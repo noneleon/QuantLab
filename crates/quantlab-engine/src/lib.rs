@@ -24,7 +24,9 @@ pub mod risk;
 
 pub use adapters::{AdapterDescriptor, MarketFeedSource};
 pub use analytics::{
-    compute_brinson_fachler, compute_equity_attribution, compute_equity_attribution_with_open,
+    compute_brinson_fachler, compute_capacity_frontier, compute_equity_attribution,
+    compute_equity_attribution_with_open, CapacityCurvePoint, CapacityFrontierReport,
+    CapacityFrontierRequest,
 };
 pub use backtest::{
     run_backtest, run_backtest_stream, run_backtest_with_pooled_python, BacktestRequest,
@@ -42,7 +44,8 @@ pub use ibkr::{
 };
 pub use montecarlo::{run_monte_carlo, MonteCarloBandPoint, MonteCarloResult};
 pub use optimizer::{
-    build_cpcv_folds, compute_deflated_sharpe_ratio, run_optimization, run_optimization_streaming,
+    assign_crowding_distances, build_cpcv_folds, compute_deflated_sharpe_ratio,
+    fast_non_dominated_sort, run_optimization, run_optimization_streaming,
     run_optimization_with_control, CpcvFoldData, OptimizationMethod, OptimizationProgress,
     OptimizationRequest, OptimizationResult, OptimizationTrial, ParamRange, WalkForwardFold,
     WalkForwardMode, MAX_ASYNC_OPTIMIZATION_TRIALS, MAX_SYNC_OPTIMIZATION_TRIALS,
@@ -54,8 +57,9 @@ pub use paper::{
     PersistedLiveConfig, PersistedMetaPortfolioConfig, PersistedSessionConfig,
 };
 pub use portfolio_lab::{
-    combine_backtest_portfolios, AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec,
-    PortfolioCombineRequest, PortfolioCombineResult,
+    classify_market_vol_regime, combine_backtest_portfolios, evaluate_dynamic_sleeve_weights,
+    AllocationMode, MetaPortfolioComponent, MetaPortfolioSpec, PortfolioCombineRequest,
+    PortfolioCombineResult,
 };
 pub use recorder::{LiveFeedRecorderManager, RecorderSessionSnapshot, RecorderStartRequest};
 pub use report::{render_backtest_html_report, REPORT_INLINE_SCRIPT};

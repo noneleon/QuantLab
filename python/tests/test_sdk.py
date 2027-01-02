@@ -109,6 +109,48 @@ class QuantLabSdkTests(unittest.TestCase):
         self.assertGreater(fm["t_stat"], 5.0)
         self.assertGreater(fm["newey_west_t_stat"], 5.0)
 
+    def test_quantbook_qlarw_mmap_columnar_reader(self) -> None:
+        import struct
+        import tempfile
+
+        syms = ["AAPL", "MSFT"]
+        dict_raw = bytearray()
+        for s in syms:
+            sb = s.encode("utf-8")
+            dict_raw.extend(struct.pack("<H", len(sb)))
+            dict_raw.extend(sb)
+        while len(dict_raw) % 8 != 0:
+            dict_raw.append(0)
+        rows = [
+            (0, 1000, 100.0, 101.0, 99.5, 100.5, 500.0),
+            (1, 1000, 200.0, 202.0, 199.0, 201.25, 800.0),
+            (0, 2000, 100.5, 102.0, 100.0, 101.75, 650.0),
+        ]
+        n = len(rows)
+        buf = bytearray()
+        buf.extend(b"QLARW01\x00")
+        buf.extend(struct.pack("<IIIIQ", 1, n, len(syms), len(dict_raw), 7))
+        buf.extend(dict_raw)
+        for r in rows:
+            buf.extend(struct.pack("<H", r[0]))
+        while len(buf) % 8 != 0:
+            buf.append(0)
+        for col_idx, fmt in ((1, "<q"), (2, "<d"), (3, "<d"), (4, "<d"), (5, "<d"), (6, "<d")):
+            for r in rows:
+                buf.extend(struct.pack(fmt, r[col_idx]))
+
+        with tempfile.NamedTemporaryFile(suffix=".qlarw", delete=False) as tf:
+            tf.write(buf)
+            tmp_path = Path(tf.name)
+        try:
+            qb = ql.QuantBook()
+            cols = qb.load_qlarw_mmap(tmp_path, symbols=["AAPL"], periods=2)
+            self.assertEqual(list(cols.keys()), ["AAPL"])
+            self.assertEqual(cols["AAPL"]["ts_ns"], [1000, 2000])
+            self.assertEqual(cols["AAPL"]["close"], [100.5, 101.75])
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

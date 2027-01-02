@@ -1818,12 +1818,12 @@ async fn issue_19_meta_portfolio_crud_and_deploy_e2e() {
 async fn v301_health_and_meta_portfolio_symbols_and_kill_switch_flatten_e2e() {
     let srv = TestServer::spawn().await;
 
-    // 1. Verify /api/health advertises v3.5.0
+    // 1. Verify /api/health advertises v3.6.0
     let (st_h, health) = srv.json_request(Method::GET, "/api/health", None).await;
     assert_eq!(st_h, StatusCode::OK);
     assert!(
-        health["engine"].as_str().unwrap_or("").contains("v3.5.0"),
-        "expected v3.5.0 in health engine: {health}"
+        health["engine"].as_str().unwrap_or("").contains("v3.6.0"),
+        "expected v3.6.0 in health engine: {health}"
     );
 
     // 2. Run two backtests with distinct symbols (AAPL vs MSFT) and combine -> primary_symbol preserved
@@ -3453,4 +3453,364 @@ fn on_tick(ctx, tick) {
         .to_string();
     db.set_last_eod_summary_date(&d1).unwrap();
     assert_eq!(db.get_last_eod_summary_date().as_deref(), Some(d1.as_str()));
+}
+
+#[tokio::test]
+async fn v360_options_surface_calibrate_essvi_and_sabr_route_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. Generate a multi-expiry synthetic option chain dataset.
+    let (st_gen, gen_body) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/synthetic/options",
+            Some(json!({
+                "name": "spy_vol_surf_v36",
+                "spec": {
+                    "underlying": "SPY",
+                    "snapshots": 4,
+                    "start_spot": 500.0,
+                    "dtes": [14, 30, 60]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_gen, StatusCode::OK, "synth options failed: {gen_body}");
+
+    // 2. Calibrate arbitrage-free eSSVI + SABR surface via POST /api/options/surface-calibrate.
+    let (st_cal, cal) = srv
+        .json_request(
+            Method::POST,
+            "/api/options/surface-calibrate",
+            Some(json!({
+                "dataset": "spy_vol_surf_v36",
+                "sabr_beta": 0.5,
+                "grid_strike_steps": 15
+            })),
+        )
+        .await;
+    assert_eq!(st_cal, StatusCode::OK, "surface-calibrate failed: {cal}");
+    assert_eq!(cal["underlying"], "SPY");
+    assert_eq!(cal["arbitrage_report"]["calendar_arbitrage_free"], true);
+    assert_eq!(cal["arbitrage_report"]["butterfly_arbitrage_free"], true);
+
+    let essvi = cal["essvi_slices"].as_array().expect("essvi_slices array");
+    assert!(essvi.len() >= 2, "expected multiple calibrated maturities");
+    for w in essvi.windows(2) {
+        let th0 = w[0]["theta"].as_f64().unwrap();
+        let th1 = w[1]["theta"].as_f64().unwrap();
+        assert!(th1 >= th0, "eSSVI theta must be non-decreasing across T");
+    }
+    let sabr = cal["sabr_slices"].as_array().expect("sabr_slices array");
+    assert_eq!(sabr.len(), essvi.len());
+    let grid = cal["grid_rows"].as_array().expect("grid_rows array");
+    assert_eq!(grid.len(), essvi.len());
+    assert_eq!(grid[0]["essvi_ivs"].as_array().unwrap().len(), 15);
+}
+
+#[tokio::test]
+async fn v360_black_litterman_equity_optimize_nsga2_and_capacity_curve_routes_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. POST /api/portfolio/equity-optimize with Black-Litterman view, tax-aware loss harvesting,
+    //    wash_sale_restricted hard lock, short borrow fee, and square-root market impact.
+    let (st_eq, eq_res) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/equity-optimize",
+            Some(json!({
+                "mode": "long_only",
+                "max_weight": 0.65,
+                "portfolio_capital": 1_000_000.0,
+                "impact_coeff": 0.12,
+                "tax_aware": true,
+                "st_tax_rate": 0.37,
+                "lt_tax_rate": 0.20,
+                "covariance": [
+                    [0.04, 0.01, 0.008],
+                    [0.01, 0.05, 0.009],
+                    [0.008, 0.009, 0.045]
+                ],
+                "assets": [
+                    {
+                        "symbol": "AAPL",
+                        "alpha": 0.05,
+                        "benchmark_weight": 0.40,
+                        "prev_weight": 0.20,
+                        "adv_dollars": 50_000_000.0
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "alpha": 0.04,
+                        "benchmark_weight": 0.35,
+                        "prev_weight": 0.35,
+                        "adv_dollars": 40_000_000.0,
+                        "unrealized_st_gain_bps": -1_800.0,
+                        "wash_sale_restricted": true
+                    },
+                    {
+                        "symbol": "MSFT",
+                        "alpha": 0.04,
+                        "benchmark_weight": 0.25,
+                        "prev_weight": 0.45,
+                        "adv_dollars": 45_000_000.0,
+                        "unrealized_st_gain_bps": -2_200.0,
+                        "wash_sale_restricted": false
+                    }
+                ],
+                "black_litterman": {
+                    "tau": 0.05,
+                    "risk_aversion": 2.5,
+                    "views": [
+                        {
+                            "weights": { "AAPL": 1.0, "MSFT": -1.0 },
+                            "expected_return": 0.12,
+                            "variance": 0.0004
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_eq, StatusCode::OK, "equity-optimize failed: {eq_res}");
+    let w_aapl = eq_res["weights"]["AAPL"].as_f64().unwrap();
+    let w_nvda = eq_res["weights"]["NVDA"].as_f64().unwrap();
+    let w_msft = eq_res["weights"]["MSFT"].as_f64().unwrap();
+    assert!(
+        w_aapl > 0.45,
+        "High-confidence Black-Litterman view on AAPL over MSFT must tilt AAPL above benchmark (got {w_aapl})"
+    );
+    assert!(
+        w_nvda <= 0.35 + 1e-4,
+        "wash_sale_restricted=true on NVDA must block increasing weight above prev_weight 0.35 (got {w_nvda})"
+    );
+    assert!(
+        w_msft < 0.45,
+        "Tax-loss harvesting + negative BL relative view on MSFT should trim MSFT below 0.45 (got {w_msft})"
+    );
+
+    // 2. Use seeded synthetic bar dataset & Rhai project, run a backtest, and query POST /api/backtests/{id}/capacity-curve.
+    let (st_ds, ds_list) = srv.json_request(Method::GET, "/api/datasets", None).await;
+    assert_eq!(st_ds, StatusCode::OK);
+    let ds_name = ds_list
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|d| d["is_tick"] == false && d["row_count"].as_u64().unwrap_or(0) > 10)
+                .or_else(|| arr.first())
+        })
+        .and_then(|d| d["name"].as_str())
+        .expect("seeded bar dataset")
+        .to_string();
+
+    let (st_pr, pr) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "CapNsgaProj",
+                "description": "v3.6 capacity + nsga2 route test",
+                "language": "rhai",
+                "template_id": null
+            })),
+        )
+        .await;
+    assert_eq!(st_pr, StatusCode::OK, "create project failed: {pr}");
+    let pid = pr["id"].as_str().unwrap().to_string();
+
+    let (st_sf, sf_body) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({
+                "path": "main.rhai",
+                "content": r#"
+                fn on_bar(ctx, bar) {
+                    let lev = ctx.param_float("lev", 0.6);
+                    if ctx.store_get("hi") == "" {
+                        ctx.set_holdings(bar.symbol, lev);
+                        ctx.store_set("hi", "1");
+                    } else {
+                        ctx.set_holdings(bar.symbol, 0.1);
+                        ctx.store_set("hi", "");
+                    }
+                }
+                "#
+            })),
+        )
+        .await;
+    assert_eq!(st_sf, StatusCode::OK, "write file failed: {sf_body}");
+
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": ds_name,
+                "execution": { "initial_cash": 100_000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "backtest failed: {bt}");
+    let run_id = bt["id"].as_str().unwrap().to_string();
+
+    let (st_cap, cap) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/backtests/{run_id}/capacity-curve"),
+            Some(json!({
+                "min_aum_usd": 100_000.0,
+                "max_aum_usd": 100_000_000.0,
+                "steps": 10,
+                "impact_coeff": 0.15
+            })),
+        )
+        .await;
+    assert_eq!(st_cap, StatusCode::OK, "capacity-curve failed: {cap}");
+    let pts = cap["points"].as_array().expect("capacity points");
+    assert_eq!(pts.len(), 10);
+    for w in pts.windows(2) {
+        let s0 = w[0]["net_sharpe_ratio"].as_f64().unwrap();
+        let s1 = w[1]["net_sharpe_ratio"].as_f64().unwrap();
+        assert!(
+            s1 <= s0 + 1e-9,
+            "Capacity frontier net_sharpe_ratio must be monotonically non-increasing across rising AUM ({s0} -> {s1})"
+        );
+    }
+
+    // 3. POST /api/optimizations with method = "nsga2" and secondary_objective = "max_drawdown_pct".
+    let (st_opt, opt) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations",
+            Some(json!({
+                "project_id": pid,
+                "dataset": ds_name,
+                "method": "nsga2",
+                "objective": "total_return_pct",
+                "secondary_objective": "max_drawdown_pct",
+                "max_trials": 12,
+                "param_ranges": [
+                    { "name": "lev", "min": 0.1, "max": 0.9, "step": 0.2, "is_int": false }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st_opt, StatusCode::OK, "nsga2 optimization failed: {opt}");
+    assert_eq!(opt["method"], "nsga2");
+    let frontier = opt["pareto_frontier"].as_array().expect("pareto_frontier");
+    assert!(
+        !frontier.is_empty(),
+        "Expected non-empty pareto_frontier on NSGA-II REST response"
+    );
+}
+
+#[tokio::test]
+async fn v360_hive_partitioned_dataset_query_pruning_and_streaming_backtest_e2e() {
+    use chrono::{TimeZone, Utc};
+    use quantlab_core::{AssetClass, DataProvenance, Resolution};
+
+    let srv = TestServer::spawn().await;
+    let mk_bar = |y: i32, m: u32, d: u32, px: f64| quantlab_core::Bar {
+        symbol: "SPY".into(),
+        ts_ns: Utc
+            .with_ymd_and_hms(y, m, d, 16, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap(),
+        open: px - 1.0,
+        high: px + 1.5,
+        low: px - 1.5,
+        close: px,
+        volume: 15_000.0,
+    };
+
+    // Persist 4 Hive-partitioned months (Jan..Apr 2026) and verify incremental May 2026 append.
+    srv.state
+        .catalog
+        .store_or_append_bars_partitioned(
+            "spy-hive-v36",
+            "SPY Hive Partitioned Lake",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::RealHistorical,
+            vec![
+                mk_bar(2026, 1, 15, 500.0),
+                mk_bar(2026, 2, 12, 506.0),
+                mk_bar(2026, 3, 12, 512.0),
+                mk_bar(2026, 4, 15, 518.0),
+            ],
+            false,
+        )
+        .unwrap();
+    let jan_file = srv
+        .tmp_dir
+        .join("data/datasets/spy-hive-v36/year=2026/month=01/part-00000.parquet");
+    let jan_mtime = std::fs::metadata(&jan_file).unwrap().modified().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    srv.state
+        .catalog
+        .store_or_append_bars(
+            "spy-hive-v36",
+            "SPY Hive Partitioned Lake",
+            AssetClass::Equity,
+            Resolution::Daily,
+            DataProvenance::RealHistorical,
+            vec![mk_bar(2026, 5, 14, 525.0)],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&jan_file).unwrap().modified().unwrap(),
+        jan_mtime,
+        "Historical Jan 2026 partition must stay untouched on May 2026 append"
+    );
+
+    // Query ONLY March 2026 via POST /api/datasets/spy-hive-v36/query -> must prune 4 of 5 partitions!
+    let mar_lo = Utc
+        .with_ymd_and_hms(2026, 3, 1, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    let mar_hi = Utc
+        .with_ymd_and_hms(2026, 3, 31, 23, 59, 59)
+        .single()
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    let (st_q, q) = srv
+        .json_request(
+            Method::POST,
+            "/api/datasets/spy-hive-v36/query",
+            Some(json!({
+                "start_ts_ns": mar_lo,
+                "end_ts_ns": mar_hi,
+                "limit": 50
+            })),
+        )
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "query failed: {q}");
+    assert_eq!(q["partitioned"], true);
+    assert_eq!(q["partitions_total"], 5);
+    assert_eq!(q["partitions_scanned"], 1);
+    assert_eq!(q["matched_rows"], 1);
+
+    // Streaming backtest (`use_streaming_replay: true`) over the Hive-partitioned directory must succeed cleanly!
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": "sma_crossover_rhai",
+                "dataset": "spy-hive-v36",
+                "execution": { "use_streaming_replay": true }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "partitioned backtest failed: {bt}");
+    assert_eq!(bt["status"], "completed");
 }

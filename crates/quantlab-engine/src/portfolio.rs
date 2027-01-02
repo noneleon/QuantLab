@@ -1,8 +1,8 @@
 use chrono::NaiveDate;
 use quantlab_core::{
     AccountType, AssetClass, CorporateAction, CorporateActionKind, ExchangeCalendar, Fill,
-    OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TaxLot, TaxLotMethod,
-    TimestampNs,
+    MarginModel, OrderSide, PortfolioSnapshot, Position, SymbolPropertiesRegistry, TaxLot,
+    TaxLotMethod, TimestampNs,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -29,6 +29,8 @@ pub struct PortfolioAccountant {
     pub fx_spread_bps: f64,
     pub fx_borrow_apr_bps: f64,
     pub account_type: AccountType,
+    pub margin_model: MarginModel,
+    pub collateral_haircuts: BTreeMap<String, f64>,
     pub symbols: SymbolPropertiesRegistry,
     pub total_fees: f64,
     pub total_slippage: f64,
@@ -48,6 +50,8 @@ pub struct PortfolioAccountant {
     pub option_vols: HashMap<String, f64>,
     /// Latest underlying spot price per symbol for option Greeks and SPAN stress revaluation.
     pub spot_prices: HashMap<String, f64>,
+    /// Scheduled discrete cash dividends per underlying symbol (`[(ex_date_ts_ns, cash_per_share)]`).
+    pub scheduled_dividends: HashMap<String, Vec<(TimestampNs, f64)>>,
     /// Annualized risk-free rate used for BSM/BAW Greeks and stress revaluation (default 0.045).
     pub risk_free_rate: f64,
     /// Exchange calendar used for settlement, lunch breaks, PDT 5-business-day windows, and Reg-T EOD checks.
@@ -119,6 +123,8 @@ impl PortfolioAccountant {
             fx_spread_bps: 2.0,
             fx_borrow_apr_bps: 0.0,
             account_type,
+            margin_model: MarginModel::RegTStandard,
+            collateral_haircuts: BTreeMap::new(),
             symbols,
             total_fees: 0.0,
             total_slippage: 0.0,
@@ -132,6 +138,7 @@ impl PortfolioAccountant {
             open_base_cost: HashMap::new(),
             option_vols: HashMap::new(),
             spot_prices: HashMap::new(),
+            scheduled_dividends: HashMap::new(),
             risk_free_rate: 0.045,
             exchange_calendar: ExchangeCalendar::Nyse,
             enforce_t1_settlement: false,
@@ -177,6 +184,58 @@ impl PortfolioAccountant {
         self.enforce_gfv_block = enforce_gfv_block;
         self.enforce_pdt = enforce_pdt;
         self
+    }
+
+    pub fn with_margin_model(
+        mut self,
+        margin_model: MarginModel,
+        collateral_haircuts: BTreeMap<String, f64>,
+    ) -> Self {
+        self.margin_model = margin_model;
+        self.collateral_haircuts = collateral_haircuts;
+        self
+    }
+
+    pub fn set_scheduled_dividends_from_actions(&mut self, actions: &[CorporateAction]) {
+        self.scheduled_dividends.clear();
+        for act in actions {
+            if let CorporateActionKind::Dividend { cash_per_share, .. } = &act.kind {
+                if *cash_per_share > 0.0 && cash_per_share.is_finite() {
+                    self.scheduled_dividends
+                        .entry(act.symbol.trim().to_uppercase())
+                        .or_default()
+                        .push((act.ts_ns, *cash_per_share));
+                }
+            }
+        }
+    }
+
+    /// Re-prices an option contract accounting for any scheduled discrete cash dividends on its underlying.
+    pub fn theoretical_option_price(
+        &self,
+        spec: &quantlab_core::OptionSpec,
+        spot: f64,
+        eval_ts_ns: TimestampNs,
+        sigma: f64,
+        dividend_yield: f64,
+    ) -> f64 {
+        let divs = self
+            .scheduled_dividends
+            .get(&spec.underlying.to_uppercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        quantlab_core::option_price_with_dividends(
+            spot,
+            spec.strike,
+            eval_ts_ns,
+            spec.expiry_ts_ns,
+            self.risk_free_rate,
+            dividend_yield,
+            sigma,
+            spec.right,
+            spec.exercise_style,
+            divs,
+        )
     }
 
     pub fn with_tax_and_dividend_options(
@@ -1425,10 +1484,14 @@ impl PortfolioAccountant {
         annual_margin_rate: f64,
         annual_short_borrow_rate: f64,
     ) -> f64 {
-        if days_elapsed == 0
-            || (annual_margin_rate <= 0.0
-                && annual_short_borrow_rate <= 0.0
-                && self.fx_borrow_apr_bps <= 0.0)
+        if days_elapsed == 0 {
+            return 0.0;
+        }
+        let has_short = self.positions.values().any(|p| p.quantity < -1e-12);
+        if annual_margin_rate <= 0.0
+            && annual_short_borrow_rate <= 0.0
+            && self.fx_borrow_apr_bps <= 0.0
+            && !has_short
         {
             return 0.0;
         }
@@ -1473,10 +1536,7 @@ impl PortfolioAccountant {
                 free_settled_cash += base_cost + pos.unrealized_pnl;
             } else if pos.quantity < 0.0 {
                 free_settled_cash -= base_cost.abs();
-                let sym_rate = props
-                    .short_borrow_apr
-                    .filter(|r| r.is_finite() && *r >= 0.0)
-                    .unwrap_or(annual_short_borrow_rate);
+                let sym_rate = props.effective_short_borrow_apr(annual_short_borrow_rate);
                 if sym_rate.is_finite() && sym_rate > 0.0 {
                     borrow_fee += pos.market_value.abs() * (sym_rate / 365.0) * days;
                 }
@@ -1510,6 +1570,105 @@ impl PortfolioAccountant {
             total_cost_base += carry_cost;
         }
         total_cost_base
+    }
+
+    pub fn sync_tax_state_from(&mut self, other: &Self) {
+        self.tax_lot_method = other.tax_lot_method;
+        self.enable_wash_sale_tracking = other.enable_wash_sale_tracking;
+        self.tax_lots = other.tax_lots.clone();
+        self.short_term_realized_gains = other.short_term_realized_gains;
+        self.long_term_realized_gains = other.long_term_realized_gains;
+        self.disallowed_wash_sale_loss = other.disallowed_wash_sale_loss;
+        self.recent_loss_sales = other.recent_loss_sales.clone();
+    }
+
+    fn build_tax_lot_summaries(
+        &self,
+        ts_ns: TimestampNs,
+    ) -> BTreeMap<String, quantlab_core::SymbolTaxLotSummary> {
+        let mut out = BTreeMap::new();
+        if self.tax_lots.is_empty() && self.recent_loss_sales.is_empty() {
+            return out;
+        }
+        let cutoff_30d = ts_ns.saturating_sub(30 * NS_PER_DAY_I64);
+        for (sym, lots) in &self.tax_lots {
+            if lots.is_empty() {
+                continue;
+            }
+            let Some(pos) = self.positions.get(sym) else {
+                continue;
+            };
+            if pos.quantity <= 1e-12 {
+                continue;
+            }
+            let props = self.symbols.resolve(sym);
+            let unit_scale = props.contract_multiplier * props.fx_rate_to_base;
+            let mkt_unit_base = pos.market_price * unit_scale;
+            let mut st_gain = 0.0_f64;
+            let mut lt_gain = 0.0_f64;
+            let mut basis_sum = 0.0_f64;
+            let mut recent_open = false;
+            let mut has_wash_adj = false;
+            for lot in lots {
+                if lot.quantity <= 1e-12 {
+                    continue;
+                }
+                if lot.wash_sale_basis_adj > 1e-9 {
+                    has_wash_adj = true;
+                }
+                let eff_unit_basis = (lot.unit_cost_base + lot.wash_sale_basis_adj).max(1e-9);
+                let g = lot.quantity * (mkt_unit_base - eff_unit_basis);
+                basis_sum += lot.quantity * eff_unit_basis;
+                if ts_ns.saturating_sub(lot.holding_period_start_ts_ns) > 365 * NS_PER_DAY_I64 {
+                    lt_gain += g;
+                } else {
+                    st_gain += g;
+                }
+                if lot.open_ts_ns >= cutoff_30d {
+                    recent_open = true;
+                }
+            }
+            if basis_sum <= 1e-9 {
+                continue;
+            }
+            let has_recent_loss_sale = self.recent_loss_sales.get(sym).is_some_and(|v| {
+                v.iter()
+                    .any(|(lts, q, _, _)| *lts >= cutoff_30d && *q > 1e-9)
+            });
+            let has_wash_conflict = self.enable_wash_sale_tracking
+                && (has_recent_loss_sale
+                    || has_wash_adj
+                    || (recent_open && (st_gain + lt_gain) < -1e-6));
+            out.insert(
+                sym.clone(),
+                quantlab_core::SymbolTaxLotSummary {
+                    unrealized_st_gain_bps: (st_gain / basis_sum) * 1e4,
+                    unrealized_lt_gain_bps: (lt_gain / basis_sum) * 1e4,
+                    wash_sale_restricted: has_wash_conflict,
+                },
+            );
+        }
+        if self.enable_wash_sale_tracking {
+            for (sym, losses) in &self.recent_loss_sales {
+                if out.contains_key(sym) {
+                    continue;
+                }
+                if losses
+                    .iter()
+                    .any(|(lts, q, _, _)| *lts >= cutoff_30d && *q > 1e-9)
+                {
+                    out.insert(
+                        sym.clone(),
+                        quantlab_core::SymbolTaxLotSummary {
+                            unrealized_st_gain_bps: 0.0,
+                            unrealized_lt_gain_bps: 0.0,
+                            wash_sale_restricted: true,
+                        },
+                    );
+                }
+            }
+        }
+        out
     }
 
     /// Caches underlying spot price and per-contract implied volatilities from an incoming OptionChain snapshot.
@@ -1640,7 +1799,20 @@ impl PortfolioAccountant {
             )
         };
 
-        if !option_underlyings.is_empty() {
+        if self.account_type == AccountType::Margin
+            && self.margin_model != MarginModel::RegTStandard
+            && !legs.is_empty()
+        {
+            let um = quantlab_core::compute_unified_portfolio_margin(
+                self.margin_model,
+                &legs,
+                ts_ns,
+                self.risk_free_rate,
+                0.0,
+            );
+            initial_margin_req = um.initial_margin_req;
+            maintenance_margin_req = um.maintenance_margin_req;
+        } else if !option_underlyings.is_empty() {
             if self.account_type == AccountType::Cash {
                 for (sym, pos) in &self.positions {
                     if parsed_specs.contains_key(sym)
@@ -1660,10 +1832,60 @@ impl PortfolioAccountant {
         let cash_base = self.total_cash_in_base();
         let div_recv_base = self.total_dividend_receivable_in_base();
         let equity = cash_base + div_recv_base + holdings_value;
-        let free_margin = equity - initial_margin_req;
+        let gross_exposure_base: f64 = self.positions.values().map(|p| p.market_value.abs()).sum();
+
+        let effective_collateral = if self.margin_model == MarginModel::RegTStandard
+            && self.collateral_haircuts.is_empty()
+        {
+            equity
+        } else {
+            let mut eff_cash = 0.0_f64;
+            for (ccy, &bal) in &self.cash_balances {
+                let fx = self.fx_rate_for_ccy(ccy);
+                let val_base = bal * fx;
+                if val_base > 0.0 {
+                    eff_cash += val_base
+                        * quantlab_core::resolve_collateral_haircut(
+                            ccy,
+                            None,
+                            &self.collateral_haircuts,
+                        );
+                } else {
+                    eff_cash += val_base;
+                }
+            }
+            let mut eff_holdings = 0.0_f64;
+            for (sym, pos) in &self.positions {
+                if pos.market_value > 0.0 && !parsed_specs.contains_key(sym) {
+                    let props = self.symbols.resolve(sym);
+                    let hc = if props.asset_class == AssetClass::Futures {
+                        1.0
+                    } else {
+                        quantlab_core::resolve_collateral_haircut(
+                            sym,
+                            Some(props.asset_class),
+                            &self.collateral_haircuts,
+                        )
+                    };
+                    eff_holdings += pos.market_value * hc;
+                } else {
+                    eff_holdings += pos.market_value;
+                }
+            }
+            eff_cash + div_recv_base + eff_holdings
+        };
+
+        let free_margin = effective_collateral - initial_margin_req;
         let margin_call = self.account_type == AccountType::Margin
             && maintenance_margin_req > 0.0
-            && equity + 1e-6 < maintenance_margin_req;
+            && effective_collateral + 1e-6 < maintenance_margin_req;
+        let (margin_utilization_pct, liquidation_distance_pct) =
+            quantlab_core::compute_margin_health_ratios(
+                effective_collateral,
+                initial_margin_req,
+                maintenance_margin_req,
+                gross_exposure_base,
+            );
 
         PortfolioSnapshot {
             ts_ns,
@@ -1698,6 +1920,11 @@ impl PortfolioAccountant {
             var_99_pct: 0.0,
             cvar_99_pct: 0.0,
             portfolio_beta: 0.0,
+            margin_model: self.margin_model,
+            effective_collateral,
+            margin_utilization_pct,
+            liquidation_distance_pct,
+            tax_lot_summaries: self.build_tax_lot_summaries(ts_ns),
         }
     }
 
@@ -2660,5 +2887,120 @@ mod tests {
         );
         let rem = hifo_acct.tax_lots["NVDA"].front().unwrap();
         assert!((rem.unit_cost_base - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v360_short_borrow_bps_ann_accrual_and_tax_lot_summaries() {
+        let day = 86_400_000_000_000_i64;
+        let t0 = 1_760_000_000_000_000_000_i64;
+        let mut reg = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        reg.upsert(SymbolProperties {
+            symbol: "GME".into(),
+            asset_class: AssetClass::Equity,
+            short_borrow_bps_ann: Some(1_825.0), // 18.25% APR = 5 bps/day on 365-day basis
+            ..Default::default()
+        });
+
+        let mut acct = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, reg)
+            .with_tax_and_dividend_options(TaxLotMethod::Hifo, true, false, 0.0);
+
+        // 1. Short 100 GME @ $200 ($20,000 short notional). Even with global borrow rate = 0.0,
+        //    per-symbol short_borrow_bps_ann (1,825 bps = 18.25%) must accrue $10.00/day.
+        let mut short_gme = Fill {
+            fill_id: "sg1".into(),
+            order_id: "osg1".into(),
+            symbol: "GME".into(),
+            side: OrderSide::Sell,
+            quantity: 100.0,
+            price: 200.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut short_gme);
+        acct.mark_to_market(&HashMap::from([("GME".into(), 200.0)]));
+        let daily_fee = acct.accrue_daily_carry(1, 0.0, 0.0);
+        let expected_fee = 20_000.0 * 0.1825 / 365.0; // $10.00
+        assert!(
+            (daily_fee - expected_fee).abs() < 1e-4,
+            "expected $10.00 daily short borrow carry from short_borrow_bps_ann, got {daily_fee}"
+        );
+        assert!((acct.total_carry_cost - expected_fee).abs() < 1e-4);
+
+        // 2. Long AAPL lot held > 365 days -> Long-Term unrealized gain in tax_lot_summaries.
+        let mut buy_aapl = Fill {
+            fill_id: "ba1".into(),
+            order_id: "oba1".into(),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            quantity: 50.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut buy_aapl);
+        acct.mark_to_market(&HashMap::from([("AAPL".into(), 120.0)])); // +20% (+2,000 bps)
+
+        // 3. Buy & realize a loss on TSLA within 30 days -> wash_sale_restricted = true!
+        let mut buy_tsla = Fill {
+            fill_id: "bt1".into(),
+            order_id: "obt1".into(),
+            symbol: "TSLA".into(),
+            side: OrderSide::Buy,
+            quantity: 20.0,
+            price: 300.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0 + 370 * day,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut buy_tsla);
+        let mut sell_tsla_loss = Fill {
+            fill_id: "st1".into(),
+            order_id: "ost1".into(),
+            symbol: "TSLA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 250.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0 + 375 * day,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut sell_tsla_loss);
+        acct.mark_to_market(&HashMap::from([("TSLA".into(), 250.0)]));
+
+        let snap = acct.snapshot(t0 + 380 * day);
+        let aapl_tax = snap
+            .tax_lot_summaries
+            .get("AAPL")
+            .expect("AAPL tax summary");
+        assert!(
+            aapl_tax.unrealized_lt_gain_bps > 1_500.0,
+            "AAPL held >365d should classify as LT gain bps, got {:?}",
+            aapl_tax
+        );
+        assert!(!aapl_tax.wash_sale_restricted);
+
+        let tsla_tax = snap
+            .tax_lot_summaries
+            .get("TSLA")
+            .expect("TSLA tax summary");
+        assert!(
+            tsla_tax.wash_sale_restricted,
+            "TSLA with recent realized loss within 30 days must mark wash_sale_restricted=true"
+        );
+        assert!(
+            tsla_tax.unrealized_st_gain_bps < -1_500.0,
+            "Remaining TSLA lot should show ST unrealized loss bps, got {:?}",
+            tsla_tax
+        );
     }
 }

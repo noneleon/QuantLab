@@ -7,12 +7,14 @@ import {
   fmtPct,
   type DatasetInfo,
   type OptimizationJobSnapshot,
+  type OptimizationMethod,
   type OptimizationResult,
   type ParamRange,
   type StrategyProject,
 } from "../api";
 import { EquityDrawdownChart, heatmapCellStyle } from "../components/Charts";
 import { IconPlay, IconPlus, IconTrash } from "../components/Icons";
+import { ParetoFrontierChart } from "../components/ParetoFrontierChart";
 import { useToast } from "../components/Toast";
 import { useReconnectingWebSocket } from "../hooks/useReconnectingWebSocket";
 import { useTheme } from "../theme";
@@ -78,10 +80,9 @@ export function OptimizerPage() {
 
   const [projectId, setProjectId] = useState("");
   const [dataset, setDataset] = useState("synth-spy-1m");
-  const [method, setMethod] = useState<
-    "grid" | "random" | "latin_hypercube" | "bayesian_tpe"
-  >("grid");
+  const [method, setMethod] = useState<OptimizationMethod>("grid");
   const [objective, setObjective] = useState("sharpe_ratio");
+  const [secondaryObjective, setSecondaryObjective] = useState("max_drawdown_pct");
   const [maxTrials, setMaxTrials] = useState(27);
   const [wfEnabled, setWfEnabled] = useState(true);
   const [wfMode, setWfMode] = useState<
@@ -239,6 +240,7 @@ export function OptimizerPage() {
         param_ranges: ranges,
         max_trials: maxTrials,
         objective,
+        secondary_objective: method === "nsga2" ? secondaryObjective : null,
         walk_forward_split: wfEnabled ? wfSplit : null,
         walk_forward_mode: wfEnabled ? wfMode : "single",
         walk_forward_windows:
@@ -359,26 +361,20 @@ export function OptimizerPage() {
             <div className="form-row">
               <label>Search Method</label>
               <select
+                aria-label="Search Method"
                 value={method}
-                onChange={(e) =>
-                  setMethod(
-                    e.target.value as
-                      | "grid"
-                      | "random"
-                      | "latin_hypercube"
-                      | "bayesian_tpe"
-                  )
-                }
+                onChange={(e) => setMethod(e.target.value as OptimizationMethod)}
               >
                 <option value="grid">Grid Search</option>
                 <option value="random">Random Search</option>
                 <option value="latin_hypercube">Latin Hypercube (LHS)</option>
                 <option value="bayesian_tpe">Bayesian (TPE)</option>
+                <option value="nsga2">NSGA-II Multi-Objective Pareto</option>
               </select>
             </div>
             <div className="form-row">
               <label>Objective Metric</label>
-              <select value={objective} onChange={(e) => setObjective(e.target.value)}>
+              <select aria-label="Objective Metric" value={objective} onChange={(e) => setObjective(e.target.value)}>
                 <option value="sharpe_ratio">Sharpe Ratio</option>
                 <option value="total_return_pct">Total Return (%)</option>
                 <option value="sortino_ratio">Sortino Ratio</option>
@@ -387,6 +383,22 @@ export function OptimizerPage() {
               </select>
             </div>
           </div>
+          {method === "nsga2" && (
+            <div className="form-row">
+              <label>Secondary Objective (Pareto Axis 2)</label>
+              <select
+                aria-label="Secondary Objective"
+                value={secondaryObjective}
+                onChange={(e) => setSecondaryObjective(e.target.value)}
+              >
+                <option value="max_drawdown_pct">Minimize Max Drawdown (%)</option>
+                <option value="sortino_ratio">Sortino Ratio</option>
+                <option value="calmar_ratio">Calmar Ratio</option>
+                <option value="total_return_pct">Total Return (%)</option>
+                <option value="sharpe_ratio">Sharpe Ratio</option>
+              </select>
+            </div>
+          )}
           <div className="grid-2">
             <div className="form-row">
               <label>Max Trials</label>
@@ -800,6 +812,11 @@ export function OptimizerPage() {
                   </div>
                 )}
               </div>
+
+              {(activeResult.method === "nsga2" ||
+                (activeResult.pareto_frontier?.length ?? 0) > 0) && (
+                <ParetoFrontierChart result={activeResult} />
+              )}
 
               {(activeResult.cpcv_path_count ?? 0) > 0 && (
                 <div

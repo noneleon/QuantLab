@@ -20,6 +20,7 @@ import {
   MultiEquityCompareChart,
   TradePnlDistributionChart,
 } from "../components/Charts";
+import { CapacityFrontierPanel } from "../components/CapacityFrontierPanel";
 import { IconExternal, IconTrash } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
@@ -522,6 +523,8 @@ export function BacktestsPage() {
               )}
 
               {mc && <MonteCarloFanChart mc={mc} />}
+
+              <CapacityFrontierPanel runId={selected.id} />
 
               <div className="card">
                 <div className="card-title">Equity Curve vs Benchmark</div>

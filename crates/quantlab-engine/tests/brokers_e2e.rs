@@ -1818,6 +1818,7 @@ async fn v310_meta_portfolio_quiet_market_ws_and_reconcile_e2e() {
         ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
         ibkr: Default::default(),
         created_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
 
     let snap = mgr
@@ -2572,6 +2573,7 @@ async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
         ws_endpoint_override: None,
         ibkr: Default::default(),
         created_at: "2026-12-29T00:00:00Z".into(),
+        ..Default::default()
     };
     let meta_snap = mgr
         .deploy_meta_portfolio(
@@ -3263,6 +3265,7 @@ async fn v350_smart_order_router_fee_adjusted_l2_sweep_and_meta_portfolio_wal_re
         ws_endpoint_override: None,
         ibkr: Default::default(),
         created_at: "2026-12-30T00:00:00Z".into(),
+        ..Default::default()
     };
     // Verify legacy untagged MetaPortfolioSpec JSON deserializes cleanly
     let legacy_json = serde_json::to_string(&spec).unwrap();
@@ -3311,4 +3314,1461 @@ async fn v350_smart_order_router_fee_adjusted_l2_sweep_and_meta_portfolio_wal_re
     assert!(!flattened.running);
     assert_eq!(flattened.persisted_status, Some(LiveSessionStatus::Stopped));
     let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn v360_ws_order_entry_multiplex_dms_rest_fallback_and_deribit_combo_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use quantlab_core::{ComboLeg, ComboOrderRequest, ComboStrategyKind};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 1. Deribit JSON-RPC WS Order Entry + DMS + Combo (2-leg success & leg-failure rollback) + REST fallback on WS drop
+    let dr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dr_ws_port = dr_listener.local_addr().unwrap().port();
+    let dr_ws_frames = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let dr_ws_frames_srv = dr_ws_frames.clone();
+    let (dr_drop_tx, mut dr_drop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = dr_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            let mut order_seq = 0usize;
+            loop {
+                tokio::select! {
+                    _ = &mut dr_drop_rx => {
+                        let _ = w.send(Message::Close(None)).await;
+                        break;
+                    }
+                    msg_opt = r.next() => {
+                        let Some(Ok(Message::Text(txt))) = msg_opt else { break; };
+                        let val: Value = serde_json::from_str(&txt).unwrap();
+                        dr_ws_frames_srv.lock().await.push(val.clone());
+                        let id = val.get("id").cloned().unwrap_or(json!(1));
+                        let method = val.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                        match method {
+                            "private/subscribe" => {
+                                let _ = w.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":["user.orders.any.BTC.raw"]}).to_string().into())).await;
+                            }
+                            "public/set_heartbeat" | "private/enable_cancel_on_disconnect" => {
+                                let _ = w.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":"ok"}).to_string().into())).await;
+                            }
+                            "private/buy" | "private/sell" => {
+                                order_seq += 1;
+                                let inst = val.pointer("/params/instrument_name").and_then(|x| x.as_str()).unwrap_or("BTC-PERPETUAL");
+                                if inst.contains("FAIL") {
+                                    let _ = w.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"error":{"code":10009,"message":"not_enough_funds"}}).to_string().into())).await;
+                                } else {
+                                    let amt = val.pointer("/params/amount").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                                    let px = val.pointer("/params/price").and_then(|x| x.as_f64()).unwrap_or(90_000.0);
+                                    let dir = if method == "private/buy" { "buy" } else { "sell" };
+                                    let oid = format!("drb-ws-{order_seq}");
+                                    let _ = w.send(Message::Text(json!({
+                                        "jsonrpc":"2.0",
+                                        "id": id,
+                                        "result": {
+                                            "order": {
+                                                "order_id": oid,
+                                                "instrument_name": inst,
+                                                "direction": dir,
+                                                "order_type": "limit",
+                                                "amount": amt,
+                                                "filled_amount": 0.0,
+                                                "price": px,
+                                                "order_state": "open"
+                                            }
+                                        }
+                                    }).to_string().into())).await;
+                                }
+                            }
+                            "private/edit" => {
+                                let oid = val.pointer("/params/order_id").and_then(|x| x.as_str()).unwrap_or("drb-ws-1");
+                                let amt = val.pointer("/params/amount").and_then(|x| x.as_f64()).unwrap_or(50.0);
+                                let px = val.pointer("/params/price").and_then(|x| x.as_f64()).unwrap_or(88_000.0);
+                                let _ = w.send(Message::Text(json!({
+                                    "jsonrpc":"2.0",
+                                    "id": id,
+                                    "result": {
+                                        "order": {
+                                            "order_id": oid,
+                                            "instrument_name": "BTC-PERPETUAL",
+                                            "direction": "buy",
+                                            "order_type": "limit",
+                                            "amount": amt,
+                                            "filled_amount": 0.0,
+                                            "price": px,
+                                            "order_state": "open"
+                                        }
+                                    }
+                                }).to_string().into())).await;
+                            }
+                            "private/cancel" => {
+                                let oid = val.pointer("/params/order_id").and_then(|x| x.as_str()).unwrap_or("drb-ws-1");
+                                let _ = w.send(Message::Text(json!({
+                                    "jsonrpc":"2.0",
+                                    "id": id,
+                                    "result": { "order_id": oid, "order_state": "cancelled" }
+                                }).to_string().into())).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let (dr_http_port, dr_http_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/api/v2/public/auth") {
+            return (
+                200,
+                r#"{"result":{"access_token":"tok-ws-drb","expires_in":900}}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v2/private/get_account_summary") {
+            return (
+                200,
+                r#"{"result":{"equity":5.0,"available_funds":4.0,"balance":5.0}}"#.into(),
+            );
+        }
+        if path.starts_with("/api/v2/private/get_positions") {
+            return (200, r#"{"result":[]}"#.into());
+        }
+        if path.starts_with("/api/v2/private/buy") {
+            return (
+                200,
+                r#"{"result":{"order":{"order_id":"drb-rest-fallback","instrument_name":"BTC-PERPETUAL","direction":"buy","order_type":"limit","amount":10.0,"filled_amount":0.0,"price":87000.0,"order_state":"open"}}}"#.into(),
+            );
+        }
+        (200, r#"{"result":{}}"#.into())
+    })
+    .await;
+
+    let mut dra = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::DeribitTestnet,
+        Some("drb-ws"),
+        false,
+        Some(&format!("http://127.0.0.1:{dr_http_port}")),
+        Some(&format!("ws://127.0.0.1:{dr_ws_port}")),
+        true,
+        &make_vault("drb-ws", None),
+    )
+    .unwrap();
+    dra.set_cancel_on_disconnect(Some(15));
+    dra.connect().await.unwrap();
+    for _ in 0..40 {
+        if dra.order_transport_mode() == "ws_trade" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(dra.order_transport_mode(), "ws_trade");
+
+    let mut dr_req = OrderRequest::simple(
+        "BTC-PERPETUAL".into(),
+        OrderSide::Buy,
+        OrderType::Limit,
+        100.0,
+    );
+    dr_req.limit_price = Some(89_000.0);
+    let dr_ord = dra.submit_order(&dr_req, 90_000.0).await.unwrap();
+    assert_eq!(dr_ord.id, "drb-ws-1");
+    assert!(dra.ws_order_rtt_us() > 0.0);
+    let dr_am = dra
+        .amend_order(&dr_ord.id, Some(88_500.0), Some(50.0))
+        .await
+        .unwrap();
+    assert!((dr_am.quantity - 50.0).abs() < 1e-9);
+    dra.cancel_order(&dr_ord.id).await.unwrap();
+
+    // Verify Deribit multi-leg combo success (2-leg bull call spread) & leg-failure rollback
+    let combo_ok = ComboOrderRequest {
+        combo_id: None,
+        kind: ComboStrategyKind::default(),
+        underlying: "BTC".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "BTC-27DEC26-90000-C".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            ComboLeg {
+                symbol: "BTC-27DEC26-100000-C".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: None,
+        venue: None,
+        tag: "combo-e2e".into(),
+    };
+    let (combo_ords, _) = dra.submit_combo(&combo_ok, 0.05).await.unwrap();
+    assert_eq!(combo_ords.len(), 2);
+
+    let combo_fail = ComboOrderRequest {
+        combo_id: None,
+        kind: ComboStrategyKind::default(),
+        underlying: "BTC".into(),
+        quantity: 1.0,
+        legs: vec![
+            ComboLeg {
+                symbol: "BTC-27DEC26-90000-C".into(),
+                side: OrderSide::Buy,
+                ratio: 1,
+                con_id: None,
+            },
+            ComboLeg {
+                symbol: "BTC-FAIL-LEG-C".into(),
+                side: OrderSide::Sell,
+                ratio: 1,
+                con_id: None,
+            },
+        ],
+        net_limit_price: None,
+        venue: None,
+        tag: "combo-rollback".into(),
+    };
+    assert!(dra.submit_combo(&combo_fail, 0.05).await.is_err());
+
+    {
+        let frames = dr_ws_frames.lock().await;
+        assert!(frames.iter().any(|f| {
+            f.get("method").and_then(|x| x.as_str()) == Some("private/enable_cancel_on_disconnect")
+        }));
+        assert!(frames
+            .iter()
+            .any(|f| f.get("method").and_then(|x| x.as_str()) == Some("private/edit")));
+        // Confirm cancel was called both explicitly and during combo rollback
+        let cancel_cnt = frames
+            .iter()
+            .filter(|f| f.get("method").and_then(|x| x.as_str()) == Some("private/cancel"))
+            .count();
+        assert!(
+            cancel_cnt >= 2,
+            "expected explicit cancel + combo rollback cancel, got {cancel_cnt}"
+        );
+    }
+    // Verify ZERO REST /api/v2/private/buy calls were needed while WS was connected
+    assert!(!dr_http_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/api/v2/private/buy")));
+
+    // Now drop the WS trade socket and verify seamless REST fallback!
+    let _ = dr_drop_tx.send(());
+    for _ in 0..40 {
+        if dra.order_transport_mode() != "ws_trade" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let fb_ord = dra.submit_order(&dr_req, 90_000.0).await.unwrap();
+    assert_eq!(fb_ord.id, "drb-rest-fallback");
+    assert!(dr_http_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/api/v2/private/buy")));
+    dra.disconnect().await.unwrap();
+
+    // 2. Bybit V5 Trade WS (`auth` -> `dcp` -> `order.create` -> `order.amend` -> `order.cancel`)
+    let by_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let by_ws_port = by_listener.local_addr().unwrap().port();
+    let by_ws_ops = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let by_ws_ops_srv = by_ws_ops.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = by_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            while let Some(Ok(Message::Text(txt))) = r.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                let op = val
+                    .get("op")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let req_id = val.get("reqId").cloned().unwrap_or(json!("1"));
+                by_ws_ops_srv.lock().await.push(op.clone());
+                match op.as_str() {
+                    "auth" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({"op":"auth","retCode":0,"success":true})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "dcp" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({"reqId":req_id,"op":"dcp","retCode":0})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "order.create" | "order.amend" | "order.cancel" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({
+                                    "reqId": req_id,
+                                    "op": op,
+                                    "retCode": 0,
+                                    "data": { "orderId": "by-ws-1" }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let (by_http_port, by_http_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/v5/account/wallet-balance") {
+            return (
+                200,
+                r#"{"retCode":0,"result":{"list":[{"totalEquity":"10000","totalWalletBalance":"10000"}]}}"#.into(),
+            );
+        }
+        (200, r#"{"retCode":0,"result":{"list":[]}}"#.into())
+    })
+    .await;
+    let mut bya = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BybitTestnet,
+        Some("by-ws"),
+        false,
+        Some(&format!("http://127.0.0.1:{by_http_port}")),
+        Some(&format!("ws://127.0.0.1:{by_ws_port}")),
+        true,
+        &make_vault("by-ws", None),
+    )
+    .unwrap();
+    bya.set_cancel_on_disconnect(Some(10));
+    bya.connect().await.unwrap();
+    for _ in 0..40 {
+        if bya.order_transport_mode() == "ws_trade" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let mut btc_lim = OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 0.2);
+    btc_lim.limit_price = Some(65_000.0);
+    let by_ord = bya.submit_order(&btc_lim, 66_000.0).await.unwrap();
+    assert_eq!(by_ord.id, "byb-by-ws-1");
+    let _ = bya
+        .amend_order(&by_ord.id, Some(64_900.0), Some(0.1))
+        .await
+        .unwrap();
+    bya.cancel_order(&by_ord.id).await.unwrap();
+    {
+        let ops = by_ws_ops.lock().await;
+        for expected in ["auth", "dcp", "order.create", "order.amend", "order.cancel"] {
+            assert!(
+                ops.iter().any(|o| o == expected),
+                "missing Bybit WS op {expected} in {ops:?}"
+            );
+        }
+    }
+    assert!(!by_http_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/v5/order/")));
+    bya.disconnect().await.unwrap();
+
+    // 3. OKX V5 Private WS (`login` -> `cancel-all-after` -> `order` -> `amend-order` -> `cancel-order`)
+    let ox_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ox_ws_port = ox_listener.local_addr().unwrap().port();
+    let ox_ws_ops = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let ox_ws_ops_srv = ox_ws_ops.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = ox_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            while let Some(Ok(Message::Text(txt))) = r.next().await {
+                if txt == "ping" {
+                    let _ = w.send(Message::Text("pong".into())).await;
+                    continue;
+                }
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                let op = val
+                    .get("op")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let id = val.get("id").cloned().unwrap_or(json!("1"));
+                ox_ws_ops_srv.lock().await.push(op.clone());
+                match op.as_str() {
+                    "login" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({"event":"login","code":"0","msg":""})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "cancel-all-after" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({"id":id,"op":"cancel-all-after","code":"0","data":[]})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "order" | "amend-order" | "cancel-order" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({
+                                    "id": id,
+                                    "op": op,
+                                    "code": "0",
+                                    "data": [{ "ordId": "ox-ws-1", "sCode": "0" }]
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let (ox_http_port, ox_http_rec) = spawn_mock_http_server(|_m, path, _, _| {
+        if path.starts_with("/api/v5/account/balance") {
+            return (
+                200,
+                r#"{"code":"0","data":[{"totalEq":"10000","details":[{"ccy":"USDT","availBal":"10000"}]}]}"#.into(),
+            );
+        }
+        (200, r#"{"code":"0","data":[]}"#.into())
+    })
+    .await;
+    let mut oxa = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::OkxDemo,
+        Some("ox-ws"),
+        false,
+        Some(&format!("http://127.0.0.1:{ox_http_port}")),
+        Some(&format!("ws://127.0.0.1:{ox_ws_port}")),
+        true,
+        &make_vault("ox-ws", Some("pass123")),
+    )
+    .unwrap();
+    oxa.set_cancel_on_disconnect(Some(15));
+    oxa.connect().await.unwrap();
+    for _ in 0..40 {
+        if oxa.order_transport_mode() == "ws_trade" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let ox_ord = oxa.submit_order(&btc_lim, 66_000.0).await.unwrap();
+    assert_eq!(ox_ord.id, "okx-ox-ws-1");
+    let _ = oxa
+        .amend_order(&ox_ord.id, Some(64_800.0), Some(0.15))
+        .await
+        .unwrap();
+    oxa.cancel_order(&ox_ord.id).await.unwrap();
+    {
+        let ops = ox_ws_ops.lock().await;
+        for expected in [
+            "login",
+            "cancel-all-after",
+            "order",
+            "amend-order",
+            "cancel-order",
+        ] {
+            assert!(
+                ops.iter().any(|o| o == expected),
+                "missing OKX WS op {expected} in {ops:?}"
+            );
+        }
+    }
+    assert!(!ox_http_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/api/v5/trade/")));
+    oxa.disconnect().await.unwrap();
+
+    // 4. Binance WS-API v3 (`session.cancelOnDisconnect` -> `order.place` -> `order.cancelReplace` -> `order.cancel`)
+    let bn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bn_ws_port = bn_listener.local_addr().unwrap().port();
+    let bn_ws_methods = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let bn_ws_methods_srv = bn_ws_methods.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = bn_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            while let Some(Ok(Message::Text(txt))) = r.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                let id = val.get("id").cloned().unwrap_or(json!("1"));
+                let method = val
+                    .get("method")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                bn_ws_methods_srv.lock().await.push(method.clone());
+                match method.as_str() {
+                    "session.cancelOnDisconnect" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({"id":id,"status":200,"result":{}}).to_string().into(),
+                            ))
+                            .await;
+                    }
+                    "order.place" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({
+                                    "id": id,
+                                    "status": 200,
+                                    "result": {
+                                        "orderId": 7771,
+                                        "symbol": "BTCUSDT",
+                                        "status": "NEW",
+                                        "origQty": "0.2",
+                                        "executedQty": "0.0",
+                                        "price": "65000.0"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    "order.cancelReplace" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({
+                                    "id": id,
+                                    "status": 200,
+                                    "result": {
+                                        "cancelResult": "SUCCESS",
+                                        "newOrderResult": "SUCCESS",
+                                        "newOrderResponse": {
+                                            "orderId": 7772,
+                                            "symbol": "BTCUSDT",
+                                            "status": "NEW",
+                                            "origQty": "0.1",
+                                            "executedQty": "0.0",
+                                            "price": "64700.0"
+                                        }
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    "order.cancel" => {
+                        let _ = w
+                            .send(Message::Text(
+                                json!({
+                                    "id": id,
+                                    "status": 200,
+                                    "result": { "orderId": 7772, "status": "CANCELED" }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let (bn_http_port, bn_http_rec) = spawn_mock_http_server(|m, path, _, _| {
+        if path.starts_with("/api/v3/account") {
+            return (
+                200,
+                r#"{"balances":[{"asset":"USDT","free":"20000.0","locked":"0.0"}]}"#.into(),
+            );
+        }
+        if m == "POST" && path.starts_with("/api/v3/userDataStream") {
+            return (200, "{}".into());
+        }
+        (200, "[]".into())
+    })
+    .await;
+    let mut bna = quantlab_engine::brokers::build_api_broker_adapter_with_ws(
+        ExecutionVenue::BinanceSpotTestnet,
+        Some("bn-ws"),
+        false,
+        Some(&format!("http://127.0.0.1:{bn_http_port}")),
+        Some(&format!("ws://127.0.0.1:{bn_ws_port}/ws-api/v3")),
+        true,
+        &make_vault("bn-ws", None),
+    )
+    .unwrap();
+    bna.set_cancel_on_disconnect(Some(15));
+    bna.connect().await.unwrap();
+    for _ in 0..40 {
+        if bna.order_transport_mode() == "ws_trade" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let bn_ord = bna.submit_order(&btc_lim, 66_000.0).await.unwrap();
+    assert_eq!(bn_ord.id, "bn-7771");
+    let bn_am = bna
+        .amend_order(&bn_ord.id, Some(64_700.0), Some(0.1))
+        .await
+        .unwrap();
+    assert_eq!(bn_am.id, "bn-7772");
+    bna.cancel_order(&bn_am.id).await.unwrap();
+    {
+        let methods = bn_ws_methods.lock().await;
+        for expected in [
+            "session.cancelOnDisconnect",
+            "order.place",
+            "order.cancelReplace",
+            "order.cancel",
+        ] {
+            assert!(
+                methods.iter().any(|m| m == expected),
+                "missing Binance WS-API method {expected} in {methods:?}"
+            );
+        }
+    }
+    assert!(!bn_http_rec
+        .lock()
+        .await
+        .iter()
+        .any(|(_, p, _, _)| p.starts_with("/api/v3/order")));
+    bna.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn v360_deribit_binance_okx_incremental_l2_diff_depth_resync_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use quantlab_engine::adapters::{
+        stream_binance_hft_l2_url, stream_deribit_public_ws_url, stream_okx_public_ws_url,
+    };
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 1. Deribit public `book.BTC-PERPETUAL.100ms` snapshot -> valid change -> gap -> auto-resubscribe -> snapshot + trade
+    let dr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dr_port = dr_listener.local_addr().unwrap().port();
+    let dr_resync_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dr_resync_srv = dr_resync_seen.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = dr_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            // Initial subscribe
+            let _ = r.next().await;
+            // Snapshot change_id = 100
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "subscription",
+                        "params": {
+                            "channel": "book.BTC-PERPETUAL.100ms",
+                            "data": {
+                                "type": "snapshot",
+                                "timestamp": 1700000000100_i64,
+                                "change_id": 100,
+                                "bids": [["new", 90000.0, 5.0], ["new", 89990.0, 3.0]],
+                                "asks": [["new", 90010.0, 4.0], ["new", 90020.0, 6.0]]
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            // Valid incremental change: prev_change_id = 100, change_id = 101
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "subscription",
+                        "params": {
+                            "channel": "book.BTC-PERPETUAL.100ms",
+                            "data": {
+                                "type": "change",
+                                "timestamp": 1700000000200_i64,
+                                "prev_change_id": 100,
+                                "change_id": 101,
+                                "bids": [["change", 90000.0, 8.0]],
+                                "asks": []
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            // Sequence GAP: prev_change_id = 150 (skipped 101..150) -> triggers public/subscribe resync!
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "subscription",
+                        "params": {
+                            "channel": "book.BTC-PERPETUAL.100ms",
+                            "data": {
+                                "type": "change",
+                                "timestamp": 1700000000300_i64,
+                                "prev_change_id": 150,
+                                "change_id": 151,
+                                "bids": [["change", 90005.0, 2.0]],
+                                "asks": []
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            while let Some(Ok(Message::Text(resub_txt))) = r.next().await {
+                if resub_txt.contains("public/subscribe") {
+                    dr_resync_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = w
+                        .send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "subscription",
+                                "params": {
+                                    "channel": "book.BTC-PERPETUAL.100ms",
+                                    "data": {
+                                        "type": "snapshot",
+                                        "timestamp": 1700000000400_i64,
+                                        "change_id": 200,
+                                        "bids": [["new", 90050.0, 10.0]],
+                                        "asks": [["new", 90060.0, 10.0]]
+                                    }
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    let _ = w
+                        .send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "subscription",
+                                "params": {
+                                    "channel": "trades.BTC-PERPETUAL.100ms",
+                                    "data": [{
+                                        "timestamp": 1700000000500_i64,
+                                        "price": 90055.0,
+                                        "amount": 2.5
+                                    }]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    let (dr_tx, mut dr_rx) = tokio::sync::mpsc::channel(32);
+    let (dr_stop_tx, dr_stop_rx) = tokio::sync::watch::channel(false);
+    let dr_handle = tokio::spawn(async move {
+        let _ = stream_deribit_public_ws_url(
+            "BTC-PERPETUAL".into(),
+            &format!("ws://127.0.0.1:{dr_port}"),
+            true,
+            dr_tx,
+            dr_stop_rx,
+        )
+        .await;
+    });
+    let p1 = tokio::time::timeout(Duration::from_secs(2), dr_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p1.book_update_id, Some(100));
+    let p2 = tokio::time::timeout(Duration::from_secs(2), dr_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p2.book_update_id, Some(101));
+    assert!((p2.orderbook.unwrap().bids[0].size - 8.0).abs() < 1e-9);
+    // Gap packet 151 is dropped without emitting a corrupt book; next packet is resynced snapshot 200!
+    let p3 = tokio::time::timeout(Duration::from_secs(2), dr_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p3.book_update_id, Some(200));
+    assert!(dr_resync_seen.load(std::sync::atomic::Ordering::SeqCst));
+    let p4 = tokio::time::timeout(Duration::from_secs(2), dr_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!((p4.tick.price - 90055.0).abs() < 1e-9);
+    let _ = dr_stop_tx.send(true);
+    let _ = dr_handle.await;
+
+    // 2. Binance `@depth@100ms` incremental diff-depth continuity
+    let bn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bn_port = bn_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = bn_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, _r) = ws.split();
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "stream": "btcusdt@depth20@100ms",
+                        "data": {
+                            "lastUpdateId": 500,
+                            "bids": [["65000.0", "2.0"], ["64990.0", "1.0"]],
+                            "asks": [["65010.0", "2.0"], ["65020.0", "3.0"]]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "stream": "btcusdt@depth@100ms",
+                        "data": {
+                            "e": "depthUpdate",
+                            "E": 1700000001000_i64,
+                            "U": 501,
+                            "u": 502,
+                            "b": [["65000.0", "4.5"]],
+                            "a": [["65010.0", "0.0"]]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let (bn_tx, mut bn_rx) = tokio::sync::mpsc::channel(32);
+    let (bn_stop_tx, bn_stop_rx) = tokio::sync::watch::channel(false);
+    let bn_handle = tokio::spawn(async move {
+        let _ = stream_binance_hft_l2_url(
+            "BTCUSDT".into(),
+            &format!("ws://127.0.0.1:{bn_port}"),
+            bn_tx,
+            bn_stop_rx,
+        )
+        .await;
+    });
+    let _b1 = tokio::time::timeout(Duration::from_secs(2), bn_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let b2 = tokio::time::timeout(Duration::from_secs(2), bn_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let b2_ob = b2.orderbook.unwrap();
+    assert!((b2_ob.bids[0].size - 4.5).abs() < 1e-9);
+    // Ask at 65010.0 was deleted (`"0.0"`), so best ask promoted to 65020.0!
+    assert!((b2_ob.asks[0].price - 65020.0).abs() < 1e-9);
+    let _ = bn_stop_tx.send(true);
+    let _ = bn_handle.await;
+
+    // 3. OKX `books` snapshot -> valid `prevSeqId` update -> gap -> unsubscribe/subscribe resync
+    let ox_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ox_port = ox_listener.local_addr().unwrap().port();
+    let ox_resync_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ox_resync_srv = ox_resync_seen.clone();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = ox_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut w, mut r) = ws.split();
+            let _ = r.next().await; // initial subscribe
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "arg": { "channel": "books", "instId": "BTC-USDT" },
+                        "action": "snapshot",
+                        "data": [{
+                            "bids": [["65000", "1.5"]],
+                            "asks": [["65010", "2.0"]],
+                            "ts": "1700000000100",
+                            "seqId": 10,
+                            "prevSeqId": -1
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "arg": { "channel": "books", "instId": "BTC-USDT" },
+                        "action": "update",
+                        "data": [{
+                            "bids": [["65000", "3.0"]],
+                            "asks": [],
+                            "ts": "1700000000200",
+                            "seqId": 11,
+                            "prevSeqId": 10
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            // Sequence gap: prevSeqId = 99
+            let _ = w
+                .send(Message::Text(
+                    json!({
+                        "arg": { "channel": "books", "instId": "BTC-USDT" },
+                        "action": "update",
+                        "data": [{
+                            "bids": [["65005", "1.0"]],
+                            "asks": [],
+                            "ts": "1700000000300",
+                            "seqId": 100,
+                            "prevSeqId": 99
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            while let Some(Ok(Message::Text(txt))) = r.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+                if v.get("op").and_then(|x| x.as_str()) == Some("subscribe") {
+                    ox_resync_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = w
+                        .send(Message::Text(
+                            json!({
+                                "arg": { "channel": "books", "instId": "BTC-USDT" },
+                                "action": "snapshot",
+                                "data": [{
+                                    "bids": [["65100", "5.0"]],
+                                    "asks": [["65110", "5.0"]],
+                                    "ts": "1700000000400",
+                                    "seqId": 200,
+                                    "prevSeqId": -1
+                                }]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let (ox_tx, mut ox_rx) = tokio::sync::mpsc::channel(32);
+    let (ox_stop_tx, ox_stop_rx) = tokio::sync::watch::channel(false);
+    let ox_handle = tokio::spawn(async move {
+        let _ = stream_okx_public_ws_url(
+            "BTC-USDT".into(),
+            &format!("ws://127.0.0.1:{ox_port}"),
+            true,
+            ox_tx,
+            ox_stop_rx,
+        )
+        .await;
+    });
+    let o1 = tokio::time::timeout(Duration::from_secs(2), ox_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(o1.seq_id, Some(10));
+    let o2 = tokio::time::timeout(Duration::from_secs(2), ox_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(o2.seq_id, Some(11));
+    let o3 = tokio::time::timeout(Duration::from_secs(2), ox_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(o3.seq_id, Some(200));
+    assert!(ox_resync_seen.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = ox_stop_tx.send(true);
+    let _ = ox_handle.await;
+}
+
+#[tokio::test]
+async fn v360_passive_maker_first_sor_queue_aware_post_only_and_repegging_e2e() {
+    use quantlab_core::{OrderBookLevel, OrderBookSnapshot, SmartRoutingStyle, Tick};
+    use quantlab_engine::brokers::multi_venue::MultiVenueAdapter;
+
+    // Venue A offers -2.0 bps maker rebate; Venue B charges +2.0 bps maker fee.
+    let cfg_rebate = ExecutionConfig {
+        initial_cash: 250_000.0,
+        maker_fee_bps: Some(-2.0),
+        taker_fee_bps: Some(5.0),
+        ..Default::default()
+    };
+    let cfg_fee = ExecutionConfig {
+        initial_cash: 250_000.0,
+        maker_fee_bps: Some(2.0),
+        taker_fee_bps: Some(5.0),
+        ..Default::default()
+    };
+    let mut mv = MultiVenueAdapter::new(
+        "rebate_ex",
+        Box::new(LocalPaperAdapter::new(cfg_rebate, RiskConfig::default())),
+    );
+    mv.add_venue(
+        "fee_ex",
+        Box::new(LocalPaperAdapter::new(cfg_fee, RiskConfig::default())),
+    );
+    mv.connect().await.unwrap();
+
+    let feed_book = |mv: &mut MultiVenueAdapter, alias: &str, bid: f64, ask: f64, q_sz: f64| {
+        let sym = format!("BTCUSDT@{}", alias.to_uppercase());
+        let tick = Tick {
+            symbol: sym.clone(),
+            ts_ns: 1_700_000_000_000_000_000,
+            price: (bid + ask) * 0.5,
+            size: 1.0,
+            bid,
+            ask,
+            bid_size: q_sz,
+            ask_size: q_sz,
+        };
+        let ob = OrderBookSnapshot {
+            symbol: sym,
+            ts_ns: tick.ts_ns,
+            bids: vec![OrderBookLevel {
+                price: bid,
+                size: q_sz,
+            }],
+            asks: vec![OrderBookLevel {
+                price: ask,
+                size: q_sz,
+            }],
+        };
+        mv.on_market_packet(&tick, Some(&ob));
+    };
+
+    // Equal BBO (100.00 / 100.10): PassiveMakerFirst MUST post post_only bid on `rebate_ex`
+    feed_book(&mut mv, "rebate_ex", 100.00, 100.10, 5.0);
+    feed_book(&mut mv, "fee_ex", 100.00, 100.10, 5.0);
+
+    let mut smart_req =
+        OrderRequest::simple("BTCUSDT".into(), OrderSide::Buy, OrderType::Limit, 2.0);
+    smart_req.limit_price = Some(100.50);
+    smart_req.venue = Some("SMART".into());
+    smart_req.smart_routing_style = SmartRoutingStyle::PassiveMakerFirst;
+
+    let posted = mv.submit_order(&smart_req, 100.05).await.unwrap();
+    assert!(
+        posted.id.starts_with("rebate_ex::"),
+        "expected maker-rebate venue selection, got {}",
+        posted.id
+    );
+    assert!(posted.post_only);
+    assert!((posted.limit_price.unwrap() - 100.00).abs() < 1e-9);
+
+    // 1. Same-venue quote drift: market drifts up to 100.15 / 100.25 on both venues ->
+    // polling events automatically amends the resting passive bid in-place on `rebate_ex` to 100.15!
+    feed_book(&mut mv, "rebate_ex", 100.15, 100.25, 4.0);
+    feed_book(&mut mv, "fee_ex", 100.15, 100.25, 4.0);
+    let _ = mv.poll_event(Duration::ZERO).await.unwrap();
+    let rec1 = mv.reconcile().await.unwrap();
+    assert_eq!(rec1.open_orders.len(), 1);
+    assert!(rec1.open_orders[0].id.starts_with("rebate_ex::"));
+    assert!((rec1.open_orders[0].limit_price.unwrap() - 100.15).abs() < 1e-9);
+
+    // 2. Cross-venue advantage: `fee_ex` offers a cheaper passive buy touch (99.80 / 99.90) ->
+    // polling events automatically cancels on `rebate_ex` and migrates the post_only bid to `fee_ex` at 99.80!
+    feed_book(&mut mv, "fee_ex", 99.80, 99.90, 2.0);
+    let _ = mv.poll_event(Duration::ZERO).await.unwrap();
+    let rec2 = mv.reconcile().await.unwrap();
+    assert_eq!(rec2.open_orders.len(), 1);
+    let mig_ord = &rec2.open_orders[0];
+    assert!(
+        mig_ord.id.starts_with("fee_ex::"),
+        "expected cross-venue repeg to fee_ex on cheaper buy touch, got {}",
+        mig_ord.id
+    );
+    assert!((mig_ord.limit_price.unwrap() - 99.80).abs() < 1e-9);
+    mv.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn v360_paper_session_delta_gamma_auto_hedger_e2e() {
+    // Compute a +28d expiry dynamically from Utc::now() so the test stays inside (14, 45) DTE forever!
+    let exp_dt = (chrono::Utc::now() + chrono::Duration::days(28)).date_naive();
+    let exp_str = exp_dt.format("%d%b%y").to_string().to_uppercase();
+    let opt_atm = format!("BTC-{exp_str}-90000-C");
+    let opt_otm = format!("BTC-{exp_str}-95000-C");
+    let opt_atm_srv = opt_atm.clone();
+    let opt_otm_srv = opt_otm.clone();
+
+    let (dr_opt_port, _) = spawn_mock_http_server(move |_m, _path, _h, _b| {
+        (
+            200,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": [
+                    {
+                        "instrument_name": opt_atm_srv,
+                        "underlying_price": 90000.0,
+                        "bid_price": 0.065,
+                        "ask_price": 0.067,
+                        "mark_iv": 55.0,
+                        "volume": 450.0,
+                        "open_interest": 3200.0
+                    },
+                    {
+                        "instrument_name": opt_otm_srv,
+                        "underlying_price": 90000.0,
+                        "bid_price": 0.045,
+                        "ask_price": 0.047,
+                        "mark_iv": 56.0,
+                        "volume": 380.0,
+                        "open_interest": 2900.0
+                    }
+                ]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v36_paper_dg_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("main.rhai"),
+        format!(
+            r#"
+            fn on_option_chain(ctx, chain) {{
+                if ctx.store_get("sold") == "" {{
+                    ctx.market_order("{opt_otm}", -4.0);
+                    ctx.store_set("sold", "1");
+                }}
+            }}
+            "#
+        ),
+    )
+    .unwrap();
+    let proj = quantlab_runtime::StrategyProject {
+        id: "paper-dg-e2e".into(),
+        manifest: quantlab_runtime::ProjectManifest {
+            name: "paper_dg_e2e".into(),
+            language: quantlab_core::StrategyLanguage::Rhai,
+            entry_file: "main.rhai".into(),
+            description: "Paper DeltaGamma AutoHedger E2E".into(),
+            tags: vec![],
+            parameters: Default::default(),
+            default_dataset: "synth".into(),
+            resolution: quantlab_core::Resolution::Second,
+            symbol_properties: Default::default(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        },
+        files: vec![],
+        tree_hash: "h".into(),
+    };
+
+    let mgr = quantlab_engine::PaperEngineManager::new().with_loopback_overrides(true);
+    let req = quantlab_engine::PaperDeployRequest {
+        project_id: proj.id.clone(),
+        symbol: "BTC".into(),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: quantlab_engine::adapters::MarketFeedSource::SimulatedTick,
+        resolution: None,
+        tick_interval_ms: 40,
+        start_price: 90_000.0,
+        parameters: std::collections::HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 1_000_000.0,
+            margin_model: quantlab_core::MarginModel::CryptoUnifiedCrossMargin,
+            auto_hedge: quantlab_core::AutoHedgeConfig {
+                mode: quantlab_core::AutoHedgeMode::DeltaGamma,
+                hedge_symbol: "BTC".into(),
+                delta_tolerance: 5_000.0,
+                gamma_tolerance: 300.0,
+                min_hedge_interval_secs: 0,
+                ..Default::default()
+            },
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 5_000_000.0,
+            max_position_weight: 5.0,
+            ..RiskConfig::default()
+        }),
+        ibkr: quantlab_engine::IbkrConfig::default(),
+        credential_profile: None,
+        arm_live_trading: false,
+        broker_endpoint_override: None,
+        ws_endpoint_override: None,
+        cancel_on_disconnect_timeout_secs: None,
+        extra_venues: Vec::new(),
+        capture_option_chain: true,
+        option_chain_provider: Some("deribit_options".into()),
+        option_chain_interval_secs: 1,
+        option_chain_endpoint_override: Some(format!("http://127.0.0.1:{dr_opt_port}")),
+        pit_fundamentals: Vec::new(),
+        pit_earnings: Vec::new(),
+        pit_constituent_windows: std::collections::BTreeMap::new(),
+    };
+
+    let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("runtime");
+    let snap0 = mgr
+        .deploy(
+            proj,
+            proj_dir,
+            runtime_dir,
+            req,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let opt_prefix = format!("BTC-{exp_str}-");
+    let mut hedged_both = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(s) = mgr.get(&snap0.id) {
+            let has_opt_hedge = s
+                .recent_orders
+                .iter()
+                .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol.starts_with(&opt_prefix));
+            let has_spot_hedge = s
+                .recent_orders
+                .iter()
+                .any(|o| o.tag == "[AUTO_HEDGE]" && o.symbol == "BTC");
+            if has_opt_hedge && has_spot_hedge {
+                hedged_both = true;
+                assert_eq!(
+                    s.portfolio.margin_model,
+                    quantlab_core::MarginModel::CryptoUnifiedCrossMargin
+                );
+                break;
+            }
+        }
+    }
+    let _ = mgr.stop(&snap0.id).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        hedged_both,
+        "Expected live Paper session DeltaGamma AutoHedger to emit multi-leg option + BTC spot hedges"
+    );
+}
+
+#[tokio::test]
+async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_and_audits() {
+    use quantlab_core::StrategyLanguage;
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::{
+        AllocationMode, InMemorySessionJournal, MetaPortfolioComponent, MetaPortfolioSpec,
+        PaperEngineManager,
+    };
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v360_meta_dyn_{}", Uuid::new_v4()));
+    let store = StrategyProjectStore::open(&tmp_dir).unwrap();
+
+    // Sleeve 1: steady low-turnover sleeve holding cash/tiny position on BTCUSDT.
+    let p_steady = store
+        .create_project("SteadyAlpha", "steady sleeve", StrategyLanguage::Rhai, None)
+        .unwrap();
+    store
+        .write_file(
+            &p_steady.id,
+            "main.rhai",
+            r#"
+            fn on_tick(ctx, tick) {
+                if ctx.store_get("entered") == "" {
+                    ctx.market_order("BTCUSDT", 0.01);
+                    ctx.store_set("entered", "1");
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    let mut p_steady = store.get_project(&p_steady.id).unwrap();
+    p_steady.manifest.resolution = quantlab_core::Resolution::Tick;
+    let p_steady_dir = store.project_dir(&p_steady.id).unwrap();
+
+    // Sleeve 2: churning losing sleeve on ETHUSDT suffering heavy slippage so its virtual equity
+    // deterministically breaches hard_dd_pct while holding an open position that must be flattened.
+    let p_losing = store
+        .create_project("LosingChurn", "losing sleeve", StrategyLanguage::Rhai, None)
+        .unwrap();
+    store
+        .write_file(
+            &p_losing.id,
+            "main.rhai",
+            r#"
+            fn on_tick(ctx, tick) {
+                let s = ctx.store_get("step");
+                if s == "" || s == "0" {
+                    ctx.market_order("ETHUSDT", 1200.0);
+                    ctx.store_set("step", "1");
+                } else if s == "1" {
+                    ctx.market_order("ETHUSDT", -400.0);
+                    ctx.store_set("step", "2");
+                } else {
+                    ctx.market_order("ETHUSDT", 400.0);
+                    ctx.store_set("step", "1");
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    let mut p_losing = store.get_project(&p_losing.id).unwrap();
+    p_losing.manifest.resolution = quantlab_core::Resolution::Tick;
+    let p_losing_dir = store.project_dir(&p_losing.id).unwrap();
+
+    let journal = Arc::new(InMemorySessionJournal::new());
+    let mgr = PaperEngineManager::new().with_session_journal(journal.clone());
+
+    let spec = MetaPortfolioSpec {
+        id: "meta-v360-dyn".into(),
+        name: "Dynamic HRP Pod".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 100_000.0,
+        rebalance_every_steps: 2,
+        rebalance_cost_bps: 0.0,
+        dynamic_policy: quantlab_core::DynamicSleevePolicy {
+            mode: quantlab_core::DynamicAllocationMode::RollingHrp,
+            lookback_bars: 6,
+            rebalance_interval_bars: 2,
+            rebalance_interval_secs: 1,
+            kelly_fraction: 0.25,
+            soft_dd_pct: 1.5,
+            hard_dd_pct: 3.0,
+            recovery_dd_pct: Some(0.5),
+            vol_regime_filter: true,
+            stressed_vol_quantile: 0.80,
+            stressed_gross_scale: 0.60,
+        },
+        components: vec![
+            MetaPortfolioComponent {
+                project_id: p_steady.id.clone(),
+                project_name: p_steady.manifest.name.clone(),
+                symbol: "BTCUSDT".into(),
+                weight: 0.50,
+                parameters: HashMap::new(),
+            },
+            MetaPortfolioComponent {
+                project_id: p_losing.id.clone(),
+                project_name: p_losing.manifest.name.clone(),
+                symbol: "ETHUSDT".into(),
+                weight: 0.50,
+                parameters: HashMap::new(),
+            },
+        ],
+        execution: ExecutionConfig {
+            initial_cash: 100_000.0,
+            account_type: quantlab_core::AccountType::Margin,
+            max_leverage: 5.0,
+            slippage_bps: 700.0,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_qty: 5_000.0,
+            max_order_notional: 5_000_000.0,
+            max_position_weight: 5.0,
+            max_daily_loss_pct: 90.0,
+            max_daily_loss_usd: 90_000.0,
+            ..RiskConfig::default()
+        }),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: MarketFeedSource::SimulatedTick,
+        tick_interval_ms: Some(20),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+
+    let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("runtime");
+
+    let snap0 = mgr
+        .deploy_meta_portfolio(
+            spec,
+            vec![(p_steady, p_steady_dir), (p_losing, p_losing_dir)],
+            runtime_dir,
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut throttled_and_logged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(cur) = mgr.get(&snap0.id) {
+            let losing_w = cur
+                .sleeve_weights
+                .get("LosingChurn")
+                .copied()
+                .unwrap_or(0.5);
+            let steady_w = cur
+                .sleeve_weights
+                .get("SteadyAlpha")
+                .copied()
+                .unwrap_or(0.5);
+            let has_alloc_log = cur
+                .logs
+                .iter()
+                .any(|l| l.message.contains("[SLEEVE_ALLOC]") && l.message.contains("QUARANTINED"));
+            let has_flatten_order = cur
+                .recent_orders
+                .iter()
+                .any(|o| o.tag.contains("quarantine_flatten"));
+            if losing_w == 0.0 && steady_w > 0.0 && has_alloc_log && has_flatten_order {
+                throttled_and_logged = true;
+                break;
+            }
+        }
+    }
+
+    let final_snap = mgr.get(&snap0.id).ok();
+    let _ = mgr.stop(&snap0.id).await;
+    let audit_events = journal.list_audit_events(&snap0.id);
+    let has_sleeve_audit = audit_events
+        .iter()
+        .any(|(_, kind, _)| kind == "sleeve_weights_updated");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        throttled_and_logged,
+        "Expected live Meta-Portfolio DynamicSleevePolicy to quarantine losing sleeve to 0.0, log [SLEEVE_ALLOC], and flatten sleeve exposure; final weights={:?}, orders={:?}, logs={:?}",
+        final_snap.as_ref().map(|s| &s.sleeve_weights),
+        final_snap.as_ref().map(|s| s.recent_orders.iter().map(|o| (&o.symbol, o.side, o.quantity, &o.status, &o.tag, &o.reject_reason)).collect::<Vec<_>>()),
+        final_snap.as_ref().map(|s| &s.logs),
+    );
+    assert!(
+        has_sleeve_audit,
+        "Expected oms_audit_chain journal to record sleeve_weights_updated event"
+    );
 }

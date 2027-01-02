@@ -155,6 +155,7 @@ impl ExecAlgoScheduler {
             reject_reason: None,
             created_ts_ns: ts_ns,
             updated_ts_ns: ts_ns,
+            venue: spec.venue.clone(),
             tag: spec.tag.clone(),
         };
 
@@ -195,6 +196,7 @@ impl ExecAlgoScheduler {
             parent_algo_id: Some(parent_id.clone()),
             extended_hours: false,
             venue: spec.venue.clone(),
+            smart_routing_style: quantlab_core::SmartRoutingStyle::AggressiveSweep,
             tag: spec.tag.clone(),
         };
         let decision = risk.check_order_with_specs(
@@ -783,8 +785,118 @@ fn build_schedule(
             }
             (buckets, dur_ns)
         }
+        AlgoParams::ImplementationShortfall {
+            duration_secs,
+            slice_count,
+            risk_aversion,
+            temp_impact_bps,
+            volatility_ann,
+            ..
+        } => {
+            let n = (*slice_count).clamp(1, 500);
+            let dur_secs = (*duration_secs as f64).max(0.0);
+            let dur_ns = (*duration_secs as i64).max(0).saturating_mul(NS_PER_SEC);
+            let sigma_ann = volatility_ann
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(|| estimate_annualized_vol_from_history(symbol, history))
+                .clamp(1e-4, 5.0);
+            // Express both return variance and temporary impact in consistent daily time units
+            // (`T_day = 6.5h * 3600s = 23,400s`) so `kappa * dur_secs` is strictly dimensionless:
+            // `sigma_daily^2 = sigma_ann^2 / 252`, `kappa = (1 / T_day) * sqrt(lambda * sigma_daily^2 / eta_frac)`.
+            const TRADING_DAY_SECS: f64 = 6.5 * 3_600.0;
+            let sigma_daily_sq = (sigma_ann * sigma_ann) / 252.0;
+            let eta_frac = (temp_impact_bps.max(1e-4)) * 1e-4;
+            let lambda = risk_aversion.max(0.0);
+            // Almgren-Chriss urgency rate kappa = sqrt(lambda * sigma^2 / eta) in [1/sec]
+            let kappa = if lambda > 0.0 && dur_secs > 0.0 {
+                (lambda * sigma_daily_sq / eta_frac).sqrt() / TRADING_DAY_SECS
+            } else {
+                0.0
+            };
+            // Clamp dimensionless kappa * T to prevent f64::sinh overflow on extreme risk_aversion.
+            let kappa_t = (kappa * dur_secs).clamp(0.0, 50.0);
+            let step = if n > 1 {
+                dur_ns / (n - 1).max(1) as i64
+            } else {
+                0
+            };
+            let mut buckets = Vec::with_capacity(n);
+            for i in 0..n {
+                let due = if i == 0 || dur_ns == 0 {
+                    start_ts_ns
+                } else if i + 1 == n {
+                    start_ts_ns + dur_ns
+                } else {
+                    start_ts_ns + step * i as i64
+                };
+                // Remaining fraction after slice i: s_rem = 1 - (i + 1) / N in [0, 1).
+                let s_rem = 1.0 - ((i + 1) as f64 / n as f64);
+                let rem_qty = if i + 1 == n {
+                    0.0
+                } else if kappa_t < 1e-5 {
+                    // Exact L'Hopital / Taylor limit as lambda -> 0+: converges smoothly to TWAP.
+                    total_qty * s_rem
+                } else {
+                    total_qty * ((kappa_t * s_rem).sinh() / kappa_t.sinh())
+                };
+                let target_cum = (total_qty - rem_qty).clamp(0.0, total_qty);
+                buckets.push(ScheduleBucket {
+                    due_ts_ns: due,
+                    target_cum_qty: target_cum,
+                    dispatched: false,
+                });
+            }
+            if let Some(last) = buckets.last_mut() {
+                last.target_cum_qty = total_qty;
+            }
+            (buckets, dur_ns)
+        }
         AlgoParams::Pov { .. } | AlgoParams::Iceberg { .. } => (Vec::new(), 0),
     }
+}
+
+fn estimate_annualized_vol_from_history(symbol: &str, history: Option<&HistoryBuffer>) -> f64 {
+    if let Some(h) = history {
+        let bars = h.window(symbol, 64, None);
+        if bars.len() >= 4 {
+            let mut log_rets = Vec::with_capacity(bars.len() - 1);
+            let mut dt_sum_ns = 0_i64;
+            let mut dt_cnt = 0_i64;
+            for w in bars.windows(2) {
+                if w[0].close > 0.0 && w[1].close > 0.0 {
+                    log_rets.push((w[1].close / w[0].close).ln());
+                    let dt = w[1].ts_ns.saturating_sub(w[0].ts_ns);
+                    if dt > 0 {
+                        dt_sum_ns = dt_sum_ns.saturating_add(dt);
+                        dt_cnt += 1;
+                    }
+                }
+            }
+            if log_rets.len() >= 3 {
+                let mean = log_rets.iter().sum::<f64>() / log_rets.len() as f64;
+                let var = log_rets
+                    .iter()
+                    .map(|r| {
+                        let d = r - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (log_rets.len() - 1) as f64;
+                let avg_dt_secs = if dt_cnt > 0 {
+                    ((dt_sum_ns / dt_cnt) as f64 / NS_PER_SEC as f64).max(1.0)
+                } else {
+                    60.0
+                };
+                let bars_per_year =
+                    ((252.0 * 6.5 * 3600.0) / avg_dt_secs).clamp(252.0, 6_000_000.0);
+                let ann = (var * bars_per_year).sqrt();
+                if ann.is_finite() && ann > 1e-4 {
+                    return ann;
+                }
+            }
+        }
+    }
+    0.30
 }
 
 fn learn_intraday_volume_curve(
@@ -1025,6 +1137,71 @@ fn maybe_emit_child(
             };
             (q, urg, post_only, "iceberg")
         }
+        AlgoParams::ImplementationShortfall {
+            adaptive_recompute,
+            perm_impact_bps,
+            temp_impact_bps,
+            ..
+        } => {
+            let mut due_target = None;
+            let mut is_final_bucket = false;
+            let n_buckets = st.schedule.len();
+            for (idx, b) in st.schedule.iter_mut().enumerate() {
+                if !b.dispatched && ts_ns >= b.due_ts_ns {
+                    b.dispatched = true;
+                    due_target = Some(b.target_cum_qty);
+                    if idx + 1 == n_buckets {
+                        is_final_bucket = true;
+                    }
+                }
+            }
+            let base_target = due_target?;
+            let arrival = st.order.arrival_mid_price;
+            let dir = match side {
+                OrderSide::Buy => 1.0,
+                OrderSide::Sell => -1.0,
+            };
+            let signed_drift = if arrival > 0.0 && mid > 0.0 {
+                dir * ((mid - arrival) / arrival)
+            } else {
+                0.0
+            };
+            let (target_cum, urg, post_only_flag, lbl) = if is_final_bucket {
+                (total, ChildUrgency::MidpointOrTouchPeg, false, "is-final")
+            } else if adaptive_recompute {
+                // Incorporate permanent-to-temporary impact ratio and real-time adverse/favorable drift.
+                let perm_tilt =
+                    (perm_impact_bps.max(0.0) / temp_impact_bps.max(1.0)).clamp(0.0, 0.5);
+                let drift_scale = (signed_drift * 40.0 + perm_tilt * 0.05).clamp(-0.25, 0.45);
+                let base_inc = (base_target - filled).max(0.0);
+                let tilted_target = (filled + base_inc * (1.0 + drift_scale)).clamp(0.0, total);
+                let toxic = micro.is_some_and(|m| m.vpin > 0.65);
+                if signed_drift > 0.0015 || toxic {
+                    st.last_urgency_override = Some(ChildUrgency::AggressiveCrossOnLag);
+                    (
+                        tilted_target,
+                        ChildUrgency::AggressiveCrossOnLag,
+                        false,
+                        "is-accel",
+                    )
+                } else if signed_drift < -0.0015 {
+                    st.last_urgency_override = Some(ChildUrgency::PassivePostOnly);
+                    (
+                        tilted_target,
+                        ChildUrgency::PassivePostOnly,
+                        true,
+                        "is-passive",
+                    )
+                } else {
+                    st.last_urgency_override = None;
+                    (tilted_target, ChildUrgency::MidpointOrTouchPeg, false, "is")
+                }
+            } else {
+                (base_target, ChildUrgency::MidpointOrTouchPeg, false, "is")
+            };
+            let q = (target_cum - filled).max(0.0).min(remaining);
+            (q, urg, post_only_flag, lbl)
+        }
     };
 
     // Tier-2 Child Quantization against SymbolProperties (`lot_size`, `tick_size`, `min_notional`).
@@ -1063,6 +1240,7 @@ fn maybe_emit_child(
     req.limit_price = limit_px;
     req.post_only = post_only && limit_px.is_some();
     req.parent_algo_id = Some(parent_id.clone());
+    req.venue = st.order.venue.clone();
     req.tag = format_algo_tag(&parent_id, &st.order.tag, label);
     st.order.updated_ts_ns = ts_ns;
     Some(req)
@@ -1514,5 +1692,201 @@ mod tests {
             s.get("small-twap").unwrap().status,
             ParentAlgoStatus::RiskHalted
         );
+    }
+
+    #[test]
+    fn almgren_chriss_is_front_loads_monotonically_converges_to_twap_and_adapts_on_drift() {
+        let risk = RiskGate::new(
+            RiskConfig {
+                max_order_notional: 5_000_000.0,
+                max_position_weight: 1.0,
+                max_orders_per_sec: 1_000,
+                max_orders_per_min: 10_000,
+                ..RiskConfig::default()
+            },
+            1_000_000.0,
+        );
+        let pf = test_portfolio(1_000_000.0);
+        let cfg = ExecutionConfig::default();
+        let specs = test_specs();
+
+        let first_slice_qty =
+            |lambda: f64, vol: Option<f64>, hist: Option<&HistoryBuffer>| -> f64 {
+                let mut s = ExecAlgoScheduler::new();
+                let (_p, children, warn) = s.submit(
+                    AlgoOrderSpec {
+                        parent_id: None,
+                        symbol: "AAPL".into(),
+                        side: OrderSide::Buy,
+                        total_quantity: 1_000.0,
+                        limit_price: None,
+                        params: AlgoParams::ImplementationShortfall {
+                            duration_secs: 14_400,
+                            slice_count: 5,
+                            risk_aversion: lambda,
+                            temp_impact_bps: 10.0,
+                            perm_impact_bps: 2.0,
+                            volatility_ann: vol,
+                            adaptive_recompute: false,
+                        },
+                        seed: Some(7),
+                        venue: None,
+                        tag: "ac-is".into(),
+                    },
+                    0,
+                    100.0,
+                    Some((99.98, 100.02)),
+                    &pf,
+                    &risk,
+                    &cfg,
+                    &specs,
+                    ExecutionVenue::LocalPaper,
+                    hist,
+                    &[],
+                );
+                assert!(warn.is_none(), "unexpected warning: {warn:?}");
+                assert_eq!(children.len(), 1);
+                children[0].quantity
+            };
+
+        // 1. As risk_aversion -> 0+, Almgren-Chriss schedule converges smoothly to uniform TWAP (1000 / 5 = 200).
+        let q_twap_limit = first_slice_qty(1e-12, Some(0.30), None);
+        assert!(
+            (q_twap_limit - 200.0).abs() <= 1.0,
+            "expected TWAP limit ~200 shares as lambda -> 0+, got {q_twap_limit}"
+        );
+
+        // 2. Increasing risk_aversion (lambda) front-loads execution monotonically.
+        let q_low_ra = first_slice_qty(0.5, Some(0.35), None);
+        let q_mid_ra = first_slice_qty(5.0, Some(0.35), None);
+        let q_high_ra = first_slice_qty(50.0, Some(0.35), None);
+        assert!(
+            q_low_ra > q_twap_limit && q_mid_ra > q_low_ra && q_high_ra > q_mid_ra,
+            "expected monotonic front-loading vs lambda: twap={q_twap_limit}, low={q_low_ra}, mid={q_mid_ra}, high={q_high_ra}"
+        );
+
+        // 3. Increasing annualized volatility (sigma) front-loads execution monotonically.
+        let q_low_vol = first_slice_qty(5.0, Some(0.15), None);
+        let q_high_vol = first_slice_qty(5.0, Some(0.80), None);
+        assert!(
+            q_high_vol > q_low_vol,
+            "expected higher vol to front-load initial slice: low_vol={q_low_vol}, high_vol={q_high_vol}"
+        );
+
+        // 4. Auto-estimate volatility from HistoryBuffer when volatility_ann is None.
+        let mut hist = HistoryBuffer::new(128);
+        for i in 0..40 {
+            let osc = if i % 2 == 0 { 1.04 } else { 0.96 };
+            let px = 100.0 * osc;
+            hist.push_event(&quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+                symbol: "AAPL".into(),
+                ts_ns: i * 86_400 * NS_PER_SEC,
+                open: px,
+                high: px * 1.01,
+                low: px * 0.99,
+                close: px,
+                volume: 100_000.0,
+            }));
+        }
+        let q_hist_vol = first_slice_qty(5.0, None, Some(&hist));
+        assert!(
+            q_hist_vol > q_low_vol,
+            "high-vol HistoryBuffer auto-estimate ({q_hist_vol}) should front-load above 15% vol ({q_low_vol})"
+        );
+
+        // 5. Adaptive recompute tilts slice aggressiveness on adverse vs favorable price drift.
+        let run_second_slice = |second_px: f64| -> OrderRequest {
+            let mut s = ExecAlgoScheduler::new();
+            let (p, c0, _) = s.submit(
+                AlgoOrderSpec {
+                    parent_id: Some("is-adapt".into()),
+                    symbol: "AAPL".into(),
+                    side: OrderSide::Buy,
+                    total_quantity: 1_000.0,
+                    limit_price: None,
+                    params: AlgoParams::ImplementationShortfall {
+                        duration_secs: 400,
+                        slice_count: 4,
+                        risk_aversion: 2.0,
+                        temp_impact_bps: 10.0,
+                        perm_impact_bps: 3.0,
+                        volatility_ann: Some(0.30),
+                        adaptive_recompute: true,
+                    },
+                    seed: Some(11),
+                    venue: Some("alpaca".into()),
+                    tag: "adapt".into(),
+                },
+                0,
+                100.0,
+                Some((99.95, 100.05)),
+                &pf,
+                &risk,
+                &cfg,
+                &specs,
+                ExecutionVenue::LocalPaper,
+                None,
+                &[],
+            );
+            assert_eq!(c0[0].venue.as_deref(), Some("alpaca"));
+            s.register_child_order(&p.parent_id, "c-0");
+            s.on_child_fill("c-0", Some(&p.parent_id), c0[0].quantity, 100.0, 0.0, 1_000);
+            let mut filled_ord = Order {
+                id: "c-0".into(),
+                client_order_id: String::new(),
+                symbol: "AAPL".into(),
+                side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: c0[0].quantity,
+                filled_qty: c0[0].quantity,
+                avg_fill_price: 100.0,
+                limit_price: Some(100.0),
+                stop_price: None,
+                trailing_amount: None,
+                trailing_pct: None,
+                take_profit: None,
+                stop_loss: None,
+                oco_group: None,
+                time_in_force: TimeInForce::Gtc,
+                post_only: false,
+                queue_ahead_qty: 0.0,
+                effective_ts_ns: 0,
+                pending_cancel_ts_ns: None,
+                parent_algo_id: Some(p.parent_id.clone()),
+                extended_hours: false,
+                status: OrderStatus::Filled,
+                fee: 0.0,
+                slippage: 0.0,
+                created_ts_ns: 0,
+                updated_ts_ns: 1_000,
+                reject_reason: None,
+                tag: String::new(),
+            };
+            filled_ord.status = OrderStatus::Filled;
+            s.on_child_order_update(&filled_ord, 1_000);
+            let (emitted, _) = s.on_market_event(
+                140 * NS_PER_SEC,
+                "AAPL",
+                second_px,
+                Some((second_px - 0.05, second_px + 0.05)),
+                5_000.0,
+                None,
+                &risk,
+                &specs,
+            );
+            assert_eq!(emitted.len(), 1);
+            emitted[0].1.clone()
+        };
+
+        let adverse_slice = run_second_slice(101.0); // +1% adverse drift for a buyer
+        let favorable_slice = run_second_slice(99.0); // -1% favorable drift for a buyer
+        assert!(
+            adverse_slice.quantity > favorable_slice.quantity,
+            "adverse drift should accelerate slice qty ({}) vs favorable drift ({})",
+            adverse_slice.quantity,
+            favorable_slice.quantity
+        );
+        assert!(!adverse_slice.post_only);
+        assert!(favorable_slice.post_only);
     }
 }

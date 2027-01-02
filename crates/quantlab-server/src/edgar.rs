@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::http_client::http_get_public_bytes_with_headers;
 
-const DEFAULT_SEC_USER_AGENT: &str = "QuantLab/3.5.0 (local-research-workstation@quantlab.local)";
+const DEFAULT_SEC_USER_AGENT: &str = "QuantLab/3.6.0 (local-research-workstation@quantlab.local)";
 const SEC_MIN_INTERVAL_MS: u64 = 125; // <= 8 req/sec compliant with SEC fair-access policy
 
 async fn pace_sec_request() {

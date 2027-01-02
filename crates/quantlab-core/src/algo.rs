@@ -120,6 +120,18 @@ pub enum AlgoParams {
         #[serde(default)]
         prefer_venue_native: bool,
     },
+    ImplementationShortfall {
+        duration_secs: u64,
+        slice_count: usize,
+        risk_aversion: f64,
+        temp_impact_bps: f64,
+        #[serde(default)]
+        perm_impact_bps: f64,
+        #[serde(default)]
+        volatility_ann: Option<f64>,
+        #[serde(default = "default_true")]
+        adaptive_recompute: bool,
+    },
 }
 
 impl AlgoParams {
@@ -129,6 +141,7 @@ impl AlgoParams {
             AlgoParams::Vwap { .. } => "vwap",
             AlgoParams::Pov { .. } => "pov",
             AlgoParams::Iceberg { .. } => "iceberg",
+            AlgoParams::ImplementationShortfall { .. } => "implementation_shortfall",
         }
     }
 }
@@ -187,6 +200,8 @@ pub struct ParentAlgoOrder {
     pub reject_reason: Option<String>,
     pub created_ts_ns: TimestampNs,
     pub updated_ts_ns: TimestampNs,
+    #[serde(default)]
+    pub venue: Option<String>,
     #[serde(default)]
     pub tag: String,
 }

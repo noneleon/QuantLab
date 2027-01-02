@@ -4,11 +4,14 @@ use hmac::{Hmac, Mac};
 use quantlab_core::{
     now_ns, Fill, Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position, TimeInForce,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::brokers::ws_order::{
+    is_loopback_http_url, is_loopback_ws_url, WsOrderChannel, WsRpcError,
+};
 use crate::brokers::{
     BrokerAccountSnapshot, BrokerAdapter, BrokerCapabilities, BrokerCredentials, BrokerEvent,
     BrokerReconciliation,
@@ -504,6 +507,7 @@ struct BinanceRestCore {
     creds: BrokerCredentials,
     base_url: String,
     ws_url: String,
+    trade_ws_url: Option<String>,
     keepalive_interval: Duration,
     arm_live_trading: bool,
     connected: bool,
@@ -517,7 +521,10 @@ struct BinanceRestCore {
     event_rx: Option<tokio::sync::mpsc::Receiver<BrokerEvent>>,
     ws_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     ws_task: Option<tokio::task::JoinHandle<()>>,
+    trade_ws_task: Option<tokio::task::JoinHandle<()>>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
+    ws_order: WsOrderChannel,
+    cancel_on_disconnect_timeout_secs: Option<u64>,
     seq: u64,
 }
 
@@ -541,6 +548,7 @@ impl BinanceRestCore {
             creds,
             base_url: base_url.trim_end_matches('/').to_string(),
             ws_url: venue.default_ws_url().trim_end_matches('/').to_string(),
+            trade_ws_url: None,
             keepalive_interval: Duration::from_secs(25 * 60),
             arm_live_trading,
             connected: false,
@@ -554,9 +562,37 @@ impl BinanceRestCore {
             event_rx: None,
             ws_stop_tx: None,
             ws_task: None,
+            trade_ws_task: None,
             keepalive_task: None,
+            ws_order: WsOrderChannel::default(),
+            cancel_on_disconnect_timeout_secs: None,
             seq: 0,
         }
+    }
+
+    fn default_trade_ws_url(&self) -> &'static str {
+        match (self.is_futures, self.venue.is_live()) {
+            (false, false) => "wss://ws-api.testnet.binance.vision/ws-api/v3",
+            (false, true) => "wss://ws-api.binance.com:443/ws-api/v3",
+            (true, false) => "wss://testnet.binancefuture.com/ws-fapi/v1",
+            (true, true) => "wss://ws-fapi.binance.com/ws-fapi/v1",
+        }
+    }
+
+    fn resolve_trade_ws_url(&self) -> Option<String> {
+        if let Some(ref explicit) = self.trade_ws_url {
+            return Some(explicit.clone());
+        }
+        if self.ws_url.contains("/ws-api") || self.ws_url.contains("/ws-fapi") {
+            return Some(self.ws_url.clone());
+        }
+        if is_loopback_http_url(&self.base_url) && !is_loopback_ws_url(&self.ws_url) {
+            return None;
+        }
+        if !is_loopback_http_url(&self.base_url) {
+            return Some(self.default_trade_ws_url().to_string());
+        }
+        None
     }
 
     fn emit_warning(&self, msg: String) {
@@ -572,9 +608,13 @@ impl BinanceRestCore {
         if let Some(h) = self.ws_task.take() {
             h.abort();
         }
+        if let Some(h) = self.trade_ws_task.take() {
+            h.abort();
+        }
         if let Some(h) = self.keepalive_task.take() {
             h.abort();
         }
+        self.ws_order.mark_disconnected("Binance WS tasks stopped");
     }
 
     fn order_path(&self) -> &'static str {
@@ -812,6 +852,148 @@ impl BinanceRestCore {
         }
     }
 
+    async fn ws_or_rest_signed(
+        &self,
+        ws_method: &str,
+        rest_method: &str,
+        rest_path: &str,
+        params: &[(String, String)],
+    ) -> Result<Value> {
+        if self.venue.is_live() && !self.arm_live_trading {
+            bail!("Live trading on {} is not armed", self.venue.label());
+        }
+        if self.ws_order.is_ready() {
+            let mut sorted: Vec<(String, String)> = params.to_vec();
+            sorted.push(("apiKey".to_string(), self.creds.api_key.clone()));
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let canonical_qs = encode_query(&sorted);
+            let sig = sign_binance_query(&canonical_qs, &self.creds.api_secret);
+            let mut ws_params = serde_json::Map::with_capacity(sorted.len() + 1);
+            for (k, v) in sorted {
+                ws_params.insert(k, Value::String(v));
+            }
+            ws_params.insert("signature".to_string(), Value::String(sig));
+            let req_id = self.ws_order.next_string_id("bnws");
+            let frame = json!({
+                "id": req_id,
+                "method": ws_method,
+                "params": Value::Object(ws_params),
+            });
+            match self.ws_order.request_json(req_id, frame).await {
+                Ok(val) => {
+                    return Ok(val.get("result").cloned().unwrap_or(val));
+                }
+                Err(WsRpcError::Rejected(msg)) => bail!("{msg}"),
+                Err(WsRpcError::Transport(_)) => {
+                    self.ws_order.record_rest_fallback();
+                }
+            }
+        }
+        self.signed_request(rest_method, rest_path, params).await
+    }
+
+    fn spawn_trade_ws_api(&mut self, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+        let Some(trade_url) = self.resolve_trade_ws_url() else {
+            return;
+        };
+        let ws_order = self.ws_order.clone();
+        let dms_secs = self.cancel_on_disconnect_timeout_secs;
+        let is_futures = self.is_futures;
+        let api_key = self.creds.api_key.clone();
+        let api_secret = self.creds.api_secret.clone();
+        self.trade_ws_task = Some(tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&trade_url).await {
+                    backoff = Duration::from_millis(250);
+                    let (mut write, mut read) = ws_stream.split();
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(256);
+                    ws_order.attach_outbound(out_tx);
+                    ws_order.mark_ready();
+                    if let Some(secs) = dms_secs.filter(|&s| s > 0) {
+                        let ts_str = timestamp_ms().to_string();
+                        let cd_ms = (secs.saturating_mul(1_000)).to_string();
+                        let qs = encode_query(&[
+                            ("apiKey".to_string(), api_key.clone()),
+                            ("countdownTime".to_string(), cd_ms.clone()),
+                            ("timestamp".to_string(), ts_str.clone()),
+                        ]);
+                        let sig = sign_binance_query(&qs, &api_secret);
+                        let dms_frame = json!({
+                            "id": "bn-dms-init",
+                            "method": if is_futures { "order.countdownCancelAll" } else { "session.cancelOnDisconnect" },
+                            "params": {
+                                "apiKey": api_key,
+                                "countdownTime": cd_ms,
+                                "timestamp": ts_str,
+                                "signature": sig,
+                            }
+                        });
+                        let _ = write
+                            .send(Message::Text(dms_frame.to_string().into()))
+                            .await;
+                        ws_order.set_dms_armed(true);
+                    }
+                    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                    ping_iv.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    ws_order.mark_disconnected("Binance WS-API stopped");
+                                    return;
+                                }
+                            }
+                            _ = ping_iv.tick() => {
+                                if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(out_txt) = out_rx.recv() => {
+                                if write.send(Message::Text(out_txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            msg = read.next() => {
+                                match msg {
+                                    Some(Ok(Message::Text(txt))) => {
+                                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                            if val.get("id").and_then(|x| x.as_str()) == Some("bn-dms-init") {
+                                                ws_order.set_dms_armed(true);
+                                                continue;
+                                            }
+                                            let _ = ws_order.try_resolve_response(&val);
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    ws_order.mark_disconnected("Binance WS-API closed");
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }));
+    }
+
     fn spawn_user_stream_and_keepalive(&mut self) {
         self.stop_background_tasks();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<BrokerEvent>(256);
@@ -819,10 +1001,14 @@ impl BinanceRestCore {
         self.event_tx = Some(ev_tx.clone());
         self.event_rx = Some(ev_rx);
         self.ws_stop_tx = Some(stop_tx);
+        self.spawn_trade_ws_api(stop_rx.clone());
 
         let Some(listen_key) = self.listen_key.clone() else {
             return;
         };
+        if is_loopback_http_url(&self.base_url) && !is_loopback_ws_url(&self.ws_url) {
+            return;
+        }
 
         // 1. Background PUT listenKey keepalive task (25-minute default)
         let ka_base = self.base_url.clone();
@@ -1207,7 +1393,7 @@ impl BinanceRestCore {
             .unwrap_or_else(|| format!("ql-{}-{}", timestamp_ms(), self.seq));
         let params = build_binance_order_params(req, self.is_futures, timestamp_ms(), &cid);
         let val = self
-            .signed_request("POST", self.order_path(), &params)
+            .ws_or_rest_signed("order.place", "POST", self.order_path(), &params)
             .await?;
         let ord = self.parse_order_response(req, &cid, &val);
         if ord.status.is_open() {
@@ -1281,7 +1467,7 @@ impl BinanceRestCore {
             if let Some(px) = target_px {
                 params.push(("price".to_string(), fmt_num(px)));
             }
-            self.signed_request("PUT", "/fapi/v1/order", &params)
+            self.ws_or_rest_signed("order.modify", "PUT", "/fapi/v1/order", &params)
                 .await?
         } else {
             let mut params = build_binance_order_params(&req, false, timestamp_ms(), &cid);
@@ -1291,7 +1477,12 @@ impl BinanceRestCore {
             ));
             params.push(("cancelOrderId".to_string(), clean_id));
             let resp = self
-                .signed_request("POST", "/api/v3/order/cancelReplace", &params)
+                .ws_or_rest_signed(
+                    "order.cancelReplace",
+                    "POST",
+                    "/api/v3/order/cancelReplace",
+                    &params,
+                )
                 .await?;
             resp.get("newOrderResponse").cloned().unwrap_or(resp)
         };
@@ -1512,7 +1703,7 @@ impl BinanceRestCore {
             ("orderId".to_string(), clean_id.to_string()),
             ("timestamp".to_string(), timestamp_ms().to_string()),
         ];
-        self.signed_request("DELETE", self.order_path(), &params)
+        self.ws_or_rest_signed("order.cancel", "DELETE", self.order_path(), &params)
             .await?;
         if let Some(o) = self.open_orders.get_mut(order_id) {
             o.status = OrderStatus::Cancelled;
@@ -1736,6 +1927,20 @@ impl BinanceSpotAdapter {
         self.core.keepalive_interval = interval.max(Duration::from_millis(50));
         self
     }
+
+    pub fn with_trade_ws_url(mut self, trade_ws_url: String) -> Self {
+        self.core.trade_ws_url = Some(trade_ws_url.trim_end_matches('/').to_string());
+        self
+    }
+
+    pub fn with_cancel_on_disconnect(mut self, timeout_secs: Option<u64>) -> Self {
+        self.core.cancel_on_disconnect_timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn ws_order_channel(&self) -> &WsOrderChannel {
+        &self.core.ws_order
+    }
 }
 
 #[async_trait]
@@ -1817,6 +2022,15 @@ impl BrokerAdapter for BinanceSpotAdapter {
     fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
         self.core.restore_deferred_brackets(brackets)
     }
+    fn order_transport_mode(&self) -> &'static str {
+        self.core.ws_order.order_transport_mode()
+    }
+    fn ws_order_rtt_us(&self) -> f64 {
+        self.core.ws_order.ewma_rtt_us()
+    }
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        self.core.cancel_on_disconnect_timeout_secs = timeout_secs;
+    }
 }
 
 pub struct BinanceUsdmFuturesAdapter {
@@ -1843,6 +2057,20 @@ impl BinanceUsdmFuturesAdapter {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
         self.core.keepalive_interval = interval.max(Duration::from_millis(50));
         self
+    }
+
+    pub fn with_trade_ws_url(mut self, trade_ws_url: String) -> Self {
+        self.core.trade_ws_url = Some(trade_ws_url.trim_end_matches('/').to_string());
+        self
+    }
+
+    pub fn with_cancel_on_disconnect(mut self, timeout_secs: Option<u64>) -> Self {
+        self.core.cancel_on_disconnect_timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn ws_order_channel(&self) -> &WsOrderChannel {
+        &self.core.ws_order
     }
 }
 
@@ -1924,5 +2152,14 @@ impl BrokerAdapter for BinanceUsdmFuturesAdapter {
     }
     fn restore_deferred_brackets(&mut self, brackets: &BTreeMap<String, Value>) -> Result<()> {
         self.core.restore_deferred_brackets(brackets)
+    }
+    fn order_transport_mode(&self) -> &'static str {
+        self.core.ws_order.order_transport_mode()
+    }
+    fn ws_order_rtt_us(&self) -> f64 {
+        self.core.ws_order.ewma_rtt_us()
+    }
+    fn set_cancel_on_disconnect(&mut self, timeout_secs: Option<u64>) {
+        self.core.cancel_on_disconnect_timeout_secs = timeout_secs;
     }
 }

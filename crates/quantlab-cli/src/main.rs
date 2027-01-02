@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 #[command(
     name = "quantlab",
     version,
-    about = "QuantLab v3.5.0 headless quantitative trading CLI"
+    about = "QuantLab v3.6.0 headless quantitative trading CLI"
 )]
 struct Cli {
     /// Repository root containing `strategies/` and `runtime/`.
@@ -230,11 +230,25 @@ enum BacktestAction {
         #[arg(long)]
         max_drawdown: Option<f64>,
     },
+    /// Evaluate strategy AUM Capacity Decay frontier ($100k -> $100M) on a stored backtest run.
+    Capacity {
+        /// Stored backtest run ID on the QuantLab daemon.
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = 100_000.0)]
+        min_aum_usd: f64,
+        #[arg(long, default_value_t = 100_000_000.0)]
+        max_aum_usd: f64,
+        #[arg(long, default_value_t = 13)]
+        steps: usize,
+        #[arg(long, default_value_t = 0.10)]
+        impact_coeff: f64,
+    },
 }
 
 #[derive(Subcommand)]
 enum OptimizeAction {
-    /// Run a Rayon parallel parameter optimization from a TOML config file.
+    /// Run a Rayon parallel parameter optimization (including NSGA-II Pareto) from a TOML config file.
     Run {
         #[arg(long)]
         project: String,
@@ -242,6 +256,12 @@ enum OptimizeAction {
         dataset: String,
         #[arg(long)]
         config: PathBuf,
+        /// Optional optimization method override (`grid`, `random`, `latin_hypercube`, `bayesian_tpe`, `nsga2`).
+        #[arg(long)]
+        method: Option<String>,
+        /// Optional secondary objective for `nsga2` multi-objective Pareto optimization (e.g. `max_drawdown_pct`).
+        #[arg(long)]
+        secondary_objective: Option<String>,
     },
 }
 
@@ -1002,12 +1022,52 @@ async fn run() -> Result<()> {
                     std::process::exit(2);
                 }
             }
+            BacktestAction::Capacity {
+                id,
+                min_aum_usd,
+                max_aum_usd,
+                steps,
+                impact_coeff,
+            } => {
+                let path = format!("/api/backtests/{id}/capacity-curve");
+                let resp = daemon_request(
+                    &cli.server_url,
+                    &data_dir,
+                    Method::POST,
+                    &path,
+                    Some(json!({
+                        "min_aum_usd": min_aum_usd,
+                        "max_aum_usd": max_aum_usd,
+                        "steps": steps,
+                        "impact_coeff": impact_coeff,
+                    })),
+                )
+                .await?;
+                let hl = resp["capacity_half_life_aum_usd"]
+                    .as_f64()
+                    .map(|v| format!("${v:.0}"))
+                    .unwrap_or_else(|| "unbounded".into());
+                let be = resp["breakeven_aum_usd"]
+                    .as_f64()
+                    .map(|v| format!("${v:.0}"))
+                    .unwrap_or_else(|| "unbounded".into());
+                emit_output(
+                    cli.json,
+                    &resp,
+                    format!(
+                        "Capacity Frontier {id} | Base Sharpe: {:.2} | Half-Life AUM: {hl} | Breakeven AUM: {be}",
+                        resp["base_sharpe_ratio"].as_f64().unwrap_or(0.0)
+                    ),
+                );
+            }
         },
         Commands::Optimize { action } => match action {
             OptimizeAction::Run {
                 project,
                 dataset,
                 config,
+                method,
+                secondary_objective,
             } => {
                 let raw = fs::read_to_string(&config)
                     .with_context(|| format!("read optimize config {}", config.display()))?;
@@ -1015,6 +1075,16 @@ async fn run() -> Result<()> {
                     toml::from_str(&raw).context("parse optimize TOML config")?;
                 req.project_id = project.clone();
                 req.dataset = dataset.clone();
+                if let Some(m) = method {
+                    req.method = serde_json::from_value(json!(m.trim().to_lowercase()))
+                        .with_context(|| format!("invalid --method '{m}'"))?;
+                }
+                if let Some(sec) = secondary_objective {
+                    let trimmed = sec.trim().to_string();
+                    if !trimmed.is_empty() {
+                        req.secondary_objective = Some(trimmed);
+                    }
+                }
                 let store = StrategyProjectStore::open(&repo_root)?;
                 let proj = store.get_project(&project)?;
                 let proj_dir = store.project_dir(&project)?;
@@ -1025,10 +1095,11 @@ async fn run() -> Result<()> {
                     cli.json,
                     &json!(res),
                     format!(
-                        "Optimized {} ({:?}, {} trials, DSR={:.1}%) in {:.1}ms",
+                        "Optimized {} ({:?}, {} trials, Pareto={}, DSR={:.1}%) in {:.1}ms",
                         res.project_name,
                         res.method,
                         res.trial_count,
+                        res.pareto_frontier.len(),
                         res.deflated_sharpe_ratio * 100.0,
                         res.elapsed_ms
                     ),
