@@ -119,7 +119,7 @@ class PositionView:
         return self.invested
 
     @property
-    def Quantity(self) -> bool | float:
+    def Quantity(self) -> float:
         return self.quantity
 
     @property
