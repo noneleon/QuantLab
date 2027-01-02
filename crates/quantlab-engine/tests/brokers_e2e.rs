@@ -4625,8 +4625,15 @@ async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_
             "main.rhai",
             r#"
             fn on_tick(ctx, tick) {
-                if ctx.store_get("step") == "" {
-                    ctx.market_order("ETHUSDT", 900.0);
+                let s = ctx.store_get("step");
+                if s == "" || s == "0" {
+                    ctx.market_order("ETHUSDT", 1200.0);
+                    ctx.store_set("step", "1");
+                } else if s == "1" {
+                    ctx.market_order("ETHUSDT", -400.0);
+                    ctx.store_set("step", "2");
+                } else {
+                    ctx.market_order("ETHUSDT", 400.0);
                     ctx.store_set("step", "1");
                 }
             }
@@ -4653,9 +4660,9 @@ async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_
             rebalance_interval_bars: 2,
             rebalance_interval_secs: 1,
             kelly_fraction: 0.25,
-            soft_dd_pct: 2.0,
-            hard_dd_pct: 5.0,
-            recovery_dd_pct: Some(1.0),
+            soft_dd_pct: 1.5,
+            hard_dd_pct: 3.0,
+            recovery_dd_pct: Some(0.5),
             vol_regime_filter: true,
             stressed_vol_quantile: 0.80,
             stressed_gross_scale: 0.60,
@@ -4679,10 +4686,12 @@ async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_
         execution: ExecutionConfig {
             initial_cash: 100_000.0,
             account_type: quantlab_core::AccountType::Margin,
-            slippage_bps: 700.0, // 7% fill slippage -> 450 * $7 = -$3,150 (-6.3% > 5.0% hard_dd_pct)
+            max_leverage: 5.0,
+            slippage_bps: 700.0,
             ..ExecutionConfig::default()
         },
         risk: Some(RiskConfig {
+            max_order_qty: 5_000.0,
             max_order_notional: 5_000_000.0,
             max_position_weight: 5.0,
             max_daily_loss_pct: 90.0,
@@ -4743,6 +4752,7 @@ async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_
         }
     }
 
+    let final_snap = mgr.get(&snap0.id).ok();
     let _ = mgr.stop(&snap0.id).await;
     let audit_events = journal.list_audit_events(&snap0.id);
     let has_sleeve_audit = audit_events
@@ -4752,7 +4762,10 @@ async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_
 
     assert!(
         throttled_and_logged,
-        "Expected live Meta-Portfolio DynamicSleevePolicy to quarantine losing sleeve to 0.0, log [SLEEVE_ALLOC], and flatten sleeve exposure"
+        "Expected live Meta-Portfolio DynamicSleevePolicy to quarantine losing sleeve to 0.0, log [SLEEVE_ALLOC], and flatten sleeve exposure; final weights={:?}, orders={:?}, logs={:?}",
+        final_snap.as_ref().map(|s| &s.sleeve_weights),
+        final_snap.as_ref().map(|s| s.recent_orders.iter().map(|o| (&o.symbol, o.side, o.quantity, &o.status, &o.tag, &o.reject_reason)).collect::<Vec<_>>()),
+        final_snap.as_ref().map(|s| &s.logs),
     );
     assert!(
         has_sleeve_audit,

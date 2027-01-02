@@ -608,12 +608,24 @@ pub fn evaluate_dynamic_sleeve_weights(
             match policy.mode {
                 DynamicAllocationMode::Static => norm_base,
                 DynamicAllocationMode::RollingInverseVol => {
-                    let inv: Vec<f64> = tails
+                    let vars: Vec<f64> = tails
                         .iter()
                         .map(|r| {
                             let m = r.iter().sum::<f64>() / r.len() as f64;
-                            let v = r.iter().map(|x| (x - m).powi(2)).sum::<f64>() / r.len() as f64;
-                            1.0 / v.sqrt().max(1e-6)
+                            r.iter().map(|x| (x - m).powi(2)).sum::<f64>() / r.len() as f64
+                        })
+                        .collect();
+                    let pos_vars: Vec<f64> = vars.iter().copied().filter(|&v| v > 1e-12).collect();
+                    let neutral_var = if pos_vars.is_empty() {
+                        1e-6
+                    } else {
+                        pos_vars.iter().sum::<f64>() / pos_vars.len() as f64
+                    };
+                    let inv: Vec<f64> = vars
+                        .into_iter()
+                        .map(|v| {
+                            let eff_v = if v <= 1e-12 { neutral_var } else { v };
+                            1.0 / eff_v.sqrt().max(1e-6)
                         })
                         .collect();
                     let s: f64 = inv.iter().sum();
@@ -629,7 +641,19 @@ pub fn evaluate_dynamic_sleeve_weights(
                             corr[j][i] = c;
                         }
                     }
-                    let (_, cov) = build_shrunk_covariance(&tails);
+                    let (_, mut cov) = build_shrunk_covariance(&tails);
+                    let pos_diag: Vec<f64> =
+                        (0..n).map(|i| cov[(i, i)]).filter(|&v| v > 1e-11).collect();
+                    let neutral_diag = if pos_diag.is_empty() {
+                        1e-6
+                    } else {
+                        pos_diag.iter().sum::<f64>() / pos_diag.len() as f64
+                    };
+                    for i in 0..n {
+                        if cov[(i, i)] <= 1e-11 {
+                            cov[(i, i)] = neutral_diag;
+                        }
+                    }
                     solve_hrp(&corr, &cov, lo, hi)
                 }
                 DynamicAllocationMode::FractionalKelly => {
