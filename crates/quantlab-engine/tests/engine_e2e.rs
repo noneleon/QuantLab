@@ -297,6 +297,7 @@ fn bracket_oco_consolidator_and_portfolio_combiner_work() {
             rebalance_every_steps: 0,
             rebalance_cost_bps: 5.0,
             risk_free_rate_ann: 0.0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -443,6 +444,7 @@ fn parallel_grid_optimization_runs_all_trials() {
         base_parameters: HashMap::from([("symbol".into(), json!("SPY"))]),
         execution: ExecutionConfig::default(),
         risk: Some(RiskConfig::default()),
+        ..Default::default()
     };
 
     let res = run_optimization(&proj, &proj_dir, &runtime_dir, &info, &events, &opt_req).unwrap();
@@ -3217,6 +3219,7 @@ class SmaCrossPoolTest(QCAlgorithm):
         base_parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
         risk: None,
+        ..Default::default()
     };
     let opt_res = run_optimization(
         &project,
@@ -4477,5 +4480,234 @@ fn v360_auto_hedger_delta_gamma_and_unified_portfolio_margin_backtest_e2e() {
         rec_basis_uta.metrics.initial_margin_req,
         rec_basis_regt.metrics.initial_margin_req
     );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v360_short_borrow_bps_accrual_tax_aware_basket_and_nsga2_pareto_e2e() {
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v360_p3_{}", uuid::Uuid::new_v4()));
+    let store = StrategyProjectStore::open(&tmp_dir).unwrap();
+    let runtime_dir = repo_root().join("runtime");
+
+    // 1. Backtest short-borrow accrual via default_short_borrow_bps_ann + Rhai tax-aware optimize_equity_basket.
+    let proj_borrow = store
+        .create_project(
+            "ShortBorrowTaxBasket",
+            "v3.6 borrow + tax basket",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let proj_borrow_dir = store.project_dir(&proj_borrow.id).unwrap();
+    std::fs::write(
+        proj_borrow_dir.join("main.rhai"),
+        r#"
+        fn on_bar(ctx, bar) {
+            if bar.symbol == "AAPL" && ctx.store_get("init") == "" {
+                // Establish short HTB position + long position to exercise tax_lot_summaries & borrow carry
+                ctx.market_order("HTB", -100.0);
+                ctx.market_order("AAPL", 100.0);
+                ctx.store_set("init", "1");
+            } else if bar.symbol == "AAPL" && ctx.store_get("rebal") == "" && bar.close < 92.0 {
+                let alphas = #{ "AAPL": 0.5, "HTB": -0.4 };
+                let opts = #{
+                    "tax_aware": true,
+                    "impact_coeff": 0.10,
+                    "default_borrow_rate_bps": 1200.0,
+                    "max_weight": 0.80
+                };
+                let w = ctx.optimize_equity_basket(alphas, "dollar_neutral_long_short", 2.0, opts);
+                if w.len() > 0 {
+                    ctx.store_set("rebal", "1");
+                }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+
+    let day_ns = 86_400_000_000_000_i64;
+    let base_ts = 1_760_000_000_000_000_000_i64;
+    let mut events = Vec::new();
+    for d in 0..12 {
+        let ts = base_ts + d * day_ns;
+        let aapl_px = if d < 6 { 100.0 } else { 90.0 };
+        events.push(quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "AAPL".into(),
+            ts_ns: ts,
+            open: aapl_px,
+            high: aapl_px + 1.0,
+            low: aapl_px - 1.0,
+            close: aapl_px,
+            volume: 100_000.0,
+        }));
+        events.push(quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+            symbol: "HTB".into(),
+            ts_ns: ts,
+            open: 150.0,
+            high: 151.0,
+            low: 149.0,
+            close: 150.0,
+            volume: 80_000.0,
+        }));
+    }
+    let ds = quantlab_data::DatasetInfo {
+        id: "ds-borrow-v36".into(),
+        name: "ds-borrow-v36".into(),
+        symbols: vec!["AAPL".into(), "HTB".into()],
+        resolution: Resolution::Daily,
+        row_count: events.len(),
+        ..Default::default()
+    };
+    let bt_req = BacktestRequest {
+        run_id: None,
+        project_id: proj_borrow.id.clone(),
+        dataset: ds.name.clone(),
+        parameters: HashMap::new(),
+        execution: ExecutionConfig {
+            initial_cash: 100_000.0,
+            account_type: quantlab_core::AccountType::Margin,
+            default_short_borrow_bps_ann: 1_825.0, // 18.25% APR
+            tax_lot_method: quantlab_core::TaxLotMethod::Hifo,
+            enable_wash_sale_tracking: true,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 500_000.0,
+            max_position_weight: 2.0,
+            ..RiskConfig::default()
+        }),
+        benchmark_symbol: None,
+        auxiliary_datasets: Vec::new(),
+    };
+    let mut obj_store = HashMap::new();
+    let rec = run_backtest(
+        None,
+        &proj_borrow,
+        &proj_borrow_dir,
+        &runtime_dir,
+        &ds,
+        &events,
+        &bt_req,
+        &mut obj_store,
+        None,
+    )
+    .unwrap();
+    assert!(
+        rec.metrics.total_carry_cost > 50.0,
+        "Expected multi-day short equity borrow fee accrual from default_short_borrow_bps_ann, got {}",
+        rec.metrics.total_carry_cost
+    );
+    assert_eq!(
+        obj_store.get("rebal").map(String::as_str),
+        Some("1"),
+        "Expected Rhai tax-aware optimize_equity_basket overload to execute cleanly"
+    );
+
+    // 2. Multi-objective NSGA-II optimization balancing total_return_pct vs max_drawdown_pct
+    //    via leverage parameter `lev` (higher lev => higher return AND deeper drawdown!).
+    let proj_nsga = store
+        .create_project(
+            "Nsga2LeverageTradeoff",
+            "v3.6 nsga2",
+            StrategyLanguage::Rhai,
+            None,
+        )
+        .unwrap();
+    let proj_nsga_dir = store.project_dir(&proj_nsga.id).unwrap();
+    std::fs::write(
+        proj_nsga_dir.join("main.rhai"),
+        r#"
+        fn on_bar(ctx, bar) {
+            if ctx.store_get("done") == "" {
+                let lev = ctx.param_float("lev", 0.2);
+                ctx.set_holdings("SPY", lev);
+                ctx.store_set("done", "1");
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let spy_prices = [100.0, 106.0, 94.0, 109.0, 96.0, 115.0, 102.0, 125.0];
+    let spy_events: Vec<quantlab_core::MarketEvent> = spy_prices
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            quantlab_core::MarketEvent::Bar(quantlab_core::Bar {
+                symbol: "SPY".into(),
+                ts_ns: base_ts + (i as i64) * day_ns,
+                open: p,
+                high: p * 1.01,
+                low: p * 0.99,
+                close: p,
+                volume: 500_000.0,
+            })
+        })
+        .collect();
+    let spy_ds = quantlab_data::DatasetInfo {
+        id: "spy-nsga2".into(),
+        name: "spy-nsga2".into(),
+        symbols: vec!["SPY".into()],
+        resolution: Resolution::Daily,
+        row_count: spy_events.len(),
+        ..Default::default()
+    };
+    let opt_req = OptimizationRequest {
+        project_id: proj_nsga.id.clone(),
+        dataset: spy_ds.name.clone(),
+        method: OptimizationMethod::Nsga2,
+        param_ranges: vec![ParamRange {
+            name: "lev".into(),
+            min: 0.10,
+            max: 1.50,
+            step: 0.20,
+            is_int: false,
+        }],
+        max_trials: 16,
+        objective: "total_return_pct".into(),
+        secondary_objective: Some("max_drawdown_pct".into()),
+        execution: ExecutionConfig {
+            initial_cash: 100_000.0,
+            account_type: quantlab_core::AccountType::Margin,
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_position_weight: 3.0,
+            max_order_notional: 500_000.0,
+            ..RiskConfig::default()
+        }),
+        ..Default::default()
+    };
+    let opt_res = run_optimization(
+        &proj_nsga,
+        &proj_nsga_dir,
+        &runtime_dir,
+        &spy_ds,
+        &spy_events,
+        &opt_req,
+    )
+    .unwrap();
+    assert!(
+        opt_res.pareto_frontier.len() >= 2,
+        "Expected NSGA-II to discover >=2 Rank-1 Pareto-optimal risk/return points, got {}",
+        opt_res.pareto_frontier.len()
+    );
+    // Verify no frontier member strictly dominates another (maximize total_return_pct, minimize max_drawdown_pct)
+    for a in &opt_res.pareto_frontier {
+        assert_eq!(a.pareto_rank, Some(1));
+        let a2 = a.secondary_objective_value.unwrap_or(0.0);
+        for b in &opt_res.pareto_frontier {
+            let b2 = b.secondary_objective_value.unwrap_or(0.0);
+            let b_dom_a = b.objective_value >= a.objective_value
+                && b2 <= a2
+                && (b.objective_value > a.objective_value || b2 < a2);
+            assert!(
+                !b_dom_a,
+                "Pareto frontier contained dominated solution: b=(ret={}, dd={}) dominated a=(ret={}, dd={})",
+                b.objective_value, b2, a.objective_value, a2
+            );
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

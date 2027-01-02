@@ -37,6 +37,8 @@ pub enum OptimizationMethod {
     Random,
     LatinHypercube,
     BayesianTpe,
+    #[serde(alias = "nsga_2", alias = "nsga-ii")]
+    Nsga2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -69,6 +71,11 @@ pub struct OptimizationRequest {
     pub max_trials: usize,
     #[serde(default = "default_objective")]
     pub objective: String,
+    /// Optional second objective for multi-objective `OptimizationMethod::Nsga2`
+    /// (e.g. `"max_drawdown_pct"`, `"turnover"`, `"cvar_99_pct"` — naturally minimized;
+    /// defaults to `"max_drawdown_pct"` when `method == Nsga2`).
+    #[serde(default)]
+    pub secondary_objective: Option<String>,
     #[serde(default)]
     pub walk_forward_split: Option<f64>,
     #[serde(default)]
@@ -95,6 +102,30 @@ pub struct OptimizationRequest {
     pub risk: Option<RiskConfig>,
 }
 
+impl Default for OptimizationRequest {
+    fn default() -> Self {
+        Self {
+            project_id: String::new(),
+            dataset: String::new(),
+            method: OptimizationMethod::Grid,
+            param_ranges: Vec::new(),
+            max_trials: default_max_trials(),
+            objective: default_objective(),
+            secondary_objective: None,
+            walk_forward_split: None,
+            walk_forward_mode: WalkForwardMode::Single,
+            walk_forward_windows: None,
+            cpcv_groups: None,
+            cpcv_test_groups: None,
+            purge_bars: None,
+            embargo_pct: None,
+            base_parameters: HashMap::new(),
+            execution: ExecutionConfig::default(),
+            risk: None,
+        }
+    }
+}
+
 fn default_max_trials() -> usize {
     36
 }
@@ -107,6 +138,12 @@ pub struct OptimizationTrial {
     pub trial_index: usize,
     pub parameters: HashMap<String, Value>,
     pub objective_value: f64,
+    #[serde(default)]
+    pub secondary_objective_value: Option<f64>,
+    #[serde(default)]
+    pub pareto_rank: Option<usize>,
+    #[serde(default)]
+    pub crowding_distance: Option<f64>,
     pub total_return_pct: f64,
     pub sharpe_ratio: f64,
     pub sortino_ratio: f64,
@@ -141,6 +178,8 @@ pub struct OptimizationResult {
     pub dataset_name: String,
     pub method: OptimizationMethod,
     pub objective: String,
+    #[serde(default)]
+    pub secondary_objective: Option<String>,
     pub elapsed_ms: f64,
     pub trial_count: usize,
     #[serde(default)]
@@ -149,6 +188,8 @@ pub struct OptimizationResult {
     pub grid_truncated: bool,
     pub created_at: String,
     pub best_trial: Option<OptimizationTrial>,
+    #[serde(default)]
+    pub pareto_frontier: Vec<OptimizationTrial>,
     pub trials: Vec<OptimizationTrial>,
     #[serde(default)]
     pub walk_forward_mode: WalkForwardMode,
@@ -439,14 +480,308 @@ fn infer_oos_warmup_events(req: &OptimizationRequest, dataset_info: &DatasetInfo
         .max(max_period.saturating_mul(sym_count))
 }
 
-fn objective_from_metrics(metrics: &BacktestMetrics, objective: &str) -> f64 {
-    match objective {
+fn is_minimization_objective(objective: &str) -> bool {
+    matches!(
+        objective.trim().to_ascii_lowercase().as_str(),
+        "max_drawdown_pct"
+            | "drawdown"
+            | "turnover"
+            | "cvar_99_pct"
+            | "cvar_95_pct"
+            | "var_99_pct"
+            | "var_95_pct"
+            | "ulcer_index"
+            | "annualized_volatility_pct"
+            | "volatility"
+            | "p99_us"
+            | "total_fees"
+            | "total_slippage"
+            | "order_to_trade_ratio"
+    )
+}
+
+fn raw_objective_from_metrics(metrics: &BacktestMetrics, p99_us: f64, objective: &str) -> f64 {
+    match objective.trim().to_ascii_lowercase().as_str() {
         "total_return_pct" => metrics.total_return_pct,
+        "cagr_pct" => metrics.cagr_pct,
+        "net_profit" => metrics.net_profit,
         "sortino_ratio" => metrics.sortino_ratio,
         "calmar_ratio" => metrics.calmar_ratio,
         "profit_factor" => metrics.profit_factor,
+        "win_rate_pct" => metrics.win_rate_pct,
+        "information_ratio" => metrics.information_ratio,
+        "max_drawdown_pct" | "drawdown" => metrics.max_drawdown_pct,
+        "turnover" => metrics.turnover,
+        "cvar_99_pct" => metrics.cvar_99_pct,
+        "cvar_95_pct" => metrics.cvar_95_pct,
+        "var_99_pct" => metrics.var_99_pct,
+        "var_95_pct" => metrics.var_95_pct,
+        "ulcer_index" => metrics.ulcer_index,
+        "annualized_volatility_pct" | "volatility" => metrics.annualized_volatility_pct,
+        "p99_us" => p99_us,
+        "total_fees" => metrics.total_fees,
+        "total_slippage" => metrics.total_slippage,
+        "order_to_trade_ratio" => metrics.order_to_trade_ratio,
         _ => metrics.sharpe_ratio,
     }
+}
+
+fn maximize_objective_score(raw_val: f64, objective: &str) -> f64 {
+    let clean = if raw_val.is_finite() { raw_val } else { -1e12 };
+    if is_minimization_objective(objective) {
+        -clean
+    } else {
+        clean
+    }
+}
+
+fn effective_secondary_objective(req: &OptimizationRequest) -> Option<String> {
+    req.secondary_objective
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (req.method == OptimizationMethod::Nsga2).then(|| "max_drawdown_pct".to_string())
+        })
+}
+
+/// Deb et al. (2002) Fast Non-Dominated Sorting on 2D maximization scores `(f1, f2)`.
+/// Returns `(fronts, ranks)` where `fronts[0]` is Rank-1 Pareto optimal indices and `ranks[i]` is 1-indexed.
+pub fn fast_non_dominated_sort(scores: &[(f64, f64)]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let n = scores.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let dominates = |a: (f64, f64), b: (f64, f64)| -> bool {
+        a.0 >= b.0 - 1e-12 && a.1 >= b.1 - 1e-12 && (a.0 > b.0 + 1e-12 || a.1 > b.1 + 1e-12)
+    };
+    let mut dominated_list: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dom_count = vec![0usize; n];
+    let mut ranks = vec![0usize; n];
+    let mut front_0 = Vec::new();
+
+    for p in 0..n {
+        for q in 0..n {
+            if p == q {
+                continue;
+            }
+            if dominates(scores[p], scores[q]) {
+                dominated_list[p].push(q);
+            } else if dominates(scores[q], scores[p]) {
+                dom_count[p] += 1;
+            }
+        }
+        if dom_count[p] == 0 {
+            ranks[p] = 1;
+            front_0.push(p);
+        }
+    }
+
+    let mut fronts = Vec::new();
+    let mut cur_front = front_0;
+    let mut r = 1usize;
+    while !cur_front.is_empty() {
+        let mut next_front = Vec::new();
+        for &p in &cur_front {
+            for &q in &dominated_list[p] {
+                dom_count[q] = dom_count[q].saturating_sub(1);
+                if dom_count[q] == 0 && ranks[q] == 0 {
+                    ranks[q] = r + 1;
+                    next_front.push(q);
+                }
+            }
+        }
+        fronts.push(cur_front);
+        cur_front = next_front;
+        r += 1;
+    }
+    (fronts, ranks)
+}
+
+/// Computes NSGA-II crowding distances within each non-dominated front using JSON-safe finite boundary cap `1e9`.
+pub fn assign_crowding_distances(scores: &[(f64, f64)], fronts: &[Vec<usize>]) -> Vec<f64> {
+    let mut dist = vec![0.0_f64; scores.len()];
+    const BOUNDARY_CAP: f64 = 1e9;
+    for front in fronts {
+        if front.len() <= 2 {
+            for &idx in front {
+                dist[idx] = BOUNDARY_CAP;
+            }
+            continue;
+        }
+        for obj_axis in 0..2 {
+            let mut order = front.clone();
+            order.sort_by(|&a, &b| {
+                let va = if obj_axis == 0 {
+                    scores[a].0
+                } else {
+                    scores[a].1
+                };
+                let vb = if obj_axis == 0 {
+                    scores[b].0
+                } else {
+                    scores[b].1
+                };
+                va.total_cmp(&vb)
+            });
+            let f_min = if obj_axis == 0 {
+                scores[*order.first().unwrap()].0
+            } else {
+                scores[*order.first().unwrap()].1
+            };
+            let f_max = if obj_axis == 0 {
+                scores[*order.last().unwrap()].0
+            } else {
+                scores[*order.last().unwrap()].1
+            };
+            dist[*order.first().unwrap()] = BOUNDARY_CAP;
+            dist[*order.last().unwrap()] = BOUNDARY_CAP;
+            let span = f_max - f_min;
+            if span > 1e-12 {
+                for k in 1..(order.len() - 1) {
+                    if dist[order[k]] >= BOUNDARY_CAP * 0.5 {
+                        continue;
+                    }
+                    let prev_v = if obj_axis == 0 {
+                        scores[order[k - 1]].0
+                    } else {
+                        scores[order[k - 1]].1
+                    };
+                    let next_v = if obj_axis == 0 {
+                        scores[order[k + 1]].0
+                    } else {
+                        scores[order[k + 1]].1
+                    };
+                    dist[order[k]] += (next_v - prev_v) / span;
+                }
+            }
+        }
+    }
+    dist
+}
+
+fn annotate_and_extract_pareto(
+    evaluated: &mut [TrialEvalRow],
+    primary_obj: &str,
+    secondary_obj: &str,
+) -> Vec<OptimizationTrial> {
+    if evaluated.is_empty() {
+        return Vec::new();
+    }
+    let scores: Vec<(f64, f64)> = evaluated
+        .iter()
+        .map(|(t, _, _, _)| {
+            let s1 = maximize_objective_score(t.objective_value, primary_obj);
+            let s2 = maximize_objective_score(
+                t.secondary_objective_value.unwrap_or(t.max_drawdown_pct),
+                secondary_obj,
+            );
+            (s1, s2)
+        })
+        .collect();
+    let (fronts, ranks) = fast_non_dominated_sort(&scores);
+    let crowd = assign_crowding_distances(&scores, &fronts);
+    for (i, row) in evaluated.iter_mut().enumerate() {
+        row.0.pareto_rank = Some(ranks[i]);
+        row.0.crowding_distance = Some(crowd[i]);
+    }
+    let mut frontier: Vec<OptimizationTrial> = fronts
+        .first()
+        .map(|f0| f0.iter().map(|&idx| evaluated[idx].0.clone()).collect())
+        .unwrap_or_default();
+    frontier.sort_by(|a, b| {
+        maximize_objective_score(b.objective_value, primary_obj)
+            .total_cmp(&maximize_objective_score(a.objective_value, primary_obj))
+    });
+    // Deduplicate identical objective coordinate pairs caused by quantized integer collisions
+    let mut dedup_front: Vec<OptimizationTrial> = Vec::with_capacity(frontier.len());
+    for t in frontier {
+        let dup = dedup_front.iter().any(|e| {
+            (e.objective_value - t.objective_value).abs() <= 1e-11
+                && (e.secondary_objective_value.unwrap_or(0.0)
+                    - t.secondary_objective_value.unwrap_or(0.0))
+                .abs()
+                    <= 1e-11
+        });
+        if !dup {
+            dedup_front.push(t);
+        }
+    }
+    dedup_front
+}
+
+/// Generates NSGA-II offspring in `[0, 1]^D` using crowded-comparison binary tournament selection,
+/// Simulated Binary Crossover (`SBX`, `eta_c = 15`), and Polynomial Mutation (`eta_m = 20`).
+fn sample_nsga2_offspring(
+    pool_coords: &[Vec<f64>],
+    ranks: &[usize],
+    crowding: &[f64],
+    dims: usize,
+    batch_sz: usize,
+    seed: u64,
+) -> Vec<Vec<f64>> {
+    let n = pool_coords.len();
+    if n == 0 || dims == 0 || batch_sz == 0 {
+        return Vec::new();
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let better = |a: usize, b: usize| -> usize {
+        if ranks[a] < ranks[b] {
+            a
+        } else if ranks[b] < ranks[a] {
+            b
+        } else if crowding[a] >= crowding[b] {
+            a
+        } else {
+            b
+        }
+    };
+    let eta_c = 15.0_f64;
+    let eta_m = 20.0_f64;
+    let p_mut = (1.0 / dims.max(1) as f64).max(0.25);
+    let mut out = Vec::with_capacity(batch_sz);
+
+    while out.len() < batch_sz {
+        let p1 = better(rng.gen_range(0..n), rng.gen_range(0..n));
+        let p2 = better(rng.gen_range(0..n), rng.gen_range(0..n));
+        let mut c1 = pool_coords[p1].clone();
+        let mut c2 = pool_coords[p2].clone();
+
+        if rng.gen::<f64>() < 0.90 {
+            for d in 0..dims {
+                let x1 = c1[d];
+                let x2 = c2[d];
+                if (x1 - x2).abs() > 1e-9 && rng.gen::<f64>() < 0.5 {
+                    let u: f64 = rng.gen::<f64>().clamp(1e-9, 1.0 - 1e-9);
+                    let beta = if u <= 0.5 {
+                        (2.0 * u).powf(1.0 / (eta_c + 1.0))
+                    } else {
+                        (1.0 / (2.0 * (1.0 - u))).powf(1.0 / (eta_c + 1.0))
+                    };
+                    c1[d] = (0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2)).clamp(0.0, 1.0);
+                    c2[d] = (0.5 * ((1.0 - beta) * x1 + (1.0 + beta) * x2)).clamp(0.0, 1.0);
+                }
+            }
+        }
+        for child in [&mut c1, &mut c2] {
+            for x in child.iter_mut().take(dims) {
+                if rng.gen::<f64>() < p_mut {
+                    let u: f64 = rng.gen::<f64>().clamp(1e-9, 1.0 - 1e-9);
+                    let delta_q = if u < 0.5 {
+                        (2.0 * u).powf(1.0 / (eta_m + 1.0)) - 1.0
+                    } else {
+                        1.0 - (2.0 * (1.0 - u)).powf(1.0 / (eta_m + 1.0))
+                    };
+                    *x = (*x + delta_q).clamp(0.0, 1.0);
+                }
+            }
+        }
+        out.push(c1);
+        if out.len() < batch_sz {
+            out.push(c2);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,13 +885,18 @@ fn evaluate_combo(
         (None, None)
     };
 
-    let obj = objective_from_metrics(&rec.metrics, &req.objective);
+    let obj = raw_objective_from_metrics(&rec.metrics, rec.latency.p99_us, &req.objective);
+    let sec_obj = effective_secondary_objective(req)
+        .map(|s| raw_objective_from_metrics(&rec.metrics, rec.latency.p99_us, &s));
     let (sampled, _) = resample_equity_for_returns(&rec.equity_curve);
     let t_len = sampled.len().max(2);
     let trial = OptimizationTrial {
         trial_index: idx,
         parameters: params,
         objective_value: obj,
+        secondary_objective_value: sec_obj,
+        pareto_rank: None,
+        crowding_distance: None,
         total_return_pct: rec.metrics.total_return_pct,
         sharpe_ratio: rec.metrics.sharpe_ratio,
         sortino_ratio: rec.metrics.sortino_ratio,
@@ -972,6 +1312,160 @@ fn run_single_pass_trials(
         return (results, limit, false);
     }
 
+    if req.method == OptimizationMethod::Nsga2 {
+        let dims = req.param_ranges.len();
+        let sec_name =
+            effective_secondary_objective(req).unwrap_or_else(|| "max_drawdown_pct".to_string());
+        let pop_size = if limit <= 12 {
+            limit
+        } else {
+            (limit / 3).clamp(8, 32).min(limit)
+        };
+        let init_pts = build_latin_hypercube_points(dims, pop_size, 3600);
+        let mut results: Vec<TrialEvalRow> = Vec::with_capacity(limit);
+
+        let init_combos: Vec<(usize, HashMap<String, Value>)> = init_pts
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| {
+                let m = req
+                    .param_ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(d, r)| (r.name.clone(), encode_norm_value(pt[d], r)))
+                    .collect();
+                (i, m)
+            })
+            .collect();
+        let batch_res: Vec<_> = init_combos
+            .into_par_iter()
+            .filter_map(|(idx, combo)| {
+                if ctrl.is_cancelled() {
+                    return None;
+                }
+                let out = evaluate_combo(
+                    idx,
+                    combo,
+                    project,
+                    project_dir,
+                    runtime_dir,
+                    dataset_info,
+                    is_events,
+                    oos_plan,
+                    req,
+                    ctrl.py_pool,
+                );
+                if let Some(ref item) = out {
+                    ctrl.record_trial(item.0.objective_value);
+                }
+                out
+            })
+            .collect();
+        results.extend(batch_res);
+
+        let mut generation = 0usize;
+        while results.len() < limit && !results.is_empty() && !ctrl.is_cancelled() {
+            generation += 1;
+            let remain = limit - results.len();
+            let batch_sz = remain.min(pop_size);
+
+            // Rank current archive via fast non-dominated sort + crowding distance, then select elitist parent pool P_g.
+            let scores: Vec<(f64, f64)> = results
+                .iter()
+                .map(|(t, _, _, _)| {
+                    (
+                        maximize_objective_score(t.objective_value, &req.objective),
+                        maximize_objective_score(
+                            t.secondary_objective_value.unwrap_or(t.max_drawdown_pct),
+                            &sec_name,
+                        ),
+                    )
+                })
+                .collect();
+            let (fronts, ranks) = fast_non_dominated_sort(&scores);
+            let crowd = assign_crowding_distances(&scores, &fronts);
+            let mut order: Vec<usize> = (0..results.len()).collect();
+            order.sort_by(|&a, &b| {
+                ranks[a]
+                    .cmp(&ranks[b])
+                    .then_with(|| crowd[b].total_cmp(&crowd[a]))
+            });
+            let parent_n = pop_size.min(order.len());
+            let mut pool_coords = Vec::with_capacity(parent_n);
+            let mut pool_ranks = Vec::with_capacity(parent_n);
+            let mut pool_crowd = Vec::with_capacity(parent_n);
+            for &idx in order.iter().take(parent_n) {
+                let norm_x: Vec<f64> = req
+                    .param_ranges
+                    .iter()
+                    .map(|r| {
+                        results[idx]
+                            .0
+                            .parameters
+                            .get(&r.name)
+                            .map(|v| decode_to_norm(v, r))
+                            .unwrap_or(0.5)
+                    })
+                    .collect();
+                pool_coords.push(norm_x);
+                pool_ranks.push(ranks[idx]);
+                pool_crowd.push(crowd[idx]);
+            }
+
+            let next_pts = sample_nsga2_offspring(
+                &pool_coords,
+                &pool_ranks,
+                &pool_crowd,
+                dims,
+                batch_sz,
+                9100 + generation as u64,
+            );
+            let start_idx = results.len();
+            let combos: Vec<(usize, HashMap<String, Value>)> = next_pts
+                .into_iter()
+                .enumerate()
+                .map(|(i, pt)| {
+                    let m = req
+                        .param_ranges
+                        .iter()
+                        .enumerate()
+                        .map(|(d, r)| (r.name.clone(), encode_norm_value(pt[d], r)))
+                        .collect();
+                    (start_idx + i, m)
+                })
+                .collect();
+            let gen_res: Vec<_> = combos
+                .into_par_iter()
+                .filter_map(|(idx, combo)| {
+                    if ctrl.is_cancelled() {
+                        return None;
+                    }
+                    let out = evaluate_combo(
+                        idx,
+                        combo,
+                        project,
+                        project_dir,
+                        runtime_dir,
+                        dataset_info,
+                        is_events,
+                        oos_plan,
+                        req,
+                        ctrl.py_pool,
+                    );
+                    if let Some(ref item) = out {
+                        ctrl.record_trial(item.0.objective_value);
+                    }
+                    out
+                })
+                .collect();
+            if gen_res.is_empty() {
+                break;
+            }
+            results.extend(gen_res);
+        }
+        return (results, limit, false);
+    }
+
     let (combos, total_grid_size) = build_parameter_grid(req, ctrl.max_trials_cap);
     let grid_truncated = total_grid_size > combos.len();
     let results: Vec<_> = combos
@@ -1052,7 +1546,10 @@ pub fn run_optimization_with_control(
         (events, None)
     };
 
-    let planned_main = if req.method == OptimizationMethod::BayesianTpe {
+    let planned_main = if matches!(
+        req.method,
+        OptimizationMethod::BayesianTpe | OptimizationMethod::Nsga2
+    ) {
         req.max_trials.clamp(1, eff_cap)
     } else {
         build_parameter_grid(req, eff_cap).0.len().max(1)
@@ -1140,11 +1637,31 @@ pub fn run_optimization_with_control(
         return Err(anyhow!("No valid optimization trials completed"));
     }
 
-    evaluated.sort_by(|a, b| {
-        b.0.objective_value
-            .partial_cmp(&a.0.objective_value)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let eff_sec_obj = effective_secondary_objective(req);
+    let pareto_frontier = if let Some(ref sec_name) = eff_sec_obj {
+        annotate_and_extract_pareto(&mut evaluated, &req.objective, sec_name)
+    } else {
+        Vec::new()
+    };
+
+    if req.method == OptimizationMethod::Nsga2 {
+        evaluated.sort_by(|a, b| {
+            a.0.pareto_rank
+                .unwrap_or(usize::MAX)
+                .cmp(&b.0.pareto_rank.unwrap_or(usize::MAX))
+                .then_with(|| {
+                    maximize_objective_score(b.0.objective_value, &req.objective).total_cmp(
+                        &maximize_objective_score(a.0.objective_value, &req.objective),
+                    )
+                })
+        });
+    } else {
+        evaluated.sort_by(|a, b| {
+            maximize_objective_score(b.0.objective_value, &req.objective).total_cmp(
+                &maximize_objective_score(a.0.objective_value, &req.objective),
+            )
+        });
+    }
 
     let all_srs: Vec<f64> = evaluated
         .iter()
@@ -1158,7 +1675,11 @@ pub fn run_optimization_with_control(
         compute_deflated_sharpe_ratio(best_sr, &all_srs, best_t_len, best_skew, best_kurt);
 
     let trials: Vec<OptimizationTrial> = evaluated.into_iter().map(|(t, _, _, _)| t).collect();
-    let best_trial = trials.first().cloned();
+    let best_trial = if req.method == OptimizationMethod::Nsga2 && !pareto_frontier.is_empty() {
+        pareto_frontier.first().cloned()
+    } else {
+        trials.first().cloned()
+    };
 
     // Multi-window Rolling / Anchored Walk-Forward Matrix + stitched composite OOS equity curve
     let mut walk_forward_folds = Vec::new();
@@ -1465,12 +1986,14 @@ pub fn run_optimization_with_control(
         dataset_name: dataset_info.name.clone(),
         method: req.method,
         objective: req.objective.clone(),
+        secondary_objective: eff_sec_obj,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         trial_count: trials.len(),
         total_grid_size,
         grid_truncated,
         created_at: chrono::Utc::now().to_rfc3339(),
         best_trial,
+        pareto_frontier,
         trials,
         walk_forward_mode: req.walk_forward_mode,
         walk_forward_folds,
@@ -1513,8 +2036,9 @@ pub fn run_optimization_streaming(
     let total_units = grid.len().max(1);
     let completed = AtomicUsize::new(0);
     let best_obj: Mutex<Option<f64>> = Mutex::new(None);
+    let eff_sec_obj = effective_secondary_objective(req);
 
-    let evaluated: Vec<(OptimizationTrial, f64, f64, usize)> = grid
+    let mut evaluated: Vec<(OptimizationTrial, f64, f64, usize)> = grid
         .par_iter()
         .enumerate()
         .filter_map(|(idx, params)| {
@@ -1551,13 +2075,10 @@ pub fn run_optimization_streaming(
                 None,
             )
             .ok()?;
-            let obj = match req.objective.as_str() {
-                "total_return_pct" => rec.metrics.total_return_pct,
-                "sortino_ratio" => rec.metrics.sortino_ratio,
-                "calmar_ratio" => rec.metrics.calmar_ratio,
-                "profit_factor" => rec.metrics.profit_factor,
-                _ => rec.metrics.sharpe_ratio,
-            };
+            let obj = raw_objective_from_metrics(&rec.metrics, rec.latency.p99_us, &req.objective);
+            let sec_val = eff_sec_obj
+                .as_ref()
+                .map(|s| raw_objective_from_metrics(&rec.metrics, rec.latency.p99_us, s));
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             {
                 let mut g = best_obj.lock().unwrap_or_else(|e| e.into_inner());
@@ -1579,6 +2100,9 @@ pub fn run_optimization_streaming(
                     trial_index: idx,
                     parameters: params.clone(),
                     objective_value: obj,
+                    secondary_objective_value: sec_val,
+                    pareto_rank: None,
+                    crowding_distance: None,
                     total_return_pct: rec.metrics.total_return_pct,
                     sharpe_ratio: rec.metrics.sharpe_ratio,
                     sortino_ratio: rec.metrics.sortino_ratio,
@@ -1602,11 +2126,16 @@ pub fn run_optimization_streaming(
     if evaluated.is_empty() {
         return Err(anyhow!("No valid streaming optimization trials completed"));
     }
+    let pareto_frontier = if let Some(ref sec_name) = eff_sec_obj {
+        annotate_and_extract_pareto(&mut evaluated, &req.objective, sec_name)
+    } else {
+        Vec::new()
+    };
     let mut sorted = evaluated;
     sorted.sort_by(|a, b| {
-        b.0.objective_value
-            .partial_cmp(&a.0.objective_value)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        maximize_objective_score(b.0.objective_value, &req.objective).total_cmp(
+            &maximize_objective_score(a.0.objective_value, &req.objective),
+        )
     });
     let all_srs: Vec<f64> = sorted.iter().map(|(t, _, _, _)| t.sharpe_ratio).collect();
     let (best_sr, best_skew, best_kurt, best_t_len) = (
@@ -1618,7 +2147,11 @@ pub fn run_optimization_streaming(
     let (dsr, expected_max_sr, sr_std) =
         compute_deflated_sharpe_ratio(best_sr, &all_srs, best_t_len, best_skew, best_kurt);
     let trials: Vec<OptimizationTrial> = sorted.into_iter().map(|(t, _, _, _)| t).collect();
-    let best_trial = trials.first().cloned();
+    let best_trial = if req.method == OptimizationMethod::Nsga2 && !pareto_frontier.is_empty() {
+        pareto_frontier.first().cloned()
+    } else {
+        trials.first().cloned()
+    };
     Ok(OptimizationResult {
         id: Uuid::new_v4().to_string(),
         project_id: project.id.clone(),
@@ -1626,12 +2159,14 @@ pub fn run_optimization_streaming(
         dataset_name: dataset_info.name.clone(),
         method: req.method,
         objective: req.objective.clone(),
+        secondary_objective: eff_sec_obj,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         trial_count: trials.len(),
         total_grid_size,
         grid_truncated,
         created_at: chrono::Utc::now().to_rfc3339(),
         best_trial,
+        pareto_frontier,
         trials,
         walk_forward_mode: req.walk_forward_mode,
         walk_forward_folds: Vec::new(),
@@ -1741,7 +2276,9 @@ fn build_parameter_grid(
             }
             (combos, limit)
         }
-        OptimizationMethod::LatinHypercube | OptimizationMethod::BayesianTpe => {
+        OptimizationMethod::LatinHypercube
+        | OptimizationMethod::BayesianTpe
+        | OptimizationMethod::Nsga2 => {
             let pts = build_latin_hypercube_points(req.param_ranges.len(), limit, 4242);
             let combos = pts
                 .into_iter()
@@ -1787,6 +2324,7 @@ mod tests {
             ],
             max_trials: 10,
             objective: "sharpe_ratio".into(),
+            secondary_objective: None,
             walk_forward_split: None,
             walk_forward_mode: WalkForwardMode::Single,
             walk_forward_windows: None,
@@ -1953,6 +2491,43 @@ mod tests {
                 f.train_events.len() + f.test_events.len() < events.len(),
                 "Expected purge + embargo to drop boundary events"
             );
+        }
+    }
+
+    #[test]
+    fn v360_nsga2_fast_non_dominated_sort_crowding_and_sbx_pareto_frontier() {
+        // 5 candidates on (Sharpe, -MaxDD):
+        // 0: (2.5, -14.0), 1: (1.9, -7.0), 2: (1.3, -3.0) -> Rank 1 non-dominated trade-off frontier
+        // 3: (1.6, -10.0) -> dominated by 1 (Rank 2)
+        // 4: (1.0, -12.0) -> dominated by 0, 1, 2, 3 (Rank 3)
+        let scores = vec![
+            (2.5, -14.0),
+            (1.9, -7.0),
+            (1.3, -3.0),
+            (1.6, -10.0),
+            (1.0, -12.0),
+        ];
+        let (fronts, ranks) = fast_non_dominated_sort(&scores);
+        assert_eq!(ranks, vec![1, 1, 1, 2, 3]);
+        assert_eq!(fronts.len(), 3);
+        assert_eq!(fronts[0].len(), 3);
+
+        let crowd = assign_crowding_distances(&scores, &fronts);
+        assert!(crowd[0] >= 1e8 && crowd[2] >= 1e8);
+        assert!(crowd[1] > 0.0 && crowd[1] < 1e8);
+
+        let coords = vec![
+            vec![0.1, 0.9],
+            vec![0.5, 0.5],
+            vec![0.9, 0.1],
+            vec![0.4, 0.6],
+            vec![0.2, 0.2],
+        ];
+        let children = sample_nsga2_offspring(&coords, &ranks, &crowd, 2, 8, 42);
+        assert_eq!(children.len(), 8);
+        for c in &children {
+            assert_eq!(c.len(), 2);
+            assert!(c[0] >= 0.0 && c[0] <= 1.0 && c[1] >= 0.0 && c[1] <= 1.0);
         }
     }
 }

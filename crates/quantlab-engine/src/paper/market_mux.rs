@@ -637,6 +637,14 @@ pub struct MetaSleeveRuntime {
     pub name: String,
     pub symbol: String,
     pub weight: f64,
+    pub base_weight: f64,
+    pub initial_capital: f64,
+    pub virtual_positions: HashMap<String, (f64, f64)>,
+    pub realized_pnl: f64,
+    pub hwm_equity: f64,
+    pub last_eval_equity: f64,
+    pub return_series: Vec<f64>,
+    pub quarantined: bool,
     pub resolution: Resolution,
     pub runtime: Box<dyn StrategyRuntime>,
     pub indicators: IndicatorRegistry,
@@ -645,6 +653,65 @@ pub struct MetaSleeveRuntime {
     pub schedules: Vec<(usize, String)>,
     pub primitives: SessionPrimitives,
     pub primary_event_count: usize,
+}
+
+impl MetaSleeveRuntime {
+    pub fn record_fill(
+        &mut self,
+        fill: &quantlab_core::Fill,
+        symbols: &quantlab_core::SymbolPropertiesRegistry,
+    ) {
+        let sym = fill.symbol.to_uppercase();
+        let props = symbols.resolve(&sym);
+        let mult = (props.contract_multiplier * props.fx_rate_to_base).max(1e-9);
+        let signed_q = match fill.side {
+            quantlab_core::OrderSide::Buy => fill.quantity,
+            quantlab_core::OrderSide::Sell => -fill.quantity,
+        };
+        let (old_q, old_avg) = self
+            .virtual_positions
+            .get(&sym)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let new_q = old_q + signed_q;
+        self.realized_pnl -= fill.fee * props.fx_rate_to_base;
+        if old_q.abs() <= 1e-12 {
+            self.virtual_positions.insert(sym, (new_q, fill.price));
+        } else if old_q.signum() == signed_q.signum() {
+            let avg = (old_q.abs() * old_avg + fill.quantity * fill.price) / new_q.abs().max(1e-12);
+            self.virtual_positions.insert(sym, (new_q, avg));
+        } else {
+            let closed = old_q.abs().min(fill.quantity);
+            let dir = if old_q > 0.0 { 1.0 } else { -1.0 };
+            self.realized_pnl += closed * (fill.price - old_avg) * dir * mult;
+            if new_q.abs() <= 1e-12 {
+                self.virtual_positions.remove(&sym);
+            } else if new_q.signum() == old_q.signum() {
+                self.virtual_positions.insert(sym, (new_q, old_avg));
+            } else {
+                self.virtual_positions.insert(sym, (new_q, fill.price));
+            }
+        }
+    }
+
+    pub fn mark_virtual_equity(
+        &self,
+        last_prices: &HashMap<String, f64>,
+        symbols: &quantlab_core::SymbolPropertiesRegistry,
+    ) -> f64 {
+        let mut unreal = 0.0;
+        for (sym, &(qty, avg_px)) in &self.virtual_positions {
+            if qty.abs() <= 1e-12 {
+                continue;
+            }
+            if let Some(&px) = last_prices.get(sym) {
+                let props = symbols.resolve(sym);
+                let mult = (props.contract_multiplier * props.fx_rate_to_base).max(1e-9);
+                unreal += qty * (px - avg_px) * mult;
+            }
+        }
+        (self.initial_capital + self.realized_pnl + unreal).max(1e-6)
+    }
 }
 
 pub(super) fn scale_meta_actions(

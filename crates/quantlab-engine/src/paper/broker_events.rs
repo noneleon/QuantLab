@@ -367,6 +367,16 @@ impl SessionLoopState {
                             &mut self.open_orders,
                             &mut self.recent_orders,
                         );
+                        if !self.meta_sleeves.is_empty() {
+                            if let Some(rest) = ord_snap.tag.strip_prefix("meta:") {
+                                let s_name = rest.split(':').next().unwrap_or(rest);
+                                if let Some(slv) =
+                                    self.meta_sleeves.iter_mut().find(|s| s.name == s_name)
+                                {
+                                    slv.record_fill(&fill, &self.portfolio.symbols);
+                                }
+                            }
+                        }
                         self.algo_scheduler.on_child_fill(
                             &fill.order_id,
                             ord_snap.parent_algo_id.as_deref(),

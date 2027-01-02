@@ -49,6 +49,7 @@ pub struct UnifiedSessionInputs {
     pub allow_loopback_overrides: bool,
     pub runtime: Box<dyn StrategyRuntime>,
     pub meta_sleeves: Vec<MetaSleeveRuntime>,
+    pub dynamic_sleeve_policy: quantlab_core::DynamicSleevePolicy,
     pub indicators: IndicatorRegistry,
     pub consolidators: ConsolidatorRegistry,
     pub primitives: SessionPrimitives,
@@ -87,6 +88,14 @@ pub(super) struct SessionLoopState {
     pub adapter: Box<dyn BrokerAdapter>,
     pub runtime: Box<dyn StrategyRuntime>,
     pub meta_sleeves: Vec<MetaSleeveRuntime>,
+    pub dynamic_sleeve_policy: quantlab_core::DynamicSleevePolicy,
+    pub sleeve_weights: BTreeMap<String, f64>,
+    pub vol_regime: quantlab_core::MarketVolRegime,
+    pub market_return_series: Vec<f64>,
+    pub last_market_avg_px: Option<f64>,
+    pub last_sleeve_rebal: Instant,
+    pub sleeve_eval_ticks: u64,
+    pub prev_carry_utc_day: Option<i64>,
     pub indicators: IndicatorRegistry,
     pub consolidators: ConsolidatorRegistry,
     pub primitives: SessionPrimitives,
@@ -192,6 +201,12 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         );
     }
 
+    let init_sleeve_weights: BTreeMap<String, f64> = input
+        .meta_sleeves
+        .iter()
+        .map(|s| (s.name.clone(), s.weight))
+        .collect();
+
     let mut st = SessionLoopState {
         session_id: input.session_id,
         symbol: input.symbol,
@@ -200,6 +215,14 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
         adapter: input.adapter,
         runtime: input.runtime,
         meta_sleeves: input.meta_sleeves,
+        dynamic_sleeve_policy: input.dynamic_sleeve_policy,
+        sleeve_weights: init_sleeve_weights,
+        vol_regime: quantlab_core::MarketVolRegime::Calm,
+        market_return_series: Vec::new(),
+        last_market_avg_px: None,
+        last_sleeve_rebal: Instant::now(),
+        sleeve_eval_ticks: 0,
+        prev_carry_utc_day: None,
         indicators: input.indicators,
         consolidators: input.consolidators,
         primitives: input.primitives,
@@ -397,6 +420,8 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             snap_end.portfolio_beta = pb;
             w.drawdown_pct = st.risk.current_drawdown_pct(snap_end.equity);
             w.ws_reconnect_count = st.ws_reconnect_count;
+            w.sleeve_weights = st.sleeve_weights.clone();
+            w.vol_regime = st.vol_regime;
             w.portfolio = snap_end;
             w.logs = st.logs.clone();
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
@@ -439,6 +464,8 @@ pub async fn run_unified_session(mut input: UnifiedSessionInputs) {
             w.latency = lat;
             w.drawdown_pct = dd_pct;
             w.ws_reconnect_count = st.ws_reconnect_count;
+            w.sleeve_weights = st.sleeve_weights.clone();
+            w.vol_regime = st.vol_regime;
             w.ticks_processed = st.ticks_processed;
             let _ = ws_tx.send(PaperWsEvent::Snapshot {
                 snapshot: w.clone(),

@@ -246,6 +246,10 @@ pub fn build_api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/backtests/{id}/montecarlo", post(execute_monte_carlo))
         .route(
+            "/api/backtests/{id}/capacity-curve",
+            post(execute_capacity_curve),
+        )
+        .route(
             "/api/backtests/{id}/report.html",
             get(export_backtest_report_html),
         )

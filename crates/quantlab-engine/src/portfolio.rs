@@ -1484,10 +1484,14 @@ impl PortfolioAccountant {
         annual_margin_rate: f64,
         annual_short_borrow_rate: f64,
     ) -> f64 {
-        if days_elapsed == 0
-            || (annual_margin_rate <= 0.0
-                && annual_short_borrow_rate <= 0.0
-                && self.fx_borrow_apr_bps <= 0.0)
+        if days_elapsed == 0 {
+            return 0.0;
+        }
+        let has_short = self.positions.values().any(|p| p.quantity < -1e-12);
+        if annual_margin_rate <= 0.0
+            && annual_short_borrow_rate <= 0.0
+            && self.fx_borrow_apr_bps <= 0.0
+            && !has_short
         {
             return 0.0;
         }
@@ -1532,10 +1536,7 @@ impl PortfolioAccountant {
                 free_settled_cash += base_cost + pos.unrealized_pnl;
             } else if pos.quantity < 0.0 {
                 free_settled_cash -= base_cost.abs();
-                let sym_rate = props
-                    .short_borrow_apr
-                    .filter(|r| r.is_finite() && *r >= 0.0)
-                    .unwrap_or(annual_short_borrow_rate);
+                let sym_rate = props.effective_short_borrow_apr(annual_short_borrow_rate);
                 if sym_rate.is_finite() && sym_rate > 0.0 {
                     borrow_fee += pos.market_value.abs() * (sym_rate / 365.0) * days;
                 }
@@ -1569,6 +1570,105 @@ impl PortfolioAccountant {
             total_cost_base += carry_cost;
         }
         total_cost_base
+    }
+
+    pub fn sync_tax_state_from(&mut self, other: &Self) {
+        self.tax_lot_method = other.tax_lot_method;
+        self.enable_wash_sale_tracking = other.enable_wash_sale_tracking;
+        self.tax_lots = other.tax_lots.clone();
+        self.short_term_realized_gains = other.short_term_realized_gains;
+        self.long_term_realized_gains = other.long_term_realized_gains;
+        self.disallowed_wash_sale_loss = other.disallowed_wash_sale_loss;
+        self.recent_loss_sales = other.recent_loss_sales.clone();
+    }
+
+    fn build_tax_lot_summaries(
+        &self,
+        ts_ns: TimestampNs,
+    ) -> BTreeMap<String, quantlab_core::SymbolTaxLotSummary> {
+        let mut out = BTreeMap::new();
+        if self.tax_lots.is_empty() && self.recent_loss_sales.is_empty() {
+            return out;
+        }
+        let cutoff_30d = ts_ns.saturating_sub(30 * NS_PER_DAY_I64);
+        for (sym, lots) in &self.tax_lots {
+            if lots.is_empty() {
+                continue;
+            }
+            let Some(pos) = self.positions.get(sym) else {
+                continue;
+            };
+            if pos.quantity <= 1e-12 {
+                continue;
+            }
+            let props = self.symbols.resolve(sym);
+            let unit_scale = props.contract_multiplier * props.fx_rate_to_base;
+            let mkt_unit_base = pos.market_price * unit_scale;
+            let mut st_gain = 0.0_f64;
+            let mut lt_gain = 0.0_f64;
+            let mut basis_sum = 0.0_f64;
+            let mut recent_open = false;
+            let mut has_wash_adj = false;
+            for lot in lots {
+                if lot.quantity <= 1e-12 {
+                    continue;
+                }
+                if lot.wash_sale_basis_adj > 1e-9 {
+                    has_wash_adj = true;
+                }
+                let eff_unit_basis = (lot.unit_cost_base + lot.wash_sale_basis_adj).max(1e-9);
+                let g = lot.quantity * (mkt_unit_base - eff_unit_basis);
+                basis_sum += lot.quantity * eff_unit_basis;
+                if ts_ns.saturating_sub(lot.holding_period_start_ts_ns) > 365 * NS_PER_DAY_I64 {
+                    lt_gain += g;
+                } else {
+                    st_gain += g;
+                }
+                if lot.open_ts_ns >= cutoff_30d {
+                    recent_open = true;
+                }
+            }
+            if basis_sum <= 1e-9 {
+                continue;
+            }
+            let has_recent_loss_sale = self.recent_loss_sales.get(sym).is_some_and(|v| {
+                v.iter()
+                    .any(|(lts, q, _, _)| *lts >= cutoff_30d && *q > 1e-9)
+            });
+            let has_wash_conflict = self.enable_wash_sale_tracking
+                && (has_recent_loss_sale
+                    || has_wash_adj
+                    || (recent_open && (st_gain + lt_gain) < -1e-6));
+            out.insert(
+                sym.clone(),
+                quantlab_core::SymbolTaxLotSummary {
+                    unrealized_st_gain_bps: (st_gain / basis_sum) * 1e4,
+                    unrealized_lt_gain_bps: (lt_gain / basis_sum) * 1e4,
+                    wash_sale_restricted: has_wash_conflict,
+                },
+            );
+        }
+        if self.enable_wash_sale_tracking {
+            for (sym, losses) in &self.recent_loss_sales {
+                if out.contains_key(sym) {
+                    continue;
+                }
+                if losses
+                    .iter()
+                    .any(|(lts, q, _, _)| *lts >= cutoff_30d && *q > 1e-9)
+                {
+                    out.insert(
+                        sym.clone(),
+                        quantlab_core::SymbolTaxLotSummary {
+                            unrealized_st_gain_bps: 0.0,
+                            unrealized_lt_gain_bps: 0.0,
+                            wash_sale_restricted: true,
+                        },
+                    );
+                }
+            }
+        }
+        out
     }
 
     /// Caches underlying spot price and per-contract implied volatilities from an incoming OptionChain snapshot.
@@ -1824,6 +1924,7 @@ impl PortfolioAccountant {
             effective_collateral,
             margin_utilization_pct,
             liquidation_distance_pct,
+            tax_lot_summaries: self.build_tax_lot_summaries(ts_ns),
         }
     }
 
@@ -2786,5 +2887,120 @@ mod tests {
         );
         let rem = hifo_acct.tax_lots["NVDA"].front().unwrap();
         assert!((rem.unit_cost_base - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v360_short_borrow_bps_ann_accrual_and_tax_lot_summaries() {
+        let day = 86_400_000_000_000_i64;
+        let t0 = 1_760_000_000_000_000_000_i64;
+        let mut reg = SymbolPropertiesRegistry::new("USD", Some(AssetClass::Equity));
+        reg.upsert(SymbolProperties {
+            symbol: "GME".into(),
+            asset_class: AssetClass::Equity,
+            short_borrow_bps_ann: Some(1_825.0), // 18.25% APR = 5 bps/day on 365-day basis
+            ..Default::default()
+        });
+
+        let mut acct = PortfolioAccountant::with_config(100_000.0, AccountType::Margin, reg)
+            .with_tax_and_dividend_options(TaxLotMethod::Hifo, true, false, 0.0);
+
+        // 1. Short 100 GME @ $200 ($20,000 short notional). Even with global borrow rate = 0.0,
+        //    per-symbol short_borrow_bps_ann (1,825 bps = 18.25%) must accrue $10.00/day.
+        let mut short_gme = Fill {
+            fill_id: "sg1".into(),
+            order_id: "osg1".into(),
+            symbol: "GME".into(),
+            side: OrderSide::Sell,
+            quantity: 100.0,
+            price: 200.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut short_gme);
+        acct.mark_to_market(&HashMap::from([("GME".into(), 200.0)]));
+        let daily_fee = acct.accrue_daily_carry(1, 0.0, 0.0);
+        let expected_fee = 20_000.0 * 0.1825 / 365.0; // $10.00
+        assert!(
+            (daily_fee - expected_fee).abs() < 1e-4,
+            "expected $10.00 daily short borrow carry from short_borrow_bps_ann, got {daily_fee}"
+        );
+        assert!((acct.total_carry_cost - expected_fee).abs() < 1e-4);
+
+        // 2. Long AAPL lot held > 365 days -> Long-Term unrealized gain in tax_lot_summaries.
+        let mut buy_aapl = Fill {
+            fill_id: "ba1".into(),
+            order_id: "oba1".into(),
+            symbol: "AAPL".into(),
+            side: OrderSide::Buy,
+            quantity: 50.0,
+            price: 100.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut buy_aapl);
+        acct.mark_to_market(&HashMap::from([("AAPL".into(), 120.0)])); // +20% (+2,000 bps)
+
+        // 3. Buy & realize a loss on TSLA within 30 days -> wash_sale_restricted = true!
+        let mut buy_tsla = Fill {
+            fill_id: "bt1".into(),
+            order_id: "obt1".into(),
+            symbol: "TSLA".into(),
+            side: OrderSide::Buy,
+            quantity: 20.0,
+            price: 300.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0 + 370 * day,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut buy_tsla);
+        let mut sell_tsla_loss = Fill {
+            fill_id: "st1".into(),
+            order_id: "ost1".into(),
+            symbol: "TSLA".into(),
+            side: OrderSide::Sell,
+            quantity: 10.0,
+            price: 250.0,
+            fee: 0.0,
+            slippage: 0.0,
+            ts_ns: t0 + 375 * day,
+            realized_pnl: 0.0,
+            is_maker: false,
+        };
+        acct.apply_fill(&mut sell_tsla_loss);
+        acct.mark_to_market(&HashMap::from([("TSLA".into(), 250.0)]));
+
+        let snap = acct.snapshot(t0 + 380 * day);
+        let aapl_tax = snap
+            .tax_lot_summaries
+            .get("AAPL")
+            .expect("AAPL tax summary");
+        assert!(
+            aapl_tax.unrealized_lt_gain_bps > 1_500.0,
+            "AAPL held >365d should classify as LT gain bps, got {:?}",
+            aapl_tax
+        );
+        assert!(!aapl_tax.wash_sale_restricted);
+
+        let tsla_tax = snap
+            .tax_lot_summaries
+            .get("TSLA")
+            .expect("TSLA tax summary");
+        assert!(
+            tsla_tax.wash_sale_restricted,
+            "TSLA with recent realized loss within 30 days must mark wash_sale_restricted=true"
+        );
+        assert!(
+            tsla_tax.unrealized_st_gain_bps < -1_500.0,
+            "Remaining TSLA lot should show ST unrealized loss bps, got {:?}",
+            tsla_tax
+        );
     }
 }

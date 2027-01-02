@@ -535,6 +535,17 @@ pub struct PortfolioSnapshot {
     /// Percentage drop in collateral/portfolio value remaining before maintenance margin liquidation (`100.0` when unleveraged).
     #[serde(default)]
     pub liquidation_distance_pct: f64,
+    /// Per-symbol open tax-lot unrealized ST/LT gain bps and 30-day wash-sale restriction flags.
+    #[serde(default)]
+    pub tax_lot_summaries: BTreeMap<String, SymbolTaxLotSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SymbolTaxLotSummary {
+    pub unrealized_st_gain_bps: f64,
+    pub unrealized_lt_gain_bps: f64,
+    pub wash_sale_restricted: bool,
 }
 
 /// Cross-asset margining & collateral valuation methodology.
@@ -693,6 +704,11 @@ pub struct ExecutionConfig {
     /// Annualized stock-loan fee rate accrued daily on open short notional (e.g., `0.015` = 1.5%/yr).
     #[serde(default)]
     pub annual_short_borrow_rate: f64,
+    /// Default annualized stock-borrow fee rate in basis points accrued daily on open short positions
+    /// (e.g. `150.0` = 1.50%/yr; takes precedence over `annual_short_borrow_rate` when `> 0.0`,
+    /// overridden per symbol by `SymbolProperties::short_borrow_bps_ann` / `short_borrow_apr`).
+    #[serde(default)]
+    pub default_short_borrow_bps_ann: f64,
     /// Automatically sweep foreign-currency cash deficits against `base_currency`
     /// (always enforced in `AccountType::Cash`; optional in `AccountType::Margin`).
     #[serde(default)]
@@ -788,6 +804,107 @@ pub struct ExecutionConfig {
     pub start_ts_ns: Option<TimestampNs>,
     pub end_ts_ns: Option<TimestampNs>,
     pub max_events: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicAllocationMode {
+    #[default]
+    Static,
+    RollingHrp,
+    RollingInverseVol,
+    FractionalKelly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketVolRegime {
+    #[default]
+    Calm,
+    Stressed,
+}
+
+fn default_sleeve_lookback() -> usize {
+    30
+}
+fn default_sleeve_rebal_bars() -> usize {
+    10
+}
+fn default_sleeve_rebal_secs() -> u64 {
+    5
+}
+fn default_kelly_fraction() -> f64 {
+    0.25
+}
+fn default_stressed_vol_quantile() -> f64 {
+    0.80
+}
+fn default_stressed_gross_scale() -> f64 {
+    0.50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicSleevePolicy {
+    pub mode: DynamicAllocationMode,
+    /// Rolling return window length used for `RollingHrp`, `RollingInverseVol`, or `FractionalKelly`.
+    #[serde(default = "default_sleeve_lookback")]
+    pub lookback_bars: usize,
+    /// Re-evaluation interval in aligned bars/steps during multi-sleeve backtests (`0` disables periodic re-opt).
+    #[serde(default = "default_sleeve_rebal_bars")]
+    pub rebalance_interval_bars: usize,
+    /// Minimum elapsed seconds between online sleeve re-allocations in `run_unified_session`.
+    #[serde(default = "default_sleeve_rebal_secs")]
+    pub rebalance_interval_secs: u64,
+    /// Fractional Kelly shrink factor (`0 < f <= 1`, default `0.25` quarter-Kelly).
+    #[serde(default = "default_kelly_fraction")]
+    pub kelly_fraction: f64,
+    /// Per-sleeve HWM drawdown % where linear de-grossing begins (`<= 0` disables drawdown throttling).
+    #[serde(default)]
+    pub soft_dd_pct: f64,
+    /// Per-sleeve HWM drawdown % where target weight is cut to `0.0` (auto-quarantine).
+    #[serde(default)]
+    pub hard_dd_pct: f64,
+    /// Optional drawdown % below which a quarantined sleeve is allowed to resume active allocation.
+    #[serde(default)]
+    pub recovery_dd_pct: Option<f64>,
+    /// Enables 2-state (`Calm` vs `Stressed`) realized-vol + vol-of-vol regime filter.
+    #[serde(default)]
+    pub vol_regime_filter: bool,
+    /// Empirical rolling quantile (`[0.50, 0.99]`) above which realized vol + vol-of-vol enters `Stressed`.
+    #[serde(default = "default_stressed_vol_quantile")]
+    pub stressed_vol_quantile: f64,
+    /// Gross exposure multiplier (`[0.0, 1.0]`) applied across sleeves during `Stressed` regimes (excess held in cash).
+    #[serde(default = "default_stressed_gross_scale")]
+    pub stressed_gross_scale: f64,
+}
+
+impl Default for DynamicSleevePolicy {
+    fn default() -> Self {
+        Self {
+            mode: DynamicAllocationMode::Static,
+            lookback_bars: default_sleeve_lookback(),
+            rebalance_interval_bars: default_sleeve_rebal_bars(),
+            rebalance_interval_secs: default_sleeve_rebal_secs(),
+            kelly_fraction: default_kelly_fraction(),
+            soft_dd_pct: 0.0,
+            hard_dd_pct: 0.0,
+            recovery_dd_pct: None,
+            vol_regime_filter: false,
+            stressed_vol_quantile: default_stressed_vol_quantile(),
+            stressed_gross_scale: default_stressed_gross_scale(),
+        }
+    }
+}
+
+impl DynamicSleevePolicy {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.mode != DynamicAllocationMode::Static
+            || self.soft_dd_pct > 0.0
+            || self.hard_dd_pct > 0.0
+            || self.vol_regime_filter
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -949,6 +1066,7 @@ impl Default for ExecutionConfig {
             maker_adverse_selection_bps: 0.0,
             annual_margin_rate: 0.0,
             annual_short_borrow_rate: 0.0,
+            default_short_borrow_bps_ann: 0.0,
             auto_fx_sweep: false,
             fx_spread_bps: default_fx_spread_bps(),
             fx_borrow_apr_bps: 0.0,
@@ -987,6 +1105,18 @@ impl Default for ExecutionConfig {
 }
 
 impl ExecutionConfig {
+    #[inline]
+    pub fn effective_short_borrow_apr(&self) -> f64 {
+        if self.default_short_borrow_bps_ann.is_finite() && self.default_short_borrow_bps_ann > 0.0
+        {
+            self.default_short_borrow_bps_ann * 1e-4
+        } else if self.annual_short_borrow_rate.is_finite() && self.annual_short_borrow_rate > 0.0 {
+            self.annual_short_borrow_rate
+        } else {
+            0.0
+        }
+    }
+
     /// Applies QuantConnect-style brokerage fee/margin presets when a non-Custom preset is selected.
     pub fn normalized(&self) -> Self {
         let mut cfg = self.clone();

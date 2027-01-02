@@ -339,6 +339,7 @@ fn on_bar(ctx, bar) {
         base_parameters: HashMap::new(),
         execution: ExecutionConfig::default(),
         risk: None,
+        ..Default::default()
     };
     let res =
         quantlab_engine::run_optimization(&proj, &dir, &repo_runtime_dir(), &ds, &events, &req)

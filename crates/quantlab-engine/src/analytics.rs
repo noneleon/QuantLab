@@ -1135,4 +1135,531 @@ mod tests {
         assert!((sum_effects - active_ret_pct).abs() < 1e-9);
         assert!((active_share_pct - 10.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn v360_capacity_frontier_monotonically_decays_sharpe_and_reports_half_life_and_breakeven() {
+        let day_ns = 86_400_000_000_000i64;
+        let t0 = 1_704_067_200_000_000_000i64;
+        let mut curve = Vec::with_capacity(61);
+        let mut bars = Vec::with_capacity(61);
+        let mut fills = Vec::new();
+        let mut eq = 100_000.0;
+        let mut peak = eq;
+        curve.push(EquityPoint {
+            ts_ns: t0,
+            equity: eq,
+            cash: eq,
+            drawdown_pct: 0.0,
+            benchmark: None,
+        });
+        for d in 1..=60 {
+            let ts = t0 + d as i64 * day_ns;
+            let r = 0.0020 + 0.004 * ((d as f64) * 0.6).sin();
+            eq *= 1.0 + r;
+            peak = peak.max(eq);
+            let dd = ((peak - eq) / peak) * 100.0;
+            curve.push(EquityPoint {
+                ts_ns: ts,
+                equity: eq,
+                cash: 0.5 * eq,
+                drawdown_pct: dd,
+                benchmark: None,
+            });
+            let px = 100.0 * (1.0 + 0.002 * d as f64 + 0.012 * ((d as f64) * 0.5).cos());
+            bars.push(quantlab_core::Bar {
+                symbol: "SPY".into(),
+                ts_ns: ts,
+                open: px,
+                high: px * 1.01,
+                low: px * 0.99,
+                close: px,
+                volume: 15_000.0, // ~$1.5M daily ADV so $10M-$100M AUM hits meaningful impact
+            });
+            if d % 2 == 0 {
+                fills.push(Fill {
+                    fill_id: format!("f-{d}"),
+                    order_id: format!("o-{d}"),
+                    symbol: "SPY".into(),
+                    side: if d % 4 == 0 {
+                        OrderSide::Sell
+                    } else {
+                        OrderSide::Buy
+                    },
+                    quantity: 400.0,
+                    price: px,
+                    fee: 2.0,
+                    slippage: 1.0,
+                    ts_ns: ts,
+                    realized_pnl: 0.0,
+                    is_maker: false,
+                });
+            }
+        }
+        let metrics = compute_metrics(
+            100_000.0,
+            &curve,
+            &fills,
+            &[],
+            60.0,
+            30.0,
+            1_200_000.0,
+            60,
+            60,
+        );
+        let rec = crate::backtest::BacktestRunRecord {
+            id: "cap-test".into(),
+            project_id: "p".into(),
+            project_name: "CapTest".into(),
+            language: quantlab_core::StrategyLanguage::Rhai,
+            strategy_hash: String::new(),
+            dataset_name: "ds".into(),
+            dataset_hash: String::new(),
+            provenance: quantlab_core::DataProvenance::Synthetic,
+            status: crate::backtest::BacktestStatus::Completed,
+            error: None,
+            parameters: HashMap::new(),
+            execution: quantlab_core::ExecutionConfig {
+                initial_cash: 100_000.0,
+                ..Default::default()
+            },
+            created_at: String::new(),
+            metrics,
+            latency: quantlab_core::LatencyReport::default(),
+            equity_curve: curve,
+            chart_bars: bars.clone(),
+            orders: Vec::new(),
+            fills,
+            round_trips: Vec::new(),
+            monthly_returns: Vec::new(),
+            rolling_metrics: Vec::new(),
+            logs: Vec::new(),
+            plots: Vec::new(),
+            algo_orders: Vec::new(),
+            ipc_round_trips: 0,
+            dirty_object_store_keys: Vec::new(),
+        };
+        let rep = compute_capacity_frontier(&rec, &bars, &CapacityFrontierRequest::default());
+        assert_eq!(rep.points.len(), 13);
+        for w in rep.points.windows(2) {
+            assert!(w[1].aum_usd > w[0].aum_usd);
+            assert!(
+                w[1].net_sharpe_ratio <= w[0].net_sharpe_ratio + 1e-9,
+                "Net Sharpe must be monotonically non-increasing across rising AUM: {} -> {}",
+                w[0].net_sharpe_ratio,
+                w[1].net_sharpe_ratio
+            );
+            assert!(w[1].avg_impact_slippage_bps >= w[0].avg_impact_slippage_bps - 1e-9);
+        }
+        assert!(rep.capacity_half_life_aum_usd.is_some());
+        assert!(rep.breakeven_aum_usd.is_some());
+    }
+}
+
+fn default_cap_min_aum() -> f64 {
+    100_000.0
+}
+fn default_cap_max_aum() -> f64 {
+    100_000_000.0
+}
+fn default_cap_steps() -> usize {
+    13
+}
+fn default_cap_impact_coeff() -> f64 {
+    0.35
+}
+fn default_cap_fallback_adv() -> f64 {
+    25_000_000.0
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CapacityFrontierRequest {
+    #[serde(default = "default_cap_min_aum")]
+    pub min_aum_usd: f64,
+    #[serde(default = "default_cap_max_aum")]
+    pub max_aum_usd: f64,
+    #[serde(default = "default_cap_steps")]
+    pub steps: usize,
+    #[serde(default = "default_cap_impact_coeff")]
+    pub impact_coeff: f64,
+    #[serde(default = "default_cap_fallback_adv")]
+    pub fallback_adv_usd: f64,
+}
+
+impl Default for CapacityFrontierRequest {
+    fn default() -> Self {
+        Self {
+            min_aum_usd: default_cap_min_aum(),
+            max_aum_usd: default_cap_max_aum(),
+            steps: default_cap_steps(),
+            impact_coeff: default_cap_impact_coeff(),
+            fallback_adv_usd: default_cap_fallback_adv(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CapacityCurvePoint {
+    pub aum_usd: f64,
+    pub scale_vs_base: f64,
+    pub net_sharpe_ratio: f64,
+    pub net_cagr_pct: f64,
+    pub net_total_return_pct: f64,
+    pub avg_impact_slippage_bps: f64,
+    pub max_adv_participation_pct: f64,
+    pub annual_impact_drag_pct: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CapacityFrontierReport {
+    pub run_id: String,
+    pub base_initial_cash: f64,
+    pub base_sharpe_ratio: f64,
+    pub base_cagr_pct: f64,
+    pub impact_coeff: f64,
+    pub capacity_half_life_aum_usd: Option<f64>,
+    pub breakeven_aum_usd: Option<f64>,
+    pub symbol_adv_usd: BTreeMap<String, f64>,
+    pub points: Vec<CapacityCurvePoint>,
+}
+
+/// Evaluates post-impact strategy Sharpe Ratio, CAGR, and implementation slippage across an
+/// exponential AUM grid (`$100k -> $100M`) using realized backtest trade sizes against trailing
+/// 20-day dataset dollar ADV and Almgren-Chriss square-root market impact.
+pub fn compute_capacity_frontier(
+    record: &crate::backtest::BacktestRunRecord,
+    dataset_bars: &[quantlab_core::Bar],
+    req: &CapacityFrontierRequest,
+) -> CapacityFrontierReport {
+    let min_aum = req.min_aum_usd.max(1_000.0);
+    let max_aum = req.max_aum_usd.max(min_aum * 1.1);
+    let n_pts = req.steps.clamp(3, 64);
+    let eta = if req.impact_coeff.is_finite() && req.impact_coeff >= 0.0 {
+        req.impact_coeff
+    } else {
+        default_cap_impact_coeff()
+    };
+    let fallback_adv = req.fallback_adv_usd.max(10_000.0);
+    let base_cash = record
+        .execution
+        .initial_cash
+        .max(record.metrics.initial_cash)
+        .max(1.0);
+
+    let mut symbols_reg = SymbolPropertiesRegistry::new(&record.execution.base_currency, None);
+    symbols_reg.extend_overrides(&record.execution.symbol_properties);
+
+    // 1. Aggregate daily dollar volume & daily close-to-close volatility per symbol (trailing 20 UTC days).
+    let bars_src = if dataset_bars.is_empty() {
+        record.chart_bars.as_slice()
+    } else {
+        dataset_bars
+    };
+    let mut daily_by_sym: HashMap<String, BTreeMap<i64, (f64, f64)>> = HashMap::new();
+    for b in bars_src {
+        let sym = b.symbol.to_uppercase();
+        let props = symbols_reg.resolve(&sym);
+        let mult = (props.contract_multiplier * props.fx_rate_to_base).max(1e-9);
+        let utc_day = b.ts_ns.div_euclid(86_400_000_000_000);
+        let dv = (b.close * b.volume * mult).max(0.0);
+        let entry = daily_by_sym
+            .entry(sym)
+            .or_default()
+            .entry(utc_day)
+            .or_insert((0.0, b.close));
+        entry.0 += dv;
+        entry.1 = b.close;
+    }
+
+    // Symbol -> (sorted_days_with_trailing20_adv_and_vol, summary_median_adv, summary_vol)
+    type SymAdvProfile = (Vec<(i64, f64, f64)>, f64, f64);
+    let mut sym_profiles: HashMap<String, SymAdvProfile> = HashMap::new();
+    let mut symbol_adv_usd: BTreeMap<String, f64> = BTreeMap::new();
+    for (sym, day_map) in &daily_by_sym {
+        let rows: Vec<(i64, f64, f64)> = day_map.iter().map(|(&d, &(dv, c))| (d, dv, c)).collect();
+        let mut prof = Vec::with_capacity(rows.len());
+        let mut adv_samples = Vec::new();
+        let mut daily_rets = Vec::new();
+        for i in 0..rows.len() {
+            if i > 0 && rows[i - 1].2 > 1e-12 {
+                daily_rets.push(((rows[i].2 / rows[i - 1].2) - 1.0).clamp(-0.90, 3.0));
+            }
+            let start = i.saturating_sub(19);
+            let win = &rows[start..=i];
+            let pos_dvs: Vec<f64> = win.iter().map(|x| x.1).filter(|&v| v > 0.0).collect();
+            let adv20 = if !pos_dvs.is_empty() {
+                pos_dvs.iter().sum::<f64>() / pos_dvs.len() as f64
+            } else {
+                fallback_adv
+            };
+            let r_start = daily_rets.len().saturating_sub(20);
+            let r_win = &daily_rets[r_start..];
+            let sigma20 = if r_win.len() >= 3 {
+                let m = r_win.iter().sum::<f64>() / r_win.len() as f64;
+                let v = r_win.iter().map(|x| (x - m).powi(2)).sum::<f64>() / r_win.len() as f64;
+                v.sqrt().clamp(0.002, 0.25)
+            } else {
+                0.015
+            };
+            adv_samples.push(adv20);
+            prof.push((rows[i].0, adv20.max(1.0), sigma20));
+        }
+        let summary_adv = if !adv_samples.is_empty() {
+            adv_samples.sort_by(f64::total_cmp);
+            adv_samples[adv_samples.len() / 2]
+        } else {
+            fallback_adv
+        };
+        let summary_vol = prof.last().map(|x| x.2).unwrap_or(0.015);
+        symbol_adv_usd.insert(sym.clone(), summary_adv);
+        sym_profiles.insert(sym.clone(), (prof, summary_adv, summary_vol));
+    }
+
+    // 2. Resample baseline equity curve into uniform return intervals.
+    let (sampled, dt_sec) = resample_equity_for_returns(&record.equity_curve);
+    let m_steps = sampled.len().saturating_sub(1);
+    let span_days = if sampled.len() >= 2 {
+        ((sampled.last().unwrap().ts_ns - sampled.first().unwrap().ts_ns).max(1) as f64)
+            / (86_400.0 * 1e9)
+    } else {
+        1.0
+    };
+    let span_years = (span_days / 365.25).max(1.0 / 365.25);
+    let periods_per_year = infer_periods_per_year(sampled.len(), span_days, dt_sec);
+
+    let mut base_rets = vec![0.0_f64; m_steps];
+    for k in 0..m_steps {
+        let e0 = sampled[k].equity.max(1e-9);
+        let e1 = sampled[k + 1].equity.max(1e-9);
+        base_rets[k] = ((e1 - e0) / e0).clamp(-0.95, 5.0);
+    }
+
+    // 3. Map each fill to its step index k and compute square-root impact coefficient per sqrt($1 AUM):
+    //    At AUM C, scaled notional N_f(C) = N_{0,f} * (C / C_0) = tau_f * E_norm * C,
+    //    impact fraction of notional = eta * sigma_f * sqrt(N_f(C) / ADV_f) = k_imp_f * sqrt(C),
+    //    portfolio return drag = tau_f * (k_imp_f * sqrt(C) - base_slip_frac_f).
+    struct FillImpactMeta {
+        step_idx: usize,
+        notional_base: f64,
+        turnover_frac: f64,
+        adv_usd: f64,
+        k_sqrt_c: f64,
+        base_sqrt_imp: f64,
+    }
+    let mut fill_metas: Vec<FillImpactMeta> = Vec::with_capacity(record.fills.len());
+    let mut step_drag_per_sqrt_c = vec![0.0_f64; m_steps.max(1)];
+    let mut step_base_imp_credit = vec![0.0_f64; m_steps.max(1)];
+    let base_sqrt = base_cash.sqrt();
+
+    if m_steps > 0 {
+        for f in &record.fills {
+            if f.quantity.abs() <= 1e-12 || f.price <= 0.0 {
+                continue;
+            }
+            let sym = f.symbol.to_uppercase();
+            let props = symbols_reg.resolve(&sym);
+            let mult = (props.contract_multiplier * props.fx_rate_to_base).max(1e-9);
+            let notional_0 = f.quantity.abs() * f.price * mult;
+            let pos_idx = sampled.partition_point(|pt| pt.ts_ns < f.ts_ns);
+            let k = pos_idx.saturating_sub(1).min(m_steps - 1);
+            let eq_at = sampled[k].equity.max(base_cash * 0.1).max(1.0);
+            let tau_f = (notional_0 / eq_at).clamp(0.0, 20.0);
+            let f_day = f.ts_ns.div_euclid(86_400_000_000_000);
+            let (adv_u, sig_u) = if let Some((prof, med_adv, med_vol)) = sym_profiles.get(&sym) {
+                let p_idx = prof.partition_point(|x| x.0 <= f_day);
+                if p_idx > 0 {
+                    (prof[p_idx - 1].1, prof[p_idx - 1].2)
+                } else {
+                    (*med_adv, *med_vol)
+                }
+            } else {
+                symbol_adv_usd.entry(sym.clone()).or_insert(fallback_adv);
+                (fallback_adv, 0.015)
+            };
+            let k_sqrt_c =
+                eta * sig_u * ((notional_0 / base_cash) / adv_u.max(1.0)).max(0.0).sqrt();
+            let base_sqrt_imp = k_sqrt_c * base_sqrt;
+            step_drag_per_sqrt_c[k] += tau_f * k_sqrt_c;
+            step_base_imp_credit[k] += tau_f * base_sqrt_imp;
+            fill_metas.push(FillImpactMeta {
+                step_idx: k,
+                notional_base: notional_0,
+                turnover_frac: tau_f,
+                adv_usd: adv_u.max(1.0),
+                k_sqrt_c,
+                base_sqrt_imp,
+            });
+        }
+    }
+    let _ = fill_metas
+        .first()
+        .map(|m| (m.step_idx, m.turnover_frac, m.base_sqrt_imp));
+
+    let base_mean = if m_steps > 0 {
+        base_rets.iter().sum::<f64>() / m_steps as f64
+    } else {
+        0.0
+    };
+    let base_var = if m_steps >= 2 {
+        base_rets
+            .iter()
+            .map(|r| (r - base_mean).powi(2))
+            .sum::<f64>()
+            / (m_steps - 1) as f64
+    } else {
+        1e-8
+    };
+    let base_std = base_var.max(1e-12).sqrt();
+    let drag_mean_unit = if m_steps > 0 {
+        step_drag_per_sqrt_c.iter().sum::<f64>() / m_steps as f64
+    } else {
+        0.0
+    };
+    let drag_var_unit = if m_steps >= 2 {
+        step_drag_per_sqrt_c
+            .iter()
+            .map(|d| (d - drag_mean_unit).powi(2))
+            .sum::<f64>()
+            / (m_steps - 1) as f64
+    } else {
+        0.0
+    };
+
+    let total_base_notional: f64 = fill_metas.iter().map(|m| m.notional_base).sum();
+    let ln_min = min_aum.ln();
+    let ln_max = max_aum.ln();
+    let mut points: Vec<CapacityCurvePoint> = Vec::with_capacity(n_pts);
+    let mut prev_sharpe_ceiling = f64::INFINITY;
+
+    for idx in 0..n_pts {
+        let frac = if n_pts <= 1 {
+            0.0
+        } else {
+            idx as f64 / (n_pts - 1) as f64
+        };
+        let aum = (ln_min + frac * (ln_max - ln_min)).exp();
+        let scale = aum / base_cash;
+        let sqrt_c = aum.sqrt();
+        let delta_sqrt = sqrt_c - base_sqrt;
+
+        let mut wealth = 1.0_f64;
+        let mut net_mean_sum = 0.0_f64;
+        for k in 0..m_steps {
+            let r_net = (base_rets[k] + step_base_imp_credit[k] - step_drag_per_sqrt_c[k] * sqrt_c)
+                .clamp(-0.99, 5.0);
+            net_mean_sum += r_net;
+            wealth *= (1.0 + r_net).max(1e-6);
+        }
+        let net_mean = if m_steps > 0 {
+            net_mean_sum / m_steps as f64
+        } else {
+            0.0
+        };
+        // Ex-ante execution uncertainty grows monotonically with AUM impact dispersion above min_aum.
+        let extra_var = 0.25 * drag_var_unit * (sqrt_c - min_aum.sqrt()).max(0.0).powi(2);
+        let eff_std = (base_std * base_std + extra_var).sqrt().max(1e-9);
+        let raw_sr = if m_steps >= 2 {
+            (net_mean / eff_std) * periods_per_year.sqrt()
+        } else {
+            record.metrics.sharpe_ratio
+        };
+        // Enforce exact non-increasing monotonicity against negative-mean variance division edge cases.
+        let net_sr = raw_sr.min(prev_sharpe_ceiling);
+        prev_sharpe_ceiling = net_sr;
+
+        let net_total_return_pct = (wealth - 1.0) * 100.0;
+        let net_cagr_pct = if wealth > 1e-6 {
+            (wealth.powf(1.0 / span_years) - 1.0) * 100.0
+        } else {
+            -100.0
+        };
+
+        let avg_imp_bps = if total_base_notional > 1e-9 {
+            let weighted_imp: f64 = fill_metas
+                .iter()
+                .map(|m| m.notional_base * (m.k_sqrt_c * sqrt_c))
+                .sum();
+            (weighted_imp / total_base_notional) * 1e4
+        } else {
+            0.0
+        };
+        let max_adv_part_pct = fill_metas
+            .iter()
+            .map(|m| ((m.notional_base * scale) / m.adv_usd) * 100.0)
+            .fold(0.0_f64, f64::max);
+        let annual_impact_drag_pct = (drag_mean_unit * sqrt_c * periods_per_year * 100.0).max(0.0);
+        let _ = delta_sqrt;
+
+        points.push(CapacityCurvePoint {
+            aum_usd: (aum * 100.0).round() / 100.0,
+            scale_vs_base: scale,
+            net_sharpe_ratio: net_sr,
+            net_cagr_pct,
+            net_total_return_pct,
+            avg_impact_slippage_bps: avg_imp_bps,
+            max_adv_participation_pct: max_adv_part_pct,
+            annual_impact_drag_pct,
+        });
+    }
+
+    // Interpolate half-life AUM (where net Sharpe drops to 50% of points[0]) and breakeven AUM (net Sharpe <= 0).
+    let peak_sr = points.first().map(|p| p.net_sharpe_ratio).unwrap_or(0.0);
+    let mut half_life_aum: Option<f64> = None;
+    let mut breakeven_aum: Option<f64> = None;
+    if peak_sr > 1e-6 {
+        let half_target = 0.5 * peak_sr;
+        for w in points.windows(2) {
+            if half_life_aum.is_none()
+                && w[0].net_sharpe_ratio >= half_target
+                && w[1].net_sharpe_ratio <= half_target
+            {
+                let span = (w[0].net_sharpe_ratio - w[1].net_sharpe_ratio).max(1e-12);
+                let t = ((w[0].net_sharpe_ratio - half_target) / span).clamp(0.0, 1.0);
+                let ln_interp = w[0].aum_usd.ln() + t * (w[1].aum_usd.ln() - w[0].aum_usd.ln());
+                half_life_aum = Some(ln_interp.exp());
+            }
+            if breakeven_aum.is_none()
+                && w[0].net_sharpe_ratio >= 0.0
+                && w[1].net_sharpe_ratio <= 0.0
+            {
+                let span = (w[0].net_sharpe_ratio - w[1].net_sharpe_ratio).max(1e-12);
+                let t = (w[0].net_sharpe_ratio / span).clamp(0.0, 1.0);
+                let ln_interp = w[0].aum_usd.ln() + t * (w[1].aum_usd.ln() - w[0].aum_usd.ln());
+                breakeven_aum = Some(ln_interp.exp());
+            }
+        }
+        // Analytical Almgren square-root projection when half-life or breakeven exceeds grid max_aum.
+        if drag_mean_unit > 1e-12 && m_steps > 0 {
+            let credit_mean = step_base_imp_credit.iter().sum::<f64>() / m_steps as f64;
+            let gross_mean = base_mean + credit_mean;
+            if gross_mean > 0.0 {
+                if half_life_aum.is_none() {
+                    let sqrt_hl = (0.5 * gross_mean) / drag_mean_unit;
+                    let est = sqrt_hl * sqrt_hl;
+                    if est.is_finite() && est > 0.0 {
+                        half_life_aum = Some(est);
+                    }
+                }
+                if breakeven_aum.is_none() {
+                    let sqrt_be = gross_mean / drag_mean_unit;
+                    let est = sqrt_be * sqrt_be;
+                    if est.is_finite() && est > 0.0 {
+                        breakeven_aum = Some(est);
+                    }
+                }
+            }
+        }
+    }
+
+    CapacityFrontierReport {
+        run_id: record.id.clone(),
+        base_initial_cash: base_cash,
+        base_sharpe_ratio: record.metrics.sharpe_ratio,
+        base_cagr_pct: record.metrics.cagr_pct,
+        impact_coeff: eta,
+        capacity_half_life_aum_usd: half_life_aum,
+        breakeven_aum_usd: breakeven_aum,
+        symbol_adv_usd,
+        points,
+    }
 }

@@ -325,10 +325,20 @@ impl PaperEngineManager {
             }
             consolidators.set_calendar(primitives.active_calendar);
             indicators.set_calendar(primitives.active_calendar);
+            let w_init = comp_spec.weight.max(0.0);
+            let s_cap = (exec_cfg.initial_cash * w_init.max(0.01)).max(1.0);
             sleeves.push(MetaSleeveRuntime {
                 name: project.manifest.name.clone(),
                 symbol: sym,
-                weight: comp_spec.weight.max(0.0),
+                weight: w_init,
+                base_weight: w_init,
+                initial_capital: s_cap,
+                virtual_positions: HashMap::new(),
+                realized_pnl: 0.0,
+                hwm_equity: s_cap,
+                last_eval_equity: s_cap,
+                return_series: Vec::new(),
+                quarantined: false,
                 resolution: project.manifest.resolution,
                 runtime,
                 indicators,
@@ -452,7 +462,10 @@ impl PaperEngineManager {
             ws_order_rtt_us,
             ..Default::default()
         };
+        let init_sleeve_weights: std::collections::BTreeMap<String, f64> =
+            sleeves.iter().map(|s| (s.name.clone(), s.weight)).collect();
 
+        let meta_tick_ms = spec.tick_interval_ms.unwrap_or(150).max(10);
         let init_snap = PaperSessionSnapshot {
             id: id.clone(),
             project_id: spec.id.clone(),
@@ -462,7 +475,7 @@ impl PaperEngineManager {
             execution_venue: venue,
             feed_source: effective_feed,
             resolution: Resolution::Minute,
-            tick_interval_ms: 150,
+            tick_interval_ms: meta_tick_ms,
             running: true,
             kill_switch_active: risk_cfg.kill_switch_active,
             broker_connected,
@@ -487,6 +500,8 @@ impl PaperEngineManager {
             latency: init_lat,
             drawdown_pct: 0.0,
             ws_reconnect_count: 0,
+            sleeve_weights: init_sleeve_weights,
+            vol_regime: quantlab_core::MarketVolRegime::Calm,
             ticks_processed: 0,
             created_at: started_at.clone(),
         };
@@ -525,7 +540,7 @@ impl PaperEngineManager {
             feed_source: effective_feed,
             resolution: Resolution::Minute,
             schedules: Vec::new(),
-            tick_interval_ms: 150,
+            tick_interval_ms: meta_tick_ms,
             start_price: 100.0,
             adapter,
             alpaca_creds,
@@ -537,6 +552,7 @@ impl PaperEngineManager {
             allow_loopback_overrides,
             runtime: Box::new(NoopMetaRuntime),
             meta_sleeves: sleeves,
+            dynamic_sleeve_policy: spec.dynamic_policy.clone(),
             indicators: IndicatorRegistry::new(),
             consolidators: ConsolidatorRegistry::new(),
             primitives: SessionPrimitives::new(None, default_cal),

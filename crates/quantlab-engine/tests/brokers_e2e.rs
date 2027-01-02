@@ -1818,6 +1818,7 @@ async fn v310_meta_portfolio_quiet_market_ws_and_reconcile_e2e() {
         ws_endpoint_override: Some("ws://127.0.0.1:9".into()),
         ibkr: Default::default(),
         created_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
 
     let snap = mgr
@@ -2572,6 +2573,7 @@ async fn v340_crash_recovery_dedup_and_meta_portfolio_checkpoint() {
         ws_endpoint_override: None,
         ibkr: Default::default(),
         created_at: "2026-12-29T00:00:00Z".into(),
+        ..Default::default()
     };
     let meta_snap = mgr
         .deploy_meta_portfolio(
@@ -3263,6 +3265,7 @@ async fn v350_smart_order_router_fee_adjusted_l2_sweep_and_meta_portfolio_wal_re
         ws_endpoint_override: None,
         ibkr: Default::default(),
         created_at: "2026-12-30T00:00:00Z".into(),
+        ..Default::default()
     };
     // Verify legacy untagged MetaPortfolioSpec JSON deserializes cleanly
     let legacy_json = serde_json::to_string(&spec).unwrap();
@@ -4571,5 +4574,188 @@ async fn v360_paper_session_delta_gamma_auto_hedger_e2e() {
     assert!(
         hedged_both,
         "Expected live Paper session DeltaGamma AutoHedger to emit multi-leg option + BTC spot hedges"
+    );
+}
+
+#[tokio::test]
+async fn v360_live_meta_portfolio_dynamic_sleeve_policy_throttles_losing_sleeve_and_audits() {
+    use quantlab_core::StrategyLanguage;
+    use quantlab_engine::adapters::MarketFeedSource;
+    use quantlab_engine::{
+        AllocationMode, InMemorySessionJournal, MetaPortfolioComponent, MetaPortfolioSpec,
+        PaperEngineManager,
+    };
+    use quantlab_runtime::StrategyProjectStore;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    let tmp_dir = std::env::temp_dir().join(format!("ql_v360_meta_dyn_{}", Uuid::new_v4()));
+    let store = StrategyProjectStore::open(&tmp_dir).unwrap();
+
+    // Sleeve 1: steady low-turnover sleeve holding cash/tiny position on BTCUSDT.
+    let p_steady = store
+        .create_project("SteadyAlpha", "steady sleeve", StrategyLanguage::Rhai, None)
+        .unwrap();
+    store
+        .write_file(
+            &p_steady.id,
+            "main.rhai",
+            r#"
+            fn on_tick(ctx, tick) {
+                if ctx.store_get("entered") == "" {
+                    ctx.market_order("BTCUSDT", 0.01);
+                    ctx.store_set("entered", "1");
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    let mut p_steady = store.get_project(&p_steady.id).unwrap();
+    p_steady.manifest.resolution = quantlab_core::Resolution::Tick;
+    let p_steady_dir = store.project_dir(&p_steady.id).unwrap();
+
+    // Sleeve 2: churning losing sleeve on ETHUSDT suffering heavy slippage so its virtual equity
+    // deterministically breaches hard_dd_pct while holding an open position that must be flattened.
+    let p_losing = store
+        .create_project("LosingChurn", "losing sleeve", StrategyLanguage::Rhai, None)
+        .unwrap();
+    store
+        .write_file(
+            &p_losing.id,
+            "main.rhai",
+            r#"
+            fn on_tick(ctx, tick) {
+                if ctx.store_get("step") == "" {
+                    ctx.market_order("ETHUSDT", 900.0);
+                    ctx.store_set("step", "1");
+                }
+            }
+            "#,
+        )
+        .unwrap();
+    let mut p_losing = store.get_project(&p_losing.id).unwrap();
+    p_losing.manifest.resolution = quantlab_core::Resolution::Tick;
+    let p_losing_dir = store.project_dir(&p_losing.id).unwrap();
+
+    let journal = Arc::new(InMemorySessionJournal::new());
+    let mgr = PaperEngineManager::new().with_session_journal(journal.clone());
+
+    let spec = MetaPortfolioSpec {
+        id: "meta-v360-dyn".into(),
+        name: "Dynamic HRP Pod".into(),
+        mode: AllocationMode::EqualWeight,
+        initial_capital: 100_000.0,
+        rebalance_every_steps: 2,
+        rebalance_cost_bps: 0.0,
+        dynamic_policy: quantlab_core::DynamicSleevePolicy {
+            mode: quantlab_core::DynamicAllocationMode::RollingHrp,
+            lookback_bars: 6,
+            rebalance_interval_bars: 2,
+            rebalance_interval_secs: 1,
+            kelly_fraction: 0.25,
+            soft_dd_pct: 2.0,
+            hard_dd_pct: 5.0,
+            recovery_dd_pct: Some(1.0),
+            vol_regime_filter: true,
+            stressed_vol_quantile: 0.80,
+            stressed_gross_scale: 0.60,
+        },
+        components: vec![
+            MetaPortfolioComponent {
+                project_id: p_steady.id.clone(),
+                project_name: p_steady.manifest.name.clone(),
+                symbol: "BTCUSDT".into(),
+                weight: 0.50,
+                parameters: HashMap::new(),
+            },
+            MetaPortfolioComponent {
+                project_id: p_losing.id.clone(),
+                project_name: p_losing.manifest.name.clone(),
+                symbol: "ETHUSDT".into(),
+                weight: 0.50,
+                parameters: HashMap::new(),
+            },
+        ],
+        execution: ExecutionConfig {
+            initial_cash: 100_000.0,
+            account_type: quantlab_core::AccountType::Margin,
+            slippage_bps: 700.0, // 7% fill slippage -> 450 * $7 = -$3,150 (-6.3% > 5.0% hard_dd_pct)
+            ..ExecutionConfig::default()
+        },
+        risk: Some(RiskConfig {
+            max_order_notional: 5_000_000.0,
+            max_position_weight: 5.0,
+            max_daily_loss_pct: 90.0,
+            max_daily_loss_usd: 90_000.0,
+            ..RiskConfig::default()
+        }),
+        execution_venue: ExecutionVenue::LocalPaper,
+        feed_source: MarketFeedSource::SimulatedTick,
+        tick_interval_ms: Some(20),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+
+    let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("runtime");
+
+    let snap0 = mgr
+        .deploy_meta_portfolio(
+            spec,
+            vec![(p_steady, p_steady_dir), (p_losing, p_losing_dir)],
+            runtime_dir,
+            HashMap::new(),
+            RiskConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut throttled_and_logged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(cur) = mgr.get(&snap0.id) {
+            let losing_w = cur
+                .sleeve_weights
+                .get("LosingChurn")
+                .copied()
+                .unwrap_or(0.5);
+            let steady_w = cur
+                .sleeve_weights
+                .get("SteadyAlpha")
+                .copied()
+                .unwrap_or(0.5);
+            let has_alloc_log = cur
+                .logs
+                .iter()
+                .any(|l| l.message.contains("[SLEEVE_ALLOC]") && l.message.contains("QUARANTINED"));
+            let has_flatten_order = cur
+                .recent_orders
+                .iter()
+                .any(|o| o.tag.contains("quarantine_flatten"));
+            if losing_w == 0.0 && steady_w > 0.0 && has_alloc_log && has_flatten_order {
+                throttled_and_logged = true;
+                break;
+            }
+        }
+    }
+
+    let _ = mgr.stop(&snap0.id).await;
+    let audit_events = journal.list_audit_events(&snap0.id);
+    let has_sleeve_audit = audit_events
+        .iter()
+        .any(|(_, kind, _)| kind == "sleeve_weights_updated");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        throttled_and_logged,
+        "Expected live Meta-Portfolio DynamicSleevePolicy to quarantine losing sleeve to 0.0, log [SLEEVE_ALLOC], and flatten sleeve exposure"
+    );
+    assert!(
+        has_sleeve_audit,
+        "Expected oms_audit_chain journal to record sleeve_weights_updated event"
     );
 }

@@ -151,6 +151,12 @@ class PortfolioView:
         self.total_fees: float = float(d.get("total_fees", 0.0))
         self.greeks: dict[str, Any] = dict(d.get("portfolio_greeks") or {})
         self.stress_margin_req: float = float(d.get("stress_margin_req", 0.0))
+        self.effective_collateral: float = float(d.get("effective_collateral", self.equity))
+        self.margin_utilization_pct: float = float(d.get("margin_utilization_pct", 0.0))
+        self.liquidation_distance_pct: float = float(d.get("liquidation_distance_pct", 100.0))
+        self.tax_lot_summaries: dict[str, dict[str, Any]] = {
+            k.upper(): dict(v) for k, v in (d.get("tax_lot_summaries") or {}).items()
+        }
         self._positions: dict[str, PositionView] = {
             k.upper(): PositionView(v) for k, v in (d.get("positions") or {}).items()
         }
@@ -728,15 +734,23 @@ class QCAlgorithm:
         turnover_penalty: float = 0.0,
         max_sector_net_weight: float | None = None,
         max_adv_pct: float | None = None,
+        impact_coeff: float = 0.0,
+        borrow_rates_bps: dict[str, float] | None = None,
+        default_borrow_rate_bps: float = 0.0,
+        tax_aware: bool | None = None,
+        short_term_tax_rate: float = 0.37,
+        long_term_tax_rate: float = 0.20,
+        black_litterman: dict[str, Any] | None = None,
     ) -> dict[str, float]:
         """Converts cross-sectional alpha scores into box-constrained equity weights without violating max_weight."""
         if len(alphas) < 2:
             return {k.upper(): 0.0 for k in alphas}
         syms = sorted(k.upper() for k in alphas)
-        raw = [float(alphas[k]) for k in syms]
+        raw = [float(alphas.get(k, alphas.get(k.lower(), 0.0))) for k in syms]
         mode = str(mandate).strip().lower()
         n = len(syms)
         cap_w = max(1e-6, float(max_weight))
+        eq = max(1.0, float(getattr(self.portfolio, "equity", 100000.0) or 100000.0))
 
         # Auto-compute rolling 60-bar Ledoit-Wolf shrunk covariance from self._history when >= 20 bars overlap.
         close_vecs: list[list[float]] = []
@@ -744,6 +758,7 @@ class QCAlgorithm:
             bars = self._history.get(s) or []
             close_vecs.append([float(b.get("close", 0.0)) for b in bars[-61:]])
         min_len = min((len(v) for v in close_vecs), default=0)
+        cov = [[0.04 if i == j else 0.0 for j in range(n)] for i in range(n)]
         if min_len >= 21:
             t = min_len - 1
             rets: list[list[float]] = []
@@ -770,20 +785,103 @@ class QCAlgorithm:
             target = [[vars_i[i] if i == j else r_bar * stds[i] * stds[j] for j in range(n)] for i in range(n)]
             delta = 0.25 if n >= t else 0.15
             cov = [[(delta * target[i][j] + (1.0 - delta) * samp[i][j]) * 252.0 for j in range(n)] for i in range(n)]
-            # Penalize correlated variance (projected-gradient shrinkage step on alpha scores).
+
+        # Optional Black-Litterman Woodbury posterior blending.
+        if isinstance(black_litterman, dict):
+            tau = max(1e-6, float(black_litterman.get("tau", 0.05)))
+            ra_delta = max(1e-4, float(black_litterman.get("risk_aversion_delta", 2.5)))
+            mkt_in = black_litterman.get("market_weights") or {}
+            w_mkt = [max(0.0, float(mkt_in.get(s, mkt_in.get(s.lower(), 0.0)) or 0.0)) for s in syms]
+            s_mkt = sum(w_mkt)
+            w_mkt = [x / s_mkt for x in w_mkt] if s_mkt > 1e-12 else [1.0 / n] * n
+            pi = [ra_delta * sum(cov[i][j] * w_mkt[j] for j in range(n)) for i in range(n)]
+            views = black_litterman.get("views") or []
+            mu_bl = list(pi)
+            for vw in views:
+                if not isinstance(vw, dict):
+                    continue
+                v_assets = vw.get("assets") or {}
+                p_row = [float(v_assets.get(s, v_assets.get(s.lower(), 0.0)) or 0.0) for s in syms]
+                if all(abs(x) <= 1e-15 for x in p_row):
+                    continue
+                s_p = [sum((tau * cov[i][j]) * p_row[j] for j in range(n)) for i in range(n)]
+                prior_v = max(1e-12, sum(p_row[i] * s_p[i] for i in range(n)))
+                om = vw.get("variance")
+                if om is not None:
+                    om_f = float(om)
+                    if om_f > 1e30:
+                        continue
+                else:
+                    conf = max(1e-9, min(1.0, float(vw.get("confidence", 0.5))))
+                    om_f = ((1.0 - conf) / conf) * prior_v
+                denom = prior_v + max(0.0, om_f)
+                q_val = float(vw.get("expected_return", 0.0))
+                p_pi = sum(p_row[i] * mu_bl[i] for i in range(n))
+                gain = (q_val - p_pi) / max(1e-15, denom)
+                mu_bl = [mu_bl[i] + s_p[i] * gain for i in range(n)]
+            blend = float(black_litterman.get("alpha_blend_weight", 0.0))
+            raw = [mu_bl[i] + blend * raw[i] for i in range(n)]
+
+        # Resolve per-symbol prev_weight and open tax-lot summaries from self.portfolio.
+        tax_map = getattr(self.portfolio, "tax_lot_summaries", {}) or {}
+        use_tax = bool(tax_map) if tax_aware is None else bool(tax_aware)
+        pw_vec: list[float] = []
+        wash_locked: dict[str, tuple[float | None, float | None]] = {}
+        for i, s in enumerate(syms):
+            if prev_weights and (s in prev_weights or s.lower() in prev_weights):
+                pw = float(prev_weights.get(s, prev_weights.get(s.lower(), 0.0)) or 0.0)
+            else:
+                pos = self.portfolio[s]
+                pw = (pos.market_value / eq) if pos.invested else 0.0
+            pw_vec.append(pw)
+            tsum = tax_map.get(s) or {}
+            st_bps = float(tsum.get("unrealized_st_gain_bps", 0.0))
+            lt_bps = float(tsum.get("unrealized_lt_gain_bps", 0.0))
+            ws_flag = bool(tsum.get("wash_sale_restricted", False))
+            if ws_flag:
+                if pw <= 0.0:
+                    wash_locked[s] = (None, 0.0)
+                elif st_bps + lt_bps < 0.0:
+                    wash_locked[s] = (pw, pw)
+                else:
+                    wash_locked[s] = (None, pw)
+            elif use_tax and pw > 1e-9:
+                tax_u = float(short_term_tax_rate) * (st_bps * 1e-4) + float(long_term_tax_rate) * (lt_bps * 1e-4)
+                raw[i] += tax_u
+            b_bps = (
+                float(borrow_rates_bps.get(s, borrow_rates_bps.get(s.lower(), default_borrow_rate_bps)))
+                if borrow_rates_bps
+                else float(default_borrow_rate_bps)
+            )
+            if b_bps > 0.0 and raw[i] < 0.0:
+                raw[i] = min(0.0, raw[i] + b_bps * 1e-4)
+
+        if min_len >= 21:
             max_var = max((cov[i][i] for i in range(n)), default=0.04)
             step = max(1e-3, min(1.0, 0.25 / max(1e-4, max_var)))
             w_est = [1.0 / n if mode == "long_only" else raw[i] - sum(raw) / n for i in range(n)]
             for _ in range(12):
                 grads = [sum(cov[i][j] * w_est[j] for j in range(n)) - raw[i] for i in range(n)]
+                if impact_coeff > 0.0:
+                    for i, s in enumerate(syms):
+                        bars = (self._history.get(s) or [])[-20:]
+                        adv_u = (
+                            sum(float(b.get("close", 0.0)) * float(b.get("volume", 0.0)) for b in bars) / len(bars)
+                            if bars
+                            else 10.0 * eq
+                        )
+                        dw = w_est[i] - pw_vec[i]
+                        if abs(dw) > 1e-9 and adv_u > 0.0:
+                            imp_s = float(impact_coeff) * (max(1e-8, cov[i][i]) ** 0.5) * ((eq / adv_u) ** 0.5)
+                            grads[i] += 1.5 * imp_s * (1.0 if dw > 0.0 else -1.0) * (abs(dw) ** 0.5)
                 w_est = [w_est[i] - step * grads[i] for i in range(n)]
             raw = w_est
 
         # Apply optional L1 turnover shrinkage toward prev_weights before projection.
-        if prev_weights and turnover_penalty > 0.0:
+        if (prev_weights or any(abs(p) > 1e-9 for p in pw_vec)) and turnover_penalty > 0.0:
             tp = max(0.0, float(turnover_penalty))
-            for i, s in enumerate(syms):
-                pw = float(prev_weights.get(s, prev_weights.get(s.lower(), 0.0)) or 0.0)
+            for i in range(n):
+                pw = pw_vec[i]
                 if abs(raw[i]) < tp and abs(pw) > 1e-6:
                     raw[i] = 0.0
                 elif pw > 0:
@@ -862,10 +960,15 @@ class QCAlgorithm:
                         if out[s] < 0:
                             out[s] *= scale
 
-        # Clamp strictly against floating-point overshoot and optional ADV participation limit.
-        eq = max(1.0, float(getattr(self.portfolio, "equity", 100000.0) or 100000.0))
+        # Clamp strictly against floating-point overshoot, IRS 30-day wash-sale locks, and optional ADV cap.
         for s in syms:
             w = max(-cap_w, min(cap_w, out[s]))
+            if s in wash_locked:
+                lo_ws, hi_ws = wash_locked[s]
+                if lo_ws is not None:
+                    w = max(lo_ws, w)
+                if hi_ws is not None:
+                    w = min(hi_ws, w)
             if max_adv_pct is not None and max_adv_pct > 0.0:
                 bars = self._history.get(s) or []
                 if bars:

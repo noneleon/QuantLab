@@ -839,7 +839,7 @@ impl ScriptContext {
         gross_leverage: f64,
         opts: Map,
     ) -> Map {
-        let (hist_opt, ts_ns, equity) = {
+        let (hist_opt, ts_ns, equity, pf_snap_opt) = {
             let g = self.inner.lock();
             let eq = g
                 .portfolio
@@ -847,7 +847,7 @@ impl ScriptContext {
                 .map(|p| p.equity)
                 .unwrap_or(100_000.0)
                 .max(1.0);
-            (g.history.clone(), g.ts_ns, eq)
+            (g.history.clone(), g.ts_ns, eq, g.portfolio.clone())
         };
         let get_f64 = |m: &Map, k: &str| -> Option<f64> {
             m.get(k)
@@ -858,6 +858,17 @@ impl ScriptContext {
                 })
                 .filter(|x| x.is_finite())
         };
+        let tax_aware = opts
+            .get("tax_aware")
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or_else(|| {
+                pf_snap_opt
+                    .as_ref()
+                    .is_some_and(|p| !p.tax_lot_summaries.is_empty())
+            });
+        let borrow_map_opt = opts
+            .get("borrow_rates_bps")
+            .and_then(|v| v.clone().try_cast::<Map>());
         let mut assets = Vec::new();
         let mut known_sectors = std::collections::HashSet::new();
         let sectors_opt = opts
@@ -905,7 +916,20 @@ impl ScriptContext {
                 let prev_weight = prev_opt
                     .as_ref()
                     .and_then(|pm| get_f64(pm, sym.as_str()).or_else(|| get_f64(pm, k.as_str())))
+                    .or_else(|| {
+                        pf_snap_opt.as_ref().and_then(|pf| {
+                            pf.positions.get(&sym).and_then(|pos| {
+                                (pf.equity > 1e-6).then_some(pos.market_value / pf.equity)
+                            })
+                        })
+                    })
                     .unwrap_or(0.0);
+                let borrow_rate_bps = borrow_map_opt
+                    .as_ref()
+                    .and_then(|bm| get_f64(bm, sym.as_str()).or_else(|| get_f64(bm, k.as_str())));
+                let tax_sum = pf_snap_opt
+                    .as_ref()
+                    .and_then(|pf| pf.tax_lot_summaries.get(&sym));
                 assets.push(quantlab_core::EquityBasketAssetInput {
                     symbol: sym,
                     alpha: a,
@@ -915,6 +939,14 @@ impl ScriptContext {
                     prev_weight,
                     benchmark_weight: 0.0,
                     volatility: 0.20,
+                    borrow_rate_bps,
+                    unrealized_st_gain_bps: tax_sum
+                        .map(|t| t.unrealized_st_gain_bps)
+                        .unwrap_or(0.0),
+                    unrealized_lt_gain_bps: tax_sum
+                        .map(|t| t.unrealized_lt_gain_bps)
+                        .unwrap_or(0.0),
+                    wash_sale_restricted: tax_sum.is_some_and(|t| t.wash_sale_restricted),
                 });
             }
         }
@@ -993,6 +1025,13 @@ impl ScriptContext {
                 .filter(|&x| x > 0.0)
                 .unwrap_or(4.0),
             turnover_penalty: get_f64(&opts, "turnover_penalty").unwrap_or(0.0).max(0.0),
+            impact_coeff: get_f64(&opts, "impact_coeff").unwrap_or(0.0).max(0.0),
+            default_borrow_rate_bps: get_f64(&opts, "default_borrow_rate_bps")
+                .unwrap_or(0.0)
+                .max(0.0),
+            tax_aware,
+            short_term_tax_rate: get_f64(&opts, "short_term_tax_rate").unwrap_or(0.37),
+            long_term_tax_rate: get_f64(&opts, "long_term_tax_rate").unwrap_or(0.20),
             max_adv_pct: get_f64(&opts, "max_adv_pct").filter(|&x| x > 0.0),
             ..Default::default()
         };

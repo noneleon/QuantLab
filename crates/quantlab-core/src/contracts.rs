@@ -83,6 +83,9 @@ pub struct SymbolProperties {
     /// Optional per-symbol annualized stock-loan fee override (e.g. `0.15` = 15%/yr HTB).
     #[serde(default)]
     pub short_borrow_apr: Option<f64>,
+    /// Optional per-symbol annualized stock-loan fee override in basis points (e.g. `150.0` = 1.50%/yr).
+    #[serde(default)]
+    pub short_borrow_bps_ann: Option<f64>,
     /// Allows sub-share fractional US equity orders (e.g. Alpaca fractional trading).
     #[serde(default)]
     pub allow_fractional: bool,
@@ -151,6 +154,7 @@ impl Default for SymbolProperties {
             easy_to_borrow: true,
             locate_max_qty: None,
             short_borrow_apr: None,
+            short_borrow_bps_ann: None,
             allow_fractional: false,
             board_lot_size: None,
             use_hkex_tick_table: false,
@@ -162,6 +166,19 @@ impl Default for SymbolProperties {
 }
 
 impl SymbolProperties {
+    pub fn effective_short_borrow_apr(&self, fallback_apr: f64) -> f64 {
+        if let Some(bps) = self
+            .short_borrow_bps_ann
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            bps * 1e-4
+        } else if let Some(apr) = self.short_borrow_apr.filter(|v| v.is_finite() && *v >= 0.0) {
+            apr
+        } else {
+            fallback_apr.max(0.0)
+        }
+    }
+
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
         out.symbol = out.symbol.trim().to_uppercase();
@@ -206,6 +223,11 @@ impl SymbolProperties {
         if let Some(apr) = out.short_borrow_apr {
             if !apr.is_finite() || apr < 0.0 {
                 out.short_borrow_apr = None;
+            }
+        }
+        if let Some(bps) = out.short_borrow_bps_ann {
+            if !bps.is_finite() || bps < 0.0 {
+                out.short_borrow_bps_ann = None;
             }
         }
         if let Some(bl) = out.board_lot_size {

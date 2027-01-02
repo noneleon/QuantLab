@@ -232,6 +232,19 @@ impl SessionLoopState {
                 });
             }
             self.adapter.sync_local_portfolio(&mut self.portfolio);
+        } else if tick.ts_ns > 0 {
+            let cur_day = tick.ts_ns.div_euclid(86_400_000_000_000);
+            if let Some(prev_day) = self.prev_carry_utc_day {
+                if cur_day > prev_day {
+                    let days_elapsed = (cur_day - prev_day) as u64;
+                    self.portfolio.accrue_daily_carry(
+                        days_elapsed,
+                        self.exec_cfg.annual_margin_rate,
+                        self.exec_cfg.effective_short_borrow_apr(),
+                    );
+                }
+            }
+            self.prev_carry_utc_day = Some(cur_day);
         }
 
         if self.algo_scheduler.has_active() {
@@ -493,6 +506,16 @@ impl SessionLoopState {
                 }
             }
         } else {
+            if self.dynamic_sleeve_policy.is_active() {
+                if self.is_local_sim {
+                    let (db, dc) = self.drain_broker_events().await;
+                    force_broadcast |= db;
+                    force_checkpoint |= dc;
+                }
+                let (rb, rc) = self.maybe_rebalance_meta_sleeves(tick.ts_ns).await;
+                force_broadcast |= rb;
+                force_checkpoint |= rc;
+            }
             let (tick_base, _) = quantlab_core::parse_qualified_symbol(&tick.symbol);
             for sleeve in &mut self.meta_sleeves {
                 if !sleeve.symbol.eq_ignore_ascii_case(&tick.symbol)
@@ -584,6 +607,223 @@ impl SessionLoopState {
         self.last_tick = Some(tick);
         self.tracker.record_ns(t0.elapsed().as_nanos() as u64);
         (force_broadcast, force_checkpoint)
+    }
+
+    async fn maybe_rebalance_meta_sleeves(&mut self, ts_ns: i64) -> (bool, bool) {
+        let n = self.meta_sleeves.len();
+        if n == 0 || !self.dynamic_sleeve_policy.is_active() {
+            return (false, false);
+        }
+        self.sleeve_eval_ticks += 1;
+
+        let mut cur_equities = Vec::with_capacity(n);
+        let mut dd_pcts = Vec::with_capacity(n);
+        let mut emergency_dd = false;
+        for slv in &mut self.meta_sleeves {
+            let eq_i = slv.mark_virtual_equity(&self.last_prices, &self.portfolio.symbols);
+            if eq_i > slv.hwm_equity {
+                slv.hwm_equity = eq_i;
+            }
+            let dd_i = if slv.hwm_equity > 1e-9 {
+                ((slv.hwm_equity - eq_i) / slv.hwm_equity) * 100.0
+            } else {
+                0.0
+            };
+            if self.dynamic_sleeve_policy.hard_dd_pct > 0.0
+                && dd_i >= self.dynamic_sleeve_policy.hard_dd_pct
+                && !slv.quarantined
+                && slv.weight > 1e-6
+            {
+                emergency_dd = true;
+            }
+            cur_equities.push(eq_i);
+            dd_pcts.push(dd_i);
+        }
+
+        let bar_cadence = self.dynamic_sleeve_policy.rebalance_interval_bars as u64;
+        let sec_cadence = self.dynamic_sleeve_policy.rebalance_interval_secs;
+        let periodic_due = (bar_cadence > 0 && self.sleeve_eval_ticks.is_multiple_of(bar_cadence))
+            || (sec_cadence > 0
+                && self.last_sleeve_rebal.elapsed() >= Duration::from_secs(sec_cadence));
+        if !periodic_due && !emergency_dd {
+            return (false, false);
+        }
+        self.last_sleeve_rebal = Instant::now();
+
+        for (i, slv) in self.meta_sleeves.iter_mut().enumerate() {
+            let prev_eq = slv.last_eval_equity.max(1e-6);
+            let r_i = ((cur_equities[i] - prev_eq) / prev_eq).clamp(-0.95, 5.0);
+            slv.return_series.push(r_i);
+            if slv.return_series.len() > 256 {
+                slv.return_series.remove(0);
+            }
+            slv.last_eval_equity = cur_equities[i];
+        }
+
+        // Equal-weight market proxy across observed sleeve symbols
+        let mut px_sum = 0.0;
+        let mut px_cnt = 0usize;
+        for slv in &self.meta_sleeves {
+            if let Some(&px) = self.last_prices.get(&slv.symbol.to_uppercase()) {
+                if px > 0.0 {
+                    px_sum += px;
+                    px_cnt += 1;
+                }
+            }
+        }
+        if px_cnt > 0 {
+            let avg_px = px_sum / px_cnt as f64;
+            if let Some(prev_avg) = self.last_market_avg_px {
+                if prev_avg > 1e-9 {
+                    let mr = ((avg_px - prev_avg) / prev_avg).clamp(-0.95, 5.0);
+                    self.market_return_series.push(mr);
+                    if self.market_return_series.len() > 256 {
+                        self.market_return_series.remove(0);
+                    }
+                }
+            }
+            self.last_market_avg_px = Some(avg_px);
+        }
+
+        let base_weights: Vec<f64> = self.meta_sleeves.iter().map(|s| s.base_weight).collect();
+        let rolling_rets: Vec<Vec<f64>> = self
+            .meta_sleeves
+            .iter()
+            .map(|s| s.return_series.clone())
+            .collect();
+        let prev_quarantined: Vec<bool> = self.meta_sleeves.iter().map(|s| s.quarantined).collect();
+        let mut q_flags = prev_quarantined.clone();
+        let prev_weights: Vec<f64> = self.meta_sleeves.iter().map(|s| s.weight).collect();
+        let prev_regime = self.vol_regime;
+
+        let (next_w, next_regime) = crate::portfolio_lab::evaluate_dynamic_sleeve_weights(
+            &self.dynamic_sleeve_policy,
+            &base_weights,
+            &rolling_rets,
+            &dd_pcts,
+            &mut q_flags,
+            &self.market_return_series,
+            0.0,
+            1.0,
+        );
+
+        let mut max_shift = 0.0_f64;
+        let mut newly_quarantined: Vec<usize> = Vec::new();
+        for i in 0..n {
+            max_shift = max_shift.max((next_w[i] - prev_weights[i]).abs());
+            if q_flags[i] && !prev_quarantined[i] {
+                newly_quarantined.push(i);
+            }
+            self.meta_sleeves[i].weight = next_w[i];
+            self.meta_sleeves[i].quarantined = q_flags[i];
+            self.sleeve_weights
+                .insert(self.meta_sleeves[i].name.clone(), next_w[i]);
+        }
+        self.vol_regime = next_regime;
+
+        if max_shift <= 1e-4 && next_regime == prev_regime && newly_quarantined.is_empty() {
+            return (false, false);
+        }
+
+        let summary: Vec<String> = self
+            .meta_sleeves
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                format!(
+                    "{}={:.1}%(dd={:.1}%{})",
+                    s.name,
+                    next_w[idx] * 100.0,
+                    dd_pcts[idx],
+                    if q_flags[idx] { ",QUARANTINED" } else { "" }
+                )
+            })
+            .collect();
+        let msg = format!(
+            "[SLEEVE_ALLOC] regime={:?} weights=[{}]",
+            next_regime,
+            summary.join(", ")
+        );
+        self.logs.push(LogEntry {
+            ts_ns,
+            level: "INFO".into(),
+            message: msg,
+        });
+        record_audit_event(
+            self.journal.as_deref(),
+            &self.session_id,
+            ts_ns,
+            "sleeve_weights_updated",
+            serde_json::json!({
+                "regime": next_regime,
+                "weights": self.sleeve_weights,
+                "drawdowns_pct": dd_pcts,
+            }),
+        );
+
+        // Flatten any open virtual positions belonging to a newly quarantined sleeve.
+        for q_idx in newly_quarantined {
+            let s_name = self.meta_sleeves[q_idx].name.clone();
+            let v_pos: Vec<(String, f64)> = self.meta_sleeves[q_idx]
+                .virtual_positions
+                .iter()
+                .map(|(sym, &(q, _))| (sym.clone(), q))
+                .collect();
+            for (sym, v_qty) in v_pos {
+                if v_qty.abs() <= 1e-9 {
+                    continue;
+                }
+                let net_acct_qty = self
+                    .portfolio
+                    .positions
+                    .get(&sym)
+                    .map(|p| p.quantity)
+                    .unwrap_or(0.0);
+                if net_acct_qty.abs() <= 1e-9 || net_acct_qty.signum() != v_qty.signum() {
+                    continue;
+                }
+                let close_qty = v_qty.abs().min(net_acct_qty.abs());
+                let side = if v_qty > 0.0 {
+                    quantlab_core::OrderSide::Sell
+                } else {
+                    quantlab_core::OrderSide::Buy
+                };
+                let mut req = quantlab_core::OrderRequest::simple(
+                    sym.clone(),
+                    side,
+                    quantlab_core::OrderType::Market,
+                    close_qty,
+                );
+                req.tag = format!("meta:{s_name}:quarantine_flatten");
+                let rpx = self
+                    .last_prices
+                    .get(&sym)
+                    .copied()
+                    .unwrap_or(self.start_price);
+                if let Some(approved) = route_broker_order_with_journal(
+                    &self.session_id,
+                    req,
+                    rpx,
+                    ts_ns,
+                    &self.risk,
+                    &self.portfolio,
+                    &self.open_orders,
+                    &self.exec_cfg,
+                    &mut self.logs,
+                    self.alerts.as_ref(),
+                    self.journal.as_deref(),
+                ) {
+                    if let Ok(ord) = self.adapter.submit_order(&approved, rpx).await {
+                        push_broker_order_ring(ord, &mut self.open_orders, &mut self.recent_orders);
+                        if self.is_local_sim {
+                            self.adapter.sync_local_portfolio(&mut self.portfolio);
+                        }
+                    }
+                }
+            }
+        }
+
+        (true, true)
     }
 
     async fn evaluate_auto_hedge(&mut self, ts_ns: i64) -> (bool, bool) {

@@ -1250,6 +1250,7 @@ async fn v310_ibkr_multi_sleeve_meta_portfolio_e2e() {
             ..Default::default()
         },
         created_at: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     assert!(
         mgr.deploy_meta_portfolio(

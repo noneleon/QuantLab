@@ -302,6 +302,8 @@ impl PaperEngineManager {
                         latency: LatencyReport::default(),
                         drawdown_pct: 0.0,
                         ws_reconnect_count: 0,
+                        sleeve_weights: std::collections::BTreeMap::new(),
+                        vol_regime: quantlab_core::MarketVolRegime::Calm,
                         ticks_processed: 0,
                         created_at: rec.started_at.clone(),
                     };

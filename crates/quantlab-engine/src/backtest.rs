@@ -817,7 +817,7 @@ where
                 portfolio.accrue_daily_carry(
                     days_elapsed,
                     exec_cfg.annual_margin_rate,
-                    exec_cfg.annual_short_borrow_rate,
+                    exec_cfg.effective_short_borrow_apr(),
                 );
             }
         }

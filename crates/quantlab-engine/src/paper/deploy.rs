@@ -781,6 +781,8 @@ impl PaperEngineManager {
             latency: init_lat,
             drawdown_pct: 0.0,
             ws_reconnect_count: 0,
+            sleeve_weights: std::collections::BTreeMap::new(),
+            vol_regime: quantlab_core::MarketVolRegime::Calm,
             ticks_processed: 0,
             created_at: started_at.clone(),
         };
@@ -833,6 +835,7 @@ impl PaperEngineManager {
             allow_loopback_overrides,
             runtime,
             meta_sleeves: Vec::new(),
+            dynamic_sleeve_policy: quantlab_core::DynamicSleevePolicy::default(),
             indicators,
             consolidators,
             primitives,

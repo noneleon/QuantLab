@@ -192,6 +192,10 @@ pub struct PaperSessionSnapshot {
     pub drawdown_pct: f64,
     #[serde(default)]
     pub ws_reconnect_count: u64,
+    #[serde(default)]
+    pub sleeve_weights: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub vol_regime: quantlab_core::MarketVolRegime,
     pub ticks_processed: u64,
     pub created_at: String,
 }

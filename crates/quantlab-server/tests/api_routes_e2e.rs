@@ -3507,3 +3507,201 @@ async fn v360_options_surface_calibrate_essvi_and_sabr_route_e2e() {
     assert_eq!(grid.len(), essvi.len());
     assert_eq!(grid[0]["essvi_ivs"].as_array().unwrap().len(), 15);
 }
+
+#[tokio::test]
+async fn v360_black_litterman_equity_optimize_nsga2_and_capacity_curve_routes_e2e() {
+    let srv = TestServer::spawn().await;
+
+    // 1. POST /api/portfolio/equity-optimize with Black-Litterman view, tax-aware loss harvesting,
+    //    wash_sale_restricted hard lock, short borrow fee, and square-root market impact.
+    let (st_eq, eq_res) = srv
+        .json_request(
+            Method::POST,
+            "/api/portfolio/equity-optimize",
+            Some(json!({
+                "mode": "long_only",
+                "max_weight": 0.65,
+                "portfolio_capital": 1_000_000.0,
+                "impact_coeff": 0.12,
+                "tax_aware": true,
+                "st_tax_rate": 0.37,
+                "lt_tax_rate": 0.20,
+                "covariance": [
+                    [0.04, 0.01, 0.008],
+                    [0.01, 0.05, 0.009],
+                    [0.008, 0.009, 0.045]
+                ],
+                "assets": [
+                    {
+                        "symbol": "AAPL",
+                        "alpha": 0.05,
+                        "benchmark_weight": 0.40,
+                        "prev_weight": 0.20,
+                        "adv_dollars": 50_000_000.0
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "alpha": 0.04,
+                        "benchmark_weight": 0.35,
+                        "prev_weight": 0.35,
+                        "adv_dollars": 40_000_000.0,
+                        "unrealized_st_gain_bps": -1_800.0,
+                        "wash_sale_restricted": true
+                    },
+                    {
+                        "symbol": "MSFT",
+                        "alpha": 0.04,
+                        "benchmark_weight": 0.25,
+                        "prev_weight": 0.45,
+                        "adv_dollars": 45_000_000.0,
+                        "unrealized_st_gain_bps": -2_200.0,
+                        "wash_sale_restricted": false
+                    }
+                ],
+                "black_litterman": {
+                    "tau": 0.05,
+                    "risk_aversion": 2.5,
+                    "views": [
+                        {
+                            "weights": { "AAPL": 1.0, "MSFT": -1.0 },
+                            "expected_return": 0.12,
+                            "variance": 0.0004
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_eq, StatusCode::OK, "equity-optimize failed: {eq_res}");
+    let w_aapl = eq_res["weights"]["AAPL"].as_f64().unwrap();
+    let w_nvda = eq_res["weights"]["NVDA"].as_f64().unwrap();
+    let w_msft = eq_res["weights"]["MSFT"].as_f64().unwrap();
+    assert!(
+        w_aapl > 0.45,
+        "High-confidence Black-Litterman view on AAPL over MSFT must tilt AAPL above benchmark (got {w_aapl})"
+    );
+    assert!(
+        w_nvda <= 0.35 + 1e-4,
+        "wash_sale_restricted=true on NVDA must block increasing weight above prev_weight 0.35 (got {w_nvda})"
+    );
+    assert!(
+        w_msft < 0.45,
+        "Tax-loss harvesting + negative BL relative view on MSFT should trim MSFT below 0.45 (got {w_msft})"
+    );
+
+    // 2. Use seeded synthetic bar dataset & Rhai project, run a backtest, and query POST /api/backtests/{id}/capacity-curve.
+    let (st_ds, ds_list) = srv.json_request(Method::GET, "/api/datasets", None).await;
+    assert_eq!(st_ds, StatusCode::OK);
+    let ds_name = ds_list
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|d| d["is_tick"] == false && d["row_count"].as_u64().unwrap_or(0) > 10)
+                .or_else(|| arr.first())
+        })
+        .and_then(|d| d["name"].as_str())
+        .expect("seeded bar dataset")
+        .to_string();
+
+    let (st_pr, pr) = srv
+        .json_request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "CapNsgaProj",
+                "description": "v3.6 capacity + nsga2 route test",
+                "language": "rhai",
+                "template_id": null
+            })),
+        )
+        .await;
+    assert_eq!(st_pr, StatusCode::OK, "create project failed: {pr}");
+    let pid = pr["id"].as_str().unwrap().to_string();
+
+    let (st_sf, sf_body) = srv
+        .json_request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/files"),
+            Some(json!({
+                "path": "main.rhai",
+                "content": r#"
+                fn on_bar(ctx, bar) {
+                    let lev = ctx.param_float("lev", 0.6);
+                    if ctx.store_get("hi") == "" {
+                        ctx.set_holdings(bar.symbol, lev);
+                        ctx.store_set("hi", "1");
+                    } else {
+                        ctx.set_holdings(bar.symbol, 0.1);
+                        ctx.store_set("hi", "");
+                    }
+                }
+                "#
+            })),
+        )
+        .await;
+    assert_eq!(st_sf, StatusCode::OK, "write file failed: {sf_body}");
+
+    let (st_bt, bt) = srv
+        .json_request(
+            Method::POST,
+            "/api/backtests",
+            Some(json!({
+                "project_id": pid,
+                "dataset": ds_name,
+                "execution": { "initial_cash": 100_000.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_bt, StatusCode::OK, "backtest failed: {bt}");
+    let run_id = bt["id"].as_str().unwrap().to_string();
+
+    let (st_cap, cap) = srv
+        .json_request(
+            Method::POST,
+            &format!("/api/backtests/{run_id}/capacity-curve"),
+            Some(json!({
+                "min_aum_usd": 100_000.0,
+                "max_aum_usd": 100_000_000.0,
+                "steps": 10,
+                "impact_coeff": 0.15
+            })),
+        )
+        .await;
+    assert_eq!(st_cap, StatusCode::OK, "capacity-curve failed: {cap}");
+    let pts = cap["points"].as_array().expect("capacity points");
+    assert_eq!(pts.len(), 10);
+    for w in pts.windows(2) {
+        let s0 = w[0]["net_sharpe_ratio"].as_f64().unwrap();
+        let s1 = w[1]["net_sharpe_ratio"].as_f64().unwrap();
+        assert!(
+            s1 <= s0 + 1e-9,
+            "Capacity frontier net_sharpe_ratio must be monotonically non-increasing across rising AUM ({s0} -> {s1})"
+        );
+    }
+
+    // 3. POST /api/optimizations with method = "nsga2" and secondary_objective = "max_drawdown_pct".
+    let (st_opt, opt) = srv
+        .json_request(
+            Method::POST,
+            "/api/optimizations",
+            Some(json!({
+                "project_id": pid,
+                "dataset": ds_name,
+                "method": "nsga2",
+                "objective": "total_return_pct",
+                "secondary_objective": "max_drawdown_pct",
+                "max_trials": 12,
+                "param_ranges": [
+                    { "name": "lev", "min": 0.1, "max": 0.9, "step": 0.2, "is_int": false }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st_opt, StatusCode::OK, "nsga2 optimization failed: {opt}");
+    assert_eq!(opt["method"], "nsga2");
+    let frontier = opt["pareto_frontier"].as_array().expect("pareto_frontier");
+    assert!(
+        !frontier.is_empty(),
+        "Expected non-empty pareto_frontier on NSGA-II REST response"
+    );
+}

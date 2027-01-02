@@ -39,6 +39,7 @@ pub struct LocalPaperAdapter {
     pending_events: VecDeque<BrokerEvent>,
     connected: bool,
     account: String,
+    prev_carry_utc_day: Option<i64>,
 }
 
 impl LocalPaperAdapter {
@@ -55,6 +56,12 @@ impl LocalPaperAdapter {
         let initial_cash = exec_cfg.initial_cash;
         let portfolio =
             PortfolioAccountant::with_config(initial_cash, exec_cfg.account_type, symbols.clone())
+                .with_tax_and_dividend_options(
+                    exec_cfg.tax_lot_method,
+                    exec_cfg.enable_wash_sale_tracking,
+                    exec_cfg.enable_drip,
+                    exec_cfg.dividend_withholding_tax_rate,
+                )
                 .with_fx_options(
                     exec_cfg.auto_fx_sweep,
                     exec_cfg.fx_spread_bps,
@@ -70,6 +77,7 @@ impl LocalPaperAdapter {
             pending_events: VecDeque::new(),
             connected: true,
             account: "LOCAL-PAPER".to_string(),
+            prev_carry_utc_day: None,
         }
     }
 
@@ -349,6 +357,20 @@ impl BrokerAdapter for LocalPaperAdapter {
 
     fn on_market_packet(&mut self, tick: &Tick, orderbook: Option<&OrderBookSnapshot>) {
         self.last_prices.insert(tick.symbol.clone(), tick.price);
+        if tick.ts_ns > 0 {
+            let cur_day = tick.ts_ns.div_euclid(86_400_000_000_000);
+            if let Some(prev_day) = self.prev_carry_utc_day {
+                if cur_day > prev_day {
+                    let days_elapsed = (cur_day - prev_day) as u64;
+                    self.portfolio.accrue_daily_carry(
+                        days_elapsed,
+                        self.matching.config.annual_margin_rate,
+                        self.matching.config.effective_short_borrow_apr(),
+                    );
+                }
+            }
+            self.prev_carry_utc_day = Some(cur_day);
+        }
         if let Some(ob) = orderbook {
             self.last_book = Some(ob.clone());
             let ob_evt = MarketEvent::OrderBook(ob.clone());
@@ -412,6 +434,7 @@ impl BrokerAdapter for LocalPaperAdapter {
         target.total_dividend_cash = self.portfolio.total_dividend_cash;
         target.total_carry_cost = self.portfolio.total_carry_cost;
         target.realized_pnl = self.portfolio.realized_pnl;
+        target.sync_tax_state_from(&self.portfolio);
     }
 
     fn restore_account_state(&mut self, acct: &BrokerAccountSnapshot, open_orders: &[Order]) {
